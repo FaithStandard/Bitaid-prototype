@@ -1339,13 +1339,9 @@ impl Node {
                 let at = crate::gossip::arrived(&e.id).unwrap_or_else(Instant::now);
                 self.places_read.insert(case_id.to_string(), Instant::now());
                 self.places.entry(case_id.to_string()).or_default().push((env.sender.clone(), sealed.clone(), at));
-                // shown to an app at once, only if it is the one the alert committed to: a forged
-                // location would send the responder to an address of the forger's choosing
-                if let Some((caller, commit)) = expected.filter(|x| x.0 == env.sender) {
-                    if let Some((lat, lon)) = open_place(&self.keys, &caller, case_id, sealed, &commit) {
-                        crate::events::emit(crate::events::Event::Location { node: self.name.clone(), case: case_id.to_string(), lat, lon });
-                    }
-                }
+                // Event::Location (which unlocks "Open in Maps" and ACTIVE_CASE) is emitted by
+                // the responder role only once it confirms acceptance (§14.1).
+                let _ = open_place;
             }
         }
         self.backlog.push_back((env, e));

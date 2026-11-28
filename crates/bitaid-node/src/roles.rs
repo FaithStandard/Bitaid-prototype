@@ -7499,6 +7499,53 @@ fn caller(mut n: Node) -> i32 {
     let rpc_view = |op: &OutPoint| n.rpc.utxo(op);
     let _ = rpc_view;
     let mut accepts: Vec<(String, Point, String)> = Vec::new();
+    // Location-on-request (§14.1): rate-limit to at most one sealing per bond per case, and cache
+    // bond UTXO checks so a requester who then confirms (or 50 requesters) never repeats RPC calls.
+    let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut checked_bonds: std::collections::HashMap<(String, String, String, u32), bool> =
+        std::collections::HashMap::new();
+    let mut verify_bond = |n: &Node, bond: &str, bs: &str, bc: &str, bf: u32| -> bool {
+        let key = (bond.to_string(), bs.to_string(), bc.to_string(), bf);
+        if let Some(&ok) = checked_bonds.get(&key) {
+            return ok;
+        }
+        let ok = (|| {
+            let op = OutPoint::from_str(bond).ok()?;
+            let utxo = n.rpc.utxo(&op)?;
+            let t = outputs::bond(
+                &secp,
+                &wire::xonly(bs)?,
+                &wire::xonly(bc)?,
+                &wire::xonly(&okey)?,
+                bf,
+            );
+            (utxo.value.to_sat() >= case::exposure_bond(&a, crate::sats(BOND_FLOOR))
+                && utxo.script_pubkey == t.script_pubkey()
+                && bf >= n.rpc.height() + fallback_blocks() / 2)
+                .then_some(())
+        })()
+        .is_some();
+        checked_bonds.insert(key, ok);
+        ok
+    };
+    enum CallerJoinMsg {
+        LocReq {
+            who: String,
+            bond: String,
+            bs: String,
+            bc: String,
+            bf: u32,
+        },
+        Accept {
+            who: String,
+            mk: String,
+            bond: String,
+            bs: String,
+            bc: String,
+            bf: u32,
+            spk: String,
+        },
+    }
     // The window is not counted from the alert: how long the alert and an acceptance take to cross
     // the links is not the caller's to know, and over Tor it is at times longer than any window worth
     // the name (public signet run, 2026-11-15: every responder accepted, after the 30 s had gone).
@@ -7512,6 +7559,19 @@ fn caller(mut n: Node) -> i32 {
     while Instant::now() < end && accepts.len() < max {
         let left = end.saturating_duration_since(Instant::now());
         let got = n.wait(left, |env, _| match &env.msg {
+            Msg::LocationRequest {
+                case_id,
+                bond,
+                bond_scoped,
+                bond_cold,
+                bond_fallback,
+            } if *case_id == c => Some(CallerJoinMsg::LocReq {
+                who: env.sender.clone(),
+                bond: bond.clone(),
+                bs: bond_scoped.clone(),
+                bc: bond_cold.clone(),
+                bf: *bond_fallback,
+            }),
             Msg::Accept {
                 case_id,
                 musig_key,
@@ -7520,63 +7580,90 @@ fn caller(mut n: Node) -> i32 {
                 bond_cold,
                 bond_fallback,
                 payout_spk,
-            } if *case_id == c => Some((
-                env.sender.clone(),
-                musig_key.clone(),
-                bond.clone(),
-                bond_scoped.clone(),
-                bond_cold.clone(),
-                *bond_fallback,
-                payout_spk.clone(),
-            )),
+            } if *case_id == c => Some(CallerJoinMsg::Accept {
+                who: env.sender.clone(),
+                mk: musig_key.clone(),
+                bond: bond.clone(),
+                bs: bond_scoped.clone(),
+                bc: bond_cold.clone(),
+                bf: *bond_fallback,
+                spk: payout_spk.clone(),
+            }),
             _ => None,
         });
-        let Some((who, mk, bond, bs, bc, bf, spk)) = got else {
+        let Some(msg) = got else {
             break;
         };
-        if accepts.iter().any(|x| x.0 == who) {
-            continue;
-        }
-        // the bond must exist, hold the floor and be the bond script for those keys and this oracle
-        let ok = (|| {
-            let op = OutPoint::from_str(&bond).ok()?;
-            let utxo = n.rpc.utxo(&op)?;
-            let t = outputs::bond(
-                &secp,
-                &wire::xonly(&bs)?,
-                &wire::xonly(&bc)?,
-                &wire::xonly(&okey)?,
+        match msg {
+            CallerJoinMsg::LocReq {
+                who,
+                bond,
+                bs,
+                bc,
                 bf,
-            );
-            (utxo.value.to_sat() >= case::exposure_bond(&a, crate::sats(BOND_FLOOR))
-                && utxo.script_pubkey == t.script_pubkey()
-                && bf >= n.rpc.height() + fallback_blocks() / 2)
-                .then_some(())
-        })();
-        if ok.is_none() {
-            n.log(&format!(
-                "acceptance from {} refused: bond missing, below floor or not a bond",
-                crate::pre(&who, 8)
-            ));
-            continue;
+            } => {
+                if sealed_bonds.contains(&bond) {
+                    continue;
+                }
+                if !verify_bond(&n, &bond, &bs, &bc, bf) {
+                    n.log(&format!(
+                        "location request from {} refused: bond missing, below floor or not a bond",
+                        crate::pre(&who, 8)
+                    ));
+                    continue;
+                }
+                sealed_bonds.insert(bond.clone());
+                if let Some(to) = wire::xonly(&who) {
+                    let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                    let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                    n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                    n.log(&format!(
+                        "sealed location to {} on request (bond {})",
+                        crate::pre(&who, 8),
+                        crate::pre(&bond, 12)
+                    ));
+                }
+            }
+            CallerJoinMsg::Accept {
+                who,
+                mk,
+                bond,
+                bs,
+                bc,
+                bf,
+                spk,
+            } => {
+                if accepts.iter().any(|x| x.0 == who) {
+                    continue;
+                }
+                if !verify_bond(&n, &bond, &bs, &bc, bf) {
+                    n.log(&format!(
+                        "acceptance from {} refused: bond missing, below floor or not a bond",
+                        crate::pre(&who, 8)
+                    ));
+                    continue;
+                }
+                let Some(p) = point_from(&mk) else { continue };
+                // a responder's first valid Accept stands (review N3)
+                if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who) {
+                    continue;
+                }
+                if first_accept.is_none() {
+                    first_accept = Some(alert_t.elapsed());
+                    end = Instant::now() + window.max(alert_t.elapsed() * 3);
+                }
+                n.log(&format!("accepted by {} (bond {})", crate::pre(&who, 8), crate::pre(&bond, 12)));
+                // If an older responder skipped LocationRequest, still seal the location on Accept.
+                if sealed_bonds.insert(bond.clone()) {
+                    if let Some(to) = wire::xonly(&who) {
+                        let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                        let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                        n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                    }
+                }
+                accepts.push((who, p, spk));
+            }
         }
-        let Some(p) = point_from(&mk) else { continue };
-        // a responder's first valid Accept stands (review N3)
-        if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who) {
-            continue;
-        }
-        if first_accept.is_none() {
-            first_accept = Some(alert_t.elapsed());
-            end = Instant::now() + window.max(alert_t.elapsed() * 3);
-        }
-        n.log(&format!("accepted by {} (bond {})", crate::pre(&who, 8), crate::pre(&bond, 12)));
-        // the exact location, at once and to this responder only: it accepted and its bond is on chain
-        if let Some(to) = wire::xonly(&who) {
-            let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
-            let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
-            n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
-        }
-        accepts.push((who, p, spk));
     }
     n.check(
         &format!(
@@ -7919,7 +8006,7 @@ fn responder(mut n: Node) -> i32 {
     let delay = num("--accept-delay-ms", 0u64);
     let me = n.me();
     let listen_until = Instant::now() + secs(num("--exit-after", 600u64));
-    let a = loop {
+    let (a, sealed_point, loc_detail, confirm_after_ask) = loop {
         // Drain any live position updates from the app and re-centre cells if we moved a cell+.
         while let Some(crate::commands::Command::Position {
             lat: nlat,
@@ -8019,6 +8106,94 @@ fn responder(mut n: Node) -> i32 {
                     a.cell,
                     t_check.elapsed().as_secs_f64()
                 ));
+                // Location on request (§14.1): ask the caller for the sealed coordinates before
+                // deciding, committing to nothing. Verify against the alert's commitment and cell.
+                let req_t = Instant::now();
+                let mut sealed_point: Option<(f64, f64)> = None;
+                let mut loc_detail = String::new();
+                if !a.place.is_empty() {
+                    let cid = a.case_hex.clone();
+                    n.subscribe(
+                        "case",
+                        vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&cid))],
+                    );
+                    n.place_expect.insert(cid.clone(), (a.caller.clone(), a.place.clone()));
+                    n.send_case(
+                        &cid,
+                        std::slice::from_ref(&a.caller),
+                        Msg::LocationRequest {
+                            case_id: cid.clone(),
+                            bond: bond.to_string(),
+                            bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
+                            bond_cold: hex::encode(xo(&bond_cold).serialize()),
+                            bond_fallback: bf,
+                        },
+                        false,
+                    );
+                    n.log(&format!("LOCATION_REQUEST sent for {}", crate::pre(&cid, 8)));
+                    let loc_wait = Duration::from_secs(a.template.joining_window as u64)
+                        .saturating_sub(got.elapsed())
+                        .min(secs(30));
+                    let loc_until = Instant::now() + loc_wait;
+                    let from_caller = |n: &Node| {
+                        n.places
+                            .get(&cid)
+                            .and_then(|v| v.iter().find(|p| p.0 == a.caller))
+                            .map(|p| (p.1.clone(), p.2))
+                    };
+                    while from_caller(&n).is_none() && Instant::now() < loc_until {
+                        n.pull(Duration::from_millis(100));
+                    }
+                    let place_sealed = from_caller(&n).map(|p| p.0);
+                    let place_at = from_caller(&n).map(|p| p.1.saturating_duration_since(req_t));
+                    let opened = place_sealed.and_then(|sealed| {
+                        let pt = wire::unseal(
+                            &n.keys,
+                            &wire::xonly(&a.caller)?,
+                            format!("{cid}/place").as_bytes(),
+                            &hex::decode(sealed).ok()?,
+                        )?;
+                        let v: serde_json::Value = serde_json::from_slice(&pt).ok()?;
+                        let (la, lo) = (
+                            v["lat"].as_str()?.parse::<f64>().ok()?,
+                            v["lon"].as_str()?.parse::<f64>().ok()?,
+                        );
+                        Some((la, lo, v["salt"].as_str()?.to_string()))
+                    });
+                    let loc_ok = opened.as_ref().is_some_and(|(la, lo, salt)| {
+                        case::place_commitment(&cid, *la, *lo, salt) == a.place
+                            && cell_of(*la, *lo).to_string() == a.cell
+                    });
+                    if let Some((la, lo, _)) = opened.filter(|_| loc_ok) {
+                        sealed_point = Some((la, lo));
+                        let true_d = metres(lat, lon, la, lo);
+                        loc_detail = format!(
+                            "{true_d:.0} m from here{}",
+                            place_at
+                                .map(|d| format!(", {:.1} s after asking", d.as_secs_f64()))
+                                .unwrap_or_default()
+                        ) + &n
+                            .places_read
+                            .get(&cid)
+                            .map(|t| {
+                                format!(
+                                    " (read by this node {:.1} s after asking)",
+                                    t.saturating_duration_since(req_t).as_secs_f64()
+                                )
+                            })
+                            .unwrap_or_default();
+                        n.log(&format!(
+                            "exact location verified for {}: {loc_detail}",
+                            crate::pre(&cid, 8)
+                        ));
+                    } else {
+                        n.log(&format!(
+                            "alert {}: exact location missing or failed commitment check; passing",
+                            crate::pre(&cid, 8)
+                        ));
+                        continue;
+                    }
+                }
                 let pos_age_secs = if pos_at_secs > 0 {
                     now_epoch().saturating_sub(pos_at_secs)
                 } else {
@@ -8061,7 +8236,7 @@ fn responder(mut n: Node) -> i32 {
                                 reward: a.template.pots[1],
                                 bounty: a.template.pots[2],
                             });
-                            break a;
+                            break (a, sealed_point, loc_detail, req_t.elapsed());
                         }
                         Err(why) => {
                             n.log(&format!(
@@ -8072,8 +8247,12 @@ fn responder(mut n: Node) -> i32 {
                     }
                 }
                 let acc_pad = if pos_accuracy_m.is_finite() { pos_accuracy_m } else { 0.0 };
-                let dist_m = max_distance_to_cell_m(lat, lon, &a.cell)
-                    .map(|d| (d + acc_pad).round() as u32);
+                let dist_m = sealed_point
+                    .map(|(la, lo)| (metres(lat, lon, la, lo) + acc_pad).round() as u32)
+                    .or_else(|| {
+                        max_distance_to_cell_m(lat, lon, &a.cell)
+                            .map(|d| (d + acc_pad).round() as u32)
+                    });
                 crate::events::emit(crate::events::Event::Alert {
                     node: n.name.clone(),
                     case: a.case_hex.clone(),
@@ -8085,7 +8264,7 @@ fn responder(mut n: Node) -> i32 {
                     position_age_secs: (pos_at_secs > 0).then_some(pos_age_secs),
                 });
                 if !flag("--ask-accept") {
-                    break a;
+                    break (a, sealed_point, loc_detail, req_t.elapsed());
                 }
                 // --ask-accept (the app): the responder decides; no answer within the joining window
                 // is a pass
@@ -8111,12 +8290,14 @@ fn responder(mut n: Node) -> i32 {
                     n.pull(Duration::from_millis(250));
                 };
                 match decision {
-                    Some(crate::commands::Command::Accept { .. }) => break a,
+                    Some(crate::commands::Command::Accept { .. }) => {
+                        break (a, sealed_point, loc_detail, req_t.elapsed())
+                    }
                     Some(crate::commands::Command::OffDuty) => {
                         n.log("off duty");
                         return n.summary();
                     }
-                    _ => n.log(&format!("alert {} passed on", crate::pre(&a.case_hex, 8))),
+                    _ => n.log(&format!("alert {} passed on (did not confirm)", crate::pre(&a.case_hex, 8))),
                 }
             }
             Ok(_) => n.log("alert below my price; ignored"),
@@ -8136,6 +8317,21 @@ fn responder(mut n: Node) -> i32 {
         "",
     );
     let c = a.case_hex.clone();
+    if !a.place.is_empty() {
+        n.check(
+            "exact location: sealed to me on request, the one the alert committed to, inside its cell",
+            sealed_point.is_some(),
+            &loc_detail,
+        );
+        if let Some((la, lo)) = sealed_point {
+            crate::events::emit(crate::events::Event::Location {
+                node: n.name.clone(),
+                case: c.clone(),
+                lat: la,
+                lon: lo,
+            });
+        }
+    }
     n.subscribe(
         "case",
         vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&c))],
@@ -8155,11 +8351,11 @@ fn responder(mut n: Node) -> i32 {
         bond_fallback: bf,
         payout_spk: payout.to_hex_string(),
     };
-    // the location this node will be sent: from the caller, and the one the alert committed to
-    n.place_expect.insert(c.clone(), (a.caller.clone(), a.place.clone()));
     n.send_case(&c, std::slice::from_ref(&a.caller), acc, false);
-    n.log("ACCEPT sent");
-    let accept_t = Instant::now();
+    n.log(&format!(
+        "ACCEPT sent ({:.2} s after asking)",
+        confirm_after_ask.as_secs_f64()
+    ));
 
     // ------------------------------------------------ rosters until a set completes with me in it
     let corrupt = flag("--bad-partial");
@@ -8311,47 +8507,6 @@ fn responder(mut n: Node) -> i32 {
         set.verify_all(),
         &format!("{} payouts", set.len()),
     );
-    // the exact location (Specification §13): sealed to me by the caller once it checked my
-    // acceptance, and the one the alert committed to
-    if !a.place.is_empty() {
-        // noted by the node the moment it arrived (each responder's is sealed to it alone, and
-        // every responder on the case sees them all)
-        let from_caller = |n: &Node| {
-            n.places.get(&c).and_then(|v| v.iter().find(|p| p.0 == a.caller)).map(|p| (p.1.clone(), p.2))
-        };
-        let until = Instant::now() + secs(60);
-        while from_caller(&n).is_none() && Instant::now() < until {
-            n.collect(Duration::from_secs(2), |_, _| None::<()>, |_| false);
-        }
-        let place_sealed = from_caller(&n).map(|p| p.0);
-        let place_at = from_caller(&n).map(|p| p.1.saturating_duration_since(accept_t));
-        let got = place_sealed.clone().and_then(|sealed| {
-            let pt = wire::unseal(&n.keys, &wire::xonly(&a.caller)?, format!("{c}/place").as_bytes(), &hex::decode(sealed).ok()?)?;
-            let v: serde_json::Value = serde_json::from_slice(&pt).ok()?;
-            let (la, lo) = (v["lat"].as_str()?.parse::<f64>().ok()?, v["lon"].as_str()?.parse::<f64>().ok()?);
-            Some((la, lo, v["salt"].as_str()?.to_string()))
-        });
-        let ok = got.as_ref().is_some_and(|(la, lo, salt)| {
-            case::place_commitment(&c, *la, *lo, salt) == a.place && cell_of(*la, *lo).to_string() == a.cell
-        });
-        let detail = match (&got, place_at) {
-            (Some((la, lo, _)), at) => format!(
-                "{:.0} m from here{}",
-                metres(lat, lon, *la, *lo),
-                at.map(|d| format!(", {:.1} s after accepting", d.as_secs_f64())).unwrap_or_default()
-            ) + &n
-                .places_read
-                .get(&c)
-                .map(|t| format!(" (read by this node {:.1} s after accepting)", t.saturating_duration_since(accept_t).as_secs_f64()))
-                .unwrap_or_default(),
-            (None, _) => "none received".into(),
-        };
-        n.check(
-            "exact location: sealed to me after I accepted, the one the alert committed to, inside its cell",
-            ok,
-            &detail,
-        );
-    }
 
     // ------------------------------------------------ incident confirmed, then evidence and ballot
     let cid = caller_id.clone();

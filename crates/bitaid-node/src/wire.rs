@@ -213,6 +213,14 @@ pub enum Msg {
         case_id: Hex32,
         sealed: String,
     },
+    /// Responder app, requesting the sealed coordinates before committing to accept (§14.1).
+    LocationRequest {
+        case_id: Hex32,
+        bond: String,
+        bond_scoped: Hex32,
+        bond_cold: Hex32,
+        bond_fallback: u32,
+    },
     /// Responder app, at acceptance.
     Accept {
         case_id: Hex32,
@@ -788,6 +796,7 @@ impl Msg {
             Msg::Registration { .. } => "registration",
             Msg::Alert { .. } => "alert",
             Msg::Place { .. } => "place",
+            Msg::LocationRequest { .. } => "location-request",
             Msg::Accept { .. } => "accept",
             Msg::NonceRequest { .. } => "nonce-request",
             Msg::NonceAssignment { .. } => "nonce-assignment",
@@ -849,6 +858,7 @@ impl Msg {
             | Msg::LightAsk { .. }
             | Msg::LightAnswer { .. } => None,
             Msg::Alert { case_id, .. }
+            | Msg::LocationRequest { case_id, .. }
             | Msg::Accept { case_id, .. }
             | Msg::Place { case_id, .. }
             | Msg::NonceRequest { case_id, .. }
