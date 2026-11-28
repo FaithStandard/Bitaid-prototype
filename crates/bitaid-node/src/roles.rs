@@ -8291,6 +8291,7 @@ fn responder(mut n: Node) -> i32 {
                         min_distance_to_cell_m(lat, lon, &a.cell)
                             .map(|d| (d + acc_pad).round() as u32)
                     });
+                let window = Duration::from_secs(a.template.joining_window as u64).saturating_sub(got.elapsed());
                 crate::events::emit(crate::events::Event::Alert {
                     node: n.name.clone(),
                     case: a.case_hex.clone(),
@@ -8300,6 +8301,11 @@ fn responder(mut n: Node) -> i32 {
                     bounty: a.template.pots[2],
                     distance_m: dist_m,
                     position_age_secs: pos_age,
+                    my_lat: Some(lat),
+                    my_lon: Some(lon),
+                    target_lat: sealed_point.map(|p| p.0),
+                    target_lon: sealed_point.map(|p| p.1),
+                    window_secs: window.as_secs(),
                 });
                 if !flag("--ask-accept") {
                     break (a, sealed_point, loc_detail, req_t.elapsed());
@@ -8309,7 +8315,6 @@ fn responder(mut n: Node) -> i32 {
                 // the joining window runs from the alert's arrival, not from when this prompt opens
                 // (an alert queued behind another prompt has had part of its window already)
                 let cs = a.case_hex.clone();
-                let window = Duration::from_secs(a.template.joining_window as u64).saturating_sub(got.elapsed());
                 if window.is_zero() {
                     n.log(&format!("alert {}: its joining window passed before it could be shown", crate::pre(&a.case_hex, 8)));
                     continue;

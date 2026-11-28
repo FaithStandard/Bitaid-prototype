@@ -21,6 +21,12 @@ data class AlertPrompt(
     val bounty: Long,
     val distanceM: Int? = null,
     val positionAgeSecs: Long? = null,
+    val myLat: Double? = null,
+    val myLon: Double? = null,
+    val targetLat: Double? = null,
+    val targetLon: Double? = null,
+    val windowSecs: Long = 0L,
+    val receivedAtMs: Long = System.currentTimeMillis(),
 )
 
 data class VerifiedLocation(
@@ -168,6 +174,10 @@ object BitaidState {
                 "Alert" -> {
                     val dist = if (obj.has("distance_m") && !obj.isNull("distance_m")) obj.optInt("distance_m") else null
                     val posAge = if (obj.has("position_age_secs") && !obj.isNull("position_age_secs")) obj.optLong("position_age_secs") else null
+                    val myLat = if (obj.has("my_lat") && !obj.isNull("my_lat")) obj.optDouble("my_lat") else null
+                    val myLon = if (obj.has("my_lon") && !obj.isNull("my_lon")) obj.optDouble("my_lon") else null
+                    val tLat = if (obj.has("target_lat") && !obj.isNull("target_lat")) obj.optDouble("target_lat") else null
+                    val tLon = if (obj.has("target_lon") && !obj.isNull("target_lon")) obj.optDouble("target_lon") else null
                     cur.copy(
                         alert = AlertPrompt(
                             caseId = obj.optString("case"),
@@ -177,6 +187,12 @@ object BitaidState {
                             bounty = obj.optLong("bounty"),
                             distanceM = dist,
                             positionAgeSecs = posAge,
+                            myLat = myLat,
+                            myLon = myLon,
+                            targetLat = tLat,
+                            targetLon = tLon,
+                            windowSecs = obj.optLong("window_secs", 0L),
+                            receivedAtMs = System.currentTimeMillis(),
                         )
                     )
                 }

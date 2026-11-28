@@ -6,7 +6,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.location.Location
 import android.location.LocationListener
@@ -75,6 +77,8 @@ class MainActivity : AppCompatActivity() {
     // Alert card
     private lateinit var alertCard: LinearLayout
     private lateinit var alertText: TextView
+    private lateinit var alertCountdownText: TextView
+    private lateinit var alertMapView: SchematicMapView
     private lateinit var alertDetailsBtn: Button
     private lateinit var alertDetailsText: TextView
     private lateinit var acceptBtn: Button
@@ -181,6 +185,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val alertCountdownTick = object : Runnable {
+        override fun run() {
+            val ap = BitaidState.snapshot.alert
+            if (ap != null) {
+                updateAlertCountdown(ap)
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         BitaidState.addListener(stateListener)
@@ -188,6 +202,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         mainHandler.removeCallbacks(ballotCountdownTick)
+        mainHandler.removeCallbacks(alertCountdownTick)
         BitaidState.removeListener(stateListener)
         savePrefs()
         super.onStop()
@@ -392,6 +407,19 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
         }
+        alertCountdownText = TextView(this).apply {
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E65100"))
+            setPadding(0, 4, 0, 6)
+        }
+        val mapH = (150 * resources.displayMetrics.density).toInt()
+        alertMapView = SchematicMapView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, mapH).apply {
+                setMargins(0, 4, 0, 8)
+            }
+            visibility = View.GONE
+        }
         alertDetailsBtn = Button(this).apply {
             text = "Details"
             textSize = 12f
@@ -408,9 +436,14 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         acceptBtn = Button(this).apply {
-            text = "Accept"
+            text = "Go"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
             setBackgroundColor(Color.parseColor("#2E7D32"))
             setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, 6, 0)
+            }
             setOnClickListener {
                 BitaidState.snapshot.alert?.let { a ->
                     BitaidState.markAcceptedNow()
@@ -419,14 +452,18 @@ class MainActivity : AppCompatActivity() {
                         it.copy(
                             alert = null,
                             status = ServiceStatus.ACTIVE_CASE,
-                            statusDetail = "Accepted — waiting for exact location",
+                            statusDetail = "Confirmed — joining case",
                         )
                     }
                 }
             }
         }
         declineBtn = Button(this).apply {
-            text = "Decline"
+            text = "Pass"
+            textSize = 16f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(6, 0, 6, 0)
+            }
             setOnClickListener {
                 BitaidState.snapshot.alert?.let { a ->
                     NativeBridge.sendDecline(a.caseId)
@@ -441,6 +478,8 @@ class MainActivity : AppCompatActivity() {
             addView(alertDetailsBtn)
         }
         alertCard.addView(alertText)
+        alertCard.addView(alertCountdownText)
+        alertCard.addView(alertMapView)
         alertCard.addView(alertDetailsText)
         alertCard.addView(alertBtns)
         responderSection.addView(alertCard)
@@ -930,20 +969,43 @@ class MainActivity : AppCompatActivity() {
         batteryBtn.visibility = if (pm.isIgnoringBatteryOptimizations(packageName)) View.GONE else View.VISIBLE
 
         if (snap.alert != null) {
+            val a = snap.alert
             alertCard.visibility = View.VISIBLE
-            val distLine = when {
-                snap.alert.distanceM != null && (snap.alert.positionAgeSecs ?: 0L) >= 120L -> {
-                    val mins = (snap.alert.positionAgeSecs ?: 0L) / 60L
-                    "About ${snap.alert.distanceM} m from where you were $mins min ago\n"
+            val distLine = if (a.distanceM != null) {
+                val distLabel = if (a.distanceM >= 1000) {
+                    "%.1f km".format(a.distanceM / 1000.0)
+                } else {
+                    "${a.distanceM} m"
                 }
-                snap.alert.distanceM != null -> "About ${snap.alert.distanceM} m away\n"
-                else -> ""
+                val roadM = a.distanceM * 1.3
+                val walkMin = kotlin.math.ceil(roadM / 83.33).toInt().coerceAtLeast(1)
+                val driveMin = kotlin.math.ceil(roadM / 416.67).toInt().coerceAtLeast(1)
+                val ageNote = if ((a.positionAgeSecs ?: 0L) >= 120L) {
+                    val mins = (a.positionAgeSecs ?: 0L) / 60L
+                    " (from where you were $mins min ago)"
+                } else {
+                    ""
+                }
+                "$distLabel away$ageNote\nWalk: about $walkMin min · Drive: about $driveMin min\n"
+            } else {
+                ""
             }
             alertText.text = "Emergency nearby\n$distLine" +
-                "Deposit ${snap.alert.deposit} · Reward ${snap.alert.reward} · Bounty ${snap.alert.bounty} sats"
-            alertDetailsText.text = "Case ${snap.alert.caseId.take(8)} · Cell ${snap.alert.cell}"
+                "Offer: Deposit ${a.deposit} · Reward ${a.reward} · Bounty ${a.bounty} sats"
+            alertDetailsText.text = "Case ${a.caseId.take(8)} · Cell ${a.cell}"
+            updateAlertCountdown(a)
+            mainHandler.removeCallbacks(alertCountdownTick)
+            mainHandler.postDelayed(alertCountdownTick, 1000L)
+            if (a.myLat != null && a.myLon != null && a.targetLat != null && a.targetLon != null) {
+                alertMapView.setPoints(a.myLat, a.myLon, a.targetLat, a.targetLon, a.distanceM)
+                alertMapView.visibility = View.VISIBLE
+            } else {
+                alertMapView.visibility = View.GONE
+            }
         } else {
+            mainHandler.removeCallbacks(alertCountdownTick)
             alertCard.visibility = View.GONE
+            alertMapView.visibility = View.GONE
             alertDetailsText.visibility = View.GONE
             alertDetailsBtn.text = "Details"
         }
@@ -995,6 +1057,98 @@ class MainActivity : AppCompatActivity() {
             "[$tag] ${c.what}$tail"
         }
         logsView.text = snap.logs.takeLast(40).joinToString("\n")
+    }
+
+    private fun updateAlertCountdown(ap: AlertPrompt) {
+        if (ap.windowSecs <= 0L) {
+            alertCountdownText.text = "Joining window open"
+            return
+        }
+        val elapsedSecs = ((System.currentTimeMillis() - ap.receivedAtMs).coerceAtLeast(0L)) / 1000L
+        val leftSecs = (ap.windowSecs - elapsedSecs).coerceAtLeast(0L)
+        val mins = leftSecs / 60L
+        val secs = leftSecs % 60L
+        val clock = if (mins > 0L) "${mins}m ${secs}s" else "${secs}s"
+        alertCountdownText.text = if (leftSecs > 0L) {
+            "Time left to respond: $clock"
+        } else {
+            "Joining window closed"
+        }
+    }
+
+    private class SchematicMapView(ctx: Context) : View(ctx) {
+        private var myLat = 0.0
+        private var myLon = 0.0
+        private var targetLat = 0.0
+        private var targetLon = 0.0
+        private var distM: Int? = null
+        private var hasData = false
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFFFFF") }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#BDBDBD")
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#455A64")
+            strokeWidth = 4f
+        }
+        private val mePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1565C0") }
+        private val targetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#C62828") }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#212121")
+            textSize = 12f * resources.displayMetrics.density
+            isFakeBoldText = true
+        }
+
+        fun setPoints(mlat: Double, mlon: Double, tlat: Double, tlon: Double, distanceM: Int?) {
+            myLat = mlat
+            myLon = mlon
+            targetLat = tlat
+            targetLon = tlon
+            distM = distanceM
+            hasData = true
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            canvas.drawRect(0f, 0f, w, h, bgPaint)
+            canvas.drawRect(1f, 1f, w - 1f, h - 1f, borderPaint)
+            if (!hasData || w <= 0f || h <= 0f) return
+
+            val pad = 28f * resources.displayMetrics.density
+            val cosLat = kotlin.math.cos(Math.toRadians((myLat + targetLat) * 0.5)).coerceAtLeast(1e-4)
+            val dx = (targetLon - myLon) * cosLat
+            val dy = -(targetLat - myLat) // north is up
+            val spanX = kotlin.math.abs(dx).coerceAtLeast(1e-5)
+            val spanY = kotlin.math.abs(dy).coerceAtLeast(1e-5)
+            val scale = kotlin.math.min((w - 2 * pad) / spanX, (h - 2 * pad) / spanY)
+
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val x1 = (cx - (dx * 0.5 * scale)).toFloat()
+            val y1 = (cy - (dy * 0.5 * scale)).toFloat()
+            val x2 = (cx + (dx * 0.5 * scale)).toFloat()
+            val y2 = (cy + (dy * 0.5 * scale)).toFloat()
+
+            canvas.drawLine(x1, y1, x2, y2, linePaint)
+            val r = 7f * resources.displayMetrics.density
+            canvas.drawCircle(x1, y1, r, mePaint)
+            canvas.drawCircle(x2, y2, r, targetPaint)
+
+            canvas.drawText("You", x1 + r + 4f, y1 + 4f, labelPaint)
+            canvas.drawText("Alert", x2 + r + 4f, y2 + 4f, labelPaint)
+            canvas.drawText("N ↑", w - 34f * resources.displayMetrics.density, 18f * resources.displayMetrics.density, labelPaint)
+
+            distM?.let { d ->
+                val txt = if (d >= 1000) "%.1f km".format(d / 1000.0) else "$d m"
+                canvas.drawText(txt, cx + 6f, cy - 6f, labelPaint)
+            }
+        }
     }
 
     private fun updateBallotCountdown(bp: BallotPrompt) {
