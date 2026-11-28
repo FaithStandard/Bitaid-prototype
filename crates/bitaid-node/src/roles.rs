@@ -109,23 +109,60 @@ fn cell_of(lat: f64, lon: f64) -> h3o::CellIndex {
         .to_cell(h3o::Resolution::Eight)
 }
 
-/// Exact distance in metres from `(lat, lon)` to the farthest vertex of an H3 cell.
-/// Because the alert's exact location is sealed inside its cell until after accepting, checking
-/// the farthest boundary vertex guarantees no point in the cell can exceed the responder's limit.
-pub(crate) fn max_distance_to_cell_m(lat: f64, lon: f64, cell_str: &str) -> Option<f64> {
+/// Computes the age of a position timestamp in seconds. Returns `None` if `pos_at == 0`
+/// (unknown) or if `pos_at` is more than 30 s in the future (clock skew / forged future time).
+pub(crate) fn position_age_secs(now_secs: u64, pos_at_secs: u64) -> Option<u64> {
+    if pos_at_secs == 0 || pos_at_secs > now_secs.saturating_add(30) {
+        return None;
+    }
+    Some(now_secs.saturating_sub(pos_at_secs))
+}
+
+/// Exact distance in metres from `(lat, lon)` to the nearest point of an H3 cell (0 m if inside
+/// the cell; otherwise the minimum distance to its 6 boundary edges).
+pub(crate) fn min_distance_to_cell_m(lat: f64, lon: f64, cell_str: &str) -> Option<f64> {
     if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return None;
     }
     let origin = h3o::LatLng::new(lat, lon).ok()?;
     let cell: h3o::CellIndex = cell_str.parse().ok()?;
-    let mut max_d = 0.0f64;
-    for v in cell.boundary().iter() {
-        let d = origin.distance_m(*v);
-        if d.is_finite() && d > max_d {
-            max_d = d;
+    if origin.to_cell(cell.resolution()) == cell {
+        return Some(0.0);
+    }
+    let boundary = cell.boundary();
+    let n = boundary.len();
+    if n == 0 {
+        return None;
+    }
+    let cos_lat = lat.to_radians().cos().max(1e-6);
+    let mut min_d = f64::INFINITY;
+    for i in 0..n {
+        let a = boundary[i];
+        let b = boundary[(i + 1) % n];
+        // Project origin onto edge AB in local equirectangular coordinates, then measure exact
+        // great-circle distance to the clamped closest point on the edge.
+        let ax = (a.lng() - lon) * cos_lat;
+        let ay = a.lat() - lat;
+        let bx = (b.lng() - lon) * cos_lat;
+        let by = b.lat() - lat;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-18 {
+            (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let clat = a.lat() + t * (b.lat() - a.lat());
+        let clng = a.lng() + t * (b.lng() - a.lng());
+        if let Ok(closest) = h3o::LatLng::new(clat, clng) {
+            let d = origin.distance_m(closest);
+            if d.is_finite() && d < min_d {
+                min_d = d;
+            }
         }
     }
-    (max_d > 0.0).then_some(max_d)
+    min_d.is_finite().then_some(min_d)
 }
 
 /// Maximum age (seconds) of a responder's GPS fix for auto-accept to act without human confirmation.
@@ -133,10 +170,11 @@ pub(crate) const AUTO_ACCEPT_MAX_POS_AGE_SECS: u64 = 120;
 /// Maximum horizontal GPS accuracy radius (metres) for auto-accept.
 pub(crate) const AUTO_ACCEPT_MAX_ACCURACY_M: f64 = 100.0;
 
-/// Evaluates whether an alert may be auto-accepted under the responder's standing policy.
+/// Evaluates whether an alert with a verified sealed point `(target_lat, target_lon)` may be
+/// auto-confirmed under the responder's standing policy (§14.1 true-distance auto-accept).
 /// Fails closed if auto-accept is off, `max_distance_m == 0`, the Core is distrusted, the GPS fix
-/// is stale (> 120 s) or inaccurate (> 100 m), any pot is below its minimum, or the cell's farthest
-/// vertex plus `accuracy_m` exceeds `max_distance_m`.
+/// has unknown/future/stale age (> 120 s) or poor accuracy (> 100 m), any pot is below its minimum,
+/// or `haversine(my_pos, target) + accuracy_m > max_distance_m`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_auto_accept(
     enabled: bool,
@@ -144,8 +182,8 @@ pub(crate) fn evaluate_auto_accept(
     lat: f64,
     lon: f64,
     accuracy_m: f64,
-    pos_age_secs: u64,
-    cell_str: &str,
+    pos_age_secs: Option<u64>,
+    target: Option<(f64, f64)>,
     max_distance_m: u64,
     pots: [u64; 3],
     min_deposit: u64,
@@ -161,9 +199,12 @@ pub(crate) fn evaluate_auto_accept(
     if max_distance_m == 0 {
         return Err("max-distance-m is 0".into());
     }
-    if pos_age_secs > AUTO_ACCEPT_MAX_POS_AGE_SECS {
+    let Some(age) = pos_age_secs else {
+        return Err("position age unknown".into());
+    };
+    if age > AUTO_ACCEPT_MAX_POS_AGE_SECS {
         return Err(format!(
-            "position fix is stale ({pos_age_secs} s > {AUTO_ACCEPT_MAX_POS_AGE_SECS} s)"
+            "position fix is stale ({age} s > {AUTO_ACCEPT_MAX_POS_AGE_SECS} s)"
         ));
     }
     if !accuracy_m.is_finite() || accuracy_m < 0.0 || accuracy_m > AUTO_ACCEPT_MAX_ACCURACY_M {
@@ -180,12 +221,14 @@ pub(crate) fn evaluate_auto_accept(
     if pots[2] < min_bounty {
         return Err(format!("bounty {} < minimum {min_bounty}", pots[2]));
     }
-    let farthest = max_distance_to_cell_m(lat, lon, cell_str)
-        .ok_or_else(|| format!("cannot compute distance to cell {cell_str}"))?;
-    let total = farthest + accuracy_m;
+    let Some((tlat, tlon)) = target else {
+        return Err("no verified location received".into());
+    };
+    let true_dist = metres(lat, lon, tlat, tlon);
+    let total = true_dist + accuracy_m;
     if total > max_distance_m as f64 {
         return Err(format!(
-            "farthest point of cell is {:.0} m (incl. {:.0} m accuracy) > limit {max_distance_m} m",
+            "true distance is {:.0} m (incl. {:.0} m accuracy) > limit {max_distance_m} m",
             total, accuracy_m
         ));
     }
@@ -8194,11 +8237,7 @@ fn responder(mut n: Node) -> i32 {
                         continue;
                     }
                 }
-                let pos_age_secs = if pos_at_secs > 0 {
-                    now_epoch().saturating_sub(pos_at_secs)
-                } else {
-                    u64::MAX
-                };
+                let pos_age = position_age_secs(now_epoch(), pos_at_secs);
                 if auto_accept {
                     // Check OffDuty one last time before auto-accepting.
                     if crate::commands::take(Duration::ZERO, |x| matches!(x, crate::commands::Command::OffDuty)).is_some() {
@@ -8212,8 +8251,8 @@ fn responder(mut n: Node) -> i32 {
                         lat,
                         lon,
                         pos_accuracy_m,
-                        pos_age_secs,
-                        &a.cell,
+                        pos_age,
+                        sealed_point,
                         max_distance_m,
                         a.template.pots,
                         min_deposit,
@@ -8223,9 +8262,8 @@ fn responder(mut n: Node) -> i32 {
                         Ok(dist_m) => {
                             let max_d = dist_m.round() as u32;
                             n.log(&format!(
-                                "alert {} auto-accepted (cell {} max {max_d} m <= {max_distance_m} m)",
+                                "alert {} auto-accepted (true distance {max_d} m <= {max_distance_m} m)",
                                 crate::pre(&a.case_hex, 8),
-                                a.cell
                             ));
                             crate::events::emit(crate::events::Event::AutoAccepted {
                                 node: n.name.clone(),
@@ -8250,7 +8288,7 @@ fn responder(mut n: Node) -> i32 {
                 let dist_m = sealed_point
                     .map(|(la, lo)| (metres(lat, lon, la, lo) + acc_pad).round() as u32)
                     .or_else(|| {
-                        max_distance_to_cell_m(lat, lon, &a.cell)
+                        min_distance_to_cell_m(lat, lon, &a.cell)
                             .map(|d| (d + acc_pad).round() as u32)
                     });
                 crate::events::emit(crate::events::Event::Alert {
@@ -8261,7 +8299,7 @@ fn responder(mut n: Node) -> i32 {
                     reward: a.template.pots[1],
                     bounty: a.template.pots[2],
                     distance_m: dist_m,
-                    position_age_secs: (pos_at_secs > 0).then_some(pos_age_secs),
+                    position_age_secs: pos_age,
                 });
                 if !flag("--ask-accept") {
                     break (a, sealed_point, loc_detail, req_t.elapsed());
@@ -9072,70 +9110,57 @@ mod auto_accept_tests {
     use super::*;
 
     #[test]
-    fn auto_accept_enforces_exact_cell_vertex_distance_pots_and_trust() {
+    fn auto_accept_enforces_true_distance_pots_freshness_and_trust() {
         let (lat, lon) = (13.6929, -89.2182);
         let home = cell_of(lat, lon);
-        let home_str = home.to_string();
-        let farthest_home = max_distance_to_cell_m(lat, lon, &home_str).expect("valid home cell");
-        assert!(
-            farthest_home > 400.0 && farthest_home < 1200.0,
-            "res-8 home cell farthest vertex should be ~500-1000 m, got {farthest_home}"
-        );
-
-        let pots = [100_000, 200_000, 50_000];
-
-        // Positive: home cell inside limit, pots meet minimums, Core trusted, fresh accurate fix.
-        let limit = (farthest_home.ceil() as u64) + 50;
-        let ok = evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 100_000, 200_000, 50_000);
-        assert!(ok.is_ok(), "matching alert must auto-accept: {ok:?}");
-
-        // Negative: deposit, reward, or bounty below minimum.
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 100_001, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 0, 200_001, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 0, 0, 50_001).is_err());
-
-        // Negative: limit tighter than the cell's farthest vertex (even though we are inside the cell!).
-        let too_tight = (farthest_home.floor() as u64).saturating_sub(10);
-        assert!(
-            evaluate_auto_accept(true, false, lat, lon, 0.0, 10, &home_str, too_tight, pots, 0, 0, 0).is_err(),
-            "cell whose farthest vertex exceeds limit must not auto-accept"
-        );
-
-        // Negative: accuracy radius pushes farthest vertex past limit.
-        let tight_with_acc = (farthest_home.ceil() as u64) + 10;
-        assert!(
-            evaluate_auto_accept(true, false, lat, lon, 25.0, 10, &home_str, tight_with_acc, pots, 0, 0, 0).is_err(),
-            "accuracy_m must be added to farthest vertex distance"
-        );
-
-        // Negative: stale fix (> 120 s), unknown age (u64::MAX), or inaccurate/unknown accuracy (> 100 m / INFINITY).
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 121, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, u64::MAX, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 101.0, 10, &home_str, limit + 500, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, f64::INFINITY, 10, &home_str, limit + 500, pots, 0, 0, 0).is_err());
-
-        // Negative: responder moved ~5 km away after going on duty -> alert near A must NOT auto-accept.
-        let (moved_lat, moved_lon) = (lat + 0.045, lon); // ~5 km north
-        assert!(
-            evaluate_auto_accept(true, false, moved_lat, moved_lon, 10.0, 5, &home_str, 3_000, pots, 0, 0, 0).is_err(),
-            "moving 5 km away from A must reject auto-accept for alert at A"
-        );
-
-        // Negative: neighbor cell beyond limit.
+        assert_eq!(min_distance_to_cell_m(lat, lon, &home.to_string()), Some(0.0));
         let neighbor = home
             .grid_disk::<Vec<_>>(1)
             .into_iter()
             .find(|c| *c != home)
             .unwrap();
-        let farthest_nb = max_distance_to_cell_m(lat, lon, &neighbor.to_string()).unwrap();
-        assert!(farthest_nb > farthest_home);
-        assert!(
-            evaluate_auto_accept(true, false, lat, lon, 0.0, 10, &neighbor.to_string(), limit, pots, 0, 0, 0).is_err()
-        );
+        let min_nb = min_distance_to_cell_m(lat, lon, &neighbor.to_string()).unwrap();
+        assert!(min_nb > 0.0 && min_nb < 1000.0, "neighbor min edge distance {min_nb}");
 
-        // Negative: Core distrusted, disabled, or max_distance_m == 0.
-        assert!(evaluate_auto_accept(true, true, lat, lon, 10.0, 10, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, 10, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, 10, &home_str, 0, pots, 0, 0, 0).is_err());
+        // Position age helper: unknown (0) and future (>30 s) return None; small skew (<=30 s) -> 0.
+        assert_eq!(position_age_secs(1000, 0), None);
+        assert_eq!(position_age_secs(1000, 1031), None);
+        assert_eq!(position_age_secs(1000, 1030), Some(0));
+        assert_eq!(position_age_secs(1000, 970), Some(30));
+
+        // Target ~109 m north of responder.
+        let target = Some((lat + 0.00098, lon));
+        let true_d = metres(lat, lon, target.unwrap().0, target.unwrap().1);
+        assert!((true_d - 109.0).abs() < 5.0, "expected ~109 m, got {true_d}");
+
+        let pots = [100_000, 200_000, 50_000];
+
+        // Positive: 109 m + 15 m accuracy = 124 m <= 200 m -> auto-accepts!
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+
+        // Negative: 109 m > 100 m limit -> rejects even inside home cell.
+        assert!(evaluate_auto_accept(true, false, lat, lon, 0.0, Some(10), target, 100, pots, 0, 0, 0).is_err());
+
+        // Negative: accuracy pushes 109 + 15 = 124 m > 120 m limit -> rejects.
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 120, pots, 0, 0, 0).is_err());
+
+        // Negative: deposit, reward, or bounty below minimum.
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 100_001, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 0, 200_001, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 0, 0, 50_001).is_err());
+
+        // Negative: unknown age (None -> "position age unknown"), stale (>120 s), inaccurate (>100 m / INFINITY).
+        let err_unk = evaluate_auto_accept(true, false, lat, lon, 15.0, None, target, 200, pots, 0, 0, 0).unwrap_err();
+        assert_eq!(err_unk, "position age unknown");
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(121), target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 101.0, Some(10), target, 500, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, f64::INFINITY, Some(10), target, 500, pots, 0, 0, 0).is_err());
+
+        // Negative: moved 5 km away, Core distrusted, disabled, max_distance_m == 0, or no verified target.
+        assert!(evaluate_auto_accept(true, false, lat + 0.045, lon, 10.0, Some(5), target, 3_000, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, true, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), target, 0, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), None, 200, pots, 0, 0, 0).is_err());
     }
 }
