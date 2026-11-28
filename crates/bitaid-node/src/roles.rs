@@ -106,7 +106,58 @@ fn metres(la1: f64, lo1: f64, la2: f64, lo2: f64) -> f64 {
 fn cell_of(lat: f64, lon: f64) -> h3o::CellIndex {
     h3o::LatLng::new(lat, lon)
         .expect("lat/lon")
-        .to_cell(h3o::Resolution::Eight)
+        .to_cell(h3o::Resolution::Nine)
+}
+
+/// Returns the H3 cell and all its coarser parents from resolution 9 down to resolution 5
+/// (5 `g` tags total) so responders at any reach (300 m on foot to 30+ km regional) hear the
+/// same single alert event with at most 7–19 subscriptions.
+pub(crate) fn alert_hierarchy_tags(fine: h3o::CellIndex) -> Vec<String> {
+    let mut tags = Vec::with_capacity(5);
+    let mut seen = std::collections::HashSet::new();
+    for res in [
+        h3o::Resolution::Nine,
+        h3o::Resolution::Eight,
+        h3o::Resolution::Seven,
+        h3o::Resolution::Six,
+        h3o::Resolution::Five,
+    ] {
+        let c = if fine.resolution() == res {
+            Some(fine)
+        } else {
+            fine.parent(res)
+        };
+        if let Some(cell) = c {
+            let s = cell.to_string();
+            if seen.insert(s.clone()) {
+                tags.push(s);
+            }
+        }
+    }
+    tags
+}
+
+/// Picks the coarsest H3 resolution (5..=9) and ring size `k` (1 or 2, so 7–19 cells) that covers
+/// `reach_m` metres around `(lat, lon)` with boundary padding for H3 parent distortion.
+pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, Vec<String>) {
+    let (res, k) = match reach_m {
+        0..=500 => (h3o::Resolution::Nine, 1u32),
+        501..=900 => (h3o::Resolution::Nine, 2u32),
+        901..=1_500 => (h3o::Resolution::Eight, 1u32),
+        1_501..=3_500 => (h3o::Resolution::Seven, 1u32),
+        3_501..=10_000 => (h3o::Resolution::Six, 1u32),
+        10_001..=25_000 => (h3o::Resolution::Five, 1u32),
+        _ => (h3o::Resolution::Five, 2u32),
+    };
+    let home = h3o::LatLng::new(lat, lon)
+        .expect("lat/lon")
+        .to_cell(res);
+    let cells = home
+        .grid_disk::<Vec<_>>(k)
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect();
+    (home, cells)
 }
 
 /// Computes the age of a position timestamp in seconds. Returns `None` if `pos_at == 0`
@@ -7524,12 +7575,15 @@ fn caller(mut n: Node) -> i32 {
         place: case::place_commitment(&case_hex, lat, lon, &salt),
     };
     let alert_t = Instant::now();
+    let fine_cell = cell_of(lat, lon);
+    let mut alert_tags: Vec<Vec<String>> = alert_hierarchy_tags(fine_cell)
+        .into_iter()
+        .map(|g| vec!["g".into(), g])
+        .collect();
+    alert_tags.push(vec!["c".into(), case_hex.clone()]);
     n.send(
         kind::ALERT,
-        vec![
-            vec!["g".into(), cell.clone()],
-            vec!["c".into(), case_hex.clone()],
-        ],
+        alert_tags,
         alert.clone(),
         None,
     );
@@ -8025,27 +8079,28 @@ fn responder(mut n: Node) -> i32 {
             .as_secs()
     };
     let mut pos_at_secs = num("--pos-at", 0u64);
-    let mut home = cell_of(lat, lon);
-    let mut cells: Vec<String> = home
-        .grid_disk::<Vec<_>>(1)
-        .into_iter()
-        .map(|c| c.to_string())
-        .collect();
+    let max_distance_m = num("--max-distance-m", 0u64);
+    let reach_m = num(
+        "--reach-m",
+        if max_distance_m > 0 { max_distance_m } else { 1_500u64 },
+    );
+    let (mut home, mut cells) = reach_cells(lat, lon, reach_m);
     n.subscribe(
         "alerts",
         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
     );
     n.log(&format!(
-        "bond {} posted; listening on {} cells around {home}",
+        "bond {} posted; listening on {} cells (reach {} m, res {:?}) around {home}",
         &bond.to_string()[..12],
-        cells.len()
+        cells.len(),
+        reach_m,
+        home.resolution(),
     ));
     crate::events::emit(crate::events::Event::Listening { node: n.name.clone(), home: home.to_string(), cells: cells.len() });
     let min_deposit = num("--min-deposit", 0u64);
     let min_reward = num("--min-reward", 0u64);
     let min_bounty = num("--min-bounty", 1u64);
     let auto_accept = flag("--auto-accept");
-    let max_distance_m = num("--max-distance-m", 0u64);
     let delay = num("--accept-delay-ms", 0u64);
     let me = n.me();
     let listen_until = Instant::now() + secs(num("--exit-after", 600u64));
@@ -8070,14 +8125,10 @@ fn responder(mut n: Node) -> i32 {
                 lon = nlon;
                 pos_accuracy_m = accuracy_m as f64;
                 pos_at_secs = at;
-                let new_home = cell_of(lat, lon);
+                let (new_home, new_cells) = reach_cells(lat, lon, reach_m);
                 if new_home != home {
                     home = new_home;
-                    cells = home
-                        .grid_disk::<Vec<_>>(1)
-                        .into_iter()
-                        .map(|c| c.to_string())
-                        .collect();
+                    cells = new_cells;
                     n.subscribe(
                         "alerts",
                         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
@@ -8204,8 +8255,12 @@ fn responder(mut n: Node) -> i32 {
                         Some((la, lo, v["salt"].as_str()?.to_string()))
                     });
                     let loc_ok = opened.as_ref().is_some_and(|(la, lo, salt)| {
-                        case::place_commitment(&cid, *la, *lo, salt) == a.place
-                            && cell_of(*la, *lo).to_string() == a.cell
+                        let in_cell = h3o::CellIndex::from_str(&a.cell).ok().is_some_and(|ac| {
+                            h3o::LatLng::new(*la, *lo)
+                                .ok()
+                                .is_some_and(|ll| ll.to_cell(ac.resolution()) == ac)
+                        });
+                        case::place_commitment(&cid, *la, *lo, salt) == a.place && in_cell
                     });
                     if let Some((la, lo, _)) = opened.filter(|_| loc_ok) {
                         sealed_point = Some((la, lo));
@@ -9167,5 +9222,34 @@ mod auto_accept_tests {
         assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
         assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), target, 0, pots, 0, 0, 0).is_err());
         assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), None, 200, pots, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn h3_hierarchy_matches_neighbourhood_city_and_village_reaches() {
+        let (lat, lon) = (13.6929, -89.2182);
+        // Alert ~100 m away: heard at 300 m (res 9), 3 km (res 7), and 30 km (res 5).
+        let near_tags = alert_hierarchy_tags(cell_of(lat + 0.0009, lon));
+        assert_eq!(near_tags.len(), 5, "must publish res 9, 8, 7, 6, 5 parent tags");
+        for reach in [300u64, 3_000, 30_000] {
+            let (_, sub) = reach_cells(lat, lon, reach);
+            assert!(sub.len() <= 19, "reach {reach} m must use <= 19 cells, got {}", sub.len());
+            assert!(
+                near_tags.iter().any(|t| sub.contains(t)),
+                "alert 100 m away must match responder subscription at reach {reach} m"
+            );
+        }
+
+        // Village alert ~15 km away: heard by 30 km regional firm, NOT by 300 m foot responder.
+        let village_tags = alert_hierarchy_tags(cell_of(lat + 0.135, lon));
+        let (_, foot_sub) = reach_cells(lat, lon, 300);
+        let (_, firm_sub) = reach_cells(lat, lon, 30_000);
+        assert!(
+            !village_tags.iter().any(|t| foot_sub.contains(t)),
+            "300 m foot responder must not receive 15 km village alert"
+        );
+        assert!(
+            village_tags.iter().any(|t| firm_sub.contains(t)),
+            "30 km firm must receive 15 km village alert"
+        );
     }
 }
