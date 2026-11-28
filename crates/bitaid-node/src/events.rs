@@ -29,6 +29,11 @@ pub enum Event {
         bounty: u64,
         distance_m: Option<u32>,
         position_age_secs: Option<u64>,
+        my_lat: Option<f64>,
+        my_lon: Option<f64>,
+        target_lat: Option<f64>,
+        target_lon: Option<f64>,
+        window_secs: u64,
     },
     /// an alert matched the responder's `--auto-accept` policy and was accepted without prompting
     AutoAccepted {

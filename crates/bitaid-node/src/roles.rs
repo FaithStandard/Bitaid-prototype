@@ -106,26 +106,114 @@ fn metres(la1: f64, lo1: f64, la2: f64, lo2: f64) -> f64 {
 fn cell_of(lat: f64, lon: f64) -> h3o::CellIndex {
     h3o::LatLng::new(lat, lon)
         .expect("lat/lon")
-        .to_cell(h3o::Resolution::Eight)
+        .to_cell(h3o::Resolution::Nine)
 }
 
-/// Exact distance in metres from `(lat, lon)` to the farthest vertex of an H3 cell.
-/// Because the alert's exact location is sealed inside its cell until after accepting, checking
-/// the farthest boundary vertex guarantees no point in the cell can exceed the responder's limit.
-pub(crate) fn max_distance_to_cell_m(lat: f64, lon: f64, cell_str: &str) -> Option<f64> {
+/// Returns the H3 cell and all its coarser parents from resolution 9 down to resolution 5
+/// (5 `g` tags total) so responders at any reach (300 m on foot to 30+ km regional) hear the
+/// same single alert event with at most 7–19 subscriptions.
+pub(crate) fn alert_hierarchy_tags(fine: h3o::CellIndex) -> Vec<String> {
+    let mut tags = Vec::with_capacity(5);
+    let mut seen = std::collections::HashSet::new();
+    for res in [
+        h3o::Resolution::Nine,
+        h3o::Resolution::Eight,
+        h3o::Resolution::Seven,
+        h3o::Resolution::Six,
+        h3o::Resolution::Five,
+    ] {
+        let c = if fine.resolution() == res {
+            Some(fine)
+        } else {
+            fine.parent(res)
+        };
+        if let Some(cell) = c {
+            let s = cell.to_string();
+            if seen.insert(s.clone()) {
+                tags.push(s);
+            }
+        }
+    }
+    tags
+}
+
+/// Picks the coarsest H3 resolution (5..=9) and ring size `k` (1 or 2, so 7–19 cells) that covers
+/// `reach_m` metres around `(lat, lon)` with boundary padding for H3 parent distortion.
+pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, Vec<String>) {
+    let (res, k) = match reach_m {
+        0..=500 => (h3o::Resolution::Nine, 1u32),
+        501..=900 => (h3o::Resolution::Nine, 2u32),
+        901..=1_500 => (h3o::Resolution::Eight, 1u32),
+        1_501..=3_500 => (h3o::Resolution::Seven, 1u32),
+        3_501..=10_000 => (h3o::Resolution::Six, 1u32),
+        10_001..=25_000 => (h3o::Resolution::Five, 1u32),
+        _ => (h3o::Resolution::Five, 2u32),
+    };
+    let home = h3o::LatLng::new(lat, lon)
+        .expect("lat/lon")
+        .to_cell(res);
+    let cells = home
+        .grid_disk::<Vec<_>>(k)
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect();
+    (home, cells)
+}
+
+/// Computes the age of a position timestamp in seconds. Returns `None` if `pos_at == 0`
+/// (unknown) or if `pos_at` is more than 30 s in the future (clock skew / forged future time).
+pub(crate) fn position_age_secs(now_secs: u64, pos_at_secs: u64) -> Option<u64> {
+    if pos_at_secs == 0 || pos_at_secs > now_secs.saturating_add(30) {
+        return None;
+    }
+    Some(now_secs.saturating_sub(pos_at_secs))
+}
+
+/// Exact distance in metres from `(lat, lon)` to the nearest point of an H3 cell (0 m if inside
+/// the cell; otherwise the minimum distance to its 6 boundary edges).
+pub(crate) fn min_distance_to_cell_m(lat: f64, lon: f64, cell_str: &str) -> Option<f64> {
     if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return None;
     }
     let origin = h3o::LatLng::new(lat, lon).ok()?;
     let cell: h3o::CellIndex = cell_str.parse().ok()?;
-    let mut max_d = 0.0f64;
-    for v in cell.boundary().iter() {
-        let d = origin.distance_m(*v);
-        if d.is_finite() && d > max_d {
-            max_d = d;
+    if origin.to_cell(cell.resolution()) == cell {
+        return Some(0.0);
+    }
+    let boundary = cell.boundary();
+    let n = boundary.len();
+    if n == 0 {
+        return None;
+    }
+    let cos_lat = lat.to_radians().cos().max(1e-6);
+    let mut min_d = f64::INFINITY;
+    for i in 0..n {
+        let a = boundary[i];
+        let b = boundary[(i + 1) % n];
+        // Project origin onto edge AB in local equirectangular coordinates, then measure exact
+        // great-circle distance to the clamped closest point on the edge.
+        let ax = (a.lng() - lon) * cos_lat;
+        let ay = a.lat() - lat;
+        let bx = (b.lng() - lon) * cos_lat;
+        let by = b.lat() - lat;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-18 {
+            (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let clat = a.lat() + t * (b.lat() - a.lat());
+        let clng = a.lng() + t * (b.lng() - a.lng());
+        if let Ok(closest) = h3o::LatLng::new(clat, clng) {
+            let d = origin.distance_m(closest);
+            if d.is_finite() && d < min_d {
+                min_d = d;
+            }
         }
     }
-    (max_d > 0.0).then_some(max_d)
+    min_d.is_finite().then_some(min_d)
 }
 
 /// Maximum age (seconds) of a responder's GPS fix for auto-accept to act without human confirmation.
@@ -133,10 +221,11 @@ pub(crate) const AUTO_ACCEPT_MAX_POS_AGE_SECS: u64 = 120;
 /// Maximum horizontal GPS accuracy radius (metres) for auto-accept.
 pub(crate) const AUTO_ACCEPT_MAX_ACCURACY_M: f64 = 100.0;
 
-/// Evaluates whether an alert may be auto-accepted under the responder's standing policy.
+/// Evaluates whether an alert with a verified sealed point `(target_lat, target_lon)` may be
+/// auto-confirmed under the responder's standing policy (§14.1 true-distance auto-accept).
 /// Fails closed if auto-accept is off, `max_distance_m == 0`, the Core is distrusted, the GPS fix
-/// is stale (> 120 s) or inaccurate (> 100 m), any pot is below its minimum, or the cell's farthest
-/// vertex plus `accuracy_m` exceeds `max_distance_m`.
+/// has unknown/future/stale age (> 120 s) or poor accuracy (> 100 m), any pot is below its minimum,
+/// or `haversine(my_pos, target) + accuracy_m > max_distance_m`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_auto_accept(
     enabled: bool,
@@ -144,8 +233,8 @@ pub(crate) fn evaluate_auto_accept(
     lat: f64,
     lon: f64,
     accuracy_m: f64,
-    pos_age_secs: u64,
-    cell_str: &str,
+    pos_age_secs: Option<u64>,
+    target: Option<(f64, f64)>,
     max_distance_m: u64,
     pots: [u64; 3],
     min_deposit: u64,
@@ -161,9 +250,12 @@ pub(crate) fn evaluate_auto_accept(
     if max_distance_m == 0 {
         return Err("max-distance-m is 0".into());
     }
-    if pos_age_secs > AUTO_ACCEPT_MAX_POS_AGE_SECS {
+    let Some(age) = pos_age_secs else {
+        return Err("position age unknown".into());
+    };
+    if age > AUTO_ACCEPT_MAX_POS_AGE_SECS {
         return Err(format!(
-            "position fix is stale ({pos_age_secs} s > {AUTO_ACCEPT_MAX_POS_AGE_SECS} s)"
+            "position fix is stale ({age} s > {AUTO_ACCEPT_MAX_POS_AGE_SECS} s)"
         ));
     }
     if !accuracy_m.is_finite() || accuracy_m < 0.0 || accuracy_m > AUTO_ACCEPT_MAX_ACCURACY_M {
@@ -180,12 +272,14 @@ pub(crate) fn evaluate_auto_accept(
     if pots[2] < min_bounty {
         return Err(format!("bounty {} < minimum {min_bounty}", pots[2]));
     }
-    let farthest = max_distance_to_cell_m(lat, lon, cell_str)
-        .ok_or_else(|| format!("cannot compute distance to cell {cell_str}"))?;
-    let total = farthest + accuracy_m;
+    let Some((tlat, tlon)) = target else {
+        return Err("no verified location received".into());
+    };
+    let true_dist = metres(lat, lon, tlat, tlon);
+    let total = true_dist + accuracy_m;
     if total > max_distance_m as f64 {
         return Err(format!(
-            "farthest point of cell is {:.0} m (incl. {:.0} m accuracy) > limit {max_distance_m} m",
+            "true distance is {:.0} m (incl. {:.0} m accuracy) > limit {max_distance_m} m",
             total, accuracy_m
         ));
     }
@@ -7481,12 +7575,15 @@ fn caller(mut n: Node) -> i32 {
         place: case::place_commitment(&case_hex, lat, lon, &salt),
     };
     let alert_t = Instant::now();
+    let fine_cell = cell_of(lat, lon);
+    let mut alert_tags: Vec<Vec<String>> = alert_hierarchy_tags(fine_cell)
+        .into_iter()
+        .map(|g| vec!["g".into(), g])
+        .collect();
+    alert_tags.push(vec!["c".into(), case_hex.clone()]);
     n.send(
         kind::ALERT,
-        vec![
-            vec!["g".into(), cell.clone()],
-            vec!["c".into(), case_hex.clone()],
-        ],
+        alert_tags,
         alert.clone(),
         None,
     );
@@ -7499,6 +7596,53 @@ fn caller(mut n: Node) -> i32 {
     let rpc_view = |op: &OutPoint| n.rpc.utxo(op);
     let _ = rpc_view;
     let mut accepts: Vec<(String, Point, String)> = Vec::new();
+    // Location-on-request (§14.1): rate-limit to at most one sealing per bond per case, and cache
+    // bond UTXO checks so a requester who then confirms (or 50 requesters) never repeats RPC calls.
+    let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut checked_bonds: std::collections::HashMap<(String, String, String, u32), bool> =
+        std::collections::HashMap::new();
+    let mut verify_bond = |n: &Node, bond: &str, bs: &str, bc: &str, bf: u32| -> bool {
+        let key = (bond.to_string(), bs.to_string(), bc.to_string(), bf);
+        if let Some(&ok) = checked_bonds.get(&key) {
+            return ok;
+        }
+        let ok = (|| {
+            let op = OutPoint::from_str(bond).ok()?;
+            let utxo = n.rpc.utxo(&op)?;
+            let t = outputs::bond(
+                &secp,
+                &wire::xonly(bs)?,
+                &wire::xonly(bc)?,
+                &wire::xonly(&okey)?,
+                bf,
+            );
+            (utxo.value.to_sat() >= case::exposure_bond(&a, crate::sats(BOND_FLOOR))
+                && utxo.script_pubkey == t.script_pubkey()
+                && bf >= n.rpc.height() + fallback_blocks() / 2)
+                .then_some(())
+        })()
+        .is_some();
+        checked_bonds.insert(key, ok);
+        ok
+    };
+    enum CallerJoinMsg {
+        LocReq {
+            who: String,
+            bond: String,
+            bs: String,
+            bc: String,
+            bf: u32,
+        },
+        Accept {
+            who: String,
+            mk: String,
+            bond: String,
+            bs: String,
+            bc: String,
+            bf: u32,
+            spk: String,
+        },
+    }
     // The window is not counted from the alert: how long the alert and an acceptance take to cross
     // the links is not the caller's to know, and over Tor it is at times longer than any window worth
     // the name (public signet run, 2026-11-15: every responder accepted, after the 30 s had gone).
@@ -7512,6 +7656,19 @@ fn caller(mut n: Node) -> i32 {
     while Instant::now() < end && accepts.len() < max {
         let left = end.saturating_duration_since(Instant::now());
         let got = n.wait(left, |env, _| match &env.msg {
+            Msg::LocationRequest {
+                case_id,
+                bond,
+                bond_scoped,
+                bond_cold,
+                bond_fallback,
+            } if *case_id == c => Some(CallerJoinMsg::LocReq {
+                who: env.sender.clone(),
+                bond: bond.clone(),
+                bs: bond_scoped.clone(),
+                bc: bond_cold.clone(),
+                bf: *bond_fallback,
+            }),
             Msg::Accept {
                 case_id,
                 musig_key,
@@ -7520,63 +7677,90 @@ fn caller(mut n: Node) -> i32 {
                 bond_cold,
                 bond_fallback,
                 payout_spk,
-            } if *case_id == c => Some((
-                env.sender.clone(),
-                musig_key.clone(),
-                bond.clone(),
-                bond_scoped.clone(),
-                bond_cold.clone(),
-                *bond_fallback,
-                payout_spk.clone(),
-            )),
+            } if *case_id == c => Some(CallerJoinMsg::Accept {
+                who: env.sender.clone(),
+                mk: musig_key.clone(),
+                bond: bond.clone(),
+                bs: bond_scoped.clone(),
+                bc: bond_cold.clone(),
+                bf: *bond_fallback,
+                spk: payout_spk.clone(),
+            }),
             _ => None,
         });
-        let Some((who, mk, bond, bs, bc, bf, spk)) = got else {
+        let Some(msg) = got else {
             break;
         };
-        if accepts.iter().any(|x| x.0 == who) {
-            continue;
-        }
-        // the bond must exist, hold the floor and be the bond script for those keys and this oracle
-        let ok = (|| {
-            let op = OutPoint::from_str(&bond).ok()?;
-            let utxo = n.rpc.utxo(&op)?;
-            let t = outputs::bond(
-                &secp,
-                &wire::xonly(&bs)?,
-                &wire::xonly(&bc)?,
-                &wire::xonly(&okey)?,
+        match msg {
+            CallerJoinMsg::LocReq {
+                who,
+                bond,
+                bs,
+                bc,
                 bf,
-            );
-            (utxo.value.to_sat() >= case::exposure_bond(&a, crate::sats(BOND_FLOOR))
-                && utxo.script_pubkey == t.script_pubkey()
-                && bf >= n.rpc.height() + fallback_blocks() / 2)
-                .then_some(())
-        })();
-        if ok.is_none() {
-            n.log(&format!(
-                "acceptance from {} refused: bond missing, below floor or not a bond",
-                crate::pre(&who, 8)
-            ));
-            continue;
+            } => {
+                if sealed_bonds.contains(&bond) {
+                    continue;
+                }
+                if !verify_bond(&n, &bond, &bs, &bc, bf) {
+                    n.log(&format!(
+                        "location request from {} refused: bond missing, below floor or not a bond",
+                        crate::pre(&who, 8)
+                    ));
+                    continue;
+                }
+                sealed_bonds.insert(bond.clone());
+                if let Some(to) = wire::xonly(&who) {
+                    let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                    let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                    n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                    n.log(&format!(
+                        "sealed location to {} on request (bond {})",
+                        crate::pre(&who, 8),
+                        crate::pre(&bond, 12)
+                    ));
+                }
+            }
+            CallerJoinMsg::Accept {
+                who,
+                mk,
+                bond,
+                bs,
+                bc,
+                bf,
+                spk,
+            } => {
+                if accepts.iter().any(|x| x.0 == who) {
+                    continue;
+                }
+                if !verify_bond(&n, &bond, &bs, &bc, bf) {
+                    n.log(&format!(
+                        "acceptance from {} refused: bond missing, below floor or not a bond",
+                        crate::pre(&who, 8)
+                    ));
+                    continue;
+                }
+                let Some(p) = point_from(&mk) else { continue };
+                // a responder's first valid Accept stands (review N3)
+                if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who) {
+                    continue;
+                }
+                if first_accept.is_none() {
+                    first_accept = Some(alert_t.elapsed());
+                    end = Instant::now() + window.max(alert_t.elapsed() * 3);
+                }
+                n.log(&format!("accepted by {} (bond {})", crate::pre(&who, 8), crate::pre(&bond, 12)));
+                // If an older responder skipped LocationRequest, still seal the location on Accept.
+                if sealed_bonds.insert(bond.clone()) {
+                    if let Some(to) = wire::xonly(&who) {
+                        let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                        let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                        n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                    }
+                }
+                accepts.push((who, p, spk));
+            }
         }
-        let Some(p) = point_from(&mk) else { continue };
-        // a responder's first valid Accept stands (review N3)
-        if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who) {
-            continue;
-        }
-        if first_accept.is_none() {
-            first_accept = Some(alert_t.elapsed());
-            end = Instant::now() + window.max(alert_t.elapsed() * 3);
-        }
-        n.log(&format!("accepted by {} (bond {})", crate::pre(&who, 8), crate::pre(&bond, 12)));
-        // the exact location, at once and to this responder only: it accepted and its bond is on chain
-        if let Some(to) = wire::xonly(&who) {
-            let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
-            let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
-            n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
-        }
-        accepts.push((who, p, spk));
     }
     n.check(
         &format!(
@@ -7895,31 +8079,32 @@ fn responder(mut n: Node) -> i32 {
             .as_secs()
     };
     let mut pos_at_secs = num("--pos-at", 0u64);
-    let mut home = cell_of(lat, lon);
-    let mut cells: Vec<String> = home
-        .grid_disk::<Vec<_>>(1)
-        .into_iter()
-        .map(|c| c.to_string())
-        .collect();
+    let max_distance_m = num("--max-distance-m", 0u64);
+    let reach_m = num(
+        "--reach-m",
+        if max_distance_m > 0 { max_distance_m } else { 1_500u64 },
+    );
+    let (mut home, mut cells) = reach_cells(lat, lon, reach_m);
     n.subscribe(
         "alerts",
         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
     );
     n.log(&format!(
-        "bond {} posted; listening on {} cells around {home}",
+        "bond {} posted; listening on {} cells (reach {} m, res {:?}) around {home}",
         &bond.to_string()[..12],
-        cells.len()
+        cells.len(),
+        reach_m,
+        home.resolution(),
     ));
     crate::events::emit(crate::events::Event::Listening { node: n.name.clone(), home: home.to_string(), cells: cells.len() });
     let min_deposit = num("--min-deposit", 0u64);
     let min_reward = num("--min-reward", 0u64);
     let min_bounty = num("--min-bounty", 1u64);
     let auto_accept = flag("--auto-accept");
-    let max_distance_m = num("--max-distance-m", 0u64);
     let delay = num("--accept-delay-ms", 0u64);
     let me = n.me();
     let listen_until = Instant::now() + secs(num("--exit-after", 600u64));
-    let a = loop {
+    let (a, sealed_point, loc_detail, confirm_after_ask) = loop {
         // Drain any live position updates from the app and re-centre cells if we moved a cell+.
         while let Some(crate::commands::Command::Position {
             lat: nlat,
@@ -7940,14 +8125,10 @@ fn responder(mut n: Node) -> i32 {
                 lon = nlon;
                 pos_accuracy_m = accuracy_m as f64;
                 pos_at_secs = at;
-                let new_home = cell_of(lat, lon);
+                let (new_home, new_cells) = reach_cells(lat, lon, reach_m);
                 if new_home != home {
                     home = new_home;
-                    cells = home
-                        .grid_disk::<Vec<_>>(1)
-                        .into_iter()
-                        .map(|c| c.to_string())
-                        .collect();
+                    cells = new_cells;
                     n.subscribe(
                         "alerts",
                         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
@@ -8019,11 +8200,99 @@ fn responder(mut n: Node) -> i32 {
                     a.cell,
                     t_check.elapsed().as_secs_f64()
                 ));
-                let pos_age_secs = if pos_at_secs > 0 {
-                    now_epoch().saturating_sub(pos_at_secs)
-                } else {
-                    u64::MAX
-                };
+                // Location on request (§14.1): ask the caller for the sealed coordinates before
+                // deciding, committing to nothing. Verify against the alert's commitment and cell.
+                let req_t = Instant::now();
+                let mut sealed_point: Option<(f64, f64)> = None;
+                let mut loc_detail = String::new();
+                if !a.place.is_empty() {
+                    let cid = a.case_hex.clone();
+                    n.subscribe(
+                        "case",
+                        vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&cid))],
+                    );
+                    n.place_expect.insert(cid.clone(), (a.caller.clone(), a.place.clone()));
+                    n.send_case(
+                        &cid,
+                        std::slice::from_ref(&a.caller),
+                        Msg::LocationRequest {
+                            case_id: cid.clone(),
+                            bond: bond.to_string(),
+                            bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
+                            bond_cold: hex::encode(xo(&bond_cold).serialize()),
+                            bond_fallback: bf,
+                        },
+                        false,
+                    );
+                    n.log(&format!("LOCATION_REQUEST sent for {}", crate::pre(&cid, 8)));
+                    let loc_wait = Duration::from_secs(a.template.joining_window as u64)
+                        .saturating_sub(got.elapsed())
+                        .min(secs(30));
+                    let loc_until = Instant::now() + loc_wait;
+                    let from_caller = |n: &Node| {
+                        n.places
+                            .get(&cid)
+                            .and_then(|v| v.iter().find(|p| p.0 == a.caller))
+                            .map(|p| (p.1.clone(), p.2))
+                    };
+                    while from_caller(&n).is_none() && Instant::now() < loc_until {
+                        n.pull(Duration::from_millis(100));
+                    }
+                    let place_sealed = from_caller(&n).map(|p| p.0);
+                    let place_at = from_caller(&n).map(|p| p.1.saturating_duration_since(req_t));
+                    let opened = place_sealed.and_then(|sealed| {
+                        let pt = wire::unseal(
+                            &n.keys,
+                            &wire::xonly(&a.caller)?,
+                            format!("{cid}/place").as_bytes(),
+                            &hex::decode(sealed).ok()?,
+                        )?;
+                        let v: serde_json::Value = serde_json::from_slice(&pt).ok()?;
+                        let (la, lo) = (
+                            v["lat"].as_str()?.parse::<f64>().ok()?,
+                            v["lon"].as_str()?.parse::<f64>().ok()?,
+                        );
+                        Some((la, lo, v["salt"].as_str()?.to_string()))
+                    });
+                    let loc_ok = opened.as_ref().is_some_and(|(la, lo, salt)| {
+                        let in_cell = h3o::CellIndex::from_str(&a.cell).ok().is_some_and(|ac| {
+                            h3o::LatLng::new(*la, *lo)
+                                .ok()
+                                .is_some_and(|ll| ll.to_cell(ac.resolution()) == ac)
+                        });
+                        case::place_commitment(&cid, *la, *lo, salt) == a.place && in_cell
+                    });
+                    if let Some((la, lo, _)) = opened.filter(|_| loc_ok) {
+                        sealed_point = Some((la, lo));
+                        let true_d = metres(lat, lon, la, lo);
+                        loc_detail = format!(
+                            "{true_d:.0} m from here{}",
+                            place_at
+                                .map(|d| format!(", {:.1} s after asking", d.as_secs_f64()))
+                                .unwrap_or_default()
+                        ) + &n
+                            .places_read
+                            .get(&cid)
+                            .map(|t| {
+                                format!(
+                                    " (read by this node {:.1} s after asking)",
+                                    t.saturating_duration_since(req_t).as_secs_f64()
+                                )
+                            })
+                            .unwrap_or_default();
+                        n.log(&format!(
+                            "exact location verified for {}: {loc_detail}",
+                            crate::pre(&cid, 8)
+                        ));
+                    } else {
+                        n.log(&format!(
+                            "alert {}: exact location missing or failed commitment check; passing",
+                            crate::pre(&cid, 8)
+                        ));
+                        continue;
+                    }
+                }
+                let pos_age = position_age_secs(now_epoch(), pos_at_secs);
                 if auto_accept {
                     // Check OffDuty one last time before auto-accepting.
                     if crate::commands::take(Duration::ZERO, |x| matches!(x, crate::commands::Command::OffDuty)).is_some() {
@@ -8037,8 +8306,8 @@ fn responder(mut n: Node) -> i32 {
                         lat,
                         lon,
                         pos_accuracy_m,
-                        pos_age_secs,
-                        &a.cell,
+                        pos_age,
+                        sealed_point,
                         max_distance_m,
                         a.template.pots,
                         min_deposit,
@@ -8048,9 +8317,8 @@ fn responder(mut n: Node) -> i32 {
                         Ok(dist_m) => {
                             let max_d = dist_m.round() as u32;
                             n.log(&format!(
-                                "alert {} auto-accepted (cell {} max {max_d} m <= {max_distance_m} m)",
+                                "alert {} auto-accepted (true distance {max_d} m <= {max_distance_m} m)",
                                 crate::pre(&a.case_hex, 8),
-                                a.cell
                             ));
                             crate::events::emit(crate::events::Event::AutoAccepted {
                                 node: n.name.clone(),
@@ -8061,7 +8329,7 @@ fn responder(mut n: Node) -> i32 {
                                 reward: a.template.pots[1],
                                 bounty: a.template.pots[2],
                             });
-                            break a;
+                            break (a, sealed_point, loc_detail, req_t.elapsed());
                         }
                         Err(why) => {
                             n.log(&format!(
@@ -8072,8 +8340,13 @@ fn responder(mut n: Node) -> i32 {
                     }
                 }
                 let acc_pad = if pos_accuracy_m.is_finite() { pos_accuracy_m } else { 0.0 };
-                let dist_m = max_distance_to_cell_m(lat, lon, &a.cell)
-                    .map(|d| (d + acc_pad).round() as u32);
+                let dist_m = sealed_point
+                    .map(|(la, lo)| (metres(lat, lon, la, lo) + acc_pad).round() as u32)
+                    .or_else(|| {
+                        min_distance_to_cell_m(lat, lon, &a.cell)
+                            .map(|d| (d + acc_pad).round() as u32)
+                    });
+                let window = Duration::from_secs(a.template.joining_window as u64).saturating_sub(got.elapsed());
                 crate::events::emit(crate::events::Event::Alert {
                     node: n.name.clone(),
                     case: a.case_hex.clone(),
@@ -8082,17 +8355,21 @@ fn responder(mut n: Node) -> i32 {
                     reward: a.template.pots[1],
                     bounty: a.template.pots[2],
                     distance_m: dist_m,
-                    position_age_secs: (pos_at_secs > 0).then_some(pos_age_secs),
+                    position_age_secs: pos_age,
+                    my_lat: Some(lat),
+                    my_lon: Some(lon),
+                    target_lat: sealed_point.map(|p| p.0),
+                    target_lon: sealed_point.map(|p| p.1),
+                    window_secs: window.as_secs(),
                 });
                 if !flag("--ask-accept") {
-                    break a;
+                    break (a, sealed_point, loc_detail, req_t.elapsed());
                 }
                 // --ask-accept (the app): the responder decides; no answer within the joining window
                 // is a pass
                 // the joining window runs from the alert's arrival, not from when this prompt opens
                 // (an alert queued behind another prompt has had part of its window already)
                 let cs = a.case_hex.clone();
-                let window = Duration::from_secs(a.template.joining_window as u64).saturating_sub(got.elapsed());
                 if window.is_zero() {
                     n.log(&format!("alert {}: its joining window passed before it could be shown", crate::pre(&a.case_hex, 8)));
                     continue;
@@ -8111,12 +8388,14 @@ fn responder(mut n: Node) -> i32 {
                     n.pull(Duration::from_millis(250));
                 };
                 match decision {
-                    Some(crate::commands::Command::Accept { .. }) => break a,
+                    Some(crate::commands::Command::Accept { .. }) => {
+                        break (a, sealed_point, loc_detail, req_t.elapsed())
+                    }
                     Some(crate::commands::Command::OffDuty) => {
                         n.log("off duty");
                         return n.summary();
                     }
-                    _ => n.log(&format!("alert {} passed on", crate::pre(&a.case_hex, 8))),
+                    _ => n.log(&format!("alert {} passed on (did not confirm)", crate::pre(&a.case_hex, 8))),
                 }
             }
             Ok(_) => n.log("alert below my price; ignored"),
@@ -8136,6 +8415,21 @@ fn responder(mut n: Node) -> i32 {
         "",
     );
     let c = a.case_hex.clone();
+    if !a.place.is_empty() {
+        n.check(
+            "exact location: sealed to me on request, the one the alert committed to, inside its cell",
+            sealed_point.is_some(),
+            &loc_detail,
+        );
+        if let Some((la, lo)) = sealed_point {
+            crate::events::emit(crate::events::Event::Location {
+                node: n.name.clone(),
+                case: c.clone(),
+                lat: la,
+                lon: lo,
+            });
+        }
+    }
     n.subscribe(
         "case",
         vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&c))],
@@ -8155,11 +8449,11 @@ fn responder(mut n: Node) -> i32 {
         bond_fallback: bf,
         payout_spk: payout.to_hex_string(),
     };
-    // the location this node will be sent: from the caller, and the one the alert committed to
-    n.place_expect.insert(c.clone(), (a.caller.clone(), a.place.clone()));
     n.send_case(&c, std::slice::from_ref(&a.caller), acc, false);
-    n.log("ACCEPT sent");
-    let accept_t = Instant::now();
+    n.log(&format!(
+        "ACCEPT sent ({:.2} s after asking)",
+        confirm_after_ask.as_secs_f64()
+    ));
 
     // ------------------------------------------------ rosters until a set completes with me in it
     let corrupt = flag("--bad-partial");
@@ -8311,47 +8605,6 @@ fn responder(mut n: Node) -> i32 {
         set.verify_all(),
         &format!("{} payouts", set.len()),
     );
-    // the exact location (Specification §13): sealed to me by the caller once it checked my
-    // acceptance, and the one the alert committed to
-    if !a.place.is_empty() {
-        // noted by the node the moment it arrived (each responder's is sealed to it alone, and
-        // every responder on the case sees them all)
-        let from_caller = |n: &Node| {
-            n.places.get(&c).and_then(|v| v.iter().find(|p| p.0 == a.caller)).map(|p| (p.1.clone(), p.2))
-        };
-        let until = Instant::now() + secs(60);
-        while from_caller(&n).is_none() && Instant::now() < until {
-            n.collect(Duration::from_secs(2), |_, _| None::<()>, |_| false);
-        }
-        let place_sealed = from_caller(&n).map(|p| p.0);
-        let place_at = from_caller(&n).map(|p| p.1.saturating_duration_since(accept_t));
-        let got = place_sealed.clone().and_then(|sealed| {
-            let pt = wire::unseal(&n.keys, &wire::xonly(&a.caller)?, format!("{c}/place").as_bytes(), &hex::decode(sealed).ok()?)?;
-            let v: serde_json::Value = serde_json::from_slice(&pt).ok()?;
-            let (la, lo) = (v["lat"].as_str()?.parse::<f64>().ok()?, v["lon"].as_str()?.parse::<f64>().ok()?);
-            Some((la, lo, v["salt"].as_str()?.to_string()))
-        });
-        let ok = got.as_ref().is_some_and(|(la, lo, salt)| {
-            case::place_commitment(&c, *la, *lo, salt) == a.place && cell_of(*la, *lo).to_string() == a.cell
-        });
-        let detail = match (&got, place_at) {
-            (Some((la, lo, _)), at) => format!(
-                "{:.0} m from here{}",
-                metres(lat, lon, *la, *lo),
-                at.map(|d| format!(", {:.1} s after accepting", d.as_secs_f64())).unwrap_or_default()
-            ) + &n
-                .places_read
-                .get(&c)
-                .map(|t| format!(" (read by this node {:.1} s after accepting)", t.saturating_duration_since(accept_t).as_secs_f64()))
-                .unwrap_or_default(),
-            (None, _) => "none received".into(),
-        };
-        n.check(
-            "exact location: sealed to me after I accepted, the one the alert committed to, inside its cell",
-            ok,
-            &detail,
-        );
-    }
 
     // ------------------------------------------------ incident confirmed, then evidence and ballot
     let cid = caller_id.clone();
@@ -8917,70 +9170,86 @@ mod auto_accept_tests {
     use super::*;
 
     #[test]
-    fn auto_accept_enforces_exact_cell_vertex_distance_pots_and_trust() {
+    fn auto_accept_enforces_true_distance_pots_freshness_and_trust() {
         let (lat, lon) = (13.6929, -89.2182);
         let home = cell_of(lat, lon);
-        let home_str = home.to_string();
-        let farthest_home = max_distance_to_cell_m(lat, lon, &home_str).expect("valid home cell");
-        assert!(
-            farthest_home > 400.0 && farthest_home < 1200.0,
-            "res-8 home cell farthest vertex should be ~500-1000 m, got {farthest_home}"
-        );
-
-        let pots = [100_000, 200_000, 50_000];
-
-        // Positive: home cell inside limit, pots meet minimums, Core trusted, fresh accurate fix.
-        let limit = (farthest_home.ceil() as u64) + 50;
-        let ok = evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 100_000, 200_000, 50_000);
-        assert!(ok.is_ok(), "matching alert must auto-accept: {ok:?}");
-
-        // Negative: deposit, reward, or bounty below minimum.
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 100_001, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 0, 200_001, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 10, &home_str, limit, pots, 0, 0, 50_001).is_err());
-
-        // Negative: limit tighter than the cell's farthest vertex (even though we are inside the cell!).
-        let too_tight = (farthest_home.floor() as u64).saturating_sub(10);
-        assert!(
-            evaluate_auto_accept(true, false, lat, lon, 0.0, 10, &home_str, too_tight, pots, 0, 0, 0).is_err(),
-            "cell whose farthest vertex exceeds limit must not auto-accept"
-        );
-
-        // Negative: accuracy radius pushes farthest vertex past limit.
-        let tight_with_acc = (farthest_home.ceil() as u64) + 10;
-        assert!(
-            evaluate_auto_accept(true, false, lat, lon, 25.0, 10, &home_str, tight_with_acc, pots, 0, 0, 0).is_err(),
-            "accuracy_m must be added to farthest vertex distance"
-        );
-
-        // Negative: stale fix (> 120 s), unknown age (u64::MAX), or inaccurate/unknown accuracy (> 100 m / INFINITY).
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, 121, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, u64::MAX, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 101.0, 10, &home_str, limit + 500, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, f64::INFINITY, 10, &home_str, limit + 500, pots, 0, 0, 0).is_err());
-
-        // Negative: responder moved ~5 km away after going on duty -> alert near A must NOT auto-accept.
-        let (moved_lat, moved_lon) = (lat + 0.045, lon); // ~5 km north
-        assert!(
-            evaluate_auto_accept(true, false, moved_lat, moved_lon, 10.0, 5, &home_str, 3_000, pots, 0, 0, 0).is_err(),
-            "moving 5 km away from A must reject auto-accept for alert at A"
-        );
-
-        // Negative: neighbor cell beyond limit.
+        assert_eq!(min_distance_to_cell_m(lat, lon, &home.to_string()), Some(0.0));
         let neighbor = home
             .grid_disk::<Vec<_>>(1)
             .into_iter()
             .find(|c| *c != home)
             .unwrap();
-        let farthest_nb = max_distance_to_cell_m(lat, lon, &neighbor.to_string()).unwrap();
-        assert!(farthest_nb > farthest_home);
-        assert!(
-            evaluate_auto_accept(true, false, lat, lon, 0.0, 10, &neighbor.to_string(), limit, pots, 0, 0, 0).is_err()
-        );
+        let min_nb = min_distance_to_cell_m(lat, lon, &neighbor.to_string()).unwrap();
+        assert!(min_nb > 0.0 && min_nb < 1000.0, "neighbor min edge distance {min_nb}");
 
-        // Negative: Core distrusted, disabled, or max_distance_m == 0.
-        assert!(evaluate_auto_accept(true, true, lat, lon, 10.0, 10, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, 10, &home_str, limit, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, 10, &home_str, 0, pots, 0, 0, 0).is_err());
+        // Position age helper: unknown (0) and future (>30 s) return None; small skew (<=30 s) -> 0.
+        assert_eq!(position_age_secs(1000, 0), None);
+        assert_eq!(position_age_secs(1000, 1031), None);
+        assert_eq!(position_age_secs(1000, 1030), Some(0));
+        assert_eq!(position_age_secs(1000, 970), Some(30));
+
+        // Target ~109 m north of responder.
+        let target = Some((lat + 0.00098, lon));
+        let true_d = metres(lat, lon, target.unwrap().0, target.unwrap().1);
+        assert!((true_d - 109.0).abs() < 5.0, "expected ~109 m, got {true_d}");
+
+        let pots = [100_000, 200_000, 50_000];
+
+        // Positive: 109 m + 15 m accuracy = 124 m <= 200 m -> auto-accepts!
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+
+        // Negative: 109 m > 100 m limit -> rejects even inside home cell.
+        assert!(evaluate_auto_accept(true, false, lat, lon, 0.0, Some(10), target, 100, pots, 0, 0, 0).is_err());
+
+        // Negative: accuracy pushes 109 + 15 = 124 m > 120 m limit -> rejects.
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 120, pots, 0, 0, 0).is_err());
+
+        // Negative: deposit, reward, or bounty below minimum.
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 100_001, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 0, 200_001, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 0, 0, 50_001).is_err());
+
+        // Negative: unknown age (None -> "position age unknown"), stale (>120 s), inaccurate (>100 m / INFINITY).
+        let err_unk = evaluate_auto_accept(true, false, lat, lon, 15.0, None, target, 200, pots, 0, 0, 0).unwrap_err();
+        assert_eq!(err_unk, "position age unknown");
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(121), target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 101.0, Some(10), target, 500, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, f64::INFINITY, Some(10), target, 500, pots, 0, 0, 0).is_err());
+
+        // Negative: moved 5 km away, Core distrusted, disabled, max_distance_m == 0, or no verified target.
+        assert!(evaluate_auto_accept(true, false, lat + 0.045, lon, 10.0, Some(5), target, 3_000, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, true, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), target, 0, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), None, 200, pots, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn h3_hierarchy_matches_neighbourhood_city_and_village_reaches() {
+        let (lat, lon) = (13.6929, -89.2182);
+        // Alert ~100 m away: heard at 300 m (res 9), 3 km (res 7), and 30 km (res 5).
+        let near_tags = alert_hierarchy_tags(cell_of(lat + 0.0009, lon));
+        assert_eq!(near_tags.len(), 5, "must publish res 9, 8, 7, 6, 5 parent tags");
+        for reach in [300u64, 3_000, 30_000] {
+            let (_, sub) = reach_cells(lat, lon, reach);
+            assert!(sub.len() <= 19, "reach {reach} m must use <= 19 cells, got {}", sub.len());
+            assert!(
+                near_tags.iter().any(|t| sub.contains(t)),
+                "alert 100 m away must match responder subscription at reach {reach} m"
+            );
+        }
+
+        // Village alert ~15 km away: heard by 30 km regional firm, NOT by 300 m foot responder.
+        let village_tags = alert_hierarchy_tags(cell_of(lat + 0.135, lon));
+        let (_, foot_sub) = reach_cells(lat, lon, 300);
+        let (_, firm_sub) = reach_cells(lat, lon, 30_000);
+        assert!(
+            !village_tags.iter().any(|t| foot_sub.contains(t)),
+            "300 m foot responder must not receive 15 km village alert"
+        );
+        assert!(
+            village_tags.iter().any(|t| firm_sub.contains(t)),
+            "30 km firm must receive 15 km village alert"
+        );
     }
 }
