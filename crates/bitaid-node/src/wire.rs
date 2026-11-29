@@ -213,6 +213,13 @@ pub enum Msg {
         case_id: Hex32,
         sealed: String,
     },
+    /// Caller app, sending a one-tap triage poll answer, text note, audio hash, or duress signal
+    /// sealed directly to a confirmed responder on the case.
+    CallerUpdate {
+        case_id: Hex32,
+        kind: String,
+        sealed: String,
+    },
     /// Responder app, requesting the sealed coordinates before committing to accept (§14.1).
     LocationRequest {
         case_id: Hex32,
@@ -796,6 +803,7 @@ impl Msg {
             Msg::Registration { .. } => "registration",
             Msg::Alert { .. } => "alert",
             Msg::Place { .. } => "place",
+            Msg::CallerUpdate { .. } => "caller-update",
             Msg::LocationRequest { .. } => "location-request",
             Msg::Accept { .. } => "accept",
             Msg::NonceRequest { .. } => "nonce-request",
@@ -861,6 +869,7 @@ impl Msg {
             | Msg::LocationRequest { case_id, .. }
             | Msg::Accept { case_id, .. }
             | Msg::Place { case_id, .. }
+            | Msg::CallerUpdate { case_id, .. }
             | Msg::NonceRequest { case_id, .. }
             | Msg::NonceAssignment { case_id, .. }
             | Msg::Roster { case_id, .. }

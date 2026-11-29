@@ -228,6 +228,17 @@ enum WireEvent {
     ReadyToAlert {
         node: String,
     },
+    CallerActive {
+        node: String,
+        case: String,
+        responders: usize,
+    },
+    CallerUpdate {
+        node: String,
+        case: String,
+        kind: String,
+        body: String,
+    },
     Listening {
         node: String,
         home: String,
@@ -349,6 +360,26 @@ impl From<Event> for WireEvent {
             },
             Event::BallotClosed { node, case } => WireEvent::BallotClosed { node, case },
             Event::ReadyToAlert { node } => WireEvent::ReadyToAlert { node },
+            Event::CallerActive {
+                node,
+                case,
+                responders,
+            } => WireEvent::CallerActive {
+                node,
+                case,
+                responders,
+            },
+            Event::CallerUpdate {
+                node,
+                case,
+                kind,
+                body,
+            } => WireEvent::CallerUpdate {
+                node,
+                case,
+                kind,
+                body,
+            },
             Event::Listening { node, home, cells } => WireEvent::Listening { node, home, cells },
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
@@ -701,6 +732,22 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendPosition(
                 accuracy_m,
                 at: at_epoch_secs as u64,
             });
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendCallerUpdate(
+    mut env: JNIEnv,
+    _class: JClass,
+    kind: JString,
+    body: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(k), Some(b)) = (get_string(&mut env, &kind), get_string(&mut env, &body)) {
+            if !k.is_empty() && !b.is_empty() && b.len() <= 2048 {
+                commands::send(Command::CallerUpdate { kind: k, body: b });
+            }
         }
     }));
 }

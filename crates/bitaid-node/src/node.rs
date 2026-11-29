@@ -1344,6 +1344,37 @@ impl Node {
                 let _ = open_place;
             }
         }
+        if let Msg::CallerUpdate {
+            case_id,
+            kind,
+            sealed,
+        } = &env.msg
+        {
+            let expected = self
+                .place_expect
+                .get(case_id.as_str())
+                .is_some_and(|x| x.0 == env.sender);
+            if e.tag("p") == Some(self.me().as_str()) && expected {
+                if let (Some(from_xo), Ok(ct)) = (wire::xonly(&env.sender), hex::decode(sealed)) {
+                    if let Some(pt) = wire::unseal(
+                        &self.keys,
+                        &from_xo,
+                        format!("{case_id}/update").as_bytes(),
+                        &ct,
+                    ) {
+                        if let Ok(body) = String::from_utf8(pt) {
+                            crate::say!("[{}] caller update ({kind}): {body}", self.name);
+                            crate::events::emit(crate::events::Event::CallerUpdate {
+                                node: self.name.clone(),
+                                case: case_id.clone(),
+                                kind: kind.clone(),
+                                body,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         self.backlog.push_back((env, e));
         let kept = &self.kept;
         trim(&mut self.backlog, MAX_BACKLOG, |x| x.0.msg.case_id().is_some_and(|c| kept.contains_key(c)));

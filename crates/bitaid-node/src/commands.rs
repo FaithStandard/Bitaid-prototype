@@ -22,6 +22,8 @@ pub enum Command {
     OffDuty,
     /// live GPS position update while a responder is on duty (`at` is Unix epoch seconds)
     Position { lat: f64, lon: f64, accuracy_m: f32, at: u64 },
+    /// caller one-tap triage poll answer, text note, audio hash, or duress signal
+    CallerUpdate { kind: String, body: String },
 }
 
 static QUEUE: Mutex<Vec<Command>> = Mutex::new(Vec::new());

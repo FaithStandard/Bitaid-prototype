@@ -78,6 +78,12 @@ data class AppFormState(
     val minDeposit: String = "0",
     val minReward: String = "0",
     val minBounty: String = "1",
+    val callerDeposit: Long = 100_000L,
+    val callerBounty: Long = 300_000L,
+    val callerReward: Long = 600_000L,
+    val sosFallback: String = "hold",
+    val normalPin: String = "",
+    val duressPin: String = "",
 )
 
 @Composable
@@ -92,7 +98,10 @@ fun MainAppScaffold(
     needsBatteryExemption: Boolean,
     onRequestBatteryExemption: () -> Unit,
     onStartCaller: () -> Unit,
-    onRaiseAlert: () -> Unit,
+    onFingerprintSos: () -> Unit,
+    onRaiseAlert: (triggerKind: String, touchToFireMs: Long) -> Unit,
+    onGestureAbandoned: (triggerKind: String) -> Unit,
+    onSendCallerUpdate: (kind: String, body: String) -> Unit,
     onStopRole: () -> Unit,
     onToggleDuty: (Boolean) -> Unit,
     onAcceptAlert: (AlertPrompt) -> Unit,
@@ -104,6 +113,23 @@ fun MainAppScaffold(
     onCopyReport: () -> Unit,
     onRunOnboardingAgain: () -> Unit,
 ) {
+    var pendingCountdown by remember { mutableStateOf<Pair<String, Long>?>(null) }
+
+    if (pendingCountdown != null) {
+        val (kind, ms) = pendingCountdown!!
+        CallerSendingOverlay(
+            onSendNow = {
+                pendingCountdown = null
+                onRaiseAlert(kind, ms)
+            },
+            onCancel = {
+                pendingCountdown = null
+                onGestureAbandoned("$kind-countdown")
+            },
+        )
+        return
+    }
+
     Scaffold(
         containerColor = BitaidBg,
         bottomBar = {
@@ -139,8 +165,15 @@ fun MainAppScaffold(
             when (activeTab) {
                 "caller" -> CallerTabBody(
                     snap = snap,
+                    form = form,
+                    onChangeOffer = { d, b, r ->
+                        onFormChange(form.copy(callerDeposit = d, callerBounty = b, callerReward = r))
+                    },
                     onStartCaller = onStartCaller,
-                    onRaiseAlert = onRaiseAlert,
+                    onFingerprintSos = onFingerprintSos,
+                    onGestureTriggered = { kind, ms -> pendingCountdown = kind to ms },
+                    onGestureAbandoned = onGestureAbandoned,
+                    onSendUpdate = onSendCallerUpdate,
                     onCancel = onStopRole,
                 )
                 "responder" -> ResponderTabBody(
@@ -272,75 +305,63 @@ private fun StatusHeaderBar(snap: AppSnapshot, isCallerTab: Boolean) {
 @Composable
 private fun CallerTabBody(
     snap: AppSnapshot,
+    form: AppFormState,
+    onChangeOffer: (Long, Long, Long) -> Unit,
     onStartCaller: () -> Unit,
-    onRaiseAlert: () -> Unit,
+    onFingerprintSos: () -> Unit,
+    onGestureTriggered: (String, Long) -> Unit,
+    onGestureAbandoned: (String) -> Unit,
+    onSendUpdate: (String, String) -> Unit,
     onCancel: () -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = BitaidCard,
-        border = BorderStroke(1.dp, BitaidBorder),
-    ) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text(
-                text = when (snap.status) {
-                    ServiceStatus.CALLER_READY -> "Connected. Press SOS if you need help."
-                    ServiceStatus.BOOTSTRAPPING_TOR, ServiceStatus.CONNECTING -> "Connecting to your home node over Tor..."
-                    ServiceStatus.ACTIVE_CASE -> "Help requested. Stay on this screen while responders come."
-                    ServiceStatus.FAULT -> "Stopped: check your connection details in Settings."
-                    else -> "Tap Connect first, then press SOS if you need help."
-                },
-                fontSize = 15.sp,
-                color = BitaidMuted,
+    when {
+        snap.status == ServiceStatus.ACTIVE_CASE && snap.callerActiveCase != null -> {
+            CallerActiveBody(
+                snap = snap,
+                normalPin = form.normalPin,
+                duressPin = form.duressPin,
+                onSendUpdate = onSendUpdate,
+                onRealCancel = onCancel,
             )
-
-            Button(
-                onClick = onRaiseAlert,
-                enabled = snap.status == ServiceStatus.CALLER_READY,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp),
-                shape = RoundedCornerShape(18.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BitaidOrange,
-                    contentColor = Color.White,
-                    disabledContainerColor = BitaidBorder,
-                    disabledContentColor = BitaidMuted,
-                ),
-            ) {
-                Text("SOS — Ask for help", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            }
-
-            Row(
+        }
+        snap.status == ServiceStatus.CALLER_READY -> {
+            CallerHomeReadyBody(
+                totalOfferSats = form.callerDeposit + form.callerBounty + form.callerReward,
+                fallbackMode = form.sosFallback,
+                onFingerprintSos = onFingerprintSos,
+                onGestureTriggered = onGestureTriggered,
+                onGestureAbandoned = onGestureAbandoned,
+                onCancelSession = onCancel,
+            )
+        }
+        snap.status == ServiceStatus.CONNECTING || snap.status == ServiceStatus.BOOTSTRAPPING_TOR -> {
+            Surface(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                shape = RoundedCornerShape(18.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
             ) {
-                Button(
-                    onClick = onStartCaller,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
-                ) {
-                    Text("Connect", fontWeight = FontWeight.SemiBold)
-                }
-                OutlinedButton(
-                    onClick = onCancel,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.5.dp, BitaidBorder),
-                ) {
-                    Text("Cancel", color = BitaidDark, fontWeight = FontWeight.SemiBold)
+                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Preparing your escrows...", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Text(
+                        "Connecting to your home node over Tor and confirming the offer on the network.",
+                        fontSize = 14.sp,
+                        color = BitaidMuted,
+                    )
+                    OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(12.dp)) {
+                        Text("Cancel", color = BitaidDark)
+                    }
                 }
             }
+        }
+        else -> {
+            CallerSetupCard(
+                deposit = form.callerDeposit,
+                bounty = form.callerBounty,
+                reward = form.callerReward,
+                onChangeAmounts = onChangeOffer,
+                onFundEscrows = onStartCaller,
+            )
         }
     }
 }
@@ -425,6 +446,13 @@ private fun ResponderTabBody(
                     colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
                 ) {
                     Text("Open in Maps", fontWeight = FontWeight.SemiBold)
+                }
+                if (snap.callerUpdates.isNotEmpty()) {
+                    HorizontalDivider(color = Color(0xFFA5D6A7))
+                    Text("Live updates from caller", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                    snap.callerUpdates.forEach { upd ->
+                        Text("• $upd", fontSize = 13.sp, color = BitaidDark)
+                    }
                 }
             }
         }
@@ -847,6 +875,32 @@ private fun SettingsTabBody(
         }
         PlainField("Wallet name", "Leave as is unless you changed it.", form.wallet) {
             onFormChange(form.copy(wallet = it))
+        }
+    }
+
+    // Caller SOS & PIN settings card
+    SettingsCard("Caller safety & SOS trigger", "Fingerprint is always the primary trigger. Choose your backup gesture and optional cancel/duress PINs.") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("hold" to "Press-and-hold", "pattern" to "! lock pattern").forEach { (code, label) ->
+                val sel = form.sosFallback == code
+                OutlinedButton(
+                    onClick = { onFormChange(form.copy(sosFallback = code)) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(label, fontSize = 13.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+        PlainField("Cancel PIN (optional)", "Required when tapping 'I'm safe now'.", form.normalPin, KeyboardType.NumberPassword) {
+            onFormChange(form.copy(normalPin = it))
+        }
+        PlainField("Duress PIN (optional)", "If forced to cancel, looks cancelled on screen while silently keeping the alert active.", form.duressPin, KeyboardType.NumberPassword) {
+            onFormChange(form.copy(duressPin = it))
         }
     }
 
