@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -60,6 +62,8 @@ import androidx.compose.ui.unit.sp
 import com.bitaid.app.AlertPrompt
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.BallotPrompt
+import com.bitaid.app.FiatDisplay
+import com.bitaid.app.FiatQuote
 import com.bitaid.app.ServiceStatus
 import kotlinx.coroutines.delay
 
@@ -88,6 +92,7 @@ data class AppFormState(
     val sosFallback: String = "hold",
     val normalPin: String = "",
     val duressPin: String = "",
+    val fiatCurrency: String = "USD",
 )
 
 @Composable
@@ -390,6 +395,7 @@ private fun CallerTabBody(
         snap.status == ServiceStatus.CALLER_READY -> {
             CallerHomeReadyBody(
                 totalOfferSats = form.callerDeposit + form.callerBounty + form.callerReward,
+                fiatQuote = snap.fiatQuote,
                 fallbackMode = form.sosFallback,
                 onFingerprintSos = onFingerprintSos,
                 onGestureTriggered = onGestureTriggered,
@@ -422,6 +428,7 @@ private fun CallerTabBody(
                 deposit = form.callerDeposit,
                 bounty = form.callerBounty,
                 reward = form.callerReward,
+                fiatQuote = snap.fiatQuote,
                 onChangeAmounts = onChangeOffer,
                 onFundEscrows = onStartCaller,
             )
@@ -432,6 +439,7 @@ private fun CallerTabBody(
 @Composable
 internal fun IncomingAlertCard(
     alert: AlertPrompt,
+    fiatQuote: FiatQuote?,
     onGo: () -> Unit,
     onPass: () -> Unit,
 ) {
@@ -514,10 +522,10 @@ internal fun IncomingAlertCard(
                     shape = RoundedCornerShape(14.dp),
                     color = BitaidBg,
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        OfferRow("Caller deposit", "${alert.deposit} sats")
-                        OfferRow("Bounty (shared)", "${alert.bounty} sats")
-                        OfferRow("Outcome reward", "${alert.reward} sats")
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OfferRow("Caller deposit", "${formatSats(alert.deposit)} sats", fiatQuote?.formatApprox(alert.deposit))
+                        OfferRow("Bounty (shared)", "${formatSats(alert.bounty)} sats", fiatQuote?.formatApprox(alert.bounty))
+                        OfferRow("Outcome reward", "${formatSats(alert.reward)} sats", fiatQuote?.formatApprox(alert.reward))
                     }
                 }
 
@@ -575,10 +583,23 @@ private fun EtaPill(label: String, value: String, modifier: Modifier = Modifier)
 }
 
 @Composable
-private fun OfferRow(label: String, value: String) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+private fun OfferRow(label: String, value: String, fiat: FiatDisplay? = null) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
         Text(label, fontSize = 13.sp, color = BitaidMuted)
-        Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        Column(horizontalAlignment = Alignment.End) {
+            Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            if (fiat != null) {
+                Text(
+                    text = fiat.text,
+                    fontSize = 11.sp,
+                    color = if (fiat.stale) BitaidMuted.copy(alpha = 0.65f) else BitaidMuted,
+                )
+            }
+        }
     }
 }
 
@@ -711,6 +732,7 @@ internal fun BallotDueCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsTabBody(
     snap: AppSnapshot,
@@ -846,6 +868,45 @@ private fun SettingsTabBody(
         PlainField("Wallet name", "Leave as is unless you changed it.", form.wallet) {
             onFormChange(form.copy(wallet = it))
         }
+    }
+
+    // Display currency card (display-only fiat; protocol always stays in sats)
+    SettingsCard(
+        "Display currency",
+        "Approximate fiat shown next to sats (display only). All escrows, signing, and auto-accept minimums stay strictly in sats. Fetched over Tor.",
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FiatQuote.SUPPORTED_CURRENCIES.forEach { cur ->
+                val sel = form.fiatCurrency.equals(cur, ignoreCase = true)
+                OutlinedButton(
+                    onClick = { onFormChange(form.copy(fiatCurrency = cur)) },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(
+                        text = cur,
+                        fontSize = 13.sp,
+                        color = BitaidDark,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                    )
+                }
+            }
+        }
+        val quote = snap.fiatQuote
+        val rateLine = if (quote != null) {
+            val staleNote = if (quote.isStale()) " (${quote.ageLabel()})" else " (updated ${quote.timeLabel()})"
+            val unsureNote = if (quote.unsure) " — sources differ >2%" else ""
+            "1 BTC ≈ ${FiatQuote.formatMoney(quote.pricePerBtc, quote.currency)}$staleNote$unsureNote"
+        } else {
+            "No cached rate yet — fetched automatically over Tor while in foreground."
+        }
+        Text(rateLine, fontSize = 12.sp, color = BitaidMuted)
     }
 
     // Caller SOS & PIN settings card

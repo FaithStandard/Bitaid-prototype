@@ -165,6 +165,8 @@ pub mod config;
 pub mod commands;
 /// What a running role reports to an app (M4).
 pub mod events;
+/// Display-only BTC/fiat price fetcher over Tor (M4 Step 4).
+pub mod fiat;
 pub mod gossip;
 pub mod ledger;
 /// Phone-side light client (`ChainSource`, `CoreLight`, 2-source tip cross-check, sign gate; §7.2, M4).

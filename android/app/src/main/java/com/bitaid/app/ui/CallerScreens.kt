@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bitaid.app.AppSnapshot
+import com.bitaid.app.FiatDisplay
+import com.bitaid.app.FiatQuote
 import com.bitaid.app.ServiceStatus
 import kotlinx.coroutines.delay
 
@@ -67,40 +69,112 @@ fun CallerSetupCard(
     deposit: Long,
     bounty: Long,
     reward: Long,
+    fiatQuote: FiatQuote?,
     onChangeAmounts: (Long, Long, Long) -> Unit,
     onFundEscrows: () -> Unit,
 ) {
     var openTier by remember { mutableStateOf<String?>("bounty") }
     var editingTier by remember { mutableStateOf<String?>(null) }
     var editText by remember { mutableStateOf("") }
+    var editInFiat by remember { mutableStateOf(false) }
 
     editingTier?.let { tier ->
+        val canUseFiat = fiatQuote != null && fiatQuote.pricePerBtc > 0.0
+        val effectiveFiat = editInFiat && canUseFiat
+        val previewSats: Long? = if (effectiveFiat && fiatQuote != null) {
+            editText.trim().toDoubleOrNull()?.let { fiatQuote.fiatToSats(it) }
+        } else {
+            editText.trim().toLongOrNull()?.takeIf { it >= 0L }
+        }
         AlertDialog(
             onDismissRequest = { editingTier = null },
             containerColor = BitaidCard,
             titleContentColor = BitaidDark,
             textContentColor = BitaidDark,
-            title = { Text("Change $tier amount (sats)", color = BitaidDark) },
-            text = {
-                OutlinedTextField(
-                    value = editText,
-                    onValueChange = { editText = it },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            title = {
+                Text(
+                    if (effectiveFiat && fiatQuote != null) "Change $tier (${fiatQuote.currency} → sats)" else "Change $tier (sats)",
+                    color = BitaidDark,
                 )
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val v = editText.trim().toLongOrNull()
-                    if (v != null && v >= 0L) {
-                        when (tier) {
-                            "Deposit" -> onChangeAmounts(v, bounty, reward)
-                            "Bounty" -> onChangeAmounts(deposit, v, reward)
-                            "Outcome reward" -> onChangeAmounts(deposit, bounty, v)
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (canUseFiat && fiatQuote != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(false to "Sats", true to fiatQuote.currency).forEach { (isFiat, label) ->
+                                val sel = effectiveFiat == isFiat
+                                OutlinedButton(
+                                    onClick = {
+                                        if (editInFiat != isFiat) {
+                                            editInFiat = isFiat
+                                            editText = ""
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                                    ),
+                                ) {
+                                    Text(label, fontSize = 13.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                                }
+                            }
                         }
                     }
-                    editingTier = null
-                }) {
+                    OutlinedTextField(
+                        value = editText,
+                        onValueChange = { editText = it },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = if (effectiveFiat) KeyboardType.Decimal else KeyboardType.Number,
+                        ),
+                        placeholder = {
+                            Text(
+                                if (effectiveFiat && fiatQuote != null) "Amount in ${fiatQuote.currency}" else "Amount in sats",
+                                color = BitaidMuted,
+                            )
+                        },
+                    )
+                    if (effectiveFiat && fiatQuote != null && previewSats != null) {
+                        val typedFiat = editText.trim().toDoubleOrNull() ?: 0.0
+                        Text(
+                            text = "${formatSats(previewSats)} sats (≈ ${FiatQuote.formatMoney(typedFiat, fiatQuote.currency)} at ${fiatQuote.timeLabel()})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            text = "Converted once to sats. The escrow locks sats only.",
+                            fontSize = 11.sp,
+                            color = BitaidMuted,
+                        )
+                    } else if (!effectiveFiat && fiatQuote != null && previewSats != null) {
+                        fiatQuote.formatApprox(previewSats)?.let { disp ->
+                            Text(
+                                text = disp.text,
+                                fontSize = 12.sp,
+                                color = if (disp.stale) BitaidMuted.copy(alpha = 0.65f) else BitaidMuted,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = previewSats != null,
+                    onClick = {
+                        val v = previewSats
+                        if (v != null && v >= 0L) {
+                            when (tier) {
+                                "Deposit" -> onChangeAmounts(v, bounty, reward)
+                                "Bounty" -> onChangeAmounts(deposit, v, reward)
+                                "Outcome reward" -> onChangeAmounts(deposit, bounty, v)
+                            }
+                        }
+                        editingTier = null
+                    },
+                ) {
                     Text("Save", color = BitaidOrange, fontWeight = FontWeight.Bold)
                 }
             },
@@ -126,6 +200,7 @@ fun CallerSetupCard(
             name = "Deposit",
             short = "Comes back to you",
             amount = formatSats(deposit),
+            fiat = fiatQuote?.formatApprox(deposit),
             detail = "Returned when the case closes. Seized only if arbitrators find misuse: a false alert, a staged incident, or a fight you started.",
             typical = "Kept small",
             tint = Color(0xFFEEF0EA),
@@ -133,6 +208,7 @@ fun CallerSetupCard(
             expanded = openTier == "deposit",
             onToggle = { openTier = if (openTier == "deposit") null else "deposit" },
             onChangeAmount = {
+                editInFiat = false
                 editText = deposit.toString()
                 editingTier = "Deposit"
             },
@@ -141,6 +217,7 @@ fun CallerSetupCard(
             name = "Bounty",
             short = "For those who come",
             amount = formatSats(bounty),
+            fiat = fiatQuote?.formatApprox(bounty),
             detail = "Split among the responders who were really there, as their recordings and the attending vote show. Someone who accepts and never arrives gets nothing; if nobody eligible came, it returns to you.",
             typical = "Draws responders fastest",
             tint = Color(0xFFFCE3C2),
@@ -148,6 +225,7 @@ fun CallerSetupCard(
             expanded = openTier == "bounty",
             onToggle = { openTier = if (openTier == "bounty") null else "bounty" },
             onChangeAmount = {
+                editInFiat = false
                 editText = bounty.toString()
                 editingTier = "Bounty"
             },
@@ -156,6 +234,7 @@ fun CallerSetupCard(
             name = "Outcome reward",
             short = "For resolving it",
             amount = formatSats(reward),
+            fiat = fiatQuote?.formatApprox(reward),
             detail = "Paid when the emergency is resolved, or at a good-faith share when it could not be through no fault of the responders, as arbitrators judge from the evidence.",
             typical = "Paid on the result",
             tint = Color(0xFFE4E2DC),
@@ -163,11 +242,14 @@ fun CallerSetupCard(
             expanded = openTier == "reward",
             onToggle = { openTier = if (openTier == "reward") null else "reward" },
             onChangeAmount = {
+                editInFiat = false
                 editText = reward.toString()
                 editingTier = "Outcome reward"
             },
         )
 
+        val totalSats = deposit + bounty + reward
+        val totalFiat = fiatQuote?.formatApprox(totalSats)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -176,7 +258,16 @@ fun CallerSetupCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Locked in total", fontSize = 14.sp, color = BitaidMuted)
-            Text("${formatSats(deposit + bounty + reward)} sats", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            Column(horizontalAlignment = Alignment.End) {
+                Text("${formatSats(totalSats)} sats", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                if (totalFiat != null) {
+                    Text(
+                        text = totalFiat.text,
+                        fontSize = 12.sp,
+                        color = if (totalFiat.stale) BitaidMuted.copy(alpha = 0.65f) else BitaidMuted,
+                    )
+                }
+            }
         }
 
         Row(
@@ -206,6 +297,7 @@ private fun OfferTierCard(
     name: String,
     short: String,
     amount: String,
+    fiat: FiatDisplay?,
     detail: String,
     typical: String,
     tint: Color,
@@ -247,6 +339,13 @@ private fun OfferTierCard(
                 Column(horizontalAlignment = Alignment.End) {
                     Text(amount, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
                     Text("sats", fontSize = 12.sp, color = BitaidMuted)
+                    if (fiat != null) {
+                        Text(
+                            text = fiat.text,
+                            fontSize = 11.sp,
+                            color = if (fiat.stale) BitaidMuted.copy(alpha = 0.65f) else BitaidMuted,
+                        )
+                    }
                 }
             }
             if (expanded) {
@@ -306,6 +405,7 @@ private fun StepBarItem(label: String, modifier: Modifier = Modifier) {
 @Composable
 fun CallerHomeReadyBody(
     totalOfferSats: Long,
+    fiatQuote: FiatQuote?,
     fallbackMode: String,
     onFingerprintSos: () -> Unit,
     onGestureTriggered: (triggerKind: String, touchToFireMs: Long) -> Unit,
@@ -385,7 +485,11 @@ fun CallerHomeReadyBody(
             ) {
                 StatCell("–", "alerts this week")
                 StatCell("–", "typical arrival")
-                StatCell(formatCompactSats(totalOfferSats), "sats on offer")
+                val offerFiat = fiatQuote?.formatApprox(totalOfferSats)
+                StatCell(
+                    value = formatCompactSats(totalOfferSats),
+                    label = if (offerFiat != null) "sats (${offerFiat.text})" else "sats on offer",
+                )
             }
         }
 
@@ -982,7 +1086,7 @@ fun CallerActiveBody(
     }
 }
 
-private fun formatSats(v: Long): String = "%,d".format(v)
+internal fun formatSats(v: Long): String = "%,d".format(v)
 
 private fun formatCompactSats(v: Long): String = when {
     v >= 1_000_000L -> "%.1fM".format(v / 1_000_000.0)

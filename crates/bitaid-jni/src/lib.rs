@@ -752,6 +752,30 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendCallerUpdate(
     }));
 }
 
+/// Fetches display-only BTC/fiat prices over in-process Arti Tor using fresh one-shot
+/// isolation circuits (`q-price-m` for mempool.space `.onion`, `q-price-k` for Kraken over Tor).
+/// Returns JSON `FiatQuoteResult`. The SOCKS secret never crosses JNI.
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_fetchFiatPrices(
+    mut env: JNIEnv,
+    _class: JClass,
+    currency: JString,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let cur = get_string(&mut env, &currency).unwrap_or_else(|| "USD".into());
+        let Some(tor) = TOR.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return to_jstring(&mut env, r#"{"error":"tor_not_running"}"#);
+        };
+        let socks_m = tor.listener.socks("q-price-m");
+        let socks_k = tor.listener.socks("q-price-k");
+        let quote = bitaid_node::fiat::fetch_via_socks(&cur, &socks_m, &socks_k);
+        let json = serde_json::to_string(&quote)
+            .unwrap_or_else(|_| r#"{"error":"serialize_failed"}"#.into());
+        to_jstring(&mut env, &json)
+    }))
+    .unwrap_or_else(|_| to_jstring(&mut env, r#"{"error":"panic"}"#))
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_onion_target;

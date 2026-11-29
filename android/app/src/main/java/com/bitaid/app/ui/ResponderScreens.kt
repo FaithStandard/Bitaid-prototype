@@ -222,6 +222,7 @@ fun ResponderHomeBody(
     snap.alert?.let { a ->
         IncomingAlertCard(
             alert = a,
+            fiatQuote = snap.fiatQuote,
             onGo = { onAcceptAlert(a) },
             onPass = { onDeclineAlert(a) },
         )

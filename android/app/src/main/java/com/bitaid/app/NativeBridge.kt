@@ -58,4 +58,5 @@ object NativeBridge {
     external fun sendOffDuty()
     external fun sendPosition(lat: Double, lon: Double, accuracyM: Float, atEpochSecs: Long)
     external fun sendCallerUpdate(kind: String, body: String)
+    external fun fetchFiatPrices(currency: String): String
 }

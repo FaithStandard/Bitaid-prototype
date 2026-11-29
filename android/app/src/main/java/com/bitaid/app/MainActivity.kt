@@ -84,6 +84,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         loadPrefs()
+        FiatPriceStore.loadCached(this, formState.fiatCurrency)?.let { cached ->
+            BitaidState.update { it.copy(fiatQuote = cached) }
+        }
 
         setContent {
             BitaidTheme {
@@ -154,13 +157,30 @@ class MainActivity : AppCompatActivity() {
                             if (tab == MODE_CALLER || tab == MODE_RESPONDER) {
                                 selectedRole = tab
                             }
+                            if (tab == MODE_CALLER) {
+                                FiatPriceStore.maybeRefreshForeground(
+                                    context = this,
+                                    currency = formState.fiatCurrency,
+                                    inEmergency = inEmergencyNow(),
+                                )
+                            }
                             savePrefs()
                         },
                         snap = snap,
                         form = formState,
                         onFormChange = { next ->
+                            val curChanged = !next.fiatCurrency.equals(formState.fiatCurrency, ignoreCase = true)
                             formState = next
                             savePrefs()
+                            if (curChanged) {
+                                FiatPriceStore.clearForCurrencyChange(this)
+                                FiatPriceStore.maybeRefreshForeground(
+                                    context = this,
+                                    currency = next.fiatCurrency,
+                                    inEmergency = inEmergencyNow(),
+                                    force = true,
+                                )
+                            }
                         },
                         rpcStored = rpcStoredState,
                         onSaveRpc = { url ->
@@ -239,11 +259,24 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         permTick++
+        FiatPriceStore.maybeRefreshForeground(
+            context = this,
+            currency = formState.fiatCurrency,
+            inEmergency = inEmergencyNow(),
+        )
     }
 
     override fun onStop() {
         savePrefs()
+        if (BitaidState.snapshot.status == ServiceStatus.OFF_DUTY) {
+            NativeBridge.setTorDormant(true)
+        }
         super.onStop()
+    }
+
+    private fun inEmergencyNow(): Boolean {
+        val s = BitaidState.snapshot
+        return s.status == ServiceStatus.ACTIVE_CASE || s.alert != null
     }
 
     override fun onRequestPermissionsResult(
@@ -750,6 +783,7 @@ class MainActivity : AppCompatActivity() {
             sosFallback = p.getString("sos_fallback", "hold").orEmpty(),
             normalPin = p.getString("normal_pin", "").orEmpty(),
             duressPin = p.getString("duress_pin", "").orEmpty(),
+            fiatCurrency = p.getString("fiat_currency", "USD").orEmpty().ifBlank { "USD" },
         )
         val savedMode = p.getString("ui_mode", "").orEmpty()
         selectedRole = if (savedMode == MODE_CALLER) MODE_CALLER else MODE_RESPONDER
@@ -787,6 +821,7 @@ class MainActivity : AppCompatActivity() {
             .putString("sos_fallback", f.sosFallback)
             .putString("normal_pin", f.normalPin)
             .putString("duress_pin", f.duressPin)
+            .putString("fiat_currency", f.fiatCurrency)
             .remove("rpc")
             .apply()
     }
