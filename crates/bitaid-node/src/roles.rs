@@ -8136,11 +8136,11 @@ fn responder(mut n: Node) -> i32 {
         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
     );
     n.log(&format!(
-        "bond {} posted; listening on {} cells (reach {} m, res {:?}) around {home}",
+        "bond {} posted; listening on {} cells (reach {} m, res {}) around {home}",
         &bond.to_string()[..12],
         cells.len(),
         reach_m,
-        home.resolution(),
+        u8::from(home.resolution()),
     ));
     crate::events::emit(crate::events::Event::Listening { node: n.name.clone(), home: home.to_string(), cells: cells.len() });
     let min_deposit = num("--min-deposit", 0u64);

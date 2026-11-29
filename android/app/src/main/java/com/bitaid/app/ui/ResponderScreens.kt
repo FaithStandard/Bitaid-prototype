@@ -222,17 +222,19 @@ fun ResponderHomeBody(
     snap.alert?.let { a ->
         IncomingAlertCard(
             alert = a,
+            fiatQuote = snap.fiatQuote,
             onGo = { onAcceptAlert(a) },
             onPass = { onDeclineAlert(a) },
         )
     }
 
     snap.location?.let { loc ->
+        val isDark = LocalBitaidPalette.current.isDark
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
-            color = Color(0xFFE8F5E9),
-            border = BorderStroke(1.dp, Color(0xFFA5D6A7)),
+            color = if (isDark) Color(0xFF1B3320) else Color(0xFFE8F5E9),
+            border = BorderStroke(1.dp, if (isDark) Color(0xFF386641) else Color(0xFFA5D6A7)),
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Verified location", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
@@ -353,6 +355,7 @@ private fun ResponderReachHexCanvas(
     onDuty: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val palette = LocalBitaidPalette.current
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -363,12 +366,12 @@ private fun ResponderReachHexCanvas(
         val dx = sqrt(3f) * hexR
         val dy = 1.5f * hexR
 
-        val outerFill = Color(0xFFEFECE6)
-        val outerStroke = Color(0xFFE2DFD8)
-        val ringFill = Color(0xFFFFFFFF)
-        val ringStroke = Color(0xFFD8D5CD)
-        val centerFill = if (onDuty) Color(0xFFFCE3C2) else Color(0xFFF0EFEA)
-        val centerStroke = if (onDuty) BitaidOrange else BitaidMuted
+        val outerFill = palette.hexOuterFill
+        val outerStroke = palette.hexOuterStroke
+        val ringFill = palette.hexRingFill
+        val ringStroke = palette.hexRingStroke
+        val centerFill = if (onDuty) palette.hexCenterFill else palette.subtle
+        val centerStroke = if (onDuty) BitaidOrange else palette.muted
 
         fun drawHex(hx: Float, hy: Float, fill: Color, stroke: Color, strokePx: Float) {
             val path = Path()
@@ -406,7 +409,7 @@ private fun ResponderReachHexCanvas(
         // Dashed reach ring
         val ringRadius = (hexR * 3.1f).coerceAtMost(minOf(w, h) * 0.44f)
         drawCircle(
-            color = if (onDuty) BitaidDark else BitaidMuted,
+            color = if (onDuty) palette.text else palette.muted,
             radius = ringRadius,
             center = Offset(cx, cy),
             style = Stroke(
@@ -416,8 +419,8 @@ private fun ResponderReachHexCanvas(
         )
 
         // Your position dot at center
-        drawCircle(color = Color.White, radius = 9.dp.toPx(), center = Offset(cx, cy))
-        drawCircle(color = if (onDuty) BitaidDark else BitaidMuted, radius = 6.dp.toPx(), center = Offset(cx, cy))
+        drawCircle(color = palette.card, radius = 9.dp.toPx(), center = Offset(cx, cy))
+        drawCircle(color = if (onDuty) palette.text else palette.muted, radius = 6.dp.toPx(), center = Offset(cx, cy))
     }
 }
 

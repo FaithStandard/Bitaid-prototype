@@ -22,20 +22,25 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.bitaid.app.ui.AppFormState
 import com.bitaid.app.ui.BitaidTheme
+import com.bitaid.app.ui.DarkBitaidPalette
+import com.bitaid.app.ui.LightBitaidPalette
 import com.bitaid.app.ui.MainAppScaffold
 import com.bitaid.app.ui.PairByQrScreen
 import com.bitaid.app.ui.ResponderEquipmentCheckScreen
@@ -70,7 +75,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO)
         super.onCreate(savedInstanceState)
         requestRuntimePermissions()
         try {
@@ -84,9 +88,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
         loadPrefs()
+        FiatPriceStore.loadCached(this, formState.fiatCurrency)?.let { cached ->
+            BitaidState.update { it.copy(fiatQuote = cached) }
+        }
 
         setContent {
-            BitaidTheme {
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (formState.appearance.lowercase()) {
+                "dark" -> true
+                "light" -> false
+                else -> systemDark
+            }
+            SideEffect {
+                val bgArgb = (if (isDark) DarkBitaidPalette.bg else LightBitaidPalette.bg).toArgb()
+                window.statusBarColor = bgArgb
+                window.navigationBarColor = (if (isDark) DarkBitaidPalette.card else LightBitaidPalette.card).toArgb()
+                WindowInsetsControllerCompat(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !isDark
+                    isAppearanceLightNavigationBars = !isDark
+                }
+            }
+            BitaidTheme(darkTheme = isDark) {
                 var snap by remember { mutableStateOf(BitaidState.snapshot) }
                 DisposableEffect(Unit) {
                     val listener: (AppSnapshot) -> Unit = { next ->
@@ -123,6 +145,7 @@ class MainActivity : AppCompatActivity() {
                         hasCoreKey = formState.coreKey.isNotBlank(),
                         hasTipSources = formState.tipSources.isNotBlank(),
                         hasAnchor = formState.anchor.isNotBlank(),
+                        hasWallet = rpcStoredState,
                         onBack = { onboardingStep = STEP_ROLE },
                         onRequestCameraPermission = { requestCameraPermission() },
                         onQrScanned = { raw -> applyLightConfigText(raw) },
@@ -154,13 +177,30 @@ class MainActivity : AppCompatActivity() {
                             if (tab == MODE_CALLER || tab == MODE_RESPONDER) {
                                 selectedRole = tab
                             }
+                            if (tab == MODE_CALLER) {
+                                FiatPriceStore.maybeRefreshForeground(
+                                    context = this,
+                                    currency = formState.fiatCurrency,
+                                    inEmergency = inEmergencyNow(),
+                                )
+                            }
                             savePrefs()
                         },
                         snap = snap,
                         form = formState,
                         onFormChange = { next ->
+                            val curChanged = !next.fiatCurrency.equals(formState.fiatCurrency, ignoreCase = true)
                             formState = next
                             savePrefs()
+                            if (curChanged) {
+                                FiatPriceStore.clearForCurrencyChange(this)
+                                FiatPriceStore.maybeRefreshForeground(
+                                    context = this,
+                                    currency = next.fiatCurrency,
+                                    inEmergency = inEmergencyNow(),
+                                    force = true,
+                                )
+                            }
                         },
                         rpcStored = rpcStoredState,
                         onSaveRpc = { url ->
@@ -172,6 +212,11 @@ class MainActivity : AppCompatActivity() {
                         onRequestBatteryExemption = { requestBatteryExemption() },
                         needsPreciseLocation = needsPreciseLoc,
                         onOpenLocationSettings = { openAppSettings() },
+                        isDarkTheme = isDark,
+                        onToggleQuickTheme = {
+                            formState = formState.copy(appearance = if (isDark) "light" else "dark")
+                            savePrefs()
+                        },
                         onStartCaller = {
                             savePrefs()
                             startRoleService(BitaidService.ACTION_START_CALLER)
@@ -239,11 +284,24 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         permTick++
+        FiatPriceStore.maybeRefreshForeground(
+            context = this,
+            currency = formState.fiatCurrency,
+            inEmergency = inEmergencyNow(),
+        )
     }
 
     override fun onStop() {
         savePrefs()
+        if (BitaidState.snapshot.status == ServiceStatus.OFF_DUTY) {
+            NativeBridge.setTorDormant(true)
+        }
         super.onStop()
+    }
+
+    private fun inEmergencyNow(): Boolean {
+        val s = BitaidState.snapshot
+        return s.status == ServiceStatus.ACTIVE_CASE || s.alert != null
     }
 
     override fun onRequestPermissionsResult(
@@ -345,6 +403,7 @@ class MainActivity : AppCompatActivity() {
         var tipSources = ""
         var anchor = ""
         var corePeer = ""
+        var walletUrl = ""
 
         val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.size == 1 && raw.contains('|')) {
@@ -353,6 +412,7 @@ class MainActivity : AppCompatActivity() {
             if (parts.size > 1) tipSources = parts[1]
             if (parts.size > 2) anchor = parts[2]
             if (parts.size > 3) corePeer = parts[3]
+            if (parts.size > 4) walletUrl = parts[4]
         } else {
             for (line in lines) {
                 val lower = line.lowercase()
@@ -361,6 +421,7 @@ class MainActivity : AppCompatActivity() {
                     lower.startsWith("tip sources:") -> tipSources = line.substringAfter(':').trim()
                     lower.startsWith("anchor:") -> anchor = line.substringAfter(':').trim()
                     lower.startsWith("core peer:") -> corePeer = line.substringAfter(':').trim()
+                    lower.startsWith("wallet:") -> walletUrl = line.substringAfter(':').trim()
                 }
             }
         }
@@ -381,6 +442,11 @@ class MainActivity : AppCompatActivity() {
         }
         if (anchor.isNotEmpty()) {
             next = next.copy(anchor = anchor)
+            filled++
+        }
+        if (walletUrl.isNotEmpty()) {
+            secretStore?.putRpcUrl(walletUrl)
+            refreshRpcStatus()
             filled++
         }
         if (filled == 0) {
@@ -432,6 +498,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startRoleService(action: String) {
+        refreshRpcStatus()
+        if (!rpcStoredState) {
+            BitaidState.update {
+                it.copy(
+                    status = ServiceStatus.OFF_DUTY,
+                    statusDetail = "Wallet address not set: scan the code again or enter it in Settings",
+                )
+            }
+            return
+        }
         val manual = manualCoords()
         val recent = if (manual == null) recentLastKnownFix(maxAgeMs = 5 * 60 * 1000L) else null
         val pos = manual ?: recent?.let { Pair(it.lat, it.lon) }
@@ -750,6 +826,8 @@ class MainActivity : AppCompatActivity() {
             sosFallback = p.getString("sos_fallback", "hold").orEmpty(),
             normalPin = p.getString("normal_pin", "").orEmpty(),
             duressPin = p.getString("duress_pin", "").orEmpty(),
+            fiatCurrency = p.getString("fiat_currency", "USD").orEmpty().ifBlank { "USD" },
+            appearance = p.getString("appearance", "system").orEmpty().ifBlank { "system" },
         )
         val savedMode = p.getString("ui_mode", "").orEmpty()
         selectedRole = if (savedMode == MODE_CALLER) MODE_CALLER else MODE_RESPONDER
@@ -787,6 +865,8 @@ class MainActivity : AppCompatActivity() {
             .putString("sos_fallback", f.sosFallback)
             .putString("normal_pin", f.normalPin)
             .putString("duress_pin", f.duressPin)
+            .putString("fiat_currency", f.fiatCurrency)
+            .putString("appearance", f.appearance)
             .remove("rpc")
             .apply()
     }

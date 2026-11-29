@@ -248,7 +248,14 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
       echo "Tip sources: $(cat "$K/pool1.pub")@$ONION:7701,$(cat "$K/pool2.pub")@$ONION:7702"
       echo "Anchor: $AH:$($CLI getblockhash $AH)"; } > "$WIN/app_light.txt"
     if command -v qrencode >/dev/null 2>&1; then
-      qrencode -s 6 -o "$WIN/app_light_qr.png" < "$WIN/app_light.txt"
+      if [ "$CHAIN" != public ] && [ "$CHAIN" != mainnet ]; then
+        # Test chains only: pipe the wallet RPC straight into the QR PNG via stdin; never write
+        # it to app_light.txt, a temp file, or the terminal.
+        { cat "$WIN/app_light.txt"; echo "Wallet: http://bitaid:$PASS@$ONION:18443"; } \
+          | qrencode -s 6 -o "$WIN/app_light_qr.png"
+      else
+        qrencode -s 6 -o "$WIN/app_light_qr.png" < "$WIN/app_light.txt"
+      fi
       echo "APP_LIGHT QR written to app_light_qr.png"
     fi
     echo "APP_LIGHT (Settings; also in app_light.txt):"; sed 's/^/  /' "$WIN/app_light.txt"

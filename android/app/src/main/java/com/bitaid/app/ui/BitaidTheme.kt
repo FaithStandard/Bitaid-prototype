@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -26,37 +28,117 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 val BitaidOrange = Color(0xFFF7931A)
-val BitaidDark = Color(0xFF19191C)
-val BitaidBg = Color(0xFFF5F4F1)
-val BitaidCard = Color(0xFFFFFFFF)
-val BitaidMuted = Color(0xFF5C5A55)
-val BitaidBorder = Color(0xFFE2DFD8)
-val BitaidSubtleFill = Color(0xFFF0EFEA)
+val BitaidAlwaysDark = Color(0xFF19191C)
+val BitaidAlwaysLight = Color(0xFFF5F4F1)
 val BitaidRed = Color(0xFFC62828)
 val BitaidGreen = Color(0xFF2E7D32)
 
-private val BitaidColors = lightColorScheme(
+data class BitaidPalette(
+    val isDark: Boolean,
+    val bg: Color,
+    val card: Color,
+    val border: Color,
+    val subtle: Color,
+    val text: Color,
+    val muted: Color,
+    val hexOuterFill: Color,
+    val hexOuterStroke: Color,
+    val hexRingFill: Color,
+    val hexRingStroke: Color,
+    val hexCenterFill: Color,
+)
+
+val LightBitaidPalette = BitaidPalette(
+    isDark = false,
+    bg = Color(0xFFF5F4F1),
+    card = Color(0xFFFFFFFF),
+    border = Color(0xFFE2DFD8),
+    subtle = Color(0xFFF0EFEA),
+    text = Color(0xFF19191C),
+    muted = Color(0xFF5C5A55),
+    hexOuterFill = Color(0xFFEFECE6),
+    hexOuterStroke = Color(0xFFE2DFD8),
+    hexRingFill = Color(0xFFFFFFFF),
+    hexRingStroke = Color(0xFFD8D5CD),
+    hexCenterFill = Color(0xFFFCE3C2),
+)
+
+val DarkBitaidPalette = BitaidPalette(
+    isDark = true,
+    bg = Color(0xFF19191C),
+    card = Color(0xFF232327),
+    border = Color(0xFF34343A),
+    subtle = Color(0xFF2C2C32),
+    text = Color(0xFFF5F4F1),
+    muted = Color(0xFFB4B1A9),
+    hexOuterFill = Color(0xFF1F1F23),
+    hexOuterStroke = Color(0xFF2E2E34),
+    hexRingFill = Color(0xFF29292F),
+    hexRingStroke = Color(0xFF3C3C44),
+    hexCenterFill = Color(0xFF3D2A14),
+)
+
+val LocalBitaidPalette = staticCompositionLocalOf { LightBitaidPalette }
+
+val BitaidBg: Color
+    @Composable get() = LocalBitaidPalette.current.bg
+val BitaidCard: Color
+    @Composable get() = LocalBitaidPalette.current.card
+val BitaidBorder: Color
+    @Composable get() = LocalBitaidPalette.current.border
+val BitaidSubtleFill: Color
+    @Composable get() = LocalBitaidPalette.current.subtle
+val BitaidDark: Color
+    @Composable get() = LocalBitaidPalette.current.text
+val BitaidMuted: Color
+    @Composable get() = LocalBitaidPalette.current.muted
+
+private val BitaidLightColors = lightColorScheme(
     primary = BitaidOrange,
     onPrimary = Color.White,
-    secondary = BitaidDark,
-    onSecondary = BitaidBg,
-    background = BitaidBg,
-    onBackground = BitaidDark,
-    surface = BitaidCard,
-    onSurface = BitaidDark,
-    surfaceVariant = BitaidSubtleFill,
-    onSurfaceVariant = BitaidMuted,
-    outline = BitaidBorder,
+    secondary = Color(0xFF19191C),
+    onSecondary = Color(0xFFF5F4F1),
+    background = Color(0xFFF5F4F1),
+    onBackground = Color(0xFF19191C),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF19191C),
+    surfaceVariant = Color(0xFFF0EFEA),
+    onSurfaceVariant = Color(0xFF5C5A55),
+    outline = Color(0xFFE2DFD8),
+    error = BitaidRed,
+    onError = Color.White,
+)
+
+private val BitaidDarkColors = darkColorScheme(
+    primary = BitaidOrange,
+    onPrimary = Color.White,
+    secondary = Color(0xFFF5F4F1),
+    onSecondary = Color(0xFF19191C),
+    background = Color(0xFF19191C),
+    onBackground = Color(0xFFF5F4F1),
+    surface = Color(0xFF232327),
+    onSurface = Color(0xFFF5F4F1),
+    surfaceVariant = Color(0xFF2C2C32),
+    onSurfaceVariant = Color(0xFFB4B1A9),
+    outline = Color(0xFF34343A),
     error = BitaidRed,
     onError = Color.White,
 )
 
 @Composable
-fun BitaidTheme(content: @Composable () -> Unit) {
+fun BitaidTheme(
+    darkTheme: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val palette = if (darkTheme) DarkBitaidPalette else LightBitaidPalette
+    val scheme = if (darkTheme) BitaidDarkColors else BitaidLightColors
     MaterialTheme(
-        colorScheme = BitaidColors,
+        colorScheme = scheme,
     ) {
-        CompositionLocalProvider(LocalContentColor provides BitaidDark) {
+        CompositionLocalProvider(
+            LocalBitaidPalette provides palette,
+            LocalContentColor provides palette.text,
+        ) {
             content()
         }
     }
@@ -64,7 +146,7 @@ fun BitaidTheme(content: @Composable () -> Unit) {
 
 /**
  * The +Bitaid lockup from `design/Main.dc.html`:
- * four-quadrant geometric cross mark in Bitcoin orange + "Bit" (dark) "aid" (orange).
+ * four-quadrant geometric cross mark in Bitcoin orange + "Bit" (theme ink) "aid" (orange).
  */
 @Composable
 fun BitaidLogoLockup(
@@ -72,6 +154,7 @@ fun BitaidLogoLockup(
     markSize: Dp = 32.dp,
     fontSizeSp: Float = 28f,
 ) {
+    val ink = BitaidDark
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -80,7 +163,7 @@ fun BitaidLogoLockup(
         BitaidCrossMark(color = BitaidOrange, size = markSize)
         Text(
             text = buildAnnotatedString {
-                withStyle(SpanStyle(color = BitaidDark, fontWeight = FontWeight.Bold)) {
+                withStyle(SpanStyle(color = ink, fontWeight = FontWeight.Bold)) {
                     append("Bit")
                 }
                 withStyle(SpanStyle(color = BitaidOrange, fontWeight = FontWeight.Bold)) {
@@ -88,7 +171,7 @@ fun BitaidLogoLockup(
                 }
             },
             fontSize = fontSizeSp.sp,
-            color = BitaidDark,
+            color = ink,
             letterSpacing = (-0.8).sp,
         )
     }
@@ -122,7 +205,7 @@ fun BitaidCrossMark(color: Color, size: Dp, modifier: Modifier = Modifier) {
     }
 }
 
-/** Dark phone handset + three orange exclamation marks (`design/Main.dc.html`). */
+/** Phone handset + three orange exclamation marks (`design/Main.dc.html`). */
 @Composable
 fun BitaidCallerIcon(
     modifier: Modifier = Modifier,
@@ -132,7 +215,6 @@ fun BitaidCallerIcon(
 ) {
     Canvas(modifier = modifier.size(size)) {
         val s = this.size.minDimension / 68f
-        // Simplified handset silhouette
         val handset = Path().apply {
             moveTo(10f * s, 20f * s)
             cubicTo(10f * s, 16f * s, 14f * s, 15f * s, 17f * s, 16f * s)
@@ -147,7 +229,6 @@ fun BitaidCallerIcon(
             close()
         }
         drawPath(handset, color = handsetColor)
-        // Three "!" bars + dots
         val stroke = Stroke(width = 4.8f * s, cap = StrokeCap.Round)
         drawLine(accentColor, Offset(42f * s, 8f * s), Offset(42f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
         drawLine(accentColor, Offset(52f * s, 5f * s), Offset(52f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
@@ -178,7 +259,6 @@ fun BitaidShieldIcon(
             close()
         }
         drawPath(shield, color = shieldColor)
-        // White Bitaid cross centered inside shield
         fun quad(mx: Float, tx: Float, my: Float, ty: Float) {
             fun px(x: Float) = (12f + (mx * x + tx) * 0.5f) * sx
             fun py(y: Float) = (11f + (my * y + ty) * 0.5f) * sy

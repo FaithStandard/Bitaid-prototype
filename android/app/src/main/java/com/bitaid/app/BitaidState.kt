@@ -65,6 +65,7 @@ data class AppSnapshot(
     val callerUpdates: List<String> = emptyList(),
     val listeningHome: String = "",
     val listeningCells: Int = 0,
+    val fiatQuote: FiatQuote? = null,
     val passed: Int = 0,
     val failed: Int = 0,
     val checks: List<CheckLine> = emptyList(),
