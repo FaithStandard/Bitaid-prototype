@@ -776,6 +776,23 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_fetchFiatPrices(
     .unwrap_or_else(|_| to_jstring(&mut env, r#"{"error":"panic"}"#))
 }
 
+/// Returns JSON H3 cell polygons matching `bitaid_node::roles::reach_cells(lat, lon, reach_m)`.
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_reachCellPolygons(
+    mut env: JNIEnv,
+    _class: JClass,
+    lat: jdouble,
+    lon: jdouble,
+    reach_m: jni::sys::jlong,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let rm = reach_m.max(0) as u64;
+        let json = bitaid_node::roles::reach_cell_polygons_json(lat, lon, rm);
+        to_jstring(&mut env, &json)
+    }))
+    .unwrap_or_else(|_| to_jstring(&mut env, r#"{"resolution":0,"cells":[]}"#))
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_onion_target;

@@ -26,6 +26,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,6 +66,10 @@ class MainActivity : AppCompatActivity() {
     private var selectedRole by mutableStateOf(MODE_RESPONDER)
     private var activeTab by mutableStateOf(MODE_RESPONDER)
     private var permTick by mutableIntStateOf(0)
+    private var resumeTick by mutableIntStateOf(0)
+    private var pendingSosCountdown by mutableStateOf<Pair<String, Long>?>(null)
+    private var mapCenter by mutableStateOf<Pair<Double, Double>?>(null)
+    private var bioPromptActive = false
     private var abandonedSosAttempts = 0
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
@@ -129,6 +134,25 @@ class MainActivity : AppCompatActivity() {
                 val freeMb = freeStorageMb()
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 val needsBattery = !pm.isIgnoringBatteryOptimizations(packageName)
+
+                // Single-shot map position when opening Responder Home (no continuous background tracking)
+                LaunchedEffect(onboardingStep, activeTab) {
+                    if (onboardingStep == STEP_MAIN && activeTab == MODE_RESPONDER && mapCenter == null) {
+                        locateMapOnce()
+                    }
+                }
+
+                // Auto-arm BiometricPrompt whenever Caller Home is ready in the foreground.
+                LaunchedEffect(onboardingStep, activeTab, snap.status, resumeTick) {
+                    if (onboardingStep == STEP_MAIN &&
+                        activeTab == MODE_CALLER &&
+                        snap.status == ServiceStatus.CALLER_READY &&
+                        pendingSosCountdown == null &&
+                        !bioPromptActive
+                    ) {
+                        triggerFingerprintSos(auto = true)
+                    }
+                }
 
                 when (onboardingStep) {
                     STEP_ROLE -> RoleChoiceScreen(
@@ -217,12 +241,25 @@ class MainActivity : AppCompatActivity() {
                             formState = formState.copy(appearance = if (isDark) "light" else "dark")
                             savePrefs()
                         },
+                        mapCenter = mapCenter,
+                        onLocate = { locateMapOnce(forceFresh = true) },
                         onStartCaller = {
                             savePrefs()
                             startRoleService(BitaidService.ACTION_START_CALLER)
                         },
-                        onFingerprintSos = { triggerFingerprintSos() },
-                        onRaiseAlert = { kind, ms -> dispatchCallerAlert(kind, ms) },
+                        pendingCountdown = pendingSosCountdown,
+                        onFingerprintSos = { triggerFingerprintSos(auto = false) },
+                        onBeginSos = { kind, ms -> beginSos(kind, ms) },
+                        onCancelSosCountdown = { kind ->
+                            pendingSosCountdown = null
+                            abandonedSosAttempts++
+                            val line = "[telemetry] sos_abandoned kind=$kind-countdown count=$abandonedSosAttempts"
+                            BitaidState.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+                        },
+                        onRaiseAlert = { kind, ms ->
+                            pendingSosCountdown = null
+                            dispatchCallerAlert(kind, ms)
+                        },
                         onGestureAbandoned = { kind ->
                             abandonedSosAttempts++
                             val line = "[telemetry] sos_abandoned kind=$kind count=$abandonedSosAttempts"
@@ -284,6 +321,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         permTick++
+        resumeTick++
         FiatPriceStore.maybeRefreshForeground(
             context = this,
             currency = formState.fiatCurrency,
@@ -313,34 +351,54 @@ class MainActivity : AppCompatActivity() {
         permTick++
     }
 
-    private fun triggerFingerprintSos() {
+    private fun beginSos(triggerKind: String, touchToFireMs: Long) {
+        if (pendingSosCountdown != null || BitaidState.snapshot.status == ServiceStatus.ACTIVE_CASE) {
+            val line = "[telemetry] sos_repeat_ignored kind=$triggerKind"
+            BitaidState.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+            return
+        }
+        pendingSosCountdown = triggerKind to touchToFireMs
+    }
+
+    private fun triggerFingerprintSos(auto: Boolean) {
+        if (bioPromptActive || pendingSosCountdown != null || BitaidState.snapshot.status != ServiceStatus.CALLER_READY) {
+            return
+        }
         val t0 = System.currentTimeMillis()
         val bm = BiometricManager.from(this)
         val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
         if (bm.canAuthenticate(allowed) != BiometricManager.BIOMETRIC_SUCCESS) {
-            Toast.makeText(this, "No fingerprint enrolled — use the gesture circle instead", Toast.LENGTH_LONG).show()
+            if (!auto) {
+                Toast.makeText(this, "No fingerprint enrolled — use the gesture circle instead", Toast.LENGTH_LONG).show()
+            }
             return
         }
+        bioPromptActive = true
         val prompt = BiometricPrompt(
             this,
             ContextCompat.getMainExecutor(this),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    bioPromptActive = false
                     val ms = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    dispatchCallerAlert("fingerprint", ms)
+                    // Always route through CallerSendingOverlay (3 s Cancel countdown)
+                    beginSos("fingerprint", ms)
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    abandonedSosAttempts++
-                    val line = "[telemetry] sos_abandoned kind=fingerprint count=$abandonedSosAttempts ($errString)"
-                    BitaidState.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+                    bioPromptActive = false
+                    if (!auto) {
+                        abandonedSosAttempts++
+                        val line = "[telemetry] sos_abandoned kind=fingerprint count=$abandonedSosAttempts ($errString)"
+                        BitaidState.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+                    }
                 }
             },
         )
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle("Call for help")
-            .setSubtitle("Touch your fingerprint sensor to send the alert")
-            .setNegativeButtonText("Cancel")
+            .setSubtitle("Touch the sensor to call for help")
+            .setNegativeButtonText("Use gesture instead")
             .setAllowedAuthenticators(allowed)
             .build()
         prompt.authenticate(info)
@@ -602,6 +660,27 @@ class MainActivity : AppCompatActivity() {
         val lo = formState.lon.trim().toDoubleOrNull() ?: return null
         if (!la.isFinite() || !lo.isFinite() || la !in -90.0..90.0 || lo !in -180.0..180.0) return null
         return Pair(la, lo)
+    }
+
+    /** Single-shot position for the ResponderHome street map (never continuous tracking). */
+    private fun locateMapOnce(forceFresh: Boolean = false) {
+        val manual = manualCoords()
+        if (manual != null) {
+            mapCenter = manual
+            return
+        }
+        if (!forceFresh) {
+            val cached = recentLastKnownFix(maxAgeMs = 30 * 60 * 1000L)
+            if (cached != null) {
+                mapCenter = cached.lat to cached.lon
+                return
+            }
+        }
+        requestFreshFix(timeoutMs = 5_000L) { fix ->
+            if (fix != null) {
+                mapCenter = fix
+            }
+        }
     }
 
     @Suppress("DEPRECATION")

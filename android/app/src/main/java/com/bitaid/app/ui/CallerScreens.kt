@@ -467,8 +467,15 @@ fun CallerHomeReadyBody(
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
         ) {
-            Text("Use fingerprint sensor", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text("Arm fingerprint sensor", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         }
+        Text(
+            "Android shows its system fingerprint sheet when ready — touch the sensor for a 3-second countdown, or dismiss the sheet to use the gesture above.",
+            fontSize = 12.sp,
+            color = BitaidMuted,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 8.dp),
+        )
 
         // Historical-only stats (zero live responder counts)
         Surface(

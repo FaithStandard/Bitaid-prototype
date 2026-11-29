@@ -160,6 +160,36 @@ pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, 
     (home, cells)
 }
 
+/// Returns the exact H3 cells and their 6-vertex `(lat, lon)` boundary polygons that
+/// `reach_cells(lat, lon, reach_m)` subscribes to, as JSON for the Android map overlay.
+pub fn reach_cell_polygons_json(lat: f64, lon: f64, reach_m: u64) -> String {
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return r#"{"resolution":0,"cells":[]}"#.into();
+    }
+    let (home, ids) = reach_cells(lat, lon, reach_m);
+    let home_str = home.to_string();
+    let mut cells_json = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Ok(cell) = h3o::CellIndex::from_str(&id) {
+            let pts: Vec<[f64; 2]> = cell
+                .boundary()
+                .iter()
+                .map(|ll| [ll.lat(), ll.lng()])
+                .collect();
+            cells_json.push(serde_json::json!({
+                "id": id,
+                "home": id == home_str,
+                "boundary": pts,
+            }));
+        }
+    }
+    serde_json::json!({
+        "resolution": u8::from(home.resolution()),
+        "cells": cells_json,
+    })
+    .to_string()
+}
+
 /// Computes the age of a position timestamp in seconds. Returns `None` if `pos_at == 0`
 /// (unknown) or if `pos_at` is more than 30 s in the future (clock skew / forged future time).
 pub(crate) fn position_age_secs(now_secs: u64, pos_at_secs: u64) -> Option<u64> {
@@ -297,6 +327,13 @@ fn chain_view(rpc: &Rpc) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBu
 fn light_chain_view(
     cl: &crate::light_client::CoreLight,
 ) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBuf)> + '_ {
+    light_chain_view_timeout(cl, Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS))
+}
+
+fn light_chain_view_timeout(
+    cl: &crate::light_client::CoreLight,
+    timeout: Duration,
+) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBuf)> + '_ {
     use crate::light_client::ChainSource;
     move |op| {
         if cl.is_distrusted() {
@@ -316,7 +353,7 @@ fn light_chain_view(
             vec![op.to_string()],
             None,
             0,
-            Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+            timeout,
             now_ts,
         );
         cl.utxo(op)
@@ -1296,9 +1333,35 @@ fn pool_member(mut n: Node) -> i32 {
             },
             Msg::NonceRequest { case_id, indices } => {
                 let Some(a) = alerts.get(case_id) else {
+                    n.log(&format!(
+                        "nonce request for {} from {} ignored: unknown case",
+                        crate::pre(case_id, 8),
+                        crate::pre(&s, 8)
+                    ));
                     continue;
                 };
-                if a.caller != s || indices.len() != 3 || released.contains(case_id) {
+                if a.caller != s {
+                    n.log(&format!(
+                        "nonce request for {} from {} ignored: not its caller ({})",
+                        crate::pre(case_id, 8),
+                        crate::pre(&s, 8),
+                        crate::pre(&a.caller, 8)
+                    ));
+                    continue;
+                }
+                if indices.len() != 3 {
+                    n.log(&format!(
+                        "nonce request for {} ignored: {} indices (expected 3)",
+                        crate::pre(case_id, 8),
+                        indices.len()
+                    ));
+                    continue;
+                }
+                if released.contains(case_id) {
+                    n.log(&format!(
+                        "nonce request for {} ignored: case already released",
+                        crate::pre(case_id, 8)
+                    ));
                     continue;
                 }
                 // already reserved for this case: the same request is answered again (the first
@@ -1320,6 +1383,7 @@ fn pool_member(mut n: Node) -> i32 {
                 // ... by a responder whose bond is live and covers the case (review N8), and for a
                 // funding output no other case holds reservations on
                 let floor = case::exposure_bond(a, crate::sats(BOND_FLOOR));
+                let seen_accepts = accepted.get(case_id).map(|m| m.len()).unwrap_or(0);
                 let bonded = accepted.get(case_id).is_some_and(|m| {
                     m.values().any(|acc| {
                         acc.bond
@@ -1330,6 +1394,10 @@ fn pool_member(mut n: Node) -> i32 {
                     })
                 });
                 if !bonded {
+                    n.log(&format!(
+                        "nonce request for {} deferred: no bonded acceptance yet ({seen_accepts} accept(s) seen)",
+                        crate::pre(case_id, 8)
+                    ));
                     later!();
                 }
                 let reused = assigned
@@ -7429,6 +7497,8 @@ fn caller(mut n: Node) -> i32 {
     );
     let want_arch = num("--archivists", 1usize);
     let archivists = n.all_services("archivist", want_arch, secs(60));
+    let light = init_responder_light(&n);
+    n.light = light.clone();
     n.log(&format!(
         "pool {}…, {} archivist(s)",
         crate::pre(&okey, 12),
@@ -7491,7 +7561,11 @@ fn caller(mut n: Node) -> i32 {
         review_pct: arg("--review-pct").and_then(|x| x.parse().ok()),
     };
     let total: u64 = template.pots.iter().sum();
-    let fallback = n.rpc.height() + fallback_blocks();
+    let tip_now = light
+        .as_ref()
+        .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+        .unwrap_or_else(|| n.rpc.height());
+    let fallback = tip_now + fallback_blocks();
     keep_keys("funding", &name_of(&n), &k, &w, &okey, fallback);
     let tree = outputs::funding(
         &secp,
@@ -7500,11 +7574,29 @@ fn caller(mut n: Node) -> i32 {
         &wire::xonly(&okey).unwrap(),
         fallback,
     );
-    let fop = match n.rpc.fund(&tree.script_pubkey(), total) {
-        Ok(op) => op,
-        Err(e) => {
-            n.check("funding output created", false, &e);
-            return n.summary();
+    // Fund off the message thread so Tor wallet RPC latency never stalls incoming events.
+    let fop = {
+        let rpc = n.rpc.clone();
+        let spk = tree.script_pubkey();
+        let (tx_f, rx_f) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_f.send(rpc.fund(&spk, total));
+        });
+        loop {
+            match rx_f.try_recv() {
+                Ok(Ok(op)) => break op,
+                Ok(Err(e)) => {
+                    n.check("funding output created", false, &e);
+                    return n.summary();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    n.check("funding output created", false, "funding thread ended");
+                    return n.summary();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    n.pull(Duration::from_millis(250));
+                }
+            }
         }
     };
     if flag("--mine") {
@@ -7523,7 +7615,7 @@ fn caller(mut n: Node) -> i32 {
         template: template.clone(),
         wallet_sig: hex::encode(sign_bip340(&w, &d)),
     };
-    let reg_bytes = wire::sign(&n.keys, n.rpc.height(), reg);
+    let reg_bytes = wire::sign(&n.keys, tip_now, reg);
     n.check(
         "registration: funding output (no key path) and template committed",
         true,
@@ -7593,7 +7685,11 @@ fn caller(mut n: Node) -> i32 {
         case: case_hex.clone(),
         responders: 0,
     });
-    let a = Alerted::check(&n.me(), &alert, chain_view(&n.rpc), &opid).expect("own alert checks");
+    let a = match light.as_deref() {
+        Some(cl) => Alerted::check(&n.me(), &alert, light_chain_view(cl), &opid),
+        None => Alerted::check(&n.me(), &alert, chain_view(&n.rpc), &opid),
+    }
+    .expect("own alert checks");
 
     // ------------------------------------------------ joining window
     let max = template.max_signers as usize;
@@ -7623,18 +7719,37 @@ fn caller(mut n: Node) -> i32 {
         }
     };
     // Location-on-request (§14.1): rate-limit to at most one sealing per bond per case, and cache
-    // bond UTXO checks so a requester who then confirms (or 50 requesters) never repeats RPC calls.
+    // confirmed bond UTXO checks (never cache negative misses, so a bond that confirms a moment
+    // later is accepted on retry; use a short 4 s light timeout so a miss never stalls the loop).
     let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut checked_bonds: std::collections::HashMap<(String, String, String, u32), bool> =
+    let mut checked_bonds: std::collections::HashSet<(String, String, String, u32)> =
+        std::collections::HashSet::new();
+    let mut last_bond_miss: std::collections::HashMap<String, Instant> =
         std::collections::HashMap::new();
     let mut verify_bond = |n: &Node, bond: &str, bs: &str, bc: &str, bf: u32| -> bool {
         let key = (bond.to_string(), bs.to_string(), bc.to_string(), bf);
-        if let Some(&ok) = checked_bonds.get(&key) {
-            return ok;
+        if checked_bonds.contains(&key) {
+            return true;
+        }
+        if last_bond_miss
+            .get(bond)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return false;
         }
         let ok = (|| {
             let op = OutPoint::from_str(bond).ok()?;
-            let utxo = n.rpc.utxo(&op)?;
+            let (val_sats, spk) = match light.as_deref() {
+                Some(cl) => light_chain_view_timeout(cl, Duration::from_secs(4))(&op)?,
+                None => {
+                    let u = n.rpc.utxo(&op)?;
+                    (u.value.to_sat(), u.script_pubkey)
+                }
+            };
+            let cur_h = light
+                .as_ref()
+                .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                .unwrap_or_else(|| n.rpc.height());
             let t = outputs::bond(
                 &secp,
                 &wire::xonly(bs)?,
@@ -7642,13 +7757,18 @@ fn caller(mut n: Node) -> i32 {
                 &wire::xonly(&okey)?,
                 bf,
             );
-            (utxo.value.to_sat() >= case::exposure_bond(&a, crate::sats(BOND_FLOOR))
-                && utxo.script_pubkey == t.script_pubkey()
-                && bf >= n.rpc.height() + fallback_blocks() / 2)
+            (val_sats >= case::exposure_bond(&a, crate::sats(BOND_FLOOR))
+                && spk == t.script_pubkey()
+                && bf >= cur_h + fallback_blocks() / 2)
                 .then_some(())
         })()
         .is_some();
-        checked_bonds.insert(key, ok);
+        if ok {
+            checked_bonds.insert(key);
+            last_bond_miss.remove(bond);
+        } else {
+            last_bond_miss.insert(bond.to_string(), Instant::now());
+        }
         ok
     };
     enum CallerJoinMsg {
@@ -7841,7 +7961,11 @@ fn caller(mut n: Node) -> i32 {
     keep_case_key(&n, &c, "pot", &pot_k);
     let (set, roster) = loop {
         // each version a full refund delay from now: a re-rolled set may come many blocks later
-        let refund_height = n.rpc.height() + template.refund_delay;
+        let cur_h = light
+            .as_ref()
+            .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+            .unwrap_or_else(|| n.rpc.height());
+        let refund_height = cur_h + template.refund_delay;
         let mut r = Rostered {
             set_version: version,
             seats: seated.iter().map(|x| x.0.clone()).collect(),
@@ -7906,6 +8030,25 @@ fn caller(mut n: Node) -> i32 {
         if let Err(e) = wait_roster_acks(&mut n, &view, &a, &r) {
             n.check("the pool confirmed the roster", false, &e);
             return n.summary();
+        }
+        if let Some(cl) = light.as_deref() {
+            use crate::light_client::ChainSource;
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as u32;
+            let _ = cl.sync_once_at(
+                vec![],
+                vec![fop.to_string()],
+                None,
+                0,
+                Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+                now_ts,
+            );
+            if let Err(e) = cl.sign_gate(&[], &[fop]) {
+                n.check("light client sign gate verified before pre-signing", false, &e);
+                return n.summary();
+            }
         }
         match sign_set(&mut n, &a, &r, 0, &pot_k, false) {
             Ok(s) => break (s, r),
@@ -8022,6 +8165,50 @@ fn caller(mut n: Node) -> i32 {
     }
     // settled means: the incident confirmed, and a payout of every pot broadcast and confirmed
     let pots = set.pot_outpoints.iter().flatten().count();
+    // light: ask the Core about the incident and every paid payout in ONE LightAsk (a few tries, a
+    // block apart), not one ask per transaction: the Core's ask budget for a link is a burst of 4, so
+    // per-transaction asks lost one to the limit and its check timed out (the "2 payouts confirmed")
+    if let Some(cl) = light.as_deref() {
+        use crate::light_client::ChainSource;
+        let mut want: Vec<bitcoin::Txid> = vec![set.incident_txid];
+        want.extend(
+            set.payouts
+                .iter()
+                .filter(|x| paid.iter().any(|(p, l)| *p == x.ending.pot && *l == x.ending.label))
+                .map(|x| x.tx.compute_txid()),
+        );
+        for _ in 0..4 {
+            let missing: Vec<String> =
+                want.iter().filter(|t| cl.tx_height(t).is_none()).map(|t| t.to_string()).collect();
+            if missing.is_empty() {
+                break;
+            }
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as u32;
+            let _ = cl.sync_once_at(
+                missing,
+                vec![],
+                None,
+                0,
+                Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+                now_ts,
+            );
+            if want.iter().all(|t| cl.tx_height(t).is_some()) {
+                break;
+            }
+            let _ = n.wait(secs(crate::slow(2)), |_, _| None::<()>);
+        }
+    }
+    let is_confirmed = |txid: &bitcoin::Txid| -> bool {
+        if let Some(cl) = light.as_deref() {
+            use crate::light_client::ChainSource;
+            cl.tx_height(txid).is_some()
+        } else {
+            n.rpc.confirmations(txid) > 0
+        }
+    };
     let confirmed = set
         .payouts
         .iter()
@@ -8029,9 +8216,9 @@ fn caller(mut n: Node) -> i32 {
             paid.iter()
                 .any(|(p, l)| *p == x.ending.pot && *l == x.ending.label)
         })
-        .filter(|x| n.rpc.confirmations(&x.tx.compute_txid()) > 0)
+        .filter(|x| is_confirmed(&x.tx.compute_txid()))
         .count();
-    let spent = n.rpc.confirmations(&set.incident_txid) > 0 && confirmed == pots;
+    let spent = is_confirmed(&set.incident_txid) && confirmed == pots;
     n.check(
         &format!(
             "all {pots} pots settled on chain by the attested outcome ({confirmed} payouts confirmed)"
@@ -8267,18 +8454,14 @@ fn responder(mut n: Node) -> i32 {
                         vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&cid))],
                     );
                     n.place_expect.insert(cid.clone(), (a.caller.clone(), a.place.clone()));
-                    n.send_case(
-                        &cid,
-                        std::slice::from_ref(&a.caller),
-                        Msg::LocationRequest {
-                            case_id: cid.clone(),
-                            bond: bond.to_string(),
-                            bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
-                            bond_cold: hex::encode(xo(&bond_cold).serialize()),
-                            bond_fallback: bf,
-                        },
-                        false,
-                    );
+                    let loc_req = Msg::LocationRequest {
+                        case_id: cid.clone(),
+                        bond: bond.to_string(),
+                        bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
+                        bond_cold: hex::encode(xo(&bond_cold).serialize()),
+                        bond_fallback: bf,
+                    };
+                    n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
                     n.log(&format!("LOCATION_REQUEST sent for {}", crate::pre(&cid, 8)));
                     let loc_wait = Duration::from_secs(a.template.joining_window as u64)
                         .saturating_sub(got.elapsed())
@@ -8290,8 +8473,16 @@ fn responder(mut n: Node) -> i32 {
                             .and_then(|v| v.iter().find(|p| p.0 == a.caller))
                             .map(|p| (p.1.clone(), p.2))
                     };
+                    // ask again every few seconds while no answer: a caller whose chain view cannot see
+                    // a bond still in the mempool (a light caller sees only what is in a block) refuses
+                    // until it confirms, and sealing is once per bond, so a repeat costs it nothing
+                    let mut last_ask = Instant::now();
                     while from_caller(&n).is_none() && Instant::now() < loc_until {
                         n.pull(Duration::from_millis(100));
+                        if last_ask.elapsed() >= secs(crate::slow(3)) && from_caller(&n).is_none() {
+                            n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
+                            last_ask = Instant::now();
+                        }
                     }
                     let place_sealed = from_caller(&n).map(|p| p.0);
                     let place_at = from_caller(&n).map(|p| p.1.saturating_duration_since(req_t));

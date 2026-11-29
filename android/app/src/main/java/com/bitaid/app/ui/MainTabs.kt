@@ -111,8 +111,13 @@ fun MainAppScaffold(
     onOpenLocationSettings: () -> Unit,
     isDarkTheme: Boolean,
     onToggleQuickTheme: () -> Unit,
+    mapCenter: Pair<Double, Double>?,
+    onLocate: () -> Unit,
     onStartCaller: () -> Unit,
+    pendingCountdown: Pair<String, Long>?,
     onFingerprintSos: () -> Unit,
+    onBeginSos: (triggerKind: String, touchToFireMs: Long) -> Unit,
+    onCancelSosCountdown: (triggerKind: String) -> Unit,
     onRaiseAlert: (triggerKind: String, touchToFireMs: Long) -> Unit,
     onGestureAbandoned: (triggerKind: String) -> Unit,
     onSendCallerUpdate: (kind: String, body: String) -> Unit,
@@ -127,19 +132,11 @@ fun MainAppScaffold(
     onCopyReport: () -> Unit,
     onRunOnboardingAgain: () -> Unit,
 ) {
-    var pendingCountdown by remember { mutableStateOf<Pair<String, Long>?>(null) }
-
     if (pendingCountdown != null) {
-        val (kind, ms) = pendingCountdown!!
+        val (kind, ms) = pendingCountdown
         CallerSendingOverlay(
-            onSendNow = {
-                pendingCountdown = null
-                onRaiseAlert(kind, ms)
-            },
-            onCancel = {
-                pendingCountdown = null
-                onGestureAbandoned("$kind-countdown")
-            },
+            onSendNow = { onRaiseAlert(kind, ms) },
+            onCancel = { onCancelSosCountdown(kind) },
         )
         return
     }
@@ -210,7 +207,7 @@ fun MainAppScaffold(
                     },
                     onStartCaller = onStartCaller,
                     onFingerprintSos = onFingerprintSos,
-                    onGestureTriggered = { kind, ms -> pendingCountdown = kind to ms },
+                    onGestureTriggered = onBeginSos,
                     onGestureAbandoned = onGestureAbandoned,
                     onSendUpdate = onSendCallerUpdate,
                     onCancel = onStopRole,
@@ -218,10 +215,16 @@ fun MainAppScaffold(
                 "responder" -> ResponderHomeBody(
                     snap = snap,
                     form = form,
+                    mapCenter = mapCenter,
+                    onLocate = onLocate,
                     needsBatteryExemption = needsBatteryExemption,
                     onRequestBatteryExemption = onRequestBatteryExemption,
                     onToggleDuty = onToggleDuty,
-                    onChangeReachM = { m -> onFormChange(form.copy(reachM = m.toString())) },
+                    onChangeReachM = { m ->
+                        val curMax = form.maxDistanceM.trim().toLongOrNull() ?: 1000L
+                        val clampedMax = if (curMax > m) m.toString() else form.maxDistanceM
+                        onFormChange(form.copy(reachM = m.toString(), maxDistanceM = clampedMax))
+                    },
                     onOpenAutoSettings = { onSelectTab("settings") },
                     onAcceptAlert = onAcceptAlert,
                     onDeclineAlert = onDeclineAlert,

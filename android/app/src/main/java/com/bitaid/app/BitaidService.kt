@@ -208,6 +208,8 @@ class BitaidService : Service() {
             return
         }
         NativeBridge.setTorDormant(false)
+        // Renew circuits on role start so stale links from a prior role are never carried over.
+        NativeBridge.torNetworkChanged()
         launchRole(cfg)
     }
 
@@ -240,7 +242,7 @@ class BitaidService : Service() {
             put("BITAID_REPLY_MIN", "900")
             put("BITAID_SAT_SCALE", cfg.satScale.ifBlank { "1" })
             put("BITAID_TIME_SCALE", cfg.timeScale.ifBlank { "1" })
-            if (cfg.role == "responder" && cfg.coreKey.isNotBlank()) {
+            if (cfg.coreKey.isNotBlank()) {
                 put("BITAID_CHAIN", "core")
                 put("BITAID_CORE_KEY", cfg.coreKey.trim())
                 if (cfg.peerOnion.isNotBlank()) {
@@ -266,7 +268,7 @@ class BitaidService : Service() {
             if (cfg.peerOnion.isNotBlank()) {
                 put("--peer"); put(cfg.peerOnion)
             }
-            if (cfg.role == "responder" && cfg.coreKey.isNotBlank() && cfg.tipSources.isNotBlank()) {
+            if (cfg.coreKey.isNotBlank() && cfg.tipSources.isNotBlank()) {
                 val seenPeers = mutableSetOf(cfg.peerOnion.trim())
                 for (item in cfg.tipSources.split(',')) {
                     val addr = item.substringAfter('@', "").trim()
