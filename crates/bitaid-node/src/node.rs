@@ -853,6 +853,10 @@ impl Node {
             raw
         };
         let env = wire::verify(&bytes).ok()?;
+        if crate::config::var("BITAID_DEBUG_RX").is_ok() {
+            let mine = self.height();
+            eprintln!("[{}] rx {} from {} h={} (mine {mine})", self.name, env.msg.name(), &env.sender[..8.min(env.sender.len())], env.height);
+        }
         // the Bitaid signature and the event must be by the same key, written one way only (lower-case
         // hex): keys are compared as text, so another spelling of one key would count as another party
         if env.sender != e.pubkey
