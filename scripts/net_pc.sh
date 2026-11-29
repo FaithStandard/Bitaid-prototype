@@ -253,7 +253,9 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
     fi
     echo "APP_LIGHT (Settings; also in app_light.txt):"; sed 's/^/  /' "$WIN/app_light.txt"
   fi
-  [ "$CHAIN" = public ] && echo "RPC_PASS=$PASS"
+  # (an if, not `[ … ] && echo`: as the last command of start, a false test made the whole script exit 1,
+  # and PC_20's `start && … && sleep` then closed the PC side straight away)
+  if [ "$CHAIN" = public ]; then echo "RPC_PASS=$PASS"; fi
   ;;
 alert)
   # the app's run (APP=1): a caller on this machine at the position the app was set to, once the app
