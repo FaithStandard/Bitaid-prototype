@@ -47,6 +47,8 @@ fn main() {
         .split(',')
         .map(|x| x.trim().to_string())
         .collect();
+    let updates = settings.get("BITAID_APP_UPDATES").is_some_and(|v| v == "1");
+    let mut sent_live = false;
     let no_accept = settings.get("BITAID_APP_NO_ACCEPT").is_some_and(|v| v == "1");
     let vote_delay: u64 = settings.get("BITAID_APP_VOTE_DELAY_S").and_then(|v| v.parse().ok()).unwrap_or(0);
     // BITAID_APP_MOVE_TO="lat,lon" (tests): once on duty, the phone reports it has moved there (a fresh,
@@ -74,7 +76,19 @@ fn main() {
                     other => eprintln!("[app] event {other:?}"),
                 }
                 match e {
-                    Event::ReadyToAlert { .. } => commands::send(Command::RaiseAlert { at: None }),
+                    Event::ReadyToAlert { .. } => {
+                        commands::send(Command::RaiseAlert { at: None });
+                        // BITAID_APP_UPDATES=1 (tests): the caller answers the first triage question at
+                        // once, before anyone has confirmed (so the node must hold it for them) ...
+                        if updates {
+                            commands::send(Command::CallerUpdate { kind: "poll".into(), body: "Attacker: Yes, here".into() });
+                        }
+                    }
+                    // ... and types a line once the first responder has confirmed (delivered live)
+                    Event::CallerActive { responders, .. } if updates && responders >= 1 && !sent_live => {
+                        sent_live = true;
+                        commands::send(Command::CallerUpdate { kind: "text".into(), body: "Second floor, back door is open".into() });
+                    }
                     Event::Listening { .. } => {
                         if let Some((lat, lon)) = move_to {
                             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
