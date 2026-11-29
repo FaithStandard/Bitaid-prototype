@@ -8165,24 +8165,45 @@ fn caller(mut n: Node) -> i32 {
     }
     // settled means: the incident confirmed, and a payout of every pot broadcast and confirmed
     let pots = set.pot_outpoints.iter().flatten().count();
-    let is_confirmed = |txid: &bitcoin::Txid| -> bool {
-        if let Some(cl) = light.as_deref() {
-            use crate::light_client::ChainSource;
-            if cl.tx_height(txid).is_some() {
-                return true;
+    // light: ask the Core about the incident and every paid payout in ONE LightAsk (a few tries, a
+    // block apart), not one ask per transaction: the Core's ask budget for a link is a burst of 4, so
+    // per-transaction asks lost one to the limit and its check timed out (the "2 payouts confirmed")
+    if let Some(cl) = light.as_deref() {
+        use crate::light_client::ChainSource;
+        let mut want: Vec<bitcoin::Txid> = vec![set.incident_txid];
+        want.extend(
+            set.payouts
+                .iter()
+                .filter(|x| paid.iter().any(|(p, l)| *p == x.ending.pot && *l == x.ending.label))
+                .map(|x| x.tx.compute_txid()),
+        );
+        for _ in 0..4 {
+            let missing: Vec<String> =
+                want.iter().filter(|t| cl.tx_height(t).is_none()).map(|t| t.to_string()).collect();
+            if missing.is_empty() {
+                break;
             }
             let now_ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as u32;
             let _ = cl.sync_once_at(
-                vec![txid.to_string()],
+                missing,
                 vec![],
                 None,
                 0,
                 Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
                 now_ts,
             );
+            if want.iter().all(|t| cl.tx_height(t).is_some()) {
+                break;
+            }
+            let _ = n.wait(secs(crate::slow(2)), |_, _| None::<()>);
+        }
+    }
+    let is_confirmed = |txid: &bitcoin::Txid| -> bool {
+        if let Some(cl) = light.as_deref() {
+            use crate::light_client::ChainSource;
             cl.tx_height(txid).is_some()
         } else {
             n.rpc.confirmations(txid) > 0
@@ -8433,18 +8454,14 @@ fn responder(mut n: Node) -> i32 {
                         vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&cid))],
                     );
                     n.place_expect.insert(cid.clone(), (a.caller.clone(), a.place.clone()));
-                    n.send_case(
-                        &cid,
-                        std::slice::from_ref(&a.caller),
-                        Msg::LocationRequest {
-                            case_id: cid.clone(),
-                            bond: bond.to_string(),
-                            bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
-                            bond_cold: hex::encode(xo(&bond_cold).serialize()),
-                            bond_fallback: bf,
-                        },
-                        false,
-                    );
+                    let loc_req = Msg::LocationRequest {
+                        case_id: cid.clone(),
+                        bond: bond.to_string(),
+                        bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
+                        bond_cold: hex::encode(xo(&bond_cold).serialize()),
+                        bond_fallback: bf,
+                    };
+                    n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
                     n.log(&format!("LOCATION_REQUEST sent for {}", crate::pre(&cid, 8)));
                     let loc_wait = Duration::from_secs(a.template.joining_window as u64)
                         .saturating_sub(got.elapsed())
@@ -8456,8 +8473,16 @@ fn responder(mut n: Node) -> i32 {
                             .and_then(|v| v.iter().find(|p| p.0 == a.caller))
                             .map(|p| (p.1.clone(), p.2))
                     };
+                    // ask again every few seconds while no answer: a caller whose chain view cannot see
+                    // a bond still in the mempool (a light caller sees only what is in a block) refuses
+                    // until it confirms, and sealing is once per bond, so a repeat costs it nothing
+                    let mut last_ask = Instant::now();
                     while from_caller(&n).is_none() && Instant::now() < loc_until {
                         n.pull(Duration::from_millis(100));
+                        if last_ask.elapsed() >= secs(crate::slow(3)) && from_caller(&n).is_none() {
+                            n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
+                            last_ask = Instant::now();
+                        }
                     }
                     let place_sealed = from_caller(&n).map(|p| p.0);
                     let place_at = from_caller(&n).map(|p| p.1.saturating_duration_since(req_t));
