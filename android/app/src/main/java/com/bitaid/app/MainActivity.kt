@@ -440,6 +440,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_SAT_SCALE, f.satScale.trim().ifEmpty { "1" })
             putExtra(BitaidService.EXTRA_TIME_SCALE, f.timeScale.trim().ifEmpty { "1" })
             putExtra(BitaidService.EXTRA_AUTO_ACCEPT, f.autoAccept)
+            putExtra(BitaidService.EXTRA_REACH_M, f.reachM.trim().toLongOrNull() ?: 1500L)
             putExtra(BitaidService.EXTRA_MAX_DISTANCE_M, f.maxDistanceM.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_DEPOSIT, f.minDeposit.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_REWARD, f.minReward.trim().toLongOrNull() ?: 0L)
@@ -618,6 +619,7 @@ class MainActivity : AppCompatActivity() {
             lon = p.getString("lon", "").orEmpty(),
             autoAcceptAck = ack,
             autoAccept = ack && p.getBoolean("auto_accept", false),
+            reachM = p.getString("reach_m", "1500").orEmpty(),
             maxDistanceM = p.getString("max_distance_m", "1000").orEmpty(),
             minDeposit = p.getString("min_deposit", "0").orEmpty(),
             minReward = p.getString("min_reward", "0").orEmpty(),
@@ -654,6 +656,7 @@ class MainActivity : AppCompatActivity() {
             .putString("lon", f.lon.trim())
             .putBoolean("auto_accept_ack", f.autoAcceptAck)
             .putBoolean("auto_accept", f.autoAccept)
+            .putString("reach_m", f.reachM.trim())
             .putString("max_distance_m", f.maxDistanceM.trim())
             .putString("min_deposit", f.minDeposit.trim())
             .putString("min_reward", f.minReward.trim())

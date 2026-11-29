@@ -76,6 +76,7 @@ class BitaidService : Service() {
         val posAtSecs: Long = 0L,
         val posAccuracyM: Float = -1f,
         val autoAccept: Boolean = false,
+        val reachM: Long = 1500L,
         val maxDistanceM: Long = 0L,
         val minDeposit: Long = 0L,
         val minReward: Long = 0L,
@@ -136,6 +137,7 @@ class BitaidService : Service() {
                     posAtSecs = intent.getLongExtra(EXTRA_POS_AT, 0L),
                     posAccuracyM = intent.getFloatExtra(EXTRA_POS_ACCURACY_M, -1f),
                     autoAccept = intent.getBooleanExtra(EXTRA_AUTO_ACCEPT, false),
+                    reachM = intent.getLongExtra(EXTRA_REACH_M, 1500L),
                     maxDistanceM = intent.getLongExtra(EXTRA_MAX_DISTANCE_M, 0L),
                     minDeposit = intent.getLongExtra(EXTRA_MIN_DEPOSIT, 0L),
                     minReward = intent.getLongExtra(EXTRA_MIN_REWARD, 0L),
@@ -286,6 +288,9 @@ class BitaidService : Service() {
             if (cfg.role == "responder") {
                 put("--ask-accept")
                 put("--ask-vote")
+                if (cfg.reachM > 0L) {
+                    put("--reach-m"); put(cfg.reachM.toString())
+                }
                 if (cfg.autoAccept && cfg.maxDistanceM > 0L) {
                     put("--auto-accept")
                     put("--max-distance-m"); put(cfg.maxDistanceM.toString())
@@ -675,6 +680,7 @@ class BitaidService : Service() {
         const val EXTRA_POS_AT = "pos_at"
         const val EXTRA_POS_ACCURACY_M = "pos_accuracy_m"
         const val EXTRA_AUTO_ACCEPT = "auto_accept"
+        const val EXTRA_REACH_M = "reach_m"
         const val EXTRA_MAX_DISTANCE_M = "max_distance_m"
         const val EXTRA_MIN_DEPOSIT = "min_deposit"
         const val EXTRA_MIN_REWARD = "min_reward"
