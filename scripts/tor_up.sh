@@ -13,12 +13,18 @@ mkdir -p $D/hs $D/data; chmod 700 $D/hs
   echo "SocksPort $S"; echo "DataDirectory $D/data"; echo "Log notice file $D/tor.log"; echo "RunAsDaemon 1"
   if [ $# -gt 0 ]; then echo "HiddenServiceDir $D/hs"; for p in "$@"; do echo "HiddenServicePort ${p%%:*} 127.0.0.1:${p##*:}"; done; fi
 } > $D/torrc
-pkill -f "tor -f $D/torrc" 2>/dev/null; sleep 1
-# a fresh log: an old "Bootstrapped 100" from the last run must not count as this one ready
-: > $D/tor.log
-tor -f $D/torrc >/dev/null 2>&1
-for i in $(seq 1 90); do grep -q "Bootstrapped 100" $D/tor.log 2>/dev/null && break; sleep 2; done
-grep -q "Bootstrapped 100" $D/tor.log || { echo "TOR_NOT_BOOTSTRAPPED"; tail -5 $D/tor.log; exit 1; }
+# up to 3 tries of 2.5 min: a bootstrap that stalls (often at "10% conn_done", a slow first relay) is
+# restarted with a fresh choice of relays rather than failing the whole run
+for try in 1 2 3; do
+  pkill -f "tor -f $D/torrc" 2>/dev/null; sleep 1
+  # a fresh log: an old "Bootstrapped 100" from the last run must not count as this one ready
+  : > $D/tor.log
+  tor -f $D/torrc >/dev/null 2>&1
+  for i in $(seq 1 75); do grep -q "Bootstrapped 100" $D/tor.log 2>/dev/null && break; sleep 2; done
+  grep -q "Bootstrapped 100" $D/tor.log && break
+  echo "tor: not connected after 2.5 min (try $try of 3): $(grep -o 'Bootstrapped [0-9]*%[^"]*' $D/tor.log | tail -1)"
+done
+grep -q "Bootstrapped 100" $D/tor.log || { echo "TOR_NOT_BOOTSTRAPPED"; tail -5 $D/tor.log; echo "Check the PC's internet connection and that its clock is right, then run this again."; exit 1; }
 [ $# -gt 0 ] && for i in $(seq 1 30); do [ -s $D/hs/hostname ] && break; sleep 1; done
 echo "TOR_READY socks 127.0.0.1:$S"
 [ -s $D/hs/hostname ] && echo "ONION=$(cat $D/hs/hostname)"
