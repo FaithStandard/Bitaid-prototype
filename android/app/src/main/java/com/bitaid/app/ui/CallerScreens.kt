@@ -350,7 +350,7 @@ private fun OfferTierCard(
             }
             if (expanded) {
                 Column(modifier = Modifier.padding(start = 74.dp, end = 16.dp, bottom = 14.dp)) {
-                    Text(detail, fontSize = 13.sp, color = Color(0xFF3D3B37), lineHeight = 19.sp)
+                    Text(detail, fontSize = 13.sp, color = BitaidDark, lineHeight = 19.sp)
                     Spacer(Modifier.height(10.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -559,7 +559,7 @@ private fun PressAndHoldTrigger(
             drawCircle(color = BitaidOrange, radius = size.minDimension * 0.44f)
             if (progress > 0f) {
                 drawArc(
-                    color = BitaidDark,
+                    color = BitaidAlwaysDark,
                     startAngle = -90f,
                     sweepAngle = 360f * progress,
                     useCenter = false,
@@ -568,10 +568,10 @@ private fun PressAndHoldTrigger(
             }
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("SOS", color = Color.White, fontSize = 42.sp, fontWeight = FontWeight.Bold)
+            Text("SOS", color = BitaidAlwaysDark, fontSize = 42.sp, fontWeight = FontWeight.Bold)
             Text(
                 if (holding) "Keep holding..." else "Hold 1.5 s",
-                color = Color.White.copy(alpha = 0.9f),
+                color = BitaidAlwaysDark.copy(alpha = 0.85f),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -677,12 +677,12 @@ private fun ExclamationPatternTrigger(
             val ys = listOf(h * 0.23f, h * 0.42f, h * 0.61f)
             // Side grid dots
             for (y in ys) {
-                drawCircle(BitaidDark.copy(alpha = 0.22f), radius = 5.dp.toPx(), center = Offset(lx, y))
-                drawCircle(BitaidDark.copy(alpha = 0.22f), radius = 5.dp.toPx(), center = Offset(rx, y))
+                drawCircle(BitaidAlwaysDark.copy(alpha = 0.22f), radius = 5.dp.toPx(), center = Offset(lx, y))
+                drawCircle(BitaidAlwaysDark.copy(alpha = 0.22f), radius = 5.dp.toPx(), center = Offset(rx, y))
             }
             // Center vertical bar
             drawLine(
-                color = if (hit3 || stage == 1) Color.White else BitaidDark,
+                color = if (hit3 || stage == 1) Color.White else BitaidAlwaysDark,
                 start = Offset(cx, ys[0]),
                 end = Offset(cx, ys[2]),
                 strokeWidth = 16.dp.toPx(),
@@ -692,7 +692,7 @@ private fun ExclamationPatternTrigger(
             val hits = listOf(hit1 || stage == 1, hit2 || stage == 1, hit3 || stage == 1)
             for (i in 0..2) {
                 drawCircle(
-                    color = if (hits[i]) BitaidGreen else BitaidDark,
+                    color = if (hits[i]) BitaidGreen else BitaidAlwaysDark,
                     radius = 13.dp.toPx(),
                     center = Offset(cx, ys[i]),
                 )
@@ -701,13 +701,13 @@ private fun ExclamationPatternTrigger(
             val d4 = Offset(cx, h * 0.80f)
             val approachR = (15.dp.toPx() + 18.dp.toPx() * ringFrac)
             drawCircle(
-                color = if (stage == 1) Color.White else BitaidDark.copy(alpha = 0.45f),
+                color = if (stage == 1) Color.White else BitaidAlwaysDark.copy(alpha = 0.45f),
                 radius = approachR,
                 center = d4,
                 style = Stroke(width = 3.dp.toPx()),
             )
             drawCircle(
-                color = if (stage == 1) Color.White else BitaidDark,
+                color = if (stage == 1) Color.White else BitaidAlwaysDark,
                 radius = 15.dp.toPx(),
                 center = d4,
             )
@@ -744,7 +744,7 @@ fun CallerSendingOverlay(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(BitaidDark)
+            .background(BitaidAlwaysDark)
             .padding(horizontal = 24.dp, vertical = 64.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -763,7 +763,7 @@ fun CallerSendingOverlay(
                     size = Size(size.width, size.height),
                 )
             }
-            Text("$secsLeft", color = BitaidBg, fontSize = 96.sp, fontWeight = FontWeight.Bold)
+            Text("$secsLeft", color = BitaidAlwaysLight, fontSize = 96.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(36.dp))
         Text(
@@ -780,9 +780,9 @@ fun CallerSendingOverlay(
                 .fillMaxWidth()
                 .height(68.dp),
             shape = RoundedCornerShape(20.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = BitaidBg, contentColor = BitaidDark),
+            colors = ButtonDefaults.buttonColors(containerColor = BitaidAlwaysLight, contentColor = BitaidAlwaysDark),
         ) {
-            Text("Cancel", fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+            Text("Cancel", color = BitaidAlwaysDark, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(14.dp))
         TextButton(onClick = onSendNow) {

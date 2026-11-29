@@ -178,6 +178,7 @@ fun PairByQrScreen(
     hasCoreKey: Boolean,
     hasTipSources: Boolean,
     hasAnchor: Boolean,
+    hasWallet: Boolean,
     onBack: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onQrScanned: (String) -> Unit,
@@ -228,7 +229,7 @@ fun PairByQrScreen(
                 .clip(RoundedCornerShape(22.dp))
                 .background(
                     Brush.radialGradient(
-                        colors = listOf(Color(0xFF2A2A2E), BitaidDark),
+                        colors = listOf(Color(0xFF2A2A2E), BitaidAlwaysDark),
                     )
                 )
                 .then(
@@ -280,7 +281,7 @@ fun PairByQrScreen(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 14.dp)
                     .clip(RoundedCornerShape(99.dp))
-                    .background(BitaidDark.copy(alpha = 0.65f))
+                    .background(BitaidAlwaysDark.copy(alpha = 0.65f))
                     .padding(horizontal = 12.dp, vertical = 4.dp),
             )
         }
@@ -298,6 +299,7 @@ fun PairByQrScreen(
         PairingCheckRow("Your home node's key", hasCoreKey)
         PairingCheckRow("Two second opinions to check it against", hasTipSources)
         PairingCheckRow("A starting block", hasAnchor)
+        PairingCheckRow(if (hasWallet) "Your wallet" else "Wallet: enter by hand", hasWallet)
 
         Spacer(Modifier.height(22.dp))
         if (allCoreFilled) {

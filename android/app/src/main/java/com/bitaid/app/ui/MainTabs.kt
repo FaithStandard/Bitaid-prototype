@@ -93,6 +93,7 @@ data class AppFormState(
     val normalPin: String = "",
     val duressPin: String = "",
     val fiatCurrency: String = "USD",
+    val appearance: String = "system",
 )
 
 @Composable
@@ -108,6 +109,8 @@ fun MainAppScaffold(
     onRequestBatteryExemption: () -> Unit,
     needsPreciseLocation: Boolean,
     onOpenLocationSettings: () -> Unit,
+    isDarkTheme: Boolean,
+    onToggleQuickTheme: () -> Unit,
     onStartCaller: () -> Unit,
     onFingerprintSos: () -> Unit,
     onRaiseAlert: (triggerKind: String, touchToFireMs: Long) -> Unit,
@@ -155,7 +158,12 @@ fun MainAppScaffold(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            StatusHeaderBar(snap = snap, isCallerTab = activeTab == "caller")
+            StatusHeaderBar(
+                snap = snap,
+                isCallerTab = activeTab == "caller",
+                isDarkTheme = isDarkTheme,
+                onToggleQuickTheme = onToggleQuickTheme,
+            )
 
             if (needsPreciseLocation) {
                 Surface(
@@ -164,7 +172,7 @@ fun MainAppScaffold(
                         .clip(RoundedCornerShape(14.dp))
                         .clickable(onClick = onOpenLocationSettings),
                     shape = RoundedCornerShape(14.dp),
-                    color = Color(0xFFFFF3E0),
+                    color = if (isDarkTheme) Color(0xFF3A2910) else Color(0xFFFFF3E0),
                     border = BorderStroke(1.5.dp, BitaidOrange),
                 ) {
                     Text(
@@ -318,7 +326,12 @@ private fun BottomTabItem(
 }
 
 @Composable
-private fun StatusHeaderBar(snap: AppSnapshot, isCallerTab: Boolean) {
+private fun StatusHeaderBar(
+    snap: AppSnapshot,
+    isCallerTab: Boolean,
+    isDarkTheme: Boolean,
+    onToggleQuickTheme: () -> Unit,
+) {
     val label = when (snap.status) {
         ServiceStatus.OFF_DUTY -> if (isCallerTab) "Not connected" else "Off duty"
         ServiceStatus.BOOTSTRAPPING_TOR -> "Connecting privately"
@@ -340,23 +353,47 @@ private fun StatusHeaderBar(snap: AppSnapshot, isCallerTab: Boolean) {
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         BitaidLogoLockup(markSize = 26.dp, fontSizeSp = 22f)
-        Surface(
-            shape = RoundedCornerShape(99.dp),
-            color = BitaidCard,
-            border = BorderStroke(1.dp, BitaidBorder),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            Surface(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleQuickTheme),
+                shape = CircleShape,
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(dotColor),
-                )
-                Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    modifier = Modifier.size(32.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (isDarkTheme) "☀" else "☾",
+                        fontSize = 15.sp,
+                        color = BitaidDark,
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(99.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                }
             }
         }
     }
@@ -469,11 +506,11 @@ internal fun IncomingAlertCard(
         border = BorderStroke(2.dp, BitaidOrange),
     ) {
         Column {
-            // Dark urgent header (`design/ResponderAlert.dc.html`)
+            // Dark urgent header (`design/ResponderAlert.dc.html`) — stays dark in both themes
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(BitaidDark)
+                    .background(BitaidAlwaysDark)
                     .padding(horizontal = 18.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -611,6 +648,7 @@ private fun SchematicMapCanvas(
     targetLon: Double,
     modifier: Modifier = Modifier,
 ) {
+    val ink = BitaidDark
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -628,7 +666,7 @@ private fun SchematicMapCanvas(
         val p2 = Offset((cx + dx * 0.5 * scale).toFloat(), (cy + dy * 0.5 * scale).toFloat())
 
         drawLine(
-            color = BitaidDark,
+            color = ink,
             start = p1,
             end = p2,
             strokeWidth = 3.dp.toPx(),
@@ -636,7 +674,7 @@ private fun SchematicMapCanvas(
         )
         drawCircle(color = BitaidOrange.copy(alpha = 0.25f), radius = 16.dp.toPx(), center = p2)
         drawCircle(color = BitaidOrange, radius = 7.dp.toPx(), center = p2)
-        drawCircle(color = BitaidDark, radius = 7.dp.toPx(), center = p1)
+        drawCircle(color = ink, radius = 7.dp.toPx(), center = p1)
     }
 }
 
@@ -867,6 +905,34 @@ private fun SettingsTabBody(
         }
         PlainField("Wallet name", "Leave as is unless you changed it.", form.wallet) {
             onFormChange(form.copy(wallet = it))
+        }
+    }
+
+    // Appearance card (System / Light / Dark)
+    SettingsCard(
+        "Appearance",
+        "Choose Light, Dark, or follow your phone's system setting.",
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (code, label) ->
+                val sel = form.appearance.equals(code, ignoreCase = true)
+                OutlinedButton(
+                    onClick = { onFormChange(form.copy(appearance = code)) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        color = BitaidDark,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                    )
+                }
+            }
         }
     }
 

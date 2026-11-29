@@ -15,6 +15,9 @@ pub const MEMPOOL_ONION_PRICES_URL: &str =
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const DISAGREE_THRESHOLD: f64 = 0.02;
+/// Standard Tor Browser ESR User-Agent so price fetches are not linkable to Bitaid.
+const TOR_BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FiatQuoteResult {
@@ -130,7 +133,7 @@ fn http_get_over_socks(url: &str, socks: &str) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout(FETCH_TIMEOUT)
-        .user_agent("bitaid")
+        .user_agent(TOR_BROWSER_UA)
         .build();
     let resp = agent
         .get(url)
