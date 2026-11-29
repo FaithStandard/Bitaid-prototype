@@ -955,8 +955,10 @@ private fun SettingsTabBody(
         }
     }
 
-    TextButton(onClick = onRunOnboardingAgain, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-        Text("Run first-time setup again", color = BitaidMuted, fontSize = 13.sp)
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        TextButton(onClick = onRunOnboardingAgain) {
+            Text("Run first-time setup again", color = BitaidMuted, fontSize = 13.sp)
+        }
     }
 }
 

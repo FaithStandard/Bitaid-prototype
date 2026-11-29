@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * M4 Android shell around `bitaid-node` + `bitaid-tor`, built in Jetpack Compose matching
- * the `design/*.dc.html` visual language (`#F7931A`, `#19191C`, `#F5F4F1`).
+ * the the design canvas screens (`.dc.html` files under `design/`) visual language (`#F7931A`, `#19191C`, `#F5F4F1`).
  */
 class MainActivity : AppCompatActivity() {
 
