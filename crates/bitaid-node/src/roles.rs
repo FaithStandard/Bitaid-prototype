@@ -8104,6 +8104,7 @@ fn responder(mut n: Node) -> i32 {
     let delay = num("--accept-delay-ms", 0u64);
     let me = n.me();
     let listen_until = Instant::now() + secs(num("--exit-after", 600u64));
+    let mut passed_alerts: u32 = 0;
     let (a, sealed_point, loc_detail, confirm_after_ask) = loop {
         // Drain any live position updates from the app and re-centre cells if we moved a cell+.
         while let Some(crate::commands::Command::Position {
@@ -8150,7 +8151,15 @@ fn responder(mut n: Node) -> i32 {
             if Instant::now() < listen_until {
                 continue;
             }
-            n.check("an alert arrived in my cells", false, "");
+            if passed_alerts > 0 {
+                n.check(
+                    "an alert arrived in my cells",
+                    true,
+                    &format!("passed on {passed_alerts} alert(s)"),
+                );
+            } else {
+                n.check("an alert arrived in my cells", false, "");
+            }
             return n.summary();
         };
         // Pick up any position update that arrived while waiting for the alert.
@@ -8395,7 +8404,10 @@ fn responder(mut n: Node) -> i32 {
                         n.log("off duty");
                         return n.summary();
                     }
-                    _ => n.log(&format!("alert {} passed on (did not confirm)", crate::pre(&a.case_hex, 8))),
+                    _ => {
+                        passed_alerts += 1;
+                        n.log(&format!("alert {} passed on (did not confirm)", crate::pre(&a.case_hex, 8)));
+                    }
                 }
             }
             Ok(_) => n.log("alert below my price; ignored"),

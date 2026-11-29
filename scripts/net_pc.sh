@@ -243,9 +243,14 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
     # the next difficulty window itself; regtest does not retarget, so any recent block will do
     AH=$(( $($CLI getblockcount) - 12 )); [ $AH -lt 0 ] && AH=0
     { [ "$CHAIN" = signet ] || [ "$CHAIN" = public ]; } && AH=$(( AH / 2016 * 2016 ))
-    { echo "Core pubkey: $(cat "$L/core.pub")"
+    { echo "Core peer: $ONION:7700"
+      echo "Core pubkey: $(cat "$L/core.pub")"
       echo "Tip sources: $(cat "$K/pool1.pub")@$ONION:7701,$(cat "$K/pool2.pub")@$ONION:7702"
       echo "Anchor: $AH:$($CLI getblockhash $AH)"; } > "$WIN/app_light.txt"
+    if command -v qrencode >/dev/null 2>&1; then
+      qrencode -s 6 -o "$WIN/app_light_qr.png" < "$WIN/app_light.txt"
+      echo "APP_LIGHT QR written to app_light_qr.png"
+    fi
     echo "APP_LIGHT (Settings; also in app_light.txt):"; sed 's/^/  /' "$WIN/app_light.txt"
   fi
   [ "$CHAIN" = public ] && echo "RPC_PASS=$PASS"

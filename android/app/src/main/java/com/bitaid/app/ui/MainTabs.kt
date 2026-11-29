@@ -1,0 +1,1004 @@
+package com.bitaid.app.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.bitaid.app.AlertPrompt
+import com.bitaid.app.AppSnapshot
+import com.bitaid.app.BallotPrompt
+import com.bitaid.app.ServiceStatus
+import kotlinx.coroutines.delay
+
+data class AppFormState(
+    val name: String = "phone1",
+    val peer: String = "",
+    val coreKey: String = "",
+    val tipSources: String = "",
+    val anchor: String = "",
+    val wallet: String = "w",
+    val pool: String = "bitaid",
+    val satScale: String = "1",
+    val timeScale: String = "1",
+    val lat: String = "",
+    val lon: String = "",
+    val autoAccept: Boolean = false,
+    val autoAcceptAck: Boolean = false,
+    val maxDistanceM: String = "1000",
+    val minDeposit: String = "0",
+    val minReward: String = "0",
+    val minBounty: String = "1",
+)
+
+@Composable
+fun MainAppScaffold(
+    activeTab: String,
+    onSelectTab: (String) -> Unit,
+    snap: AppSnapshot,
+    form: AppFormState,
+    onFormChange: (AppFormState) -> Unit,
+    rpcStored: Boolean,
+    onSaveRpc: (String) -> Unit,
+    needsBatteryExemption: Boolean,
+    onRequestBatteryExemption: () -> Unit,
+    onStartCaller: () -> Unit,
+    onRaiseAlert: () -> Unit,
+    onStopRole: () -> Unit,
+    onToggleDuty: (Boolean) -> Unit,
+    onAcceptAlert: (AlertPrompt) -> Unit,
+    onDeclineAlert: (AlertPrompt) -> Unit,
+    onOpenMaps: (Double, Double) -> Unit,
+    onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
+    onScanQr: () -> Unit,
+    onPasteConfig: () -> Unit,
+    onCopyReport: () -> Unit,
+    onRunOnboardingAgain: () -> Unit,
+) {
+    Scaffold(
+        containerColor = BitaidBg,
+        bottomBar = {
+            BitaidBottomBar(activeTab = activeTab, onSelectTab = onSelectTab)
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            StatusHeaderBar(snap = snap, isCallerTab = activeTab == "caller")
+
+            if (!snap.warning.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = BitaidRed,
+                ) {
+                    Text(
+                        text = "Signing is off: your home node gave a wrong answer.\n${snap.warning}",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            }
+
+            when (activeTab) {
+                "caller" -> CallerTabBody(
+                    snap = snap,
+                    onStartCaller = onStartCaller,
+                    onRaiseAlert = onRaiseAlert,
+                    onCancel = onStopRole,
+                )
+                "responder" -> ResponderTabBody(
+                    snap = snap,
+                    needsBatteryExemption = needsBatteryExemption,
+                    onRequestBatteryExemption = onRequestBatteryExemption,
+                    onToggleDuty = onToggleDuty,
+                    onAcceptAlert = onAcceptAlert,
+                    onDeclineAlert = onDeclineAlert,
+                    onOpenMaps = onOpenMaps,
+                    onSubmitVote = onSubmitVote,
+                )
+                else -> SettingsTabBody(
+                    snap = snap,
+                    form = form,
+                    onFormChange = onFormChange,
+                    rpcStored = rpcStored,
+                    onSaveRpc = onSaveRpc,
+                    onScanQr = onScanQr,
+                    onPasteConfig = onPasteConfig,
+                    onCopyReport = onCopyReport,
+                    onRunOnboardingAgain = onRunOnboardingAgain,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BitaidBottomBar(activeTab: String, onSelectTab: (String) -> Unit) {
+    Surface(
+        color = BitaidCard,
+        tonalElevation = 0.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Column {
+            HorizontalDivider(color = BitaidBorder, thickness = 1.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                BottomTabItem("!", "Ask for help", activeTab == "caller") { onSelectTab("caller") }
+                BottomTabItem("🛡", "Help others", activeTab == "responder") { onSelectTab("responder") }
+                BottomTabItem("☀", "Settings", activeTab == "settings") { onSelectTab("settings") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomTabItem(glyph: String, label: String, selected: Boolean, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = glyph,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (selected) BitaidOrange else BitaidMuted,
+        )
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) BitaidDark else BitaidMuted,
+        )
+    }
+}
+
+@Composable
+private fun StatusHeaderBar(snap: AppSnapshot, isCallerTab: Boolean) {
+    val label = when (snap.status) {
+        ServiceStatus.OFF_DUTY -> if (isCallerTab) "Not connected" else "Off duty"
+        ServiceStatus.BOOTSTRAPPING_TOR -> "Connecting privately"
+        ServiceStatus.CONNECTING -> "Connecting"
+        ServiceStatus.ON_DUTY -> "On duty"
+        ServiceStatus.CALLER_READY -> "Ready to ask for help"
+        ServiceStatus.ACTIVE_CASE -> if (isCallerTab) "Help requested" else "Responding"
+        ServiceStatus.FAULT -> "Stopped: needs attention"
+    }
+    val dotColor = when (snap.status) {
+        ServiceStatus.ON_DUTY, ServiceStatus.ACTIVE_CASE, ServiceStatus.CALLER_READY -> BitaidGreen
+        ServiceStatus.CONNECTING, ServiceStatus.BOOTSTRAPPING_TOR -> BitaidOrange
+        ServiceStatus.FAULT -> BitaidRed
+        else -> BitaidMuted
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        BitaidLogoLockup(markSize = 26.dp, fontSizeSp = 22f)
+        Surface(
+            shape = RoundedCornerShape(99.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            }
+        }
+    }
+    if (snap.statusDetail.isNotBlank() && !snap.statusDetail.equals(label, ignoreCase = true)) {
+        Text(snap.statusDetail, fontSize = 13.sp, color = BitaidMuted)
+    }
+    if ((snap.status == ServiceStatus.CONNECTING || snap.status == ServiceStatus.BOOTSTRAPPING_TOR) &&
+        snap.lastProgress.isNotBlank()
+    ) {
+        Text(snap.lastProgress, fontSize = 12.sp, color = BitaidMuted, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun CallerTabBody(
+    snap: AppSnapshot,
+    onStartCaller: () -> Unit,
+    onRaiseAlert: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = BitaidCard,
+        border = BorderStroke(1.dp, BitaidBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                text = when (snap.status) {
+                    ServiceStatus.CALLER_READY -> "Connected. Press SOS if you need help."
+                    ServiceStatus.BOOTSTRAPPING_TOR, ServiceStatus.CONNECTING -> "Connecting to your home node over Tor..."
+                    ServiceStatus.ACTIVE_CASE -> "Help requested. Stay on this screen while responders come."
+                    ServiceStatus.FAULT -> "Stopped: check your connection details in Settings."
+                    else -> "Tap Connect first, then press SOS if you need help."
+                },
+                fontSize = 15.sp,
+                color = BitaidMuted,
+            )
+
+            Button(
+                onClick = onRaiseAlert,
+                enabled = snap.status == ServiceStatus.CALLER_READY,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp),
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BitaidOrange,
+                    contentColor = Color.White,
+                    disabledContainerColor = BitaidBorder,
+                    disabledContentColor = BitaidMuted,
+                ),
+            ) {
+                Text("SOS — Ask for help", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onStartCaller,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+                ) {
+                    Text("Connect", fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.5.dp, BitaidBorder),
+                ) {
+                    Text("Cancel", color = BitaidDark, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ResponderTabBody(
+    snap: AppSnapshot,
+    needsBatteryExemption: Boolean,
+    onRequestBatteryExemption: () -> Unit,
+    onToggleDuty: (Boolean) -> Unit,
+    onAcceptAlert: (AlertPrompt) -> Unit,
+    onDeclineAlert: (AlertPrompt) -> Unit,
+    onOpenMaps: (Double, Double) -> Unit,
+    onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
+) {
+    val onDuty = snap.status == ServiceStatus.ON_DUTY ||
+        snap.status == ServiceStatus.ACTIVE_CASE ||
+        snap.status == ServiceStatus.CONNECTING ||
+        snap.status == ServiceStatus.BOOTSTRAPPING_TOR
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = BitaidCard,
+        border = BorderStroke(1.dp, BitaidBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Go on duty", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                Text(
+                    "While on duty, alerts near you reach this phone even with the screen off.",
+                    fontSize = 13.sp,
+                    color = BitaidMuted,
+                )
+            }
+            Switch(
+                checked = onDuty,
+                onCheckedChange = onToggleDuty,
+                colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
+            )
+        }
+    }
+
+    if (needsBatteryExemption) {
+        OutlinedButton(
+            onClick = onRequestBatteryExemption,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.5.dp, BitaidOrange),
+        ) {
+            Text("Keep running with the screen off", color = BitaidDark, fontWeight = FontWeight.Medium)
+        }
+    }
+
+    snap.alert?.let { a ->
+        IncomingAlertCard(
+            alert = a,
+            onGo = { onAcceptAlert(a) },
+            onPass = { onDeclineAlert(a) },
+        )
+    }
+
+    snap.location?.let { loc ->
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = Color(0xFFE8F5E9),
+            border = BorderStroke(1.dp, Color(0xFFA5D6A7)),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Verified location", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                Text("lat=${loc.lat}, lon=${loc.lon}", fontSize = 13.sp, color = BitaidMuted, fontFamily = FontFamily.Monospace)
+                Button(
+                    onClick = { onOpenMaps(loc.lat, loc.lon) },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+                ) {
+                    Text("Open in Maps", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    snap.ballotDue?.let { bp ->
+        BallotDueCard(prompt = bp, onSubmitVote = onSubmitVote)
+    }
+}
+
+@Composable
+private fun IncomingAlertCard(
+    alert: AlertPrompt,
+    onGo: () -> Unit,
+    onPass: () -> Unit,
+) {
+    var tick by remember(alert.caseId) { mutableIntStateOf(0) }
+    var showDetails by remember(alert.caseId) { mutableStateOf(false) }
+    LaunchedEffect(alert.caseId, alert.receivedAtMs) {
+        while (true) {
+            delay(1000L)
+            tick++
+        }
+    }
+    val elapsed = if (tick >= 0) {
+        ((System.currentTimeMillis() - alert.receivedAtMs).coerceAtLeast(0L)) / 1000L
+    } else {
+        0L
+    }
+    val left = (alert.windowSecs - elapsed).coerceAtLeast(0L)
+    val clock = "%d:%02d".format(left / 60L, left % 60L)
+    val distLabel = alert.distanceM?.let { d ->
+        if (d >= 1000) "%.1f km".format(d / 1000.0) else "$d m"
+    } ?: "Nearby"
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = BitaidCard,
+        border = BorderStroke(2.dp, BitaidOrange),
+    ) {
+        Column {
+            // Dark urgent header (`design/ResponderAlert.dc.html`)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BitaidDark)
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text("● Emergency nearby", color = BitaidOrange, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(distLabel, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("Join within", color = Color(0xFFCFCCC4), fontSize = 12.sp)
+                    Text(if (alert.windowSecs > 0) clock else "Open", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (alert.myLat != null && alert.myLon != null && alert.targetLat != null && alert.targetLon != null) {
+                    SchematicMapCanvas(
+                        myLat = alert.myLat,
+                        myLon = alert.myLon,
+                        targetLat = alert.targetLat,
+                        targetLon = alert.targetLon,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BitaidBg),
+                    )
+                }
+
+                if (alert.distanceM != null) {
+                    val roadM = alert.distanceM * 1.3
+                    val walkMin = kotlin.math.ceil(roadM / 83.33).toInt().coerceAtLeast(1)
+                    val driveMin = kotlin.math.ceil(roadM / 416.67).toInt().coerceAtLeast(1)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        EtaPill("Walk", "$walkMin min", Modifier.weight(1f))
+                        EtaPill("By car", "$driveMin min", Modifier.weight(1f))
+                    }
+                    if ((alert.positionAgeSecs ?: 0L) >= 120L) {
+                        val mins = (alert.positionAgeSecs ?: 0L) / 60L
+                        Text("Measured from where you were $mins min ago", fontSize = 12.sp, color = BitaidMuted)
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = BitaidBg,
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OfferRow("Caller deposit", "${alert.deposit} sats")
+                        OfferRow("Bounty (shared)", "${alert.bounty} sats")
+                        OfferRow("Outcome reward", "${alert.reward} sats")
+                    }
+                }
+
+                if (showDetails) {
+                    Text(
+                        "Case ${alert.caseId.take(8)} · Cell ${alert.cell}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = BitaidMuted,
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = onPass,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.5.dp, BitaidDark),
+                    ) {
+                        Text("Pass", color = BitaidDark, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Button(
+                        onClick = onGo,
+                        modifier = Modifier
+                            .weight(1.6f)
+                            .height(52.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
+                    ) {
+                        Text("Go", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                TextButton(onClick = { showDetails = !showDetails }, modifier = Modifier.align(Alignment.End)) {
+                    Text(if (showDetails) "Hide details" else "Details", color = BitaidMuted, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EtaPill(label: String, value: String, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = BitaidBg,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(value, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+            Text(label, fontSize = 12.sp, color = BitaidMuted)
+        }
+    }
+}
+
+@Composable
+private fun OfferRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, fontSize = 13.sp, color = BitaidMuted)
+        Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+    }
+}
+
+@Composable
+private fun SchematicMapCanvas(
+    myLat: Double,
+    myLon: Double,
+    targetLat: Double,
+    targetLon: Double,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val pad = 28.dp.toPx()
+        val cosLat = kotlin.math.cos(Math.toRadians((myLat + targetLat) * 0.5)).coerceAtLeast(1e-4)
+        val dx = (targetLon - myLon) * cosLat
+        val dy = -(targetLat - myLat)
+        val spanX = kotlin.math.abs(dx).coerceAtLeast(1e-5)
+        val spanY = kotlin.math.abs(dy).coerceAtLeast(1e-5)
+        val scale = kotlin.math.min((w - 2 * pad) / spanX, (h - 2 * pad) / spanY)
+
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val p1 = Offset((cx - dx * 0.5 * scale).toFloat(), (cy - dy * 0.5 * scale).toFloat())
+        val p2 = Offset((cx + dx * 0.5 * scale).toFloat(), (cy + dy * 0.5 * scale).toFloat())
+
+        drawLine(
+            color = BitaidDark,
+            start = p1,
+            end = p2,
+            strokeWidth = 3.dp.toPx(),
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f)),
+        )
+        drawCircle(color = BitaidOrange.copy(alpha = 0.25f), radius = 16.dp.toPx(), center = p2)
+        drawCircle(color = BitaidOrange, radius = 7.dp.toPx(), center = p2)
+        drawCircle(color = BitaidDark, radius = 7.dp.toPx(), center = p1)
+    }
+}
+
+@Composable
+private fun BallotDueCard(
+    prompt: BallotPrompt,
+    onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
+) {
+    var tick by remember(prompt.caseId) { mutableIntStateOf(0) }
+    LaunchedEffect(prompt.caseId, prompt.receivedAtMs) {
+        while (true) {
+            delay(1000L)
+            tick++
+        }
+    }
+    val elapsed = if (tick >= 0) {
+        ((System.currentTimeMillis() - prompt.receivedAtMs).coerceAtLeast(0L)) / 1000L
+    } else {
+        0L
+    }
+    val left = (prompt.remainingSecs - elapsed).coerceAtLeast(0L)
+    val clock = if (left >= 60L) "${left / 60L}m ${left % 60L}s" else "${left}s"
+
+    val choices = remember(prompt.caseId, prompt.seats) {
+        mutableStateListOf<String>().apply {
+            for (i in 0 until prompt.seats) {
+                add(if (i == prompt.mySeat) "I" else "D")
+            }
+        }
+    }
+    var achieved by remember(prompt.caseId) { mutableStateOf(true) }
+    var misuse by remember(prompt.caseId) { mutableStateOf(false) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = BitaidCard,
+        border = BorderStroke(2.dp, BitaidOrange),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("How did each responder act?", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+            Text(
+                text = if (left > 0L) "Time left to vote: ~$clock (${prompt.remainingBlocks} block(s))" else "Waiting for chain cutoff block",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BitaidRed,
+            )
+
+            for (i in 0 until prompt.seats) {
+                Text(
+                    if (i == prompt.mySeat) "Responder ${i + 1} (you)" else "Responder ${i + 1}",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BitaidDark,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf("I" to "Intervened", "D" to "Documented", "N" to "Neither").forEach { (code, label) ->
+                        val sel = choices.getOrNull(i) == code
+                        OutlinedButton(
+                            onClick = { if (i < choices.size) choices[i] = code },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                            ),
+                        ) {
+                            Text(label, fontSize = 11.sp, color = BitaidDark, maxLines = 1)
+                        }
+                    }
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = achieved, onCheckedChange = { achieved = it })
+                Text("The emergency was resolved", fontSize = 14.sp, color = BitaidDark)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = misuse, onCheckedChange = { misuse = it })
+                Text("Someone used more force than needed", fontSize = 14.sp, color = BitaidDark)
+            }
+            Button(
+                onClick = { onSubmitVote(prompt.caseId, choices.toList(), achieved, misuse) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+            ) {
+                Text("Submit my vote", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTabBody(
+    snap: AppSnapshot,
+    form: AppFormState,
+    onFormChange: (AppFormState) -> Unit,
+    rpcStored: Boolean,
+    onSaveRpc: (String) -> Unit,
+    onScanQr: () -> Unit,
+    onPasteConfig: () -> Unit,
+    onCopyReport: () -> Unit,
+    onRunOnboardingAgain: () -> Unit,
+) {
+    var showRpcEditor by remember { mutableStateOf(false) }
+    var rpcInput by remember { mutableStateOf("") }
+    var showRpcPlain by remember { mutableStateOf(false) }
+    var showPro by remember { mutableStateOf(false) }
+    var showAutoAcceptDialog by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
+
+    if (showAutoAcceptDialog) {
+        AlertDialog(
+            onDismissRequest = { showAutoAcceptDialog = false },
+            title = { Text("Before you turn on automatic acceptance") },
+            text = {
+                Text(
+                    "• This phone will accept matching emergencies for you without asking, joining the case and unlocking the exact location.\n\n" +
+                        "• Only turn this on if you can respond right away.\n\n" +
+                        "• It only accepts within your distance limit and above your minimums, with a fresh GPS fix (under 2 min old, within 100 m accuracy).\n\n" +
+                        "• Going off duty stops it immediately. It never casts a vote for you."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showAutoAcceptDialog = false
+                    onFormChange(form.copy(autoAcceptAck = true, autoAccept = true))
+                }) {
+                    Text("I understand, turn on", color = BitaidOrange, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAutoAcceptDialog = false }) {
+                    Text("Cancel", color = BitaidMuted)
+                }
+            },
+        )
+    }
+
+    // Connection card
+    SettingsCard("Connection", "How this phone reaches your own Bitaid node at home.") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = onScanQr,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
+            ) {
+                Text("Scan QR", fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+                onClick = onPasteConfig,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, BitaidBorder),
+            ) {
+                Text("Paste config", color = BitaidDark)
+            }
+        }
+        PlainField("Name of this phone", "Only you see it, in your node's logs.", form.name) {
+            onFormChange(form.copy(name = it))
+        }
+        PlainField("Your home node's address", "Private Tor address (.onion:port) from app_light.txt.", form.peer) {
+            onFormChange(form.copy(peer = it))
+        }
+        PlainField("Your home node's key", "Lets the phone be sure it's talking to your node (64-hex).", form.coreKey) {
+            onFormChange(form.copy(coreKey = it))
+        }
+        PlainField("Second opinions", "Two other nodes checked before signing anything with money.", form.tipSources) {
+            onFormChange(form.copy(tipSources = it))
+        }
+        PlainField("Starting block (optional)", "Recent block trusted as starting point (height:hash).", form.anchor) {
+            onFormChange(form.copy(anchor = it))
+        }
+    }
+
+    // Wallet card
+    SettingsCard("Wallet", "Where your bond and payouts come from. Stored encrypted on this phone.") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                if (rpcStored) "Wallet address: Stored (encrypted)" else "Wallet address: Not set",
+                fontSize = 14.sp,
+                color = BitaidDark,
+            )
+            OutlinedButton(onClick = { showRpcEditor = !showRpcEditor }, shape = RoundedCornerShape(10.dp)) {
+                Text(if (rpcStored) "Replace" else "Set", color = BitaidDark)
+            }
+        }
+        if (showRpcEditor) {
+            OutlinedTextField(
+                value = rpcInput,
+                onValueChange = { rpcInput = it },
+                label = { Text("http://user:pass@....onion:38332") },
+                singleLine = true,
+                visualTransformation = if (showRpcPlain) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = showRpcPlain, onCheckedChange = { showRpcPlain = it })
+                Text("Show", fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                Button(
+                    onClick = {
+                        if (rpcInput.isNotBlank()) {
+                            onSaveRpc(rpcInput.trim())
+                            rpcInput = ""
+                            showRpcEditor = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+                ) {
+                    Text("Save (encrypted)")
+                }
+            }
+        }
+        PlainField("Wallet name", "Leave as is unless you changed it.", form.wallet) {
+            onFormChange(form.copy(wallet = it))
+        }
+    }
+
+    // Collapsible: For professional responders
+    OutlinedButton(
+        onClick = { showPro = !showPro },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Text(
+            if (showPro) "Hide professional responder settings" else "For professional responders (auto-accept)",
+            color = BitaidDark,
+        )
+    }
+    if (showPro) {
+        SettingsCard("Automatic acceptance", "Off by default. Ballots are never cast automatically.") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Accept automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                Switch(
+                    checked = form.autoAccept,
+                    onCheckedChange = { wantOn ->
+                        if (wantOn && !form.autoAcceptAck) {
+                            showAutoAcceptDialog = true
+                        } else {
+                            onFormChange(form.copy(autoAccept = wantOn))
+                        }
+                    },
+                    colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
+                )
+            }
+            PlainField("Maximum distance (metres)", "For automatic acceptance (true distance + GPS accuracy).", form.maxDistanceM, KeyboardType.Number) {
+                onFormChange(form.copy(maxDistanceM = it))
+            }
+            PlainField("Minimum deposit (sats)", "For automatic acceptance. Cheaper alerts still reach you by hand.", form.minDeposit, KeyboardType.Number) {
+                onFormChange(form.copy(minDeposit = it))
+            }
+            PlainField("Minimum reward (sats)", "For automatic acceptance. Cheaper alerts still reach you by hand.", form.minReward, KeyboardType.Number) {
+                onFormChange(form.copy(minReward = it))
+            }
+            PlainField("Minimum bounty (sats)", "Applies to all alerts.", form.minBounty, KeyboardType.Number) {
+                onFormChange(form.copy(minBounty = it))
+            }
+        }
+    }
+
+    // Collapsible: Test network & manual coords
+    OutlinedButton(
+        onClick = { showAdvanced = !showAdvanced },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Text(if (showAdvanced) "Hide test network & overrides" else "Show test network & location overrides", color = BitaidMuted)
+    }
+    if (showAdvanced) {
+        SettingsCard("Test network & overrides", "Leave coordinates blank to use GPS.") {
+            PlainField("Pool name", "bitaid or tor1", form.pool) { onFormChange(form.copy(pool = it)) }
+            PlainField("Amount scale (BITAID_SAT_SCALE)", "1 for local/custom signet, 100 for anchored.", form.satScale, KeyboardType.Number) {
+                onFormChange(form.copy(satScale = it))
+            }
+            PlainField("Time scale (BITAID_TIME_SCALE)", "1 for 20 s signet, 30 for 10 min blocks.", form.timeScale, KeyboardType.Number) {
+                onFormChange(form.copy(timeScale = it))
+            }
+            PlainField("Manual latitude", "Optional override", form.lat) { onFormChange(form.copy(lat = it)) }
+            PlainField("Manual longitude", "Optional override", form.lon) { onFormChange(form.copy(lon = it)) }
+        }
+    }
+
+    // Collapsible: Technical Details (Checks & Logs)
+    OutlinedButton(
+        onClick = { showDetails = !showDetails },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Text(if (showDetails) "Hide details (checks & logs)" else "Show details (checks & logs)", color = BitaidMuted)
+    }
+    if (showDetails) {
+        SettingsCard("What this phone has verified", "${snap.passed} passed, ${snap.failed} failed") {
+            Button(
+                onClick = onCopyReport,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+            ) {
+                Text("Copy report")
+            }
+            Text(
+                text = snap.checks.takeLast(40).joinToString("\n") { c ->
+                    val tag = if (c.ok) "PASS" else "FAIL"
+                    val tail = if (c.detail.isNotBlank()) " (${c.detail})" else ""
+                    "[$tag] ${c.what}$tail"
+                },
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = BitaidDark,
+            )
+            HorizontalDivider(color = BitaidBorder)
+            Text(
+                text = snap.logs.takeLast(40).joinToString("\n"),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                color = BitaidMuted,
+            )
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        TextButton(onClick = onRunOnboardingAgain) {
+            Text("Run first-time setup again", color = BitaidMuted, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    title: String,
+    subtitle: String,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = BitaidCard,
+        border = BorderStroke(1.dp, BitaidBorder),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+            Text(subtitle, fontSize = 13.sp, color = BitaidMuted)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun PlainField(
+    label: String,
+    help: String,
+    value: String,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    onValueChange: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        Text(help, fontSize = 11.sp, color = BitaidMuted)
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}

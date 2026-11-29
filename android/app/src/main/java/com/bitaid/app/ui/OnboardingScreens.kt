@@ -1,0 +1,437 @@
+package com.bitaid.app.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * Screen 1 (`design/Main.dc.html`): Role choice ("Ask for help" vs "Help others").
+ */
+@Composable
+fun RoleChoiceScreen(
+    selectedRole: String,
+    onSelectRole: (String) -> Unit,
+    onContinue: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BitaidBg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 40.dp),
+    ) {
+        BitaidLogoLockup()
+        Spacer(Modifier.height(40.dp))
+        Text(
+            text = "How will you use Bitaid?",
+            fontSize = 28.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BitaidDark,
+            lineHeight = 33.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "You can change this later, or use both with a tab at the bottom.",
+            fontSize = 15.sp,
+            color = BitaidMuted,
+            lineHeight = 22.sp,
+        )
+        Spacer(Modifier.height(28.dp))
+
+        RoleOptionCard(
+            title = "Ask for help",
+            subtitle = "One gesture calls nearby responders and pays them from escrows you set up once.",
+            selected = selectedRole == "caller",
+            icon = { BitaidCallerIcon(size = 60.dp) },
+            onClick = { onSelectRole("caller") },
+        )
+        Spacer(Modifier.height(14.dp))
+        RoleOptionCard(
+            title = "Help others",
+            subtitle = "Go on duty, get alerts near you, and earn the offer when you respond.",
+            selected = selectedRole == "responder",
+            icon = { BitaidShieldIcon(size = 60.dp) },
+            onClick = { onSelectRole("responder") },
+        )
+
+        Spacer(Modifier.weight(1f, fill = true))
+        Spacer(Modifier.height(28.dp))
+
+        Button(
+            onClick = onContinue,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+        ) {
+            Text("Continue", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "Next: connect this phone to your home node",
+            fontSize = 13.sp,
+            color = BitaidMuted,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun RoleOptionCard(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    icon: @Composable () -> Unit,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
+        color = BitaidCard,
+        border = BorderStroke(2.dp, if (selected) BitaidOrange else BitaidBorder),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            icon()
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = title,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BitaidDark,
+                )
+                Text(
+                    text = subtitle,
+                    fontSize = 14.sp,
+                    color = BitaidMuted,
+                    lineHeight = 20.sp,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Screen 2 (`design/Pair.dc.html`): Pair by QR (`app_light.txt`) with live 4-item checklist,
+ * clipboard paste, and manual entry fallback.
+ */
+@Composable
+fun PairByQrScreen(
+    hasPeer: Boolean,
+    hasCoreKey: Boolean,
+    hasTipSources: Boolean,
+    hasAnchor: Boolean,
+    onBack: () -> Unit,
+    onScanQr: () -> Unit,
+    onPasteClipboard: () -> Unit,
+    onEnterByHand: () -> Unit,
+    onContinue: () -> Unit,
+) {
+    val allCoreFilled = hasPeer && hasCoreKey
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BitaidBg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 32.dp),
+    ) {
+        Text(
+            text = "‹ Back",
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            color = BitaidDark,
+            modifier = Modifier
+                .clickable(onClick = onBack)
+                .padding(vertical = 6.dp),
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "Connect to your home node",
+            fontSize = 27.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BitaidDark,
+            lineHeight = 32.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Your home node checks the chain for this phone. On your computer, open Bitaid and choose Pair a phone. Point the camera at the code it shows.",
+            fontSize = 15.sp,
+            color = BitaidMuted,
+            lineHeight = 22.sp,
+        )
+        Spacer(Modifier.height(22.dp))
+
+        // Dark viewfinder card with orange brackets (`design/Pair.dc.html`)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(230.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(Color(0xFF2A2A2E), BitaidDark),
+                    )
+                )
+                .clickable(onClick = onScanQr),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.size(160.dp)) {
+                val w = size.width
+                val h = size.height
+                val arm = 32.dp.toPx()
+                val sw = 4.dp.toPx()
+                // 4 orange corner brackets
+                drawLine(BitaidOrange, Offset(0f, arm), Offset(0f, 0f), sw, StrokeCap.Round)
+                drawLine(BitaidOrange, Offset(0f, 0f), Offset(arm, 0f), sw, StrokeCap.Round)
+                drawLine(BitaidOrange, Offset(w - arm, 0f), Offset(w, 0f), sw, StrokeCap.Round)
+                drawLine(BitaidOrange, Offset(w, 0f), Offset(w, arm), sw, StrokeCap.Round)
+                drawLine(BitaidOrange, Offset(0f, h - arm), Offset(0f, h), sw, StrokeCap.Round)
+                drawLine(BitaidOrange, Offset(0f, h), Offset(arm, h), sw, StrokeCap.Round)
+                drawLine(BitaidOrange, Offset(w - arm, h), Offset(w, h), sw, StrokeCap.Round)
+                drawLine(BitaidOrange, Offset(w, h - arm), Offset(w, h), sw, StrokeCap.Round)
+                // Horizontal scan line
+                drawLine(BitaidOrange, Offset(14.dp.toPx(), h / 2f), Offset(w - 14.dp.toPx(), h / 2f), 2.dp.toPx(), StrokeCap.Round)
+            }
+            Text(
+                text = "Tap to scan QR code",
+                fontSize = 13.sp,
+                color = Color(0xFFCFCCC4),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 16.dp),
+            )
+        }
+
+        Spacer(Modifier.height(20.dp))
+        Text(
+            text = "The code fills in",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BitaidMuted,
+        )
+        Spacer(Modifier.height(10.dp))
+
+        PairingCheckRow("Your home node's address", hasPeer)
+        PairingCheckRow("Your home node's key", hasCoreKey)
+        PairingCheckRow("Two second opinions to check it against", hasTipSources)
+        PairingCheckRow("A starting block", hasAnchor)
+
+        Spacer(Modifier.height(22.dp))
+        if (allCoreFilled) {
+            Button(
+                onClick = onContinue,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
+            ) {
+                Text("Continue", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        OutlinedButton(
+            onClick = onPasteClipboard,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.5.dp, BitaidBorder),
+        ) {
+            Text("Paste app_light.txt from clipboard", color = BitaidDark, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onEnterByHand,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(2.dp, BitaidDark),
+        ) {
+            Text("Enter the details by hand", color = BitaidDark, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun PairingCheckRow(label: String, checked: Boolean) {
+    Row(
+        modifier = Modifier.padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(if (checked) BitaidOrange else Color.Transparent)
+                .border(2.dp, if (checked) BitaidOrange else Color(0xFFCFCCC4), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                Text("✓", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Text(
+            text = label,
+            fontSize = 15.sp,
+            color = if (checked) BitaidDark else BitaidMuted,
+            fontWeight = if (checked) FontWeight.Medium else FontWeight.Normal,
+        )
+    }
+}
+
+/**
+ * Responder onboarding equipment check (Albert's POV phone-camera audit):
+ * confirms the phone's own camera, microphone, and free storage are ready for POV evidence.
+ */
+@Composable
+fun ResponderEquipmentCheckScreen(
+    hasCameraHardware: Boolean,
+    hasCameraPermission: Boolean,
+    hasMicPermission: Boolean,
+    freeStorageMb: Long,
+    onBack: () -> Unit,
+    onRequestPermissions: () -> Unit,
+    onContinue: () -> Unit,
+) {
+    val storageOk = freeStorageMb >= 500L
+    val allReady = hasCameraHardware && hasCameraPermission && hasMicPermission && storageOk
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BitaidBg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 32.dp),
+    ) {
+        Text(
+            text = "‹ Back",
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            color = BitaidDark,
+            modifier = Modifier
+                .clickable(onClick = onBack)
+                .padding(vertical = 6.dp),
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "Check your POV camera",
+            fontSize = 27.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BitaidDark,
+            lineHeight = 32.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Responders record what happens on scene as encrypted evidence. Your phone's own camera and microphone are enough — no separate body-cam required.",
+            fontSize = 15.sp,
+            color = BitaidMuted,
+            lineHeight = 22.sp,
+        )
+        Spacer(Modifier.height(22.dp))
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                PairingCheckRow(
+                    if (hasCameraHardware) "Rear camera detected" else "No rear camera detected",
+                    hasCameraHardware,
+                )
+                PairingCheckRow(
+                    if (hasCameraPermission) "Camera access granted" else "Camera access needed for POV recording",
+                    hasCameraPermission,
+                )
+                PairingCheckRow(
+                    if (hasMicPermission) "Microphone access granted" else "Microphone access needed for audio track",
+                    hasMicPermission,
+                )
+                PairingCheckRow(
+                    "Free storage: ${freeStorageMb} MB (need 500 MB+)",
+                    storageOk,
+                )
+            }
+        }
+
+        Spacer(Modifier.weight(1f, fill = true))
+        Spacer(Modifier.height(24.dp))
+
+        if (!hasCameraPermission || !hasMicPermission) {
+            Button(
+                onClick = onRequestPermissions,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
+            ) {
+                Text("Allow camera & microphone", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Button(
+            onClick = onContinue,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (allReady) BitaidDark else BitaidMuted,
+                contentColor = BitaidBg,
+            ),
+        ) {
+            Text(
+                if (allReady) "Finish setup" else "Continue anyway",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}

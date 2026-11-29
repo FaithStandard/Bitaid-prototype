@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
@@ -25,6 +26,10 @@ android {
         }
     }
 
+    buildFeatures {
+        compose = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -38,6 +43,15 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    // Biometric prompt for fingerprint panic trigger (hardware-backed, zero cloud)
+    implementation("androidx.biometric:biometric:1.1.0")
+    // Offline QR scanner for pairing app_light.txt (Apache-2.0, zero Google Play Services)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     // Google Tink (Apache-2.0): hardware-backed Android Keystore master key + AES256-GCM AEAD
     implementation("com.google.crypto.tink:tink-android:1.15.0")
 }
