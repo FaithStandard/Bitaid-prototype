@@ -59,6 +59,10 @@ data class AppSnapshot(
     val alert: AlertPrompt? = null,
     val location: VerifiedLocation? = null,
     val ballotDue: BallotPrompt? = null,
+    val callerActiveCase: String? = null,
+    val callerSentAtMs: Long = 0L,
+    val callerResponders: Int = 0,
+    val callerUpdates: List<String> = emptyList(),
     val passed: Int = 0,
     val failed: Int = 0,
     val checks: List<CheckLine> = emptyList(),
@@ -266,7 +270,35 @@ object BitaidState {
                 "ReadyToAlert" -> {
                     cur.copy(
                         status = ServiceStatus.CALLER_READY,
-                        statusDetail = "Caller ready — press SOS to alert",
+                        statusDetail = "Caller ready — trigger SOS to alert",
+                        callerActiveCase = null,
+                        callerResponders = 0,
+                    )
+                }
+                "CallerActive" -> {
+                    val cid = obj.optString("case")
+                    val count = obj.optInt("responders", 0)
+                    val sentAt = if (cur.callerActiveCase == cid && cur.callerSentAtMs > 0L) {
+                        cur.callerSentAtMs
+                    } else {
+                        System.currentTimeMillis()
+                    }
+                    cur.copy(
+                        status = ServiceStatus.ACTIVE_CASE,
+                        statusDetail = if (count > 0) "Help is coming ($count responder(s))" else "Alert sent — waiting for responders",
+                        callerActiveCase = cid,
+                        callerSentAtMs = sentAt,
+                        callerResponders = count,
+                    )
+                }
+                "CallerUpdate" -> {
+                    val kind = obj.optString("kind")
+                    val body = obj.optString("body")
+                    val label = if (kind == "duress") "DURESS: $body" else body
+                    val line = "[caller] ($kind) $body"
+                    cur.copy(
+                        callerUpdates = (cur.callerUpdates + label).takeLast(20),
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
                 "RoleExited" -> {
@@ -275,6 +307,9 @@ object BitaidState {
                     cur.copy(
                         alert = null,
                         ballotDue = null,
+                        callerActiveCase = null,
+                        callerResponders = 0,
+                        callerUpdates = emptyList(),
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }

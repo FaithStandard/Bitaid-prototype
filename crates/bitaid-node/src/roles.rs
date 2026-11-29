@@ -7588,6 +7588,11 @@ fn caller(mut n: Node) -> i32 {
         None,
     );
     n.log(&format!("ALERT case {} in H3 cell {cell}", crate::pre(&case_hex, 8)));
+    crate::events::emit(crate::events::Event::CallerActive {
+        node: n.name.clone(),
+        case: case_hex.clone(),
+        responders: 0,
+    });
     let a = Alerted::check(&n.me(), &alert, chain_view(&n.rpc), &opid).expect("own alert checks");
 
     // ------------------------------------------------ joining window
@@ -7596,6 +7601,27 @@ fn caller(mut n: Node) -> i32 {
     let rpc_view = |op: &OutPoint| n.rpc.utxo(op);
     let _ = rpc_view;
     let mut accepts: Vec<(String, Point, String)> = Vec::new();
+    let mut pending_updates: Vec<(String, String)> = Vec::new();
+    let send_update_to = |n: &mut Node, to_hex: &str, kind: &str, body: &str| {
+        if let Some(to) = wire::xonly(to_hex) {
+            let sealed = hex::encode(wire::seal(
+                &n.keys,
+                &to,
+                format!("{c}/update").as_bytes(),
+                body.as_bytes(),
+            ));
+            n.send_case(
+                &c,
+                &[to_hex.to_string()],
+                Msg::CallerUpdate {
+                    case_id: c.clone(),
+                    kind: kind.to_string(),
+                    sealed,
+                },
+                false,
+            );
+        }
+    };
     // Location-on-request (§14.1): rate-limit to at most one sealing per bond per case, and cache
     // bond UTXO checks so a requester who then confirms (or 50 requesters) never repeats RPC calls.
     let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -7654,7 +7680,18 @@ fn caller(mut n: Node) -> i32 {
     let mut end = alert_t + Duration::from_secs(crate::reply(600));
     let mut first_accept = None;
     while Instant::now() < end && accepts.len() < max {
-        let left = end.saturating_duration_since(Instant::now());
+        // Flush any live caller triage/text/audio/duress updates to confirmed responders.
+        while let Some(crate::commands::Command::CallerUpdate { kind, body }) =
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::CallerUpdate { .. })
+            })
+        {
+            pending_updates.push((kind.clone(), body.clone()));
+            for (r_hex, _, _) in &accepts {
+                send_update_to(&mut n, r_hex, &kind, &body);
+            }
+        }
+        let left = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
         let got = n.wait(left, |env, _| match &env.msg {
             Msg::LocationRequest {
                 case_id,
@@ -7689,7 +7726,7 @@ fn caller(mut n: Node) -> i32 {
             _ => None,
         });
         let Some(msg) = got else {
-            break;
+            continue;
         };
         match msg {
             CallerJoinMsg::LocReq {
@@ -7758,7 +7795,16 @@ fn caller(mut n: Node) -> i32 {
                         n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
                     }
                 }
+                // Flush any caller updates queued before this responder confirmed.
+                for (uk, ub) in &pending_updates {
+                    send_update_to(&mut n, &who, uk, ub);
+                }
                 accepts.push((who, p, spk));
+                crate::events::emit(crate::events::Event::CallerActive {
+                    node: n.name.clone(),
+                    case: c.clone(),
+                    responders: accepts.len(),
+                });
             }
         }
     }

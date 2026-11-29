@@ -67,6 +67,10 @@ pub enum Event {
     BallotClosed { node: String, case: String },
     /// the caller's pool is ready: with `--ask-alert` the role waits for RaiseAlert
     ReadyToAlert { node: String },
+    /// the caller's alert is live on the network, with the current count of confirmed responders
+    CallerActive { node: String, case: String, responders: usize },
+    /// a sealed live update from the caller (triage poll, text note, audio hash, or duress)
+    CallerUpdate { node: String, case: String, kind: String, body: String },
     /// the responder has found the pool, posted its bond and now listens for alerts in these cells:
     /// what an app shows as on duty (before it, the node is still connecting)
     Listening { node: String, home: String, cells: usize },

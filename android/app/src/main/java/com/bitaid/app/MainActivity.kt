@@ -22,6 +22,8 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -56,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private var selectedRole by mutableStateOf(MODE_RESPONDER)
     private var activeTab by mutableStateOf(MODE_RESPONDER)
     private var permTick by mutableIntStateOf(0)
+    private var abandonedSosAttempts = 0
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents?.trim().orEmpty()
@@ -163,20 +166,15 @@ class MainActivity : AppCompatActivity() {
                             savePrefs()
                             startRoleService(BitaidService.ACTION_START_CALLER)
                         },
-                        onRaiseAlert = {
-                            BitaidState.update { it.copy(statusDetail = "Getting your GPS location (up to 10 s)...") }
-                            requestFreshFix { fix ->
-                                if (fix != null) {
-                                    NativeBridge.sendRaiseAlert(true, fix.first, fix.second)
-                                } else {
-                                    val manual = manualCoords()
-                                    if (manual != null) {
-                                        NativeBridge.sendRaiseAlert(true, manual.first, manual.second)
-                                    } else {
-                                        NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
-                                    }
-                                }
-                            }
+                        onFingerprintSos = { triggerFingerprintSos() },
+                        onRaiseAlert = { kind, ms -> dispatchCallerAlert(kind, ms) },
+                        onGestureAbandoned = { kind ->
+                            abandonedSosAttempts++
+                            val line = "[telemetry] sos_abandoned kind=$kind count=$abandonedSosAttempts"
+                            BitaidState.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+                        },
+                        onSendCallerUpdate = { kind, body ->
+                            NativeBridge.sendCallerUpdate(kind, body)
                         },
                         onStopRole = { sendServiceAction(BitaidService.ACTION_STOP) },
                         onToggleDuty = { on ->
@@ -240,6 +238,61 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         permTick++
+    }
+
+    private fun triggerFingerprintSos() {
+        val t0 = System.currentTimeMillis()
+        val bm = BiometricManager.from(this)
+        val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
+        if (bm.canAuthenticate(allowed) != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(this, "No fingerprint enrolled — use the gesture circle instead", Toast.LENGTH_LONG).show()
+            return
+        }
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    val ms = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    dispatchCallerAlert("fingerprint", ms)
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    abandonedSosAttempts++
+                    val line = "[telemetry] sos_abandoned kind=fingerprint count=$abandonedSosAttempts ($errString)"
+                    BitaidState.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+                }
+            },
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Call for help")
+            .setSubtitle("Touch your fingerprint sensor to send the alert")
+            .setNegativeButtonText("Cancel")
+            .setAllowedAuthenticators(allowed)
+            .build()
+        prompt.authenticate(info)
+    }
+
+    private fun dispatchCallerAlert(triggerKind: String, touchToFireMs: Long) {
+        val line = "[telemetry] sos_trigger=$triggerKind touch_to_fire_ms=$touchToFireMs abandoned_before=$abandonedSosAttempts"
+        BitaidState.update {
+            it.copy(
+                statusDetail = "Getting your GPS location (up to 10 s)...",
+                logs = (it.logs + line).takeLast(200),
+            )
+        }
+        requestFreshFix { fix ->
+            if (fix != null) {
+                NativeBridge.sendRaiseAlert(true, fix.first, fix.second)
+            } else {
+                val manual = manualCoords()
+                if (manual != null) {
+                    NativeBridge.sendRaiseAlert(true, manual.first, manual.second)
+                } else {
+                    NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
+                }
+            }
+        }
     }
 
     private fun completeOnboarding(goToTab: String) {
@@ -391,6 +444,9 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_MIN_DEPOSIT, f.minDeposit.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_REWARD, f.minReward.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_BOUNTY, f.minBounty.trim().toLongOrNull() ?: 1L)
+            putExtra(BitaidService.EXTRA_CALLER_DEPOSIT, f.callerDeposit)
+            putExtra(BitaidService.EXTRA_CALLER_BOUNTY, f.callerBounty)
+            putExtra(BitaidService.EXTRA_CALLER_REWARD, f.callerReward)
             if (pos != null) {
                 putExtra(BitaidService.EXTRA_HAS_LOC, true)
                 putExtra(BitaidService.EXTRA_LAT, pos.first)
@@ -566,6 +622,12 @@ class MainActivity : AppCompatActivity() {
             minDeposit = p.getString("min_deposit", "0").orEmpty(),
             minReward = p.getString("min_reward", "0").orEmpty(),
             minBounty = p.getString("min_bounty", "1").orEmpty(),
+            callerDeposit = p.getLong("caller_deposit", 100_000L),
+            callerBounty = p.getLong("caller_bounty", 300_000L),
+            callerReward = p.getLong("caller_reward", 600_000L),
+            sosFallback = p.getString("sos_fallback", "hold").orEmpty(),
+            normalPin = p.getString("normal_pin", "").orEmpty(),
+            duressPin = p.getString("duress_pin", "").orEmpty(),
         )
         val savedMode = p.getString("ui_mode", "").orEmpty()
         selectedRole = if (savedMode == MODE_CALLER) MODE_CALLER else MODE_RESPONDER
@@ -596,6 +658,12 @@ class MainActivity : AppCompatActivity() {
             .putString("min_deposit", f.minDeposit.trim())
             .putString("min_reward", f.minReward.trim())
             .putString("min_bounty", f.minBounty.trim())
+            .putLong("caller_deposit", f.callerDeposit)
+            .putLong("caller_bounty", f.callerBounty)
+            .putLong("caller_reward", f.callerReward)
+            .putString("sos_fallback", f.sosFallback)
+            .putString("normal_pin", f.normalPin)
+            .putString("duress_pin", f.duressPin)
             .remove("rpc")
             .apply()
     }

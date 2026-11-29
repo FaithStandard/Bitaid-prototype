@@ -1,0 +1,982 @@
+package com.bitaid.app.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.bitaid.app.AppSnapshot
+import com.bitaid.app.ServiceStatus
+import kotlinx.coroutines.delay
+
+/**
+ * Caller Step 1 of 4 (CallerSetup.dc.html): three expandable offer cards
+ * (Deposit, Bounty, Outcome reward) + locked total + 4-step progress bar.
+ */
+@Composable
+fun CallerSetupCard(
+    deposit: Long,
+    bounty: Long,
+    reward: Long,
+    onChangeAmounts: (Long, Long, Long) -> Unit,
+    onFundEscrows: () -> Unit,
+) {
+    var openTier by remember { mutableStateOf<String?>("bounty") }
+    var editingTier by remember { mutableStateOf<String?>(null) }
+    var editText by remember { mutableStateOf("") }
+
+    editingTier?.let { tier ->
+        AlertDialog(
+            onDismissRequest = { editingTier = null },
+            title = { Text("Change $tier amount (sats)") },
+            text = {
+                OutlinedTextField(
+                    value = editText,
+                    onValueChange = { editText = it },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val v = editText.trim().toLongOrNull()
+                    if (v != null && v >= 0L) {
+                        when (tier) {
+                            "Deposit" -> onChangeAmounts(v, bounty, reward)
+                            "Bounty" -> onChangeAmounts(deposit, v, reward)
+                            "Outcome reward" -> onChangeAmounts(deposit, bounty, v)
+                        }
+                    }
+                    editingTier = null
+                }) {
+                    Text("Save", color = BitaidOrange, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingTier = null }) {
+                    Text("Cancel", color = BitaidMuted)
+                }
+            },
+        )
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Step 1 of 4", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFA85A00))
+        Text("Choose your offer", fontSize = 25.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        Text(
+            "What responders see when you call. It waits in escrows on your node, and nobody can touch it before a case.",
+            fontSize = 14.sp,
+            color = BitaidMuted,
+            lineHeight = 20.sp,
+        )
+
+        OfferTierCard(
+            name = "Deposit",
+            short = "Comes back to you",
+            amount = formatSats(deposit),
+            detail = "Returned when the case closes. Seized only if arbitrators find misuse: a false alert, a staged incident, or a fight you started.",
+            typical = "Kept small",
+            tint = Color(0xFFEEF0EA),
+            glyph = "↺",
+            expanded = openTier == "deposit",
+            onToggle = { openTier = if (openTier == "deposit") null else "deposit" },
+            onChangeAmount = {
+                editText = deposit.toString()
+                editingTier = "Deposit"
+            },
+        )
+        OfferTierCard(
+            name = "Bounty",
+            short = "For those who come",
+            amount = formatSats(bounty),
+            detail = "Split among the responders who were really there, as their recordings and the attending vote show. Someone who accepts and never arrives gets nothing; if nobody eligible came, it returns to you.",
+            typical = "Draws responders fastest",
+            tint = Color(0xFFFCE3C2),
+            glyph = "🏃",
+            expanded = openTier == "bounty",
+            onToggle = { openTier = if (openTier == "bounty") null else "bounty" },
+            onChangeAmount = {
+                editText = bounty.toString()
+                editingTier = "Bounty"
+            },
+        )
+        OfferTierCard(
+            name = "Outcome reward",
+            short = "For resolving it",
+            amount = formatSats(reward),
+            detail = "Paid when the emergency is resolved, or at a good-faith share when it could not be through no fault of the responders, as arbitrators judge from the evidence.",
+            typical = "Paid on the result",
+            tint = Color(0xFFE4E2DC),
+            glyph = "🛡",
+            expanded = openTier == "reward",
+            onToggle = { openTier = if (openTier == "reward") null else "reward" },
+            onChangeAmount = {
+                editText = reward.toString()
+                editingTier = "Outcome reward"
+            },
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Locked in total", fontSize = 14.sp, color = BitaidMuted)
+            Text("${formatSats(deposit + bounty + reward)} sats", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StepBarItem("2. Fund the escrows", Modifier.weight(1f))
+            StepBarItem("3. Network confirms", Modifier.weight(1f))
+            StepBarItem("4. Ready", Modifier.weight(1f))
+        }
+
+        Button(
+            onClick = onFundEscrows,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+        ) {
+            Text("Fund the escrows", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun OfferTierCard(
+    name: String,
+    short: String,
+    amount: String,
+    detail: String,
+    typical: String,
+    tint: Color,
+    glyph: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onChangeAmount: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onToggle),
+        shape = RoundedCornerShape(16.dp),
+        color = BitaidCard,
+        border = BorderStroke(2.dp, if (expanded) BitaidOrange else BitaidCard),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(tint),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(glyph, fontSize = 20.sp)
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Text(short, fontSize = 13.sp, color = BitaidMuted)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(amount, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Text("sats", fontSize = 12.sp, color = BitaidMuted)
+                }
+            }
+            if (expanded) {
+                Column(modifier = Modifier.padding(start = 74.dp, end = 16.dp, bottom = 14.dp)) {
+                    Text(detail, fontSize = 13.sp, color = Color(0xFF3D3B37), lineHeight = 19.sp)
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onChangeAmount),
+                            shape = RoundedCornerShape(10.dp),
+                            color = BitaidBg,
+                        ) {
+                            Text(
+                                "Change amount",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BitaidDark,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                        Text(typical, fontSize = 12.sp, color = BitaidMuted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepBarItem(label: String, modifier: Modifier = Modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color(0xFFD8D5CD)),
+        )
+        Text(label, fontSize = 11.sp, color = BitaidMuted)
+    }
+}
+
+/**
+ * Caller Home (CallerHome.dc.html):
+ * - Primary trigger: Fingerprint sensor (BiometricPrompt).
+ * - Fallback trigger (selectable in Settings so both can be tested):
+ *   "pattern" -> swipe 1-2-3 in center column then tap 4 with osu!-style approach ring;
+ *   "hold"    -> single-motion 1.5 s press-and-hold with radial fill.
+ * - Logs trigger kind + touch-to-fire ms + abandoned attempts.
+ * - Historical-only stats (no live responder count).
+ */
+@Composable
+fun CallerHomeReadyBody(
+    totalOfferSats: Long,
+    fallbackMode: String,
+    onFingerprintSos: () -> Unit,
+    onGestureTriggered: (triggerKind: String, touchToFireMs: Long) -> Unit,
+    onGestureAbandoned: (triggerKind: String) -> Unit,
+    onCancelSession: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Spacer(Modifier.height(8.dp))
+
+        if (fallbackMode == "pattern") {
+            ExclamationPatternTrigger(
+                onTriggered = { ms -> onGestureTriggered("pattern", ms) },
+                onAbandoned = { onGestureAbandoned("pattern") },
+            )
+            Text(
+                "Draw ! to call for help",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BitaidDark,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                "Swipe down through 1, 2, 3, then tap 4. Or use your fingerprint sensor below. You get 3 seconds to cancel.",
+                fontSize = 14.sp,
+                color = BitaidMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        } else {
+            PressAndHoldTrigger(
+                onTriggered = { ms -> onGestureTriggered("hold", ms) },
+                onAbandoned = { onGestureAbandoned("hold") },
+            )
+            Text(
+                "Hold to call for help",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BitaidDark,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                "Press and hold the orange circle for 1.5 seconds, or use your fingerprint sensor below. You get 3 seconds to cancel.",
+                fontSize = 14.sp,
+                color = BitaidMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        }
+
+        Button(
+            onClick = onFingerprintSos,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+        ) {
+            Text("Use fingerprint sensor", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        // Historical-only stats (zero live responder counts)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 14.dp, horizontal = 12.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                StatCell("–", "alerts this week")
+                StatCell("–", "typical arrival")
+                StatCell(formatCompactSats(totalOfferSats), "sats on offer")
+            }
+        }
+
+        TextButton(onClick = onCancelSession) {
+            Text("Disconnect caller", color = BitaidMuted, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun StatCell(value: String, label: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        Text(label, fontSize = 12.sp, color = BitaidMuted)
+    }
+}
+
+@Composable
+private fun PressAndHoldTrigger(
+    onTriggered: (Long) -> Unit,
+    onAbandoned: () -> Unit,
+) {
+    var holding by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var startMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(holding) {
+        if (holding) {
+            startMs = System.currentTimeMillis()
+            val durationMs = 1500L
+            while (holding) {
+                val elapsed = System.currentTimeMillis() - startMs
+                progress = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)
+                if (elapsed >= durationMs) {
+                    holding = false
+                    progress = 0f
+                    onTriggered(elapsed)
+                    break
+                }
+                delay(25L)
+            }
+        } else {
+            progress = 0f
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .size(240.dp)
+            .clip(CircleShape)
+            .background(BitaidOrange.copy(alpha = 0.14f))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        holding = true
+                        val released = tryAwaitRelease()
+                        if (holding) {
+                            holding = false
+                            if (released) onAbandoned()
+                        }
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.size(216.dp)) {
+            drawCircle(color = BitaidOrange, radius = size.minDimension * 0.44f)
+            if (progress > 0f) {
+                drawArc(
+                    color = BitaidDark,
+                    startAngle = -90f,
+                    sweepAngle = 360f * progress,
+                    useCenter = false,
+                    style = Stroke(width = 10.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("SOS", color = Color.White, fontSize = 42.sp, fontWeight = FontWeight.Bold)
+            Text(
+                if (holding) "Keep holding..." else "Hold 1.5 s",
+                color = Color.White.copy(alpha = 0.9f),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExclamationPatternTrigger(
+    onTriggered: (Long) -> Unit,
+    onAbandoned: () -> Unit,
+) {
+    // Stage 0: waiting for swipe 1 -> 2 -> 3; Stage 1: waiting for tap on dot 4 (with approach ring)
+    var stage by remember { mutableIntStateOf(0) }
+    var hit1 by remember { mutableStateOf(false) }
+    var hit2 by remember { mutableStateOf(false) }
+    var hit3 by remember { mutableStateOf(false) }
+    var firstTouchMs by remember { mutableLongStateOf(0L) }
+    var ringFrac by remember { mutableFloatStateOf(1f) }
+
+    LaunchedEffect(stage) {
+        if (stage == 1) {
+            val windowMs = 2500L
+            val t0 = System.currentTimeMillis()
+            while (stage == 1) {
+                val e = System.currentTimeMillis() - t0
+                ringFrac = (1f - e.toFloat() / windowMs).coerceIn(0f, 1f)
+                if (e >= windowMs) {
+                    stage = 0
+                    hit1 = false; hit2 = false; hit3 = false
+                    onAbandoned()
+                    break
+                }
+                delay(25L)
+            }
+        } else {
+            ringFrac = 1f
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .size(248.dp)
+            .clip(CircleShape)
+            .background(BitaidOrange.copy(alpha = 0.14f))
+            .pointerInput(stage) {
+                if (stage == 0) {
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            firstTouchMs = System.currentTimeMillis()
+                            hit1 = false; hit2 = false; hit3 = false
+                            val cx = size.width * 0.5f
+                            val d1 = Offset(cx, size.height * 0.23f)
+                            if ((offset - d1).getDistance() < size.width * 0.18f) hit1 = true
+                        },
+                        onDrag = { change, _ ->
+                            val pos = change.position
+                            val cx = size.width * 0.5f
+                            val r = size.width * 0.16f
+                            if (!hit1 && (pos - Offset(cx, size.height * 0.23f)).getDistance() < r) hit1 = true
+                            if (hit1 && !hit2 && (pos - Offset(cx, size.height * 0.42f)).getDistance() < r) hit2 = true
+                            if (hit2 && !hit3 && (pos - Offset(cx, size.height * 0.61f)).getDistance() < r) hit3 = true
+                        },
+                        onDragEnd = {
+                            if (hit1 && hit2 && hit3) {
+                                stage = 1
+                            } else {
+                                hit1 = false; hit2 = false; hit3 = false
+                                onAbandoned()
+                            }
+                        },
+                        onDragCancel = {
+                            hit1 = false; hit2 = false; hit3 = false
+                            onAbandoned()
+                        },
+                    )
+                } else {
+                    detectTapGestures { offset ->
+                        val cx = size.width * 0.5f
+                        val d4 = Offset(cx, size.height * 0.80f)
+                        if ((offset - d4).getDistance() < size.width * 0.22f) {
+                            val ms = (System.currentTimeMillis() - firstTouchMs).coerceAtLeast(0L)
+                            stage = 0
+                            hit1 = false; hit2 = false; hit3 = false
+                            onTriggered(ms)
+                        } else {
+                            stage = 0
+                            hit1 = false; hit2 = false; hit3 = false
+                            onAbandoned()
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.size(226.dp)) {
+            val w = size.width
+            val h = size.height
+            drawCircle(color = BitaidOrange, radius = size.minDimension * 0.48f)
+            val cx = w * 0.5f
+            val lx = w * 0.29f
+            val rx = w * 0.71f
+            val ys = listOf(h * 0.23f, h * 0.42f, h * 0.61f)
+            // Side grid dots
+            for (y in ys) {
+                drawCircle(BitaidDark.copy(alpha = 0.22f), radius = 5.dp.toPx(), center = Offset(lx, y))
+                drawCircle(BitaidDark.copy(alpha = 0.22f), radius = 5.dp.toPx(), center = Offset(rx, y))
+            }
+            // Center vertical bar
+            drawLine(
+                color = if (hit3 || stage == 1) Color.White else BitaidDark,
+                start = Offset(cx, ys[0]),
+                end = Offset(cx, ys[2]),
+                strokeWidth = 16.dp.toPx(),
+                cap = StrokeCap.Round,
+            )
+            // Dots 1, 2, 3
+            val hits = listOf(hit1 || stage == 1, hit2 || stage == 1, hit3 || stage == 1)
+            for (i in 0..2) {
+                drawCircle(
+                    color = if (hits[i]) BitaidGreen else BitaidDark,
+                    radius = 13.dp.toPx(),
+                    center = Offset(cx, ys[i]),
+                )
+            }
+            // Dot 4 + osu!-style approach ring
+            val d4 = Offset(cx, h * 0.80f)
+            val approachR = (15.dp.toPx() + 18.dp.toPx() * ringFrac)
+            drawCircle(
+                color = if (stage == 1) Color.White else BitaidDark.copy(alpha = 0.45f),
+                radius = approachR,
+                center = d4,
+                style = Stroke(width = 3.dp.toPx()),
+            )
+            drawCircle(
+                color = if (stage == 1) Color.White else BitaidDark,
+                radius = 15.dp.toPx(),
+                center = d4,
+            )
+        }
+    }
+}
+
+/**
+ * 3-second dark cancel countdown (CallerSending.dc.html).
+ */
+@Composable
+fun CallerSendingOverlay(
+    onSendNow: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    var secsLeft by remember { mutableIntStateOf(3) }
+    var frac by remember { mutableFloatStateOf(1f) }
+
+    LaunchedEffect(Unit) {
+        val totalMs = 3000L
+        val t0 = System.currentTimeMillis()
+        while (true) {
+            val e = System.currentTimeMillis() - t0
+            frac = (1f - e.toFloat() / totalMs).coerceIn(0f, 1f)
+            secsLeft = kotlin.math.ceil((totalMs - e).coerceAtLeast(0L) / 1000.0).toInt().coerceIn(0, 3)
+            if (e >= totalMs) {
+                onSendNow()
+                break
+            }
+            delay(30L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BitaidDark)
+            .padding(horizontal = 24.dp, vertical = 64.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("Calling for help in", fontSize = 15.sp, color = Color(0xFFCFCCC4))
+        Spacer(Modifier.height(32.dp))
+        Box(modifier = Modifier.size(224.dp), contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val sw = 12.dp.toPx()
+                drawCircle(color = Color(0xFF2E2E33), style = Stroke(width = sw))
+                drawArc(
+                    color = BitaidOrange,
+                    startAngle = -90f,
+                    sweepAngle = 360f * frac,
+                    useCenter = false,
+                    style = Stroke(width = sw, cap = StrokeCap.Round),
+                    size = Size(size.width, size.height),
+                )
+            }
+            Text("$secsLeft", color = BitaidBg, fontSize = 96.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(36.dp))
+        Text(
+            "Nothing is sent until the count ends. Then responders near you see the alert and your offer.",
+            fontSize = 15.sp,
+            color = Color(0xFFCFCCC4),
+            textAlign = TextAlign.Center,
+            lineHeight = 22.sp,
+        )
+        Spacer(Modifier.weight(1f))
+        Button(
+            onClick = onCancel,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(68.dp),
+            shape = RoundedCornerShape(20.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = BitaidBg, contentColor = BitaidDark),
+        ) {
+            Text("Cancel", fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(14.dp))
+        TextButton(onClick = onSendNow) {
+            Text("Send now", color = BitaidOrange, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+private data class TriageQuestion(val short: String, val text: String, val options: List<String>)
+
+private val TRIAGE_QUESTIONS = listOf(
+    TriageQuestion("Attacker", "Is the attacker still there?", listOf("Yes, here", "Left", "Hiding nearby", "Not sure")),
+    TriageQuestion("Weapon", "Any weapon?", listOf("None seen", "Knife", "Gun", "Something else")),
+    TriageQuestion("Hurt", "Is anyone hurt?", listOf("No", "Yes, can move", "Can't move", "Not breathing")),
+    TriageQuestion("Attackers", "How many attackers?", listOf("One", "Two or three", "More", "Not sure")),
+    TriageQuestion("Where", "Where are you exactly?", listOf("Inside", "Outside", "In a vehicle", "Moving")),
+)
+
+/**
+ * Caller Active screen (CallerActive.dc.html):
+ * - "Alert sent M:SS ago" pill + "I'm safe now" (normal PIN vs. duress PIN).
+ * - "Help is coming" + confirmed responder count + Recording indicator.
+ * - One-question-at-a-time triage poll sending sealed Msg::CallerUpdate to confirmed responders.
+ * - "Hold to talk" and "Type" quick-update buttons.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun CallerActiveBody(
+    snap: AppSnapshot,
+    normalPin: String,
+    duressPin: String,
+    onSendUpdate: (kind: String, body: String) -> Unit,
+    onRealCancel: () -> Unit,
+) {
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(snap.callerSentAtMs) {
+        while (true) {
+            delay(1000L)
+            tick++
+        }
+    }
+    val elapsed = if (tick >= 0 && snap.callerSentAtMs > 0L) {
+        ((System.currentTimeMillis() - snap.callerSentAtMs).coerceAtLeast(0L)) / 1000L
+    } else {
+        0L
+    }
+    val clock = "%d:%02d".format(elapsed / 60L, elapsed % 60L)
+
+    var step by remember { mutableIntStateOf(0) }
+    val answered = remember { mutableStateListOf<Pair<String, String>>() }
+    var showTypeDialog by remember { mutableStateOf(false) }
+    var noteText by remember { mutableStateOf("") }
+    var showPinDialog by remember { mutableStateOf(false) }
+    var pinInput by remember { mutableStateOf("") }
+    var duressDecoyActive by remember { mutableStateOf(false) }
+
+    if (duressDecoyActive) {
+        // Duress decoy screen: looks cancelled to an aggressor while alert continues silently.
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Alert cancelled", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                Text("You are back to standby.", fontSize = 14.sp, color = BitaidMuted)
+            }
+        }
+        return
+    }
+
+    if (showTypeDialog) {
+        AlertDialog(
+            onDismissRequest = { showTypeDialog = false },
+            title = { Text("Send note to responders") },
+            text = {
+                OutlinedTextField(
+                    value = noteText,
+                    onValueChange = { noteText = it },
+                    placeholder = { Text("Door code, floor, description...") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (noteText.isNotBlank()) {
+                        onSendUpdate("text", noteText.trim())
+                        answered.add("Note" to noteText.trim())
+                        noteText = ""
+                    }
+                    showTypeDialog = false
+                }) {
+                    Text("Send", color = BitaidOrange, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTypeDialog = false }) { Text("Cancel", color = BitaidMuted) }
+            },
+        )
+    }
+
+    if (showPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showPinDialog = false },
+            title = { Text("Confirm you are safe") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter your cancel PIN to stop the alert.", fontSize = 14.sp, color = BitaidMuted)
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { pinInput = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        placeholder = { Text("PIN") },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val entered = pinInput.trim()
+                    pinInput = ""
+                    showPinDialog = false
+                    if (duressPin.isNotEmpty() && entered == duressPin) {
+                        // Duress PIN: show decoy cancelled screen, silently alert responders!
+                        duressDecoyActive = true
+                        onSendUpdate("duress", "Caller entered duress PIN (coerced cancel)")
+                    } else if (normalPin.isEmpty() || entered == normalPin) {
+                        onRealCancel()
+                    }
+                }) {
+                    Text("Confirm", color = BitaidDark, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPinDialog = false }) { Text("Back", color = BitaidMuted) }
+            },
+        )
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(shape = RoundedCornerShape(99.dp), color = BitaidDark) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(BitaidOrange))
+                    Text("Alert sent $clock ago", color = BitaidBg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Text(
+                text = "I'm safe now",
+                color = Color(0xFFA85A00),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clickable {
+                        if (normalPin.isEmpty() && duressPin.isEmpty()) {
+                            onRealCancel()
+                        } else {
+                            showPinDialog = true
+                        }
+                    }
+                    .padding(6.dp),
+            )
+        }
+
+        // Help is coming header
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Help is coming", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                Text(
+                    if (snap.callerResponders > 0) {
+                        "${snap.callerResponders} responder(s) confirmed and on the way"
+                    } else {
+                        "Alert broadcast — waiting for responders to confirm"
+                    },
+                    fontSize = 14.sp,
+                    color = Color(0xFF3D3B37),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(BitaidRed))
+                    Text("Recording", fontSize = 12.sp, color = BitaidMuted)
+                }
+            }
+        }
+
+        // One-tap triage poll card
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Tell your responders, one tap each", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFA85A00))
+                val cur = TRIAGE_QUESTIONS.getOrNull(step)
+                if (cur != null) {
+                    Text(cur.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    cur.options.forEach { opt ->
+                        val urgent = opt == "Yes, here" || opt == "Gun" || opt == "Not breathing"
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    answered.add(cur.short to opt)
+                                    onSendUpdate("poll", "${cur.short}: $opt")
+                                    step++
+                                },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (urgent) BitaidOrange else BitaidBg,
+                        ) {
+                            Text(
+                                text = opt,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BitaidDark,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                            )
+                        }
+                    }
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        TextButton(onClick = { step++ }) {
+                            Text("Skip", color = BitaidMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                } else {
+                    Text("Sent to your responders", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Text("Add a voice note or a line of text if anything changes.", fontSize = 14.sp, color = BitaidMuted)
+                }
+
+                if (answered.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        answered.forEach { (k, v) ->
+                            Surface(shape = RoundedCornerShape(99.dp), color = BitaidBg) {
+                                Text(
+                                    "$k: $v",
+                                    fontSize = 12.sp,
+                                    color = BitaidDark,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom quick actions: Hold to talk + Type
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    onSendUpdate("audio", "Voice clip requested (live audio stream active)")
+                    answered.add("Audio" to "sent")
+                },
+                modifier = Modifier
+                    .weight(2f)
+                    .height(58.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+            ) {
+                Text("🎙 Hold to talk", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+                onClick = { showTypeDialog = true },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(58.dp),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(2.dp, BitaidDark),
+            ) {
+                Text("Type", color = BitaidDark, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+private fun formatSats(v: Long): String = "%,d".format(v)
+
+private fun formatCompactSats(v: Long): String = when {
+    v >= 1_000_000L -> "%.1fM".format(v / 1_000_000.0)
+    v >= 1_000L -> "${v / 1_000L}k"
+    else -> "$v"
+}
