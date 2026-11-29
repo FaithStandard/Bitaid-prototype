@@ -31,11 +31,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,26 +42,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bitaid.app.AlertPrompt
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.NativeBridge
-import com.bitaid.app.OsmTileStore
 import com.bitaid.app.ServiceStatus
 import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.ln
-import kotlin.math.pow
-import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -286,7 +275,8 @@ fun ResponderHomeBody(
         BallotDueCard(prompt = bp, onSubmitVote = onSubmitVote)
     }
 
-    // Real OpenStreetMap street map over Tor + true-scale reach ring + H3 cells (ZERO live responder counts)
+    // True-scale H3 cells + reach ring canvas (zero live responder counts; offline regional OSM
+    // vector extract will render underneath in the next map step — no direct tile.openstreetmap.org calls)
     val overlayData = remember(mapCenter, reachM) {
         if (mapCenter != null) {
             parseH3Overlay(NativeBridge.reachCellPolygons(mapCenter.first, mapCenter.second, reachM))
@@ -294,7 +284,6 @@ fun ResponderHomeBody(
             null
         }
     }
-    val inEmergency = snap.status == ServiceStatus.ACTIVE_CASE || snap.alert != null
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -315,13 +304,12 @@ fun ResponderHomeBody(
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
             ) {
                 if (mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
-                    OsmReachMapCanvas(
+                    ReachMapCanvas(
                         centerLat = mapCenter.first,
                         centerLon = mapCenter.second,
                         reachM = reachM,
                         cells = overlayData.cells,
                         onDuty = isListening,
-                        inEmergency = inEmergency,
                         modifier = Modifier
                             .fillMaxSize()
                             .clipToBounds(),
@@ -352,20 +340,6 @@ fun ResponderHomeBody(
                         fontWeight = FontWeight.SemiBold,
                         color = BitaidDark,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-
-                if (mapCenter != null) {
-                    Text(
-                        text = "© OpenStreetMap (via Tor)",
-                        fontSize = 10.sp,
-                        color = BitaidMuted,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(BitaidCard.copy(alpha = 0.78f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
             }
@@ -477,50 +451,24 @@ private fun WeeklyStatCard(
 }
 
 /**
- * Real OpenStreetMap raster map (fetched over Arti Tor and cached on-device) with true-scale
- * Web Mercator projection of the reach ring and exact H3 cell polygons.
+ * True-scale Web Mercator projection of the reach ring and exact H3 cell polygons from
+ * `reach_cells` on a clean themed canvas (no third-party tile server calls; offline regional
+ * OSM vector extracts will plug in underneath in the next map step).
  */
 @Composable
-private fun OsmReachMapCanvas(
+private fun ReachMapCanvas(
     centerLat: Double,
     centerLon: Double,
     reachM: Long,
     cells: List<H3CellPoly>,
     onDuty: Boolean,
-    inEmergency: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val palette = LocalBitaidPalette.current
-    var tileTick by remember { mutableIntStateOf(0) }
-
-    // Choose Slippy Map zoom so the true-scale reach diameter fits cleanly in ~70% of the 276 dp box.
     val zoom = remember(centerLat, reachM) { pickZoomForReach(centerLat, reachM) }
     val centerWorld = remember(centerLat, centerLon, zoom) { latLonToTileCoords(centerLat, centerLon, zoom) }
-    val cTx = floor(centerWorld.first).toInt()
-    val cTy = floor(centerWorld.second).toInt()
-
-    // Request 3x3 tiles around center over Tor (cached on disk for offline use).
-    LaunchedEffect(zoom, cTx, cTy, inEmergency) {
-        val needed = buildList {
-            for (dy in -1..1) {
-                for (dx in -1..1) {
-                    add((cTx + dx) to (cTy + dy))
-                }
-            }
-        }
-        OsmTileStore.ensureTiles(
-            context = context,
-            z = zoom,
-            tiles = needed,
-            inEmergency = inEmergency,
-            onTileLoaded = { tileTick++ },
-        )
-    }
 
     Canvas(modifier = modifier.background(palette.hexOuterFill)) {
-        // Read tileTick so Compose redraws when Tor tiles finish loading.
-        val _tick = tileTick
         val w = size.width
         val h = size.height
         val cx = w * 0.5f
@@ -535,34 +483,7 @@ private fun OsmReachMapCanvas(
             return Offset(px, py)
         }
 
-        // 1. Draw cached OSM street tiles
-        val tilePxInt = tilePx.roundToInt().coerceAtLeast(1)
-        val maxCoord = 1 shl zoom
-        for (dy in -2..2) {
-            for (dx in -2..2) {
-                val tx = cTx + dx
-                val ty = cTy + dy
-                if (tx < 0 || ty < 0 || tx >= maxCoord || ty >= maxCoord) continue
-                val left = (cx + ((tx - cwX) * tilePx)).roundToInt()
-                val top = (cy + ((ty - cwY) * tilePx)).roundToInt()
-                if (left + tilePxInt < 0 || left > w || top + tilePxInt < 0 || top > h) continue
-                val img = OsmTileStore.getCached(context, zoom, tx, ty)
-                if (img != null) {
-                    drawImage(
-                        image = img,
-                        dstOffset = IntOffset(left, top),
-                        dstSize = IntSize(tilePxInt + 1, tilePxInt + 1),
-                    )
-                }
-            }
-        }
-
-        // Subtle scrim in dark theme so street map doesn't glare and H3 overlay stays legible
-        if (palette.isDark) {
-            drawRect(color = BitaidAlwaysDark.copy(alpha = 0.34f))
-        }
-
-        // 2. Draw exact H3 subscribed cells from `reach_cells` (outer cells first, home cell last)
+        // 1. Draw exact H3 subscribed cells from `reach_cells` (outer cells first, home cell last)
         val strokePx = 1.8.dp.toPx()
         for (cell in cells) {
             if (cell.isHome || cell.boundary.size < 3) continue
@@ -572,8 +493,8 @@ private fun OsmReachMapCanvas(
                 if (idx == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
             }
             path.close()
-            drawPath(path, color = BitaidOrange.copy(alpha = 0.10f))
-            drawPath(path, color = BitaidOrange.copy(alpha = 0.55f), style = Stroke(width = strokePx))
+            drawPath(path, color = palette.hexRingFill)
+            drawPath(path, color = palette.hexRingStroke, style = Stroke(width = strokePx))
         }
         cells.firstOrNull { it.isHome }?.let { home ->
             if (home.boundary.size >= 3) {
@@ -583,27 +504,27 @@ private fun OsmReachMapCanvas(
                     if (idx == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
                 }
                 path.close()
-                drawPath(path, color = BitaidOrange.copy(alpha = 0.24f))
-                drawPath(path, color = BitaidOrange, style = Stroke(width = 2.4.dp.toPx()))
+                drawPath(path, color = if (onDuty) palette.hexCenterFill else palette.subtle)
+                drawPath(path, color = if (onDuty) BitaidOrange else palette.muted, style = Stroke(width = 2.2.dp.toPx()))
             }
         }
 
-        // 3. Draw true-scale dashed reach ring (exact Web Mercator metres per pixel)
+        // 2. Draw true-scale dashed reach ring (exact Web Mercator metres per pixel)
         val metresPerTile = (40_075_016.686 * cos(Math.toRadians(centerLat))) / (1 shl zoom).toDouble()
         val ringRadiusPx = ((reachM.toDouble() / metresPerTile) * tilePx).toFloat().coerceAtLeast(10f)
         drawCircle(
-            color = if (onDuty) BitaidAlwaysDark else palette.muted,
+            color = if (onDuty) palette.text else palette.muted,
             radius = ringRadiusPx,
             center = Offset(cx, cy),
             style = Stroke(
-                width = 2.4.dp.toPx(),
+                width = 2.2.dp.toPx(),
                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 12f)),
             ),
         )
 
-        // 4. Center position dot
-        drawCircle(color = Color.White, radius = 9.dp.toPx(), center = Offset(cx, cy))
-        drawCircle(color = if (onDuty) BitaidOrange else BitaidAlwaysDark, radius = 6.dp.toPx(), center = Offset(cx, cy))
+        // 3. Center position dot
+        drawCircle(color = palette.card, radius = 9.dp.toPx(), center = Offset(cx, cy))
+        drawCircle(color = if (onDuty) BitaidOrange else palette.muted, radius = 6.dp.toPx(), center = Offset(cx, cy))
     }
 }
 

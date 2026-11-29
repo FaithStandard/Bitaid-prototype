@@ -60,5 +60,4 @@ object NativeBridge {
     external fun sendCallerUpdate(kind: String, body: String)
     external fun fetchFiatPrices(currency: String): String
     external fun reachCellPolygons(lat: Double, lon: Double, reachM: Long): String
-    external fun fetchOsmTile(z: Int, x: Int, y: Int): ByteArray?
 }

@@ -327,6 +327,13 @@ fn chain_view(rpc: &Rpc) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBu
 fn light_chain_view(
     cl: &crate::light_client::CoreLight,
 ) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBuf)> + '_ {
+    light_chain_view_timeout(cl, Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS))
+}
+
+fn light_chain_view_timeout(
+    cl: &crate::light_client::CoreLight,
+    timeout: Duration,
+) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBuf)> + '_ {
     use crate::light_client::ChainSource;
     move |op| {
         if cl.is_distrusted() {
@@ -346,7 +353,7 @@ fn light_chain_view(
             vec![op.to_string()],
             None,
             0,
-            Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+            timeout,
             now_ts,
         );
         cl.utxo(op)
@@ -1326,9 +1333,35 @@ fn pool_member(mut n: Node) -> i32 {
             },
             Msg::NonceRequest { case_id, indices } => {
                 let Some(a) = alerts.get(case_id) else {
+                    n.log(&format!(
+                        "nonce request for {} from {} ignored: unknown case",
+                        crate::pre(case_id, 8),
+                        crate::pre(&s, 8)
+                    ));
                     continue;
                 };
-                if a.caller != s || indices.len() != 3 || released.contains(case_id) {
+                if a.caller != s {
+                    n.log(&format!(
+                        "nonce request for {} from {} ignored: not its caller ({})",
+                        crate::pre(case_id, 8),
+                        crate::pre(&s, 8),
+                        crate::pre(&a.caller, 8)
+                    ));
+                    continue;
+                }
+                if indices.len() != 3 {
+                    n.log(&format!(
+                        "nonce request for {} ignored: {} indices (expected 3)",
+                        crate::pre(case_id, 8),
+                        indices.len()
+                    ));
+                    continue;
+                }
+                if released.contains(case_id) {
+                    n.log(&format!(
+                        "nonce request for {} ignored: case already released",
+                        crate::pre(case_id, 8)
+                    ));
                     continue;
                 }
                 // already reserved for this case: the same request is answered again (the first
@@ -1350,6 +1383,7 @@ fn pool_member(mut n: Node) -> i32 {
                 // ... by a responder whose bond is live and covers the case (review N8), and for a
                 // funding output no other case holds reservations on
                 let floor = case::exposure_bond(a, crate::sats(BOND_FLOOR));
+                let seen_accepts = accepted.get(case_id).map(|m| m.len()).unwrap_or(0);
                 let bonded = accepted.get(case_id).is_some_and(|m| {
                     m.values().any(|acc| {
                         acc.bond
@@ -1360,6 +1394,10 @@ fn pool_member(mut n: Node) -> i32 {
                     })
                 });
                 if !bonded {
+                    n.log(&format!(
+                        "nonce request for {} deferred: no bonded acceptance yet ({seen_accepts} accept(s) seen)",
+                        crate::pre(case_id, 8)
+                    ));
                     later!();
                 }
                 let reused = assigned
@@ -7681,19 +7719,28 @@ fn caller(mut n: Node) -> i32 {
         }
     };
     // Location-on-request (§14.1): rate-limit to at most one sealing per bond per case, and cache
-    // bond UTXO checks so a requester who then confirms (or 50 requesters) never repeats RPC calls.
+    // confirmed bond UTXO checks (never cache negative misses, so a bond that confirms a moment
+    // later is accepted on retry; use a short 4 s light timeout so a miss never stalls the loop).
     let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut checked_bonds: std::collections::HashMap<(String, String, String, u32), bool> =
+    let mut checked_bonds: std::collections::HashSet<(String, String, String, u32)> =
+        std::collections::HashSet::new();
+    let mut last_bond_miss: std::collections::HashMap<String, Instant> =
         std::collections::HashMap::new();
     let mut verify_bond = |n: &Node, bond: &str, bs: &str, bc: &str, bf: u32| -> bool {
         let key = (bond.to_string(), bs.to_string(), bc.to_string(), bf);
-        if let Some(&ok) = checked_bonds.get(&key) {
-            return ok;
+        if checked_bonds.contains(&key) {
+            return true;
+        }
+        if last_bond_miss
+            .get(bond)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return false;
         }
         let ok = (|| {
             let op = OutPoint::from_str(bond).ok()?;
             let (val_sats, spk) = match light.as_deref() {
-                Some(cl) => light_chain_view(cl)(&op)?,
+                Some(cl) => light_chain_view_timeout(cl, Duration::from_secs(4))(&op)?,
                 None => {
                     let u = n.rpc.utxo(&op)?;
                     (u.value.to_sat(), u.script_pubkey)
@@ -7716,7 +7763,12 @@ fn caller(mut n: Node) -> i32 {
                 .then_some(())
         })()
         .is_some();
-        checked_bonds.insert(key, ok);
+        if ok {
+            checked_bonds.insert(key);
+            last_bond_miss.remove(bond);
+        } else {
+            last_bond_miss.insert(bond.to_string(), Instant::now());
+        }
         ok
     };
     enum CallerJoinMsg {

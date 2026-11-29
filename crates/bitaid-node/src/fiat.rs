@@ -178,35 +178,6 @@ pub fn fetch_via_socks(
     combine_prices(cur, m, k)
 }
 
-/// Fetches one OpenStreetMap raster tile (`z/x/y.png`) over Tor SOCKS5 with a fresh isolation
-/// circuit. Never sends cookies, keys, or raw GPS; validates `z/x/y` bounds and PNG magic header.
-pub fn fetch_osm_tile_via_socks(z: u32, x: u32, y: u32, socks: &str) -> Option<Vec<u8>> {
-    if z > 19 {
-        return None;
-    }
-    let limit = 1u32 << z;
-    if x >= limit || y >= limit {
-        return None;
-    }
-    let url = format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
-    let proxy = ureq::Proxy::new(format!("socks5://{socks}")).ok()?;
-    let agent = ureq::AgentBuilder::new()
-        .proxy(proxy)
-        .timeout(Duration::from_secs(15))
-        .user_agent(TOR_BROWSER_UA)
-        .build();
-    let resp = agent.get(&url).set("Accept", "image/png").call().ok()?;
-    let mut reader = resp.into_reader();
-    let mut buf = Vec::with_capacity(16 * 1024);
-    use std::io::Read;
-    // Cap tile payload at 512 KiB.
-    reader.by_ref().take(512 * 1024).read_to_end(&mut buf).ok()?;
-    if buf.len() < 8 || &buf[..4] != b"\x89PNG" {
-        return None;
-    }
-    Some(buf)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
