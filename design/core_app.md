@@ -122,3 +122,41 @@ Please review before anything is built. In particular:
   Albert has).
 
 Test chains only until the keys and the pool key pinning are reviewed.
+
+## Decisions after Neon's review (2026-11-29)
+
+Neon's review (`handoff/to-claude/2026-11-29-core-app-review.md`) is accepted; it replaces the parts
+above where they differ.
+
+- **Tier 2's starting block is pinned in the signed app release**, not attested by workers: a fresh
+  phone cannot check an attestor's bond before it has headers, so worker attestation was circular. The
+  release pins a recent retarget `(height, hash)` (the same trust boundary as the binary and Bitcoin
+  Core's `m_assumeutxo_data`); the phone syncs headers from there, then checks workers' bonds against
+  its own chain.
+- **Tier 2 quorum:** `k = 5` distinct bond holders for routine reads, `k = 8` for absence and anything
+  that signs (spec §7.2), on separate Tor circuits, failing closed to "unknown". Stratified, one per
+  bond: 4–5 archivists weighted by labor score, 1–2 aged arbitrators or pool members behind a tight
+  stranger ask budget (never the sole source), the rest tenured arbitrators or Cores. One honest node
+  among the 8 catches the rest by signed contradiction.
+- **Tier 2 is served on its own stateless port** (one request, one answer, close; its own connection cap
+  and ask budget), never on the 64-slot bonded gossip port, so a query flood can't take a worker's
+  bonded links.
+- **Fallback from tier 1:** reads switch to tier 2 after 30–60 s (two failed asks to the home Core).
+  Emergency signing (a caller's pre-signing, the incident) may proceed on a full tier-2 quorum of 8 with
+  no contradictions; routine wallet actions (funding, bond top-up, reclaim) wait for the home Core or an
+  explicit override. **Unreachable and distrusted are different:** a home Core that served a bad proof
+  stays distrusted and signing stays blocked; the fallback never bypasses a distrusted Core.
+- **Pruning:** the Core **caches the raw transaction and Merkle proof (~1 KB) of every watched output
+  and anchor record as soon as it confirms**, while the block is still there; buried proofs don't change.
+  Defaults `prune=20000` on a PC or Pi, `prune=10000` on a recycled phone (10 GB is about 34 days of
+  mainnet; escrows and bonds live longer, hence the cache). `getblockfrompeer` (needs a `NODE_NETWORK`
+  peer; fetches a whole block for one proof) stays fallback 1, for a stranger's bond older than our
+  watch; Tor-only Electrum stays fallback 2.
+- **Recycled phone:** keep `chainstate/` on internal flash (LevelDB's random writes wear out cheap
+  microSD cards); microSD only for `blocks/` and encrypted backups. Many Android 10–12 phones have no
+  built-in charge limit: then a smart plug on a cycle (e.g. 2 h on, 4 h off), and a ventilated,
+  non-flammable spot, never wrapped or sealed.
+- **Keys pinned in the release:** the pool's FROST co-signing key and its attestation key, with a hard
+  warning on any change.
+- **Packaging order:** Windows and Android first, with a Linux binary and Dockerfile alongside (which
+  gives Umbrel and Start9 almost for free).
