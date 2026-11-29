@@ -31,9 +31,9 @@ sleep 0.5
 # oracle pool: 4 members, threshold 3; member 3 stalls on co-signing, member 4 attests a different outcome
 for i in 1 2 3 4; do
   extra=""; [ $i = 3 ] && extra="--stall"; [ $i = 4 ] && extra="--liar"
-  # LIGHT_R1=1: pool1 and pool2 also listen on gossip so r1 can query them as 2 independent TipSources (§7.2)
+  # LIGHT_R1=1 or LIGHT_CALLER=1: pool1 and pool2 also listen on gossip as 2 independent TipSources (§7.2)
   lg=""; pkf=""
-  if [ -n "${LIGHT_R1:-}" ] && [ -z "$RELAY_STANDIN" ] && { [ $i = 1 ] || [ $i = 2 ]; }; then
+  if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STANDIN" ] && { [ $i = 1 ] || [ $i = 2 ]; }; then
     lg="--listen-gossip 127.0.0.1:770$i"; pkf="BITAID_PUBKEY_FILE=m3logs/pool$i.pub"
   fi
   # LAG4: pool member 4 on a far slower link than the rest (a phone over Tor running behind)
@@ -51,10 +51,11 @@ COMMON="$R $RELAY --archivists 2 --mine"
 R1=$BIN/bitaid-node; CALLER=$BIN/bitaid-node; R1X=""; CX=""
 [ -n "$APP" ] && { R1=$BIN/examples/app_drive; CALLER=$BIN/examples/app_drive; R1X="--ask-accept --ask-vote"; CX="--ask-alert"; export BITAID_APP_BALLOT=I,D; }
 [ -n "$R1_EXTRA" ] && R1X="$R1X $R1_EXTRA"   # e.g. R1_EXTRA="--auto-accept --max-distance-m 2000" (tests)
-# LIGHT_R1=1 (Step 6): run r1 with BITAID_CHAIN=core, pinned Core key, BITAID_ANCHOR, and 2 independent
-# worker TipSources (pool1 + pool2). LIGHT_R1_NEG=1 gives only 1 TipSource so r1's sign_gate must FAIL.
+# LIGHT_R1=1 / LIGHT_CALLER=1: run r1 and/or caller with BITAID_CHAIN=core, pinned Core key,
+# BITAID_ANCHOR, and 2 independent worker TipSources (pool1 + pool2).
 R1_ENV="BITAID_RPC_COUNT=1"; R1_PEERS=""
-if [ -n "${LIGHT_R1:-}" ] && [ -z "$RELAY_STANDIN" ]; then
+CALLER_ENV="BITAID_RPC_COUNT=1"; CALLER_PEERS=""
+if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STANDIN" ]; then
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ -s m3logs/core.pub ] && [ -s m3logs/pool1.pub ] && [ -s m3logs/pool2.pub ] && break
     sleep 0.5
@@ -67,18 +68,26 @@ if [ -n "${LIGHT_R1:-}" ] && [ -z "$RELAY_STANDIN" ]; then
   ANCHOR_HASH=$($CLI getblockhash $ANCHOR_H)
   if [ -n "${LIGHT_R1_NEG:-}" ]; then
     TIP_SRCS="$P1_PK@127.0.0.1:7701"
-    R1_PEERS="--peer 127.0.0.1:7701"
+    LIGHT_PEERS="--peer 127.0.0.1:7701"
   else
     TIP_SRCS="$P1_PK@127.0.0.1:7701,$P2_PK@127.0.0.1:7702"
-    R1_PEERS="--peer 127.0.0.1:7701 --peer 127.0.0.1:7702"
+    LIGHT_PEERS="--peer 127.0.0.1:7701 --peer 127.0.0.1:7702"
   fi
-  R1_ENV="$R1_ENV BITAID_CHAIN=core BITAID_CORE_KEY=$CORE_PK BITAID_CORE_PEER=127.0.0.1:7700 BITAID_ANCHOR=$ANCHOR_H:$ANCHOR_HASH BITAID_TIP_SOURCES=$TIP_SRCS"
+  LIGHT_ENV="BITAID_CHAIN=core BITAID_CORE_KEY=$CORE_PK BITAID_CORE_PEER=127.0.0.1:7700 BITAID_ANCHOR=$ANCHOR_H:$ANCHOR_HASH BITAID_TIP_SOURCES=$TIP_SRCS"
+  if [ -n "${LIGHT_R1:-}" ]; then
+    R1_ENV="$R1_ENV $LIGHT_ENV"
+    R1_PEERS="$LIGHT_PEERS"
+  fi
+  if [ -n "${LIGHT_CALLER:-}" ]; then
+    CALLER_ENV="$CALLER_ENV $LIGHT_ENV"
+    CALLER_PEERS="$LIGHT_PEERS"
+  fi
 fi
 env $R1_ENV BITAID_RPC_DELAY_MS=${R1_RPC_DELAY_MS:-0} BITAID_WALLET=r1 $R1 $R1X --role responder --name r1 $COMMON $R1_PEERS --ballot I,D --lat 13.6935 --lon -89.2190 --broadcast > m3logs/r1.out 2>m3logs/r1.log & RP="$!"
 BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON --ballot I,D --lat 13.6920 --lon -89.2170 > m3logs/r2.out 2>m3logs/r2.log & RP="$RP $!"
 BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --ballot I,D --bad-partial --accept-delay-ms 300 > m3logs/r3.out 2>m3logs/r3.log & RP="$RP $!"
 sleep 2
-BITAID_WALLET=caller $CALLER $CX --role caller --name caller $COMMON --alert-delay ${ALERT_DELAY:-3} --window ${WINDOW:-6} --dispute-blocks 3 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} > m3logs/caller.out 2>m3logs/caller.log
+env $CALLER_ENV BITAID_RPC_DELAY_MS=${CALLER_RPC_DELAY_MS:-0} BITAID_WALLET=caller $CALLER $CX --role caller --name caller $COMMON $CALLER_PEERS --alert-delay ${ALERT_DELAY:-3} --window ${WINDOW:-6} --dispute-blocks 3 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} > m3logs/caller.out 2>m3logs/caller.log
 for p in $RP; do wait $p; done
 kill $PIDS 2>/dev/null
 cat m3logs/caller.out m3logs/r1.out m3logs/r2.out m3logs/r3.out | tee m3_result.txt

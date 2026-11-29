@@ -776,6 +776,53 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_fetchFiatPrices(
     .unwrap_or_else(|_| to_jstring(&mut env, r#"{"error":"panic"}"#))
 }
 
+/// Returns JSON H3 cell polygons matching `bitaid_node::roles::reach_cells(lat, lon, reach_m)`.
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_reachCellPolygons(
+    mut env: JNIEnv,
+    _class: JClass,
+    lat: jdouble,
+    lon: jdouble,
+    reach_m: jni::sys::jlong,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let rm = reach_m.max(0) as u64;
+        let json = bitaid_node::roles::reach_cell_polygons_json(lat, lon, rm);
+        to_jstring(&mut env, &json)
+    }))
+    .unwrap_or_else(|_| to_jstring(&mut env, r#"{"resolution":0,"cells":[]}"#))
+}
+
+/// Fetches one OpenStreetMap tile (`z/x/y.png`) over in-process Arti Tor using one-shot isolation
+/// (`q-tile`). Returns `null` if Tor is not running or the fetch fails.
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_fetchOsmTile(
+    env: JNIEnv,
+    _class: JClass,
+    z: jni::sys::jint,
+    x: jni::sys::jint,
+    y: jni::sys::jint,
+) -> jni::sys::jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if z < 0 || x < 0 || y < 0 {
+            return std::ptr::null_mut();
+        }
+        let Some(tor) = TOR.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return std::ptr::null_mut();
+        };
+        let socks = tor.listener.socks("q-tile");
+        let Some(bytes) =
+            bitaid_node::fiat::fetch_osm_tile_via_socks(z as u32, x as u32, y as u32, &socks)
+        else {
+            return std::ptr::null_mut();
+        };
+        env.byte_array_from_slice(&bytes)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_onion_target;
