@@ -22,6 +22,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.DisposableEffect
@@ -32,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import com.bitaid.app.ui.AppFormState
 import com.bitaid.app.ui.BitaidTheme
 import com.bitaid.app.ui.MainAppScaffold
@@ -68,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO)
         super.onCreate(savedInstanceState)
         requestRuntimePermissions()
         try {
@@ -98,6 +101,9 @@ class MainActivity : AppCompatActivity() {
                 val hasCamHw = packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
                 val hasCamPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
                 val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                val hasFineLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                val hasCoarseLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                val needsPreciseLoc = hasCoarseLoc && !hasFineLoc
                 val freeMb = freeStorageMb()
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 val needsBattery = !pm.isIgnoringBatteryOptimizations(packageName)
@@ -112,12 +118,14 @@ class MainActivity : AppCompatActivity() {
                         },
                     )
                     STEP_PAIR -> PairByQrScreen(
+                        hasCameraPermission = hasCamPerm,
                         hasPeer = formState.peer.isNotBlank(),
                         hasCoreKey = formState.coreKey.isNotBlank(),
                         hasTipSources = formState.tipSources.isNotBlank(),
                         hasAnchor = formState.anchor.isNotBlank(),
                         onBack = { onboardingStep = STEP_ROLE },
-                        onScanQr = { launchQrScanner() },
+                        onRequestCameraPermission = { requestCameraPermission() },
+                        onQrScanned = { raw -> applyLightConfigText(raw) },
                         onPasteClipboard = { pasteLightConfigFromClipboard() },
                         onEnterByHand = {
                             completeOnboarding(goToTab = "settings")
@@ -162,6 +170,8 @@ class MainActivity : AppCompatActivity() {
                         },
                         needsBatteryExemption = needsBattery,
                         onRequestBatteryExemption = { requestBatteryExemption() },
+                        needsPreciseLocation = needsPreciseLoc,
+                        onOpenLocationSettings = { openAppSettings() },
                         onStartCaller = {
                             savePrefs()
                             startRoleService(BitaidService.ACTION_START_CALLER)
@@ -224,6 +234,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        permTick++
     }
 
     override fun onStop() {
@@ -421,15 +436,54 @@ class MainActivity : AppCompatActivity() {
         val recent = if (manual == null) recentLastKnownFix(maxAgeMs = 5 * 60 * 1000L) else null
         val pos = manual ?: recent?.let { Pair(it.lat, it.lon) }
         if (action == BitaidService.ACTION_START_RESPONDER && pos == null) {
+            logLocationDiagnostics()
+            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val locEnabled = LocationManagerCompat.isLocationEnabled(lm)
+            if ((hasFine || hasCoarse) && locEnabled) {
+                BitaidState.update {
+                    it.copy(status = ServiceStatus.CONNECTING, statusDetail = "Getting your location...")
+                }
+                requestFreshFix(timeoutMs = 5_000L) { fix ->
+                    if (fix != null) {
+                        val fresh = recentLastKnownFix(maxAgeMs = 5 * 60 * 1000L)
+                        launchRoleServiceIntent(action, manual = false, pos = fix, recent = fresh)
+                    } else {
+                        logLocationDiagnostics()
+                        val msg = if (!hasFine && hasCoarse) {
+                            "Precise location is off — tap the banner above to allow it, or enter coordinates"
+                        } else {
+                            "No location fix yet — step near a window or enter coordinates in Settings"
+                        }
+                        BitaidState.update { it.copy(status = ServiceStatus.OFF_DUTY, statusDetail = msg) }
+                    }
+                }
+                return
+            }
+            val msg = when {
+                !hasFine && !hasCoarse -> "Location permission needed — tap to allow location in Settings"
+                !locEnabled -> "Location is turned off in Android settings"
+                else -> "Precise location is off — tap to allow it"
+            }
             BitaidState.update {
-                it.copy(status = ServiceStatus.OFF_DUTY, statusDetail = "No GPS location — enable GPS or enter coordinates")
+                it.copy(status = ServiceStatus.OFF_DUTY, statusDetail = msg)
             }
             return
         }
+        launchRoleServiceIntent(action, manual = manual != null, pos = pos, recent = recent)
+    }
+
+    private fun launchRoleServiceIntent(
+        action: String,
+        manual: Boolean,
+        pos: Pair<Double, Double>?,
+        recent: CachedFix?,
+    ) {
         val f = formState
         val intent = Intent(this, BitaidService::class.java).apply {
             this.action = action
-            putExtra(BitaidService.EXTRA_MANUAL_LOC, manual != null)
+            putExtra(BitaidService.EXTRA_MANUAL_LOC, manual)
             putExtra(BitaidService.EXTRA_NAME, f.name.trim().ifEmpty { "phone1" })
             putExtra(BitaidService.EXTRA_PEER, f.peer.trim())
             putExtra(BitaidService.EXTRA_CORE_KEY, f.coreKey.trim())
@@ -475,19 +529,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun requestFreshFix(onDone: (Pair<Double, Double>?) -> Unit) {
+    private fun requestFreshFix(timeoutMs: Long = 10_000L, onDone: (Pair<Double, Double>?) -> Unit) {
         val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!hasFine) {
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            logLocationDiagnostics()
             onDone(null)
             return
         }
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        if (!LocationManagerCompat.isLocationEnabled(lm)) {
+            logLocationDiagnostics()
+            onDone(fallbackRecentFix())
+            return
+        }
         val provider = when {
-            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) -> LocationManager.FUSED_PROVIDER
+            hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
             lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
             else -> null
         }
         if (provider == null) {
+            logLocationDiagnostics()
             onDone(fallbackRecentFix())
             return
         }
@@ -497,31 +561,73 @@ class MainActivity : AppCompatActivity() {
                 if (loc != null) {
                     onDone(Pair(loc.latitude, loc.longitude))
                 } else {
+                    logLocationDiagnostics()
                     onDone(fallbackRecentFix())
                 }
             }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val cs = CancellationSignal()
-            mainHandler.postDelayed({
-                cs.cancel()
-                finish(null)
-            }, 10_000L)
-            lm.getCurrentLocation(provider, cs, mainExecutor) { loc -> finish(loc) }
-        } else {
-            val listener = object : LocationListener {
-                override fun onLocationChanged(loc: Location) {
-                    lm.removeUpdates(this)
-                    finish(loc)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val cs = CancellationSignal()
+                mainHandler.postDelayed({
+                    cs.cancel()
+                    finish(null)
+                }, timeoutMs)
+                lm.getCurrentLocation(provider, cs, mainExecutor) { loc -> finish(loc) }
+            } else {
+                val listener = object : LocationListener {
+                    override fun onLocationChanged(loc: Location) {
+                        lm.removeUpdates(this)
+                        finish(loc)
+                    }
                 }
+                mainHandler.postDelayed({
+                    lm.removeUpdates(listener)
+                    finish(null)
+                }, timeoutMs)
+                lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
             }
-            mainHandler.postDelayed({
-                lm.removeUpdates(listener)
-                finish(null)
-            }, 10_000L)
-            lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+        } catch (_: SecurityException) {
+            logLocationDiagnostics()
+            finish(null)
         }
+    }
+
+    private fun logLocationDiagnostics() {
+        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val enabled = LocationManagerCompat.isLocationEnabled(lm)
+        val gps = runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
+        val network = runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)
+        val fused = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+        val latest = bestLastKnownLocation(lm, hasFine, hasCoarse)
+        val ageStr = if (latest != null) {
+            val ageSec = ((SystemClock.elapsedRealtimeNanos() - latest.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000_000L
+            "${ageSec}s(${latest.provider},acc=${latest.accuracy.toInt()}m)"
+        } else {
+            "none"
+        }
+        val line = "[app] location: fine=$hasFine coarse=$hasCoarse enabled=$enabled gps=$gps network=$network fused=$fused lastFixAge=$ageStr"
+        BitaidState.update { it.copy(logs = (it.logs + line).takeLast(200)) }
+    }
+
+    private fun bestLastKnownLocation(lm: LocationManager, hasFine: Boolean, hasCoarse: Boolean): Location? {
+        if (!hasFine && !hasCoarse) return null
+        val candidates = mutableListOf<Location>()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                lm.getLastKnownLocation(LocationManager.FUSED_PROVIDER)?.let { candidates.add(it) }
+            }
+            if (hasFine) {
+                lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { candidates.add(it) }
+            }
+            lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)?.let { candidates.add(it) }
+        } catch (_: SecurityException) {
+        }
+        return candidates.maxByOrNull { it.elapsedRealtimeNanos }
     }
 
     private data class CachedFix(
@@ -549,12 +655,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun recentLastKnownFix(maxAgeMs: Long): CachedFix? {
         val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!hasFine) return null
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val best = listOfNotNull(
-            lm.getLastKnownLocation(LocationManager.GPS_PROVIDER),
-            lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER),
-        ).maxByOrNull { it.elapsedRealtimeNanos } ?: return null
+        val best = bestLastKnownLocation(lm, hasFine, hasCoarse) ?: return null
         val ageMs = ((SystemClock.elapsedRealtimeNanos() - best.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000L
         if (ageMs > maxAgeMs) return null
         val epochSecs = ((System.currentTimeMillis() - ageMs).coerceAtLeast(0L)) / 1000L
@@ -574,12 +678,28 @@ class MainActivity : AppCompatActivity() {
         ) {
             need.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine || !hasCoarse) {
             need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            need.add(Manifest.permission.ACCESS_COARSE_LOCATION)
         }
         if (need.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, need.toTypedArray(), 100)
         }
+    }
+
+    private fun requestCameraPermission() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 102)
+        }
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        startActivity(intent)
     }
 
     private fun requestEquipmentPermissions() {

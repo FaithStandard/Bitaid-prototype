@@ -19,11 +19,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -98,6 +101,8 @@ fun MainAppScaffold(
     onSaveRpc: (String) -> Unit,
     needsBatteryExemption: Boolean,
     onRequestBatteryExemption: () -> Unit,
+    needsPreciseLocation: Boolean,
+    onOpenLocationSettings: () -> Unit,
     onStartCaller: () -> Unit,
     onFingerprintSos: () -> Unit,
     onRaiseAlert: (triggerKind: String, touchToFireMs: Long) -> Unit,
@@ -146,6 +151,26 @@ fun MainAppScaffold(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             StatusHeaderBar(snap = snap, isCallerTab = activeTab == "caller")
+
+            if (needsPreciseLocation) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenLocationSettings),
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFFFFF3E0),
+                    border = BorderStroke(1.5.dp, BitaidOrange),
+                ) {
+                    Text(
+                        text = "Precise location is off: tap to allow it",
+                        color = BitaidDark,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    )
+                }
+            }
 
             if (!snap.warning.isNullOrBlank()) {
                 Surface(
@@ -221,29 +246,63 @@ private fun BitaidBottomBar(activeTab: String, onSelectTab: (String) -> Unit) {
                     .padding(vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                BottomTabItem("!", "Ask for help", activeTab == "caller") { onSelectTab("caller") }
-                BottomTabItem("🛡", "Help others", activeTab == "responder") { onSelectTab("responder") }
-                BottomTabItem("☀", "Settings", activeTab == "settings") { onSelectTab("settings") }
+                BottomTabItem(
+                    label = "Ask for help",
+                    selected = activeTab == "caller",
+                    icon = { selected ->
+                        BitaidCallerIcon(
+                            size = 24.dp,
+                            handsetColor = if (selected) BitaidDark else BitaidMuted,
+                            accentColor = if (selected) BitaidOrange else BitaidMuted,
+                        )
+                    },
+                    onClick = { onSelectTab("caller") },
+                )
+                BottomTabItem(
+                    label = "Help others",
+                    selected = activeTab == "responder",
+                    icon = { selected ->
+                        BitaidShieldIcon(
+                            size = 24.dp,
+                            shieldColor = if (selected) BitaidOrange else BitaidMuted,
+                        )
+                    },
+                    onClick = { onSelectTab("responder") },
+                )
+                BottomTabItem(
+                    label = "Settings",
+                    selected = activeTab == "settings",
+                    icon = { selected ->
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Settings",
+                            tint = if (selected) BitaidDark else BitaidMuted,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    },
+                    onClick = { onSelectTab("settings") },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun BottomTabItem(glyph: String, label: String, selected: Boolean, onClick: () -> Unit) {
+private fun BottomTabItem(
+    label: String,
+    selected: Boolean,
+    icon: @Composable (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
     Column(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Text(
-            text = glyph,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            color = if (selected) BitaidOrange else BitaidMuted,
-        )
+        icon(selected)
         Text(
             text = label,
             fontSize = 12.sp,
@@ -675,13 +734,17 @@ private fun SettingsTabBody(
     if (showAutoAcceptDialog) {
         AlertDialog(
             onDismissRequest = { showAutoAcceptDialog = false },
-            title = { Text("Before you turn on automatic acceptance") },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Before you turn on automatic acceptance", color = BitaidDark) },
             text = {
                 Text(
                     "• This phone will accept matching emergencies for you without asking, joining the case and unlocking the exact location.\n\n" +
                         "• Only turn this on if you can respond right away.\n\n" +
                         "• It only accepts within your distance limit and above your minimums, with a fresh GPS fix (under 2 min old, within 100 m accuracy).\n\n" +
-                        "• Going off duty stops it immediately. It never casts a vote for you."
+                        "• Going off duty stops it immediately. It never casts a vote for you.",
+                    color = BitaidDark,
                 )
             },
             confirmButton = {

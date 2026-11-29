@@ -77,7 +77,10 @@ fun CallerSetupCard(
     editingTier?.let { tier ->
         AlertDialog(
             onDismissRequest = { editingTier = null },
-            title = { Text("Change $tier amount (sats)") },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Change $tier amount (sats)", color = BitaidDark) },
             text = {
                 OutlinedTextField(
                     value = editText,
@@ -755,12 +758,15 @@ fun CallerActiveBody(
     if (showTypeDialog) {
         AlertDialog(
             onDismissRequest = { showTypeDialog = false },
-            title = { Text("Send note to responders") },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Send note to responders", color = BitaidDark) },
             text = {
                 OutlinedTextField(
                     value = noteText,
                     onValueChange = { noteText = it },
-                    placeholder = { Text("Door code, floor, description...") },
+                    placeholder = { Text("Door code, floor, description...", color = BitaidMuted) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
@@ -785,7 +791,10 @@ fun CallerActiveBody(
     if (showPinDialog) {
         AlertDialog(
             onDismissRequest = { showPinDialog = false },
-            title = { Text("Confirm you are safe") },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Confirm you are safe", color = BitaidDark) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Enter your cancel PIN to stop the alert.", fontSize = 14.sp, color = BitaidMuted)
@@ -795,7 +804,7 @@ fun CallerActiveBody(
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        placeholder = { Text("PIN") },
+                        placeholder = { Text("PIN", color = BitaidMuted) },
                     )
                 }
             },

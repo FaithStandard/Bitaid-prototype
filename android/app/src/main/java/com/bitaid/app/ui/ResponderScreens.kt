@@ -82,7 +82,10 @@ fun ResponderHomeBody(
         val presets = listOf(500L, 1_500L, 3_000L, 5_000L, 10_000L)
         AlertDialog(
             onDismissRequest = { showReachPicker = false },
-            title = { Text("Listening reach", fontWeight = FontWeight.Bold) },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Listening reach", color = BitaidDark, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(

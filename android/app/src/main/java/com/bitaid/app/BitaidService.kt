@@ -446,9 +446,10 @@ class BitaidService : Service() {
     }
 
     private fun promoteForeground(text: String) {
-        val hasLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (hasLoc) {
+            if (hasFine || hasCoarse) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -601,7 +602,11 @@ class BitaidService : Service() {
             this,
             Manifest.permission.ACCESS_FINE_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasFine) return
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
@@ -611,7 +616,18 @@ class BitaidService : Service() {
             }
         }
         try {
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
+            ) {
+                lm.requestLocationUpdates(
+                    LocationManager.FUSED_PROVIDER,
+                    30_000L,
+                    100f,
+                    listener,
+                    Looper.getMainLooper(),
+                )
+            }
+            if (hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     30_000L,
