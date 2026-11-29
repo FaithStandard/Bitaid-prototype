@@ -31,14 +31,17 @@ sleep 0.5
 # oracle pool: 4 members, threshold 3; member 3 stalls on co-signing, member 4 attests a different outcome
 for i in 1 2 3 4; do
   extra=""; [ $i = 3 ] && extra="--stall"; [ $i = 4 ] && extra="--liar"
-  # LIGHT_R1=1 or LIGHT_CALLER=1: pool1 and pool2 also listen on gossip as 2 independent TipSources (§7.2)
+  # a pool member stops after this long with no message; it must outlast the quiet stretch of the joining
+# window (WINDOW) plus the alert delay, or a slow run's members are gone when the nonce request comes
+POOL_IDLE=${POOL_IDLE:-$(( 120 + ${WINDOW:-6} + ${ALERT_DELAY:-3} ))}
+# LIGHT_R1=1 or LIGHT_CALLER=1: pool1 and pool2 also listen on gossip as 2 independent TipSources (§7.2)
   lg=""; pkf=""
   if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STANDIN" ] && { [ $i = 1 ] || [ $i = 2 ]; }; then
     lg="--listen-gossip 127.0.0.1:770$i"; pkf="BITAID_PUBKEY_FILE=m3logs/pool$i.pub"
   fi
   # LAG4: pool member 4 on a far slower link than the rest (a phone over Tor running behind)
   [ $i = 4 ] && [ -n "${LAG4:-}" ] && L4="BITAID_LAG=$LAG4" || L4=
-  env $L4 $pkf BITAID_WALLET=w $BIN/bitaid-node --role pool-member --name pool$i --id $i --n 4 --t 3 $extra $lg $R $RELAY --exit-after 120 2>m3logs/pool$i.log & PIDS="$PIDS $!"
+  env $L4 $pkf BITAID_WALLET=w $BIN/bitaid-node --role pool-member --name pool$i --id $i --n 4 --t 3 $extra $lg $R $RELAY --exit-after $POOL_IDLE 2>m3logs/pool$i.log & PIDS="$PIDS $!"
 done
 for a in 1 2; do
   BITAID_WALLET=w $BIN/bitaid-node --role archivist --name archivist$a $R $RELAY --listen 127.0.0.1:748$a --exit-after 120 2>m3logs/archivist$a.log & PIDS="$PIDS $!"
