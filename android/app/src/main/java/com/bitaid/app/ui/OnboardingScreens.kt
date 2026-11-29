@@ -1,5 +1,6 @@
 package com.bitaid.app.ui
 
+import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -25,6 +26,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +42,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.zxing.BarcodeFormat
+import com.journeyapps.barcodescanner.BarcodeCallback
+import com.journeyapps.barcodescanner.BarcodeResult
+import com.journeyapps.barcodescanner.DecoratedBarcodeView
+import com.journeyapps.barcodescanner.DefaultDecoderFactory
 
 /**
  * Screen 1 (`design/Main.dc.html`): Role choice ("Ask for help" vs "Help others").
@@ -98,7 +113,7 @@ fun RoleChoiceScreen(
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
         ) {
-            Text("Continue", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text("Continue", color = BitaidBg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         }
         Spacer(Modifier.height(12.dp))
         Text(
@@ -158,17 +173,20 @@ private fun RoleOptionCard(
  */
 @Composable
 fun PairByQrScreen(
+    hasCameraPermission: Boolean,
     hasPeer: Boolean,
     hasCoreKey: Boolean,
     hasTipSources: Boolean,
     hasAnchor: Boolean,
     onBack: () -> Unit,
-    onScanQr: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onQrScanned: (String) -> Unit,
     onPasteClipboard: () -> Unit,
     onEnterByHand: () -> Unit,
     onContinue: () -> Unit,
 ) {
     val allCoreFilled = hasPeer && hasCoreKey
+    var lastScanned by remember { mutableStateOf("") }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -202,20 +220,37 @@ fun PairByQrScreen(
         )
         Spacer(Modifier.height(22.dp))
 
-        // Dark viewfinder card with orange brackets (`design/Pair.dc.html`)
+        // Dark viewfinder card with embedded camera preview + orange brackets (`design/Pair.dc.html`)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(230.dp)
+                .height(240.dp)
                 .clip(RoundedCornerShape(22.dp))
                 .background(
                     Brush.radialGradient(
                         colors = listOf(Color(0xFF2A2A2E), BitaidDark),
                     )
                 )
-                .clickable(onClick = onScanQr),
+                .then(
+                    if (!hasCameraPermission) {
+                        Modifier.clickable(onClick = onRequestCameraPermission)
+                    } else {
+                        Modifier
+                    }
+                ),
             contentAlignment = Alignment.Center,
         ) {
+            if (hasCameraPermission) {
+                EmbeddedQrScannerView(
+                    modifier = Modifier.fillMaxSize(),
+                    onScanned = { raw ->
+                        if (raw.isNotBlank() && raw != lastScanned) {
+                            lastScanned = raw
+                            onQrScanned(raw)
+                        }
+                    },
+                )
+            }
             Canvas(modifier = Modifier.size(160.dp)) {
                 val w = size.width
                 val h = size.height
@@ -234,12 +269,19 @@ fun PairByQrScreen(
                 drawLine(BitaidOrange, Offset(14.dp.toPx(), h / 2f), Offset(w - 14.dp.toPx(), h / 2f), 2.dp.toPx(), StrokeCap.Round)
             }
             Text(
-                text = "Tap to scan QR code",
+                text = when {
+                    !hasCameraPermission -> "Tap to allow camera and scan"
+                    allCoreFilled -> "Code scanned ✓"
+                    else -> "Looking for a code..."
+                },
                 fontSize = 13.sp,
-                color = Color(0xFFCFCCC4),
+                color = Color(0xFFF5F4F1),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 16.dp),
+                    .padding(bottom = 14.dp)
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(BitaidDark.copy(alpha = 0.65f))
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
             )
         }
 
@@ -267,7 +309,7 @@ fun PairByQrScreen(
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
             ) {
-                Text("Continue", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("Continue", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -411,7 +453,7 @@ fun ResponderEquipmentCheckScreen(
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
             ) {
-                Text("Allow camera & microphone", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("Allow camera & microphone", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -429,9 +471,63 @@ fun ResponderEquipmentCheckScreen(
         ) {
             Text(
                 if (allReady) "Finish setup" else "Continue anyway",
+                color = BitaidBg,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
             )
         }
     }
+}
+
+@Composable
+private fun EmbeddedQrScannerView(
+    modifier: Modifier = Modifier,
+    onScanned: (String) -> Unit,
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var scannerView by remember { mutableStateOf<DecoratedBarcodeView?>(null) }
+
+    DisposableEffect(lifecycleOwner, scannerView) {
+        val view = scannerView
+        if (view != null) {
+            view.resume()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> view?.resume()
+                Lifecycle.Event.ON_PAUSE -> view?.pause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            view?.pause()
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            DecoratedBarcodeView(ctx).apply {
+                statusView?.visibility = View.GONE
+                viewFinder?.visibility = View.GONE
+                barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                decodeContinuous(object : BarcodeCallback {
+                    override fun barcodeResult(result: BarcodeResult?) {
+                        val txt = result?.text?.trim().orEmpty()
+                        if (txt.isNotEmpty()) {
+                            onScanned(txt)
+                        }
+                    }
+                })
+                scannerView = this
+                resume()
+            }
+        },
+        update = { view ->
+            view.statusView?.visibility = View.GONE
+            view.viewFinder?.visibility = View.GONE
+        },
+    )
 }

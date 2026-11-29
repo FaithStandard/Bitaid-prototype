@@ -63,6 +63,8 @@ data class AppSnapshot(
     val callerSentAtMs: Long = 0L,
     val callerResponders: Int = 0,
     val callerUpdates: List<String> = emptyList(),
+    val listeningHome: String = "",
+    val listeningCells: Int = 0,
     val passed: Int = 0,
     val failed: Int = 0,
     val checks: List<CheckLine> = emptyList(),
@@ -173,6 +175,8 @@ object BitaidState {
                     cur.copy(
                         status = ServiceStatus.ON_DUTY,
                         statusDetail = "On duty — listening on $cells cells ($home)",
+                        listeningHome = home,
+                        listeningCells = cells,
                     )
                 }
                 "Alert" -> {
@@ -310,6 +314,8 @@ object BitaidState {
                         callerActiveCase = null,
                         callerResponders = 0,
                         callerUpdates = emptyList(),
+                        listeningHome = "",
+                        listeningCells = 0,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }

@@ -4,10 +4,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -53,8 +55,11 @@ private val BitaidColors = lightColorScheme(
 fun BitaidTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = BitaidColors,
-        content = content,
-    )
+    ) {
+        CompositionLocalProvider(LocalContentColor provides BitaidDark) {
+            content()
+        }
+    }
 }
 
 /**
@@ -83,6 +88,7 @@ fun BitaidLogoLockup(
                 }
             },
             fontSize = fontSizeSp.sp,
+            color = BitaidDark,
             letterSpacing = (-0.8).sp,
         )
     }
@@ -118,7 +124,12 @@ fun BitaidCrossMark(color: Color, size: Dp, modifier: Modifier = Modifier) {
 
 /** Dark phone handset + three orange exclamation marks (`design/Main.dc.html`). */
 @Composable
-fun BitaidCallerIcon(modifier: Modifier = Modifier, size: Dp = 64.dp) {
+fun BitaidCallerIcon(
+    modifier: Modifier = Modifier,
+    size: Dp = 64.dp,
+    handsetColor: Color = BitaidDark,
+    accentColor: Color = BitaidOrange,
+) {
     Canvas(modifier = modifier.size(size)) {
         val s = this.size.minDimension / 68f
         // Simplified handset silhouette
@@ -135,21 +146,25 @@ fun BitaidCallerIcon(modifier: Modifier = Modifier, size: Dp = 64.dp) {
             cubicTo(33f * s, 56f * s, 12f * s, 36f * s, 10f * s, 20f * s)
             close()
         }
-        drawPath(handset, color = BitaidDark)
-        // Three orange "!" bars + dots
+        drawPath(handset, color = handsetColor)
+        // Three "!" bars + dots
         val stroke = Stroke(width = 4.8f * s, cap = StrokeCap.Round)
-        drawLine(BitaidOrange, Offset(42f * s, 8f * s), Offset(42f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
-        drawLine(BitaidOrange, Offset(52f * s, 5f * s), Offset(52f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
-        drawLine(BitaidOrange, Offset(62f * s, 2f * s), Offset(62f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
-        drawCircle(BitaidOrange, radius = 3f * s, center = Offset(42f * s, 27f * s))
-        drawCircle(BitaidOrange, radius = 3f * s, center = Offset(52f * s, 27f * s))
-        drawCircle(BitaidOrange, radius = 3f * s, center = Offset(62f * s, 27f * s))
+        drawLine(accentColor, Offset(42f * s, 8f * s), Offset(42f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
+        drawLine(accentColor, Offset(52f * s, 5f * s), Offset(52f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
+        drawLine(accentColor, Offset(62f * s, 2f * s), Offset(62f * s, 19f * s), strokeWidth = stroke.width, cap = StrokeCap.Round)
+        drawCircle(accentColor, radius = 3f * s, center = Offset(42f * s, 27f * s))
+        drawCircle(accentColor, radius = 3f * s, center = Offset(52f * s, 27f * s))
+        drawCircle(accentColor, radius = 3f * s, center = Offset(62f * s, 27f * s))
     }
 }
 
 /** Orange shield containing the white Bitaid cross (`design/Main.dc.html`). */
 @Composable
-fun BitaidShieldIcon(modifier: Modifier = Modifier, size: Dp = 64.dp) {
+fun BitaidShieldIcon(
+    modifier: Modifier = Modifier,
+    size: Dp = 64.dp,
+    shieldColor: Color = BitaidOrange,
+) {
     Canvas(modifier = modifier.size(size)) {
         val sx = this.size.width / 48f
         val sy = this.size.height / 48f
@@ -162,7 +177,7 @@ fun BitaidShieldIcon(modifier: Modifier = Modifier, size: Dp = 64.dp) {
             lineTo(6f * sx, 8f * sy)
             close()
         }
-        drawPath(shield, color = BitaidOrange)
+        drawPath(shield, color = shieldColor)
         // White Bitaid cross centered inside shield
         fun quad(mx: Float, tx: Float, my: Float, ty: Float) {
             fun px(x: Float) = (12f + (mx * x + tx) * 0.5f) * sx

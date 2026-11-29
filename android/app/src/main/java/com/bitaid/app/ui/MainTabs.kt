@@ -19,11 +19,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -74,6 +77,7 @@ data class AppFormState(
     val lon: String = "",
     val autoAccept: Boolean = false,
     val autoAcceptAck: Boolean = false,
+    val reachM: String = "1500",
     val maxDistanceM: String = "1000",
     val minDeposit: String = "0",
     val minReward: String = "0",
@@ -97,6 +101,8 @@ fun MainAppScaffold(
     onSaveRpc: (String) -> Unit,
     needsBatteryExemption: Boolean,
     onRequestBatteryExemption: () -> Unit,
+    needsPreciseLocation: Boolean,
+    onOpenLocationSettings: () -> Unit,
     onStartCaller: () -> Unit,
     onFingerprintSos: () -> Unit,
     onRaiseAlert: (triggerKind: String, touchToFireMs: Long) -> Unit,
@@ -146,6 +152,26 @@ fun MainAppScaffold(
         ) {
             StatusHeaderBar(snap = snap, isCallerTab = activeTab == "caller")
 
+            if (needsPreciseLocation) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenLocationSettings),
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFFFFF3E0),
+                    border = BorderStroke(1.5.dp, BitaidOrange),
+                ) {
+                    Text(
+                        text = "Precise location is off: tap to allow it",
+                        color = BitaidDark,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    )
+                }
+            }
+
             if (!snap.warning.isNullOrBlank()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -176,11 +202,14 @@ fun MainAppScaffold(
                     onSendUpdate = onSendCallerUpdate,
                     onCancel = onStopRole,
                 )
-                "responder" -> ResponderTabBody(
+                "responder" -> ResponderHomeBody(
                     snap = snap,
+                    form = form,
                     needsBatteryExemption = needsBatteryExemption,
                     onRequestBatteryExemption = onRequestBatteryExemption,
                     onToggleDuty = onToggleDuty,
+                    onChangeReachM = { m -> onFormChange(form.copy(reachM = m.toString())) },
+                    onOpenAutoSettings = { onSelectTab("settings") },
                     onAcceptAlert = onAcceptAlert,
                     onDeclineAlert = onDeclineAlert,
                     onOpenMaps = onOpenMaps,
@@ -217,29 +246,63 @@ private fun BitaidBottomBar(activeTab: String, onSelectTab: (String) -> Unit) {
                     .padding(vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                BottomTabItem("!", "Ask for help", activeTab == "caller") { onSelectTab("caller") }
-                BottomTabItem("🛡", "Help others", activeTab == "responder") { onSelectTab("responder") }
-                BottomTabItem("☀", "Settings", activeTab == "settings") { onSelectTab("settings") }
+                BottomTabItem(
+                    label = "Ask for help",
+                    selected = activeTab == "caller",
+                    icon = { selected ->
+                        BitaidCallerIcon(
+                            size = 24.dp,
+                            handsetColor = if (selected) BitaidDark else BitaidMuted,
+                            accentColor = if (selected) BitaidOrange else BitaidMuted,
+                        )
+                    },
+                    onClick = { onSelectTab("caller") },
+                )
+                BottomTabItem(
+                    label = "Help others",
+                    selected = activeTab == "responder",
+                    icon = { selected ->
+                        BitaidShieldIcon(
+                            size = 24.dp,
+                            shieldColor = if (selected) BitaidOrange else BitaidMuted,
+                        )
+                    },
+                    onClick = { onSelectTab("responder") },
+                )
+                BottomTabItem(
+                    label = "Settings",
+                    selected = activeTab == "settings",
+                    icon = { selected ->
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Settings",
+                            tint = if (selected) BitaidDark else BitaidMuted,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    },
+                    onClick = { onSelectTab("settings") },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun BottomTabItem(glyph: String, label: String, selected: Boolean, onClick: () -> Unit) {
+private fun BottomTabItem(
+    label: String,
+    selected: Boolean,
+    icon: @Composable (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
     Column(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Text(
-            text = glyph,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            color = if (selected) BitaidOrange else BitaidMuted,
-        )
+        icon(selected)
         Text(
             text = label,
             fontSize = 12.sp,
@@ -367,104 +430,7 @@ private fun CallerTabBody(
 }
 
 @Composable
-private fun ResponderTabBody(
-    snap: AppSnapshot,
-    needsBatteryExemption: Boolean,
-    onRequestBatteryExemption: () -> Unit,
-    onToggleDuty: (Boolean) -> Unit,
-    onAcceptAlert: (AlertPrompt) -> Unit,
-    onDeclineAlert: (AlertPrompt) -> Unit,
-    onOpenMaps: (Double, Double) -> Unit,
-    onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
-) {
-    val onDuty = snap.status == ServiceStatus.ON_DUTY ||
-        snap.status == ServiceStatus.ACTIVE_CASE ||
-        snap.status == ServiceStatus.CONNECTING ||
-        snap.status == ServiceStatus.BOOTSTRAPPING_TOR
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = BitaidCard,
-        border = BorderStroke(1.dp, BitaidBorder),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Go on duty", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                Text(
-                    "While on duty, alerts near you reach this phone even with the screen off.",
-                    fontSize = 13.sp,
-                    color = BitaidMuted,
-                )
-            }
-            Switch(
-                checked = onDuty,
-                onCheckedChange = onToggleDuty,
-                colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
-            )
-        }
-    }
-
-    if (needsBatteryExemption) {
-        OutlinedButton(
-            onClick = onRequestBatteryExemption,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.5.dp, BitaidOrange),
-        ) {
-            Text("Keep running with the screen off", color = BitaidDark, fontWeight = FontWeight.Medium)
-        }
-    }
-
-    snap.alert?.let { a ->
-        IncomingAlertCard(
-            alert = a,
-            onGo = { onAcceptAlert(a) },
-            onPass = { onDeclineAlert(a) },
-        )
-    }
-
-    snap.location?.let { loc ->
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            color = Color(0xFFE8F5E9),
-            border = BorderStroke(1.dp, Color(0xFFA5D6A7)),
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Verified location", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
-                Text("lat=${loc.lat}, lon=${loc.lon}", fontSize = 13.sp, color = BitaidMuted, fontFamily = FontFamily.Monospace)
-                Button(
-                    onClick = { onOpenMaps(loc.lat, loc.lon) },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
-                ) {
-                    Text("Open in Maps", fontWeight = FontWeight.SemiBold)
-                }
-                if (snap.callerUpdates.isNotEmpty()) {
-                    HorizontalDivider(color = Color(0xFFA5D6A7))
-                    Text("Live updates from caller", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
-                    snap.callerUpdates.forEach { upd ->
-                        Text("• $upd", fontSize = 13.sp, color = BitaidDark)
-                    }
-                }
-            }
-        }
-    }
-
-    snap.ballotDue?.let { bp ->
-        BallotDueCard(prompt = bp, onSubmitVote = onSubmitVote)
-    }
-}
-
-@Composable
-private fun IncomingAlertCard(
+internal fun IncomingAlertCard(
     alert: AlertPrompt,
     onGo: () -> Unit,
     onPass: () -> Unit,
@@ -654,7 +620,7 @@ private fun SchematicMapCanvas(
 }
 
 @Composable
-private fun BallotDueCard(
+internal fun BallotDueCard(
     prompt: BallotPrompt,
     onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
 ) {
@@ -768,13 +734,17 @@ private fun SettingsTabBody(
     if (showAutoAcceptDialog) {
         AlertDialog(
             onDismissRequest = { showAutoAcceptDialog = false },
-            title = { Text("Before you turn on automatic acceptance") },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Before you turn on automatic acceptance", color = BitaidDark) },
             text = {
                 Text(
                     "• This phone will accept matching emergencies for you without asking, joining the case and unlocking the exact location.\n\n" +
                         "• Only turn this on if you can respond right away.\n\n" +
                         "• It only accepts within your distance limit and above your minimums, with a fresh GPS fix (under 2 min old, within 100 m accuracy).\n\n" +
-                        "• Going off duty stops it immediately. It never casts a vote for you."
+                        "• Going off duty stops it immediately. It never casts a vote for you.",
+                    color = BitaidDark,
                 )
             },
             confirmButton = {
@@ -934,6 +904,9 @@ private fun SettingsTabBody(
                     },
                     colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
                 )
+            }
+            PlainField("Listening reach (metres)", "How far around you this phone listens for alerts (default 1500 m).", form.reachM, KeyboardType.Number) {
+                onFormChange(form.copy(reachM = it))
             }
             PlainField("Maximum distance (metres)", "For automatic acceptance (true distance + GPS accuracy).", form.maxDistanceM, KeyboardType.Number) {
                 onFormChange(form.copy(maxDistanceM = it))

@@ -76,6 +76,7 @@ class BitaidService : Service() {
         val posAtSecs: Long = 0L,
         val posAccuracyM: Float = -1f,
         val autoAccept: Boolean = false,
+        val reachM: Long = 1500L,
         val maxDistanceM: Long = 0L,
         val minDeposit: Long = 0L,
         val minReward: Long = 0L,
@@ -136,6 +137,7 @@ class BitaidService : Service() {
                     posAtSecs = intent.getLongExtra(EXTRA_POS_AT, 0L),
                     posAccuracyM = intent.getFloatExtra(EXTRA_POS_ACCURACY_M, -1f),
                     autoAccept = intent.getBooleanExtra(EXTRA_AUTO_ACCEPT, false),
+                    reachM = intent.getLongExtra(EXTRA_REACH_M, 1500L),
                     maxDistanceM = intent.getLongExtra(EXTRA_MAX_DISTANCE_M, 0L),
                     minDeposit = intent.getLongExtra(EXTRA_MIN_DEPOSIT, 0L),
                     minReward = intent.getLongExtra(EXTRA_MIN_REWARD, 0L),
@@ -286,6 +288,9 @@ class BitaidService : Service() {
             if (cfg.role == "responder") {
                 put("--ask-accept")
                 put("--ask-vote")
+                if (cfg.reachM > 0L) {
+                    put("--reach-m"); put(cfg.reachM.toString())
+                }
                 if (cfg.autoAccept && cfg.maxDistanceM > 0L) {
                     put("--auto-accept")
                     put("--max-distance-m"); put(cfg.maxDistanceM.toString())
@@ -441,9 +446,10 @@ class BitaidService : Service() {
     }
 
     private fun promoteForeground(text: String) {
-        val hasLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (hasLoc) {
+            if (hasFine || hasCoarse) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -596,7 +602,11 @@ class BitaidService : Service() {
             this,
             Manifest.permission.ACCESS_FINE_LOCATION,
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasFine) return
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
@@ -606,7 +616,18 @@ class BitaidService : Service() {
             }
         }
         try {
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
+            ) {
+                lm.requestLocationUpdates(
+                    LocationManager.FUSED_PROVIDER,
+                    30_000L,
+                    100f,
+                    listener,
+                    Looper.getMainLooper(),
+                )
+            }
+            if (hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     30_000L,
@@ -675,6 +696,7 @@ class BitaidService : Service() {
         const val EXTRA_POS_AT = "pos_at"
         const val EXTRA_POS_ACCURACY_M = "pos_accuracy_m"
         const val EXTRA_AUTO_ACCEPT = "auto_accept"
+        const val EXTRA_REACH_M = "reach_m"
         const val EXTRA_MAX_DISTANCE_M = "max_distance_m"
         const val EXTRA_MIN_DEPOSIT = "min_deposit"
         const val EXTRA_MIN_REWARD = "min_reward"
