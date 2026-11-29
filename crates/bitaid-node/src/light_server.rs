@@ -33,6 +33,11 @@ const MAX_PENDING_STRANGER: usize = 64;
 ///   x-only hex pubkeys) ahead of strangers' asks without filtering strangers out.
 pub struct AskScheduler {
     own_keys: HashSet<String>,
+    /// `BITAID_OWN_KEYS_FILE`: comma-separated paths, each holding device pubkeys (one per line or
+    /// comma-separated), re-read at most once a second when an ask comes from an unknown key, so a
+    /// device paired after the Core started gets its own budget without a restart
+    own_files: Vec<String>,
+    own_read: Option<Instant>,
     buckets: HashMap<u64, (f64, Instant)>,
     own_queue: VecDeque<(u64, wire::Envelope)>,
     stranger_queue: VecDeque<(u64, wire::Envelope)>,
@@ -47,6 +52,8 @@ impl AskScheduler {
             .collect();
         Self {
             own_keys: normalized,
+            own_files: Vec::new(),
+            own_read: None,
             buckets: HashMap::new(),
             own_queue: VecDeque::new(),
             stranger_queue: VecDeque::new(),
@@ -60,16 +67,45 @@ impl AskScheduler {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        Self::new(keys)
+        let mut s = Self::new(keys);
+        s.own_files = crate::config::var("BITAID_OWN_KEYS_FILE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        s
     }
 
     pub fn is_own(&self, sender: &str) -> bool {
         self.own_keys.contains(&sender.to_ascii_lowercase())
     }
 
+    fn refresh_own_files(&mut self, now: Instant) {
+        if self.own_files.is_empty()
+            || self.own_read.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.own_read = Some(now);
+        for p in &self.own_files {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                for k in t.split(|c: char| c == ',' || c.is_whitespace()) {
+                    let k = k.trim().to_ascii_lowercase();
+                    if k.len() == 64 && hex::decode(&k).is_ok() {
+                        self.own_keys.insert(k);
+                    }
+                }
+            }
+        }
+    }
+
     /// Admits an incoming ask under its link's token bucket. Returns `false` (drop silently)
     /// when the link has exhausted its budget or the pending queue is full.
     pub fn enqueue_at(&mut self, link_id: u64, env: wire::Envelope, now: Instant) -> bool {
+        if !self.is_own(&env.sender) {
+            self.refresh_own_files(now);
+        }
         let own = self.is_own(&env.sender);
         let (rate, burst) = if own {
             (OWN_ASK_RATE, OWN_ASK_BURST)
@@ -1054,6 +1090,22 @@ mod tests {
         // After 1 second refill, stranger link is admitted again.
         assert!(sched.enqueue_at(10, mk_env(&stranger_kp, 5), t0 + Duration::from_secs(1)));
         assert!(!sched.enqueue_at(10, mk_env(&stranger_kp, 6), t0 + Duration::from_secs(1)));
+
+        // A device whose key file appears after the Core started gets the owner's budget once
+        // the file is re-read (at most once a second).
+        let dir = std::env::temp_dir().join(format!("own-{}", hex::encode(rand::random::<[u8; 6]>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("late.pub");
+        let mut late = AskScheduler::new(HashSet::new());
+        late.own_files = vec![f.to_string_lossy().to_string()];
+        assert!(late.enqueue_at(30, mk_env(&stranger_kp, 1), t0));
+        assert!(!late.is_own(&stranger_hex));
+        std::fs::write(&f, &stranger_hex).unwrap();
+        assert!(late.enqueue_at(30, mk_env(&stranger_kp, 2), t0 + Duration::from_millis(500)));
+        assert!(!late.is_own(&stranger_hex), "re-read at most once a second");
+        assert!(late.enqueue_at(30, mk_env(&stranger_kp, 3), t0 + Duration::from_secs(2)));
+        assert!(late.is_own(&stranger_hex));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -22,7 +22,7 @@ if [ -n "$RELAY_STANDIN" ]; then
   $BIN/bitaid-relay 127.0.0.1:7447 2>m3logs/relay.log & PIDS="$!"
 else
   R=--peer; RELAY=127.0.0.1:7700
-  BITAID_PUBKEY_FILE=m3logs/core.pub BITAID_WALLET=w $BIN/bitaid-node --role core --name core --listen-gossip 127.0.0.1:7700 2>m3logs/core.log & PIDS="$!"
+  BITAID_OWN_KEYS_FILE=m3logs/r1.pub,m3logs/caller.pub BITAID_PUBKEY_FILE=m3logs/core.pub BITAID_WALLET=w $BIN/bitaid-node --role core --name core --listen-gossip 127.0.0.1:7700 2>m3logs/core.log & PIDS="$!"
 fi
 sleep 0.5
 # protocol deadlines are block heights: on regtest a block clock makes a block every BLOCK seconds
@@ -77,12 +77,15 @@ if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STA
     LIGHT_PEERS="--peer 127.0.0.1:7701 --peer 127.0.0.1:7702"
   fi
   LIGHT_ENV="BITAID_CHAIN=core BITAID_CORE_KEY=$CORE_PK BITAID_CORE_PEER=127.0.0.1:7700 BITAID_ANCHOR=$ANCHOR_H:$ANCHOR_HASH BITAID_TIP_SOURCES=$TIP_SRCS"
+  # r1 and the caller stand for the Core owner's own phone: each writes its key where the Core reads
+  # its own devices' keys (BITAID_OWN_KEYS_FILE), so its asks get the owner's budget, not a stranger's
+  rm -f m3logs/r1.pub m3logs/caller.pub
   if [ -n "${LIGHT_R1:-}" ]; then
-    R1_ENV="$R1_ENV $LIGHT_ENV"
+    R1_ENV="$R1_ENV $LIGHT_ENV BITAID_PUBKEY_FILE=m3logs/r1.pub"
     R1_PEERS="$LIGHT_PEERS"
   fi
   if [ -n "${LIGHT_CALLER:-}" ]; then
-    CALLER_ENV="$CALLER_ENV $LIGHT_ENV"
+    CALLER_ENV="$CALLER_ENV $LIGHT_ENV BITAID_PUBKEY_FILE=m3logs/caller.pub"
     CALLER_PEERS="$LIGHT_PEERS"
   fi
 fi
