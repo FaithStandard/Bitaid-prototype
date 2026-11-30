@@ -239,12 +239,12 @@ internal fun EnRouteTakeoverScreen(
                 ) {
                     Text("Case offer", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
                     Text(
-                        text = "Bounty: ${FiatDisplay.satsWithApprox(offer.bounty, q)}",
+                        text = "Bounty: ${satsWithApprox(offer.bounty, q)}",
                         fontSize = 13.sp,
                         color = BitaidDark,
                     )
                     Text(
-                        text = "Outcome reward: ${FiatDisplay.satsWithApprox(offer.reward, q)} · Deposit: ${FiatDisplay.satsWithApprox(offer.deposit, q)}",
+                        text = "Outcome reward: ${satsWithApprox(offer.reward, q)} · Deposit: ${satsWithApprox(offer.deposit, q)}",
                         fontSize = 12.sp,
                         color = BitaidMuted,
                     )
@@ -338,4 +338,9 @@ private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Doub
         cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
         sin(dLon / 2.0) * sin(dLon / 2.0)
     return 2.0 * r * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+}
+
+private fun satsWithApprox(sats: Long, q: com.bitaid.app.FiatQuote?): String {
+    val fiat = q?.formatApprox(sats)?.text
+    return if (fiat != null) "${formatSats(sats)} sats ($fiat)" else "${formatSats(sats)} sats"
 }

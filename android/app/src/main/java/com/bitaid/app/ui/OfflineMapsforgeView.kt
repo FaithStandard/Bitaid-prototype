@@ -16,6 +16,7 @@ import org.mapsforge.core.graphics.Style
 import org.mapsforge.core.model.BoundingBox
 import org.mapsforge.core.model.LatLong
 import org.mapsforge.core.model.Point
+import org.mapsforge.core.model.Rotation
 import org.mapsforge.map.android.graphics.AndroidGraphicFactory
 import org.mapsforge.map.android.util.AndroidUtil
 import org.mapsforge.map.android.view.MapView
@@ -68,6 +69,7 @@ private class ScrimLayer(private val argbColor: Int) : Layer() {
         zoomLevel: Byte,
         canvas: Canvas,
         topLeftPoint: Point,
+        rotation: Rotation,
     ) {
         canvas.fillColor(argbColor)
     }
