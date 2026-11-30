@@ -74,4 +74,6 @@ object NativeBridge {
         expectedSha256: String,
         cb: MapDownloadCallback,
     ): String
+    external fun startCoreApp(configJson: String): String
+    external fun stopCoreApp()
 }

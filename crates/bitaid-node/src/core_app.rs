@@ -15,7 +15,6 @@
 //!   listener (`tier2_server`) on its own port separate from the 64-slot bonded gossip port.
 
 use crate::chain::Rpc;
-use crate::light_server::LightBackend;
 use crate::proof_cache::{CachedLightBackend, ProofCache};
 use crate::tier2_server::{self, Tier2Config, Tier2Handle, Tier2StatsSnapshot};
 use bitaid_core::outputs;
@@ -27,7 +26,9 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,12 +456,40 @@ impl CoreRuntime {
     }
 }
 
-/// Starts the Bitaid Core app HTTP dashboard + optional stateless Tier-2 `LightAsk` listener
-/// and blocks serving requests until the process exits.
-pub fn run(cfg: CoreAppConfig) -> Result<(), String> {
+pub struct CoreAppHandle {
+    pub dashboard_url: String,
+    pub core_pubkey: String,
+    pub lan_code: Option<String>,
+    stop: Arc<AtomicBool>,
+}
+
+impl CoreAppHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for CoreAppHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn resolve_own_keys_path(data_dir: &Path) -> PathBuf {
+    if let Ok(env_paths) = crate::config::var("BITAID_OWN_KEYS_FILE") {
+        if let Some(first) = env_paths.split(',').map(str::trim).find(|s| !s.is_empty()) {
+            return PathBuf::from(first);
+        }
+    }
+    data_dir.join("own.keys")
+}
+
+/// Spawns the Bitaid Core app HTTP dashboard + optional stateless Tier-2 `LightAsk` listener
+/// on a background thread and returns a handle that stops both cleanly when dropped or stopped.
+pub fn spawn_background(cfg: CoreAppConfig) -> Result<CoreAppHandle, String> {
     let kp = load_or_create_identity(&cfg.data_dir)?;
     let core_pubkey = kp.x_only_public_key().0.to_string();
-    let own_keys_path = cfg.data_dir.join("own_keys.txt");
+    let own_keys_path = resolve_own_keys_path(&cfg.data_dir);
     let proof_cache = Arc::new(ProofCache::open(cfg.data_dir.join("proof_cache"))?);
 
     let rpc = cfg
@@ -472,7 +501,7 @@ pub fn run(cfg: CoreAppConfig) -> Result<(), String> {
 
     let tier2 = match (&cfg.tier2_bind, &rpc) {
         (Some(bind), Some(r)) => {
-            let cached = Arc::new(CachedLightBackend::new(ArcRpc(r.clone()), proof_cache.clone()));
+            let cached = Arc::new(CachedLightBackend::new(r.clone(), proof_cache.clone()));
             let handle = tier2_server::spawn(bind, cached, kp, Tier2Config::default())?;
             eprintln!(
                 "bitaid-core-app: stateless Tier-2 LightAsk listener on {}",
@@ -485,13 +514,23 @@ pub fn run(cfg: CoreAppConfig) -> Result<(), String> {
 
     let server = Server::http(&cfg.http_bind)
         .map_err(|e| format!("bind Core dashboard on {}: {e}", cfg.http_bind))?;
-    eprintln!("bitaid-core-app: dashboard at http://{}/", cfg.http_bind);
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| cfg.http_bind.clone());
+    let dashboard_url = format!("http://{bound}/");
+    let lan_code = cfg.lan_code.clone();
+    eprintln!("bitaid-core-app: dashboard at {dashboard_url}");
     eprintln!("bitaid-core-app: Core pubkey {core_pubkey}");
     eprintln!("bitaid-core-app: BITAID_OWN_KEYS_FILE={}", own_keys_path.display());
-    if let Some(code) = &cfg.lan_code {
-        eprintln!("bitaid-core-app: LAN pairing code = {code} (open http://{}/?code={code})", cfg.http_bind);
+    if let Some(code) = &lan_code {
+        eprintln!("bitaid-core-app: LAN pairing code = {code} (open {dashboard_url}?code={code})");
     }
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let pubkey_ret = core_pubkey.clone();
     let rt = CoreRuntime {
         cfg,
         core_pubkey,
@@ -501,42 +540,33 @@ pub fn run(cfg: CoreAppConfig) -> Result<(), String> {
         tier2,
     };
 
-    for req in server.incoming_requests() {
-        handle_http(&rt, req);
-    }
-    Ok(())
+    std::thread::Builder::new()
+        .name("bitaid-core-dashboard".into())
+        .spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match server.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Some(req)) => handle_http(&rt, req),
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("spawn Core dashboard thread: {e}"))?;
+
+    Ok(CoreAppHandle {
+        dashboard_url,
+        core_pubkey: pubkey_ret,
+        lan_code,
+        stop,
+    })
 }
 
-/// Thin `LightBackend` adapter for `Arc<Rpc>`.
-struct ArcRpc(Arc<Rpc>);
-
-impl LightBackend for ArcRpc {
-    fn tip(&self) -> Result<(u32, String), String> {
-        self.0.tip()
-    }
-    fn active_header_height(&self, block_hash: &str) -> Option<u32> {
-        self.0.active_header_height(block_hash)
-    }
-    fn block_hash_at(&self, height: u32) -> Option<String> {
-        self.0.block_hash_at(height)
-    }
-    fn raw_header(&self, block_hash: &str) -> Option<Vec<u8>> {
-        self.0.raw_header(block_hash)
-    }
-    fn raw_tx_and_block(&self, txid: &str) -> Option<(Vec<u8>, String, u32)> {
-        self.0.raw_tx_and_block(txid)
-    }
-    fn merkle_proof(&self, txid: &str, block_hash: &str) -> Option<Vec<u8>> {
-        self.0.merkle_proof(txid, block_hash)
-    }
-    fn output_state(&self, op: &bitcoin::OutPoint) -> Result<Option<u32>, String> {
-        self.0.output_state(op)
-    }
-    fn case_record_txs(&self, case_id: &str, from_height: u32) -> Vec<(String, u32, u32)> {
-        self.0.case_record_txs(case_id, from_height)
-    }
-    fn anchor_record_txs(&self, from_height: u32) -> Vec<(String, u32, u32)> {
-        self.0.anchor_record_txs(from_height)
+/// Starts the Bitaid Core app HTTP dashboard + optional stateless Tier-2 `LightAsk` listener
+/// and blocks serving requests until the process exits.
+pub fn run(cfg: CoreAppConfig) -> Result<(), String> {
+    let _handle = spawn_background(cfg)?;
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
     }
 }
 
@@ -637,7 +667,7 @@ fn handle_http(rt: &CoreRuntime, mut req: Request) {
                 respond_json(req, 503, json!({ "error": "bitcoind RPC not configured" }));
                 return;
             };
-            let cached = CachedLightBackend::new(ArcRpc(rpc.clone()), rt.proof_cache.clone());
+            let cached = CachedLightBackend::new(rpc.clone(), rt.proof_cache.clone());
             if cached.pin_confirmed_tx(txid) {
                 respond_json(
                     req,

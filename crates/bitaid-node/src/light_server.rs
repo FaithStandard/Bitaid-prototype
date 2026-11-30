@@ -535,13 +535,57 @@ pub fn answer_ask<B: LightBackend>(
     }
 }
 
+impl LightBackend for Arc<Rpc> {
+    fn tip(&self) -> Result<(u32, String), String> {
+        (**self).tip()
+    }
+    fn active_header_height(&self, block_hash: &str) -> Option<u32> {
+        (**self).active_header_height(block_hash)
+    }
+    fn block_hash_at(&self, height: u32) -> Option<String> {
+        (**self).block_hash_at(height)
+    }
+    fn raw_header(&self, block_hash: &str) -> Option<Vec<u8>> {
+        (**self).raw_header(block_hash)
+    }
+    fn raw_tx_and_block(&self, txid: &str) -> Option<(Vec<u8>, String, u32)> {
+        (**self).raw_tx_and_block(txid)
+    }
+    fn merkle_proof(&self, txid: &str, block_hash: &str) -> Option<Vec<u8>> {
+        (**self).merkle_proof(txid, block_hash)
+    }
+    fn output_state(&self, op: &OutPoint) -> Result<Option<u32>, String> {
+        (**self).output_state(op)
+    }
+    fn case_record_txs(&self, case_id: &str, from_height: u32) -> Vec<(String, u32, u32)> {
+        (**self).case_record_txs(case_id, from_height)
+    }
+    fn anchor_record_txs(&self, from_height: u32) -> Vec<(String, u32, u32)> {
+        (**self).anchor_record_txs(from_height)
+    }
+}
+
 /// Spawns a background thread that answers incoming link-local `LightAsk` messages from `rpc`
-/// and returns each signed `LightAnswer` on the originating link, enforcing the per-link ask budget
-/// and prioritizing the Core owner's registered device keys (`BITAID_OWN_KEYS`).
+/// (wrapped in `ProofCache` when `BITAID_PROOF_CACHE_DIR` is set) and returns each signed
+/// `LightAnswer` on the originating link, enforcing the per-link ask budget and prioritizing
+/// the Core owner's registered device keys (`BITAID_OWN_KEYS` / `BITAID_OWN_KEYS_FILE`).
 pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
     let _ = std::thread::Builder::new()
         .name("bitaid-light-server".into())
         .spawn(move || {
+            let cached = crate::config::var("BITAID_PROOF_CACHE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|dir| match crate::proof_cache::ProofCache::open(&dir) {
+                    Ok(pc) => Some(crate::proof_cache::CachedLightBackend::new(
+                        rpc.clone(),
+                        Arc::new(pc),
+                    )),
+                    Err(e) => {
+                        crate::say!("light-server: proof cache disabled ({e})");
+                        None
+                    }
+                });
             let mut sched = AskScheduler::from_env();
             let mut last_stats = Instant::now();
             loop {
@@ -568,7 +612,10 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                     continue;
                 };
                 let t0 = Instant::now();
-                let res = answer_ask(&*rpc, &keys, &env.msg);
+                let res = match &cached {
+                    Some(cb) => answer_ask(cb, &keys, &env.msg),
+                    None => answer_ask(&*rpc, &keys, &env.msg),
+                };
                 let ms = t0.elapsed().as_millis() as u64;
                 match res {
                     Ok((_, signed)) => {

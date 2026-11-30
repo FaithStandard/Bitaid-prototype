@@ -865,6 +865,115 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_downloadOfflineMap(
     .unwrap_or_else(|_| to_jstring(&mut env, "internal error downloading map"))
 }
 
+static CORE_APP: Mutex<Option<bitaid_node::core_app::CoreAppHandle>> = Mutex::new(None);
+
+/// Starts the embedded Bitaid Core app daemon (local dashboard + optional stateless Tier-2
+/// listener) for a recycled Android phone (`design/core_app.md`).
+/// Returns JSON `{"dashboard_url","core_pubkey","lan_code"}` or `{"error": "..."}`.
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_startCoreApp(
+    mut env: JNIEnv,
+    _class: JClass,
+    config_json: JString,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(raw) = get_string(&mut env, &config_json) else {
+            return to_jstring(&mut env, r#"{"error":"invalid config JSON"}"#);
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return to_jstring(&mut env, r#"{"error":"malformed config JSON"}"#);
+        };
+        let data_dir = v["data_dir"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("./bitaid-core"));
+        let lan = v["lan"].as_bool().unwrap_or(false);
+        let http_bind = v["http_bind"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if lan {
+                    "0.0.0.0:7490".into()
+                } else {
+                    "127.0.0.1:7490".into()
+                }
+            });
+        let lan_code = if lan || (!http_bind.starts_with("127.0.0.1:") && !http_bind.starts_with("[::1]:")) {
+            Some(
+                v["lan_code"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(bitaid_node::core_app::generate_lan_code),
+            )
+        } else {
+            None
+        };
+        let cfg = bitaid_node::core_app::CoreAppConfig {
+            data_dir,
+            http_bind,
+            lan_code,
+            rpc_url: v["rpc_url"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from),
+            wallet: v["wallet"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("w")
+                .to_string(),
+            onion_peer: v["onion_peer"].as_str().unwrap_or("").to_string(),
+            tip_sources: v["tip_sources"].as_str().unwrap_or("").to_string(),
+            tier2_bind: v["tier2_bind"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from),
+            pinned_pool_key: v["pinned_pool_key"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from),
+            include_test_wallet_in_pairing: v["include_test_wallet"].as_bool().unwrap_or(false),
+            profile: bitaid_node::core_app::DeviceProfile::RecycledPhone,
+        };
+
+        let mut slot = CORE_APP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = slot.take() {
+            prev.stop();
+        }
+        match bitaid_node::core_app::spawn_background(cfg) {
+            Ok(handle) => {
+                let resp = serde_json::json!({
+                    "dashboard_url": handle.dashboard_url,
+                    "core_pubkey": handle.core_pubkey,
+                    "lan_code": handle.lan_code,
+                })
+                .to_string();
+                *slot = Some(handle);
+                to_jstring(&mut env, &resp)
+            }
+            Err(e) => {
+                let resp = serde_json::json!({ "error": e }).to_string();
+                to_jstring(&mut env, &resp)
+            }
+        }
+    }))
+    .unwrap_or_else(|_| to_jstring(&mut env, r#"{"error":"internal error starting Core app"}"#))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_stopCoreApp(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(handle) = CORE_APP.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.stop();
+        }
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_onion_target;
