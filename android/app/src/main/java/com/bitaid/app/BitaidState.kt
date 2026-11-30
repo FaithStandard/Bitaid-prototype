@@ -101,7 +101,14 @@ object BitaidState {
 
     fun markAcceptedNow() {
         acceptedAtMs = System.currentTimeMillis()
+        inCase = true
     }
+
+    /** True from accepting a case until the role exits or a new listening round starts: the role
+     *  then owes its vote and collects its pay, and going off duty waits for that. */
+    @Volatile
+    var inCase: Boolean = false
+        private set
 
     fun update(transform: (AppSnapshot) -> AppSnapshot) {
         val next = synchronized(lock) {
@@ -155,6 +162,7 @@ object BitaidState {
                     )
                 }
                 "Fatal" -> {
+                    inCase = false
                     val text = obj.optString("text")
                     cur.copy(
                         status = ServiceStatus.FAULT,
@@ -173,6 +181,7 @@ object BitaidState {
                     )
                 }
                 "Listening" -> {
+                    inCase = false
                     val home = obj.optString("home")
                     val cells = obj.optInt("cells")
                     cur.copy(
@@ -315,6 +324,7 @@ object BitaidState {
                 "RoleExited" -> {
                     val code = obj.optInt("code")
                     val line = "[app] role exited with code $code"
+                    inCase = false
                     cur.copy(
                         alert = null,
                         location = null,
