@@ -1,7 +1,10 @@
 package com.bitaid.app.ui
 
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +55,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -64,7 +68,10 @@ import com.bitaid.app.AppSnapshot
 import com.bitaid.app.BallotPrompt
 import com.bitaid.app.FiatDisplay
 import com.bitaid.app.FiatQuote
+import com.bitaid.app.OfflineMapStore
 import com.bitaid.app.ServiceStatus
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
 
 data class AppFormState(
@@ -113,6 +120,10 @@ fun MainAppScaffold(
     onToggleQuickTheme: () -> Unit,
     mapCenter: Pair<Double, Double>?,
     onLocate: () -> Unit,
+    phonePubkeyHex: String,
+    onCopyPhonePubkey: () -> Unit,
+    onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
+    onDeleteOfflineMap: () -> Unit,
     onStartCaller: () -> Unit,
     pendingCountdown: Pair<String, Long>?,
     onFingerprintSos: () -> Unit,
@@ -217,6 +228,7 @@ fun MainAppScaffold(
                     form = form,
                     mapCenter = mapCenter,
                     onLocate = onLocate,
+                    onDownloadRegionMap = onDownloadRegionMap,
                     needsBatteryExemption = needsBatteryExemption,
                     onRequestBatteryExemption = onRequestBatteryExemption,
                     onToggleDuty = onToggleDuty,
@@ -237,6 +249,10 @@ fun MainAppScaffold(
                     onFormChange = onFormChange,
                     rpcStored = rpcStored,
                     onSaveRpc = onSaveRpc,
+                    phonePubkeyHex = phonePubkeyHex,
+                    onCopyPhonePubkey = onCopyPhonePubkey,
+                    onDownloadRegionMap = onDownloadRegionMap,
+                    onDeleteOfflineMap = onDeleteOfflineMap,
                     onScanQr = onScanQr,
                     onPasteConfig = onPasteConfig,
                     onCopyReport = onCopyReport,
@@ -781,6 +797,10 @@ private fun SettingsTabBody(
     onFormChange: (AppFormState) -> Unit,
     rpcStored: Boolean,
     onSaveRpc: (String) -> Unit,
+    phonePubkeyHex: String,
+    onCopyPhonePubkey: () -> Unit,
+    onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
+    onDeleteOfflineMap: () -> Unit,
     onScanQr: () -> Unit,
     onPasteConfig: () -> Unit,
     onCopyReport: () -> Unit,
@@ -793,6 +813,8 @@ private fun SettingsTabBody(
     var showAutoAcceptDialog by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
     var showDetails by remember { mutableStateOf(false) }
+    var customMapUrl by remember { mutableStateOf("") }
+    var customMapSha by remember { mutableStateOf("") }
 
     if (showAutoAcceptDialog) {
         AlertDialog(
@@ -908,6 +930,110 @@ private fun SettingsTabBody(
         }
         PlainField("Wallet name", "Leave as is unless you changed it.", form.wallet) {
             onFormChange(form.copy(wallet = it))
+        }
+    }
+
+    // This phone's identity key card (register in Core's BITAID_OWN_KEYS_FILE for owner ask budget)
+    if (phonePubkeyHex.length == 64) {
+        SettingsCard(
+            "This phone's key",
+            "Register this public key on your home Core (BITAID_OWN_KEYS_FILE) so this phone gets priority owner rate limits instead of stranger limits.",
+        ) {
+            val qrBmp = remember(phonePubkeyHex) { encodeQrBitmap(phonePubkeyHex, 280) }
+            if (qrBmp != null) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.White,
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Image(
+                            bitmap = qrBmp.asImageBitmap(),
+                            contentDescription = "Phone identity public key QR",
+                            modifier = Modifier
+                                .padding(10.dp)
+                                .size(150.dp),
+                        )
+                    }
+                }
+            }
+            Text(
+                text = phonePubkeyHex,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = BitaidMuted,
+            )
+            OutlinedButton(
+                onClick = onCopyPhonePubkey,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, BitaidBorder),
+            ) {
+                Text("Copy phone key", color = BitaidDark)
+            }
+        }
+    }
+
+    // Offline regional OpenStreetMap card (downloaded once over Tor, verified by SHA-256, 100% offline)
+    SettingsCard(
+        "Offline street map",
+        "Downloaded once over Tor and verified before use. Renders 100% offline with zero network calls. Map data © OpenStreetMap contributors (ODbL).",
+    ) {
+        val ms = snap.offlineMap
+        if (ms.installedMapPath != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Installed: ${ms.installedRegionName ?: "Regional map"}",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BitaidDark,
+                )
+                OutlinedButton(onClick = onDeleteOfflineMap, shape = RoundedCornerShape(10.dp)) {
+                    Text("Delete", color = BitaidRed)
+                }
+            }
+        } else {
+            OfflineMapStore.REGIONS.forEach { reg ->
+                OutlinedButton(
+                    onClick = {
+                        onDownloadRegionMap(reg.id, reg.name, reg.defaultUrl, reg.sha256)
+                    },
+                    enabled = ms.downloadingRegionId == null,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, BitaidBorder),
+                ) {
+                    Text(
+                        "Download ${reg.name} (~${reg.approxMb} MB over Tor)",
+                        color = BitaidDark,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        }
+        PlainField("Custom archivist / .onion .map URL (optional)", "Use a local or archivist mirror over Tor.", customMapUrl) {
+            customMapUrl = it
+        }
+        PlainField("Expected SHA-256 (optional)", "64-hex digest; download is deleted if it does not match.", customMapSha) {
+            customMapSha = it
+        }
+        if (customMapUrl.isNotBlank()) {
+            Button(
+                onClick = {
+                    onDownloadRegionMap("custom", "Custom region", customMapUrl.trim(), customMapSha.trim())
+                },
+                enabled = ms.downloadingRegionId == null,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+            ) {
+                Text("Download custom .map over Tor")
+            }
+        }
+        if (!ms.error.isNullOrBlank()) {
+            Text(ms.error, fontSize = 12.sp, color = BitaidRed)
         }
     }
 
@@ -1157,5 +1283,20 @@ private fun PlainField(
             keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+private fun encodeQrBitmap(content: String, sizePx: Int): Bitmap? {
+    return try {
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        for (y in 0 until sizePx) {
+            for (x in 0 until sizePx) {
+                bmp.setPixel(x, y, if (matrix[x, y]) AndroidColor.BLACK else AndroidColor.WHITE)
+            }
+        }
+        bmp
+    } catch (_: Exception) {
+        null
     }
 }

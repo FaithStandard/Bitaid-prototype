@@ -190,6 +190,16 @@ pub fn reach_cell_polygons_json(lat: f64, lon: f64, reach_m: u64) -> String {
     .to_string()
 }
 
+/// Derives the 64-char lowercase x-only public key hex from a 64-char secret key hex,
+/// so the Android app can display its identity pubkey for `BITAID_OWN_KEYS_FILE` pairing.
+pub fn derive_xonly_pubkey_hex(secret_hex: &str) -> Option<String> {
+    let bytes = hex::decode(secret_hex.trim()).ok()?;
+    let secp = Secp256k1::new();
+    let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &bytes).ok()?;
+    let (xonly, _) = kp.x_only_public_key();
+    Some(hex::encode(xonly.serialize()))
+}
+
 /// Computes the age of a position timestamp in seconds. Returns `None` if `pos_at == 0`
 /// (unknown) or if `pos_at` is more than 30 s in the future (clock skew / forged future time).
 pub(crate) fn position_age_secs(now_secs: u64, pos_at_secs: u64) -> Option<u64> {
@@ -7510,7 +7520,13 @@ fn caller(mut n: Node) -> i32 {
     n.log(&format!(
         "pool ready; alerting in {delay} s so responders can start listening"
     ));
-    std::thread::sleep(secs(delay));
+    let delay_end = Instant::now() + secs(delay);
+    while Instant::now() < delay_end {
+        let left = delay_end
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250));
+        n.pull(left);
+    }
     // --min-arbs N: wait (up to --setup-wait) until N arbitrators have registered their bonds, so an
     // escalation finds enough to seat; on a slow chain some post theirs an hour after the pool forms
     let min_arbs = num("--min-arbs", 0usize);
