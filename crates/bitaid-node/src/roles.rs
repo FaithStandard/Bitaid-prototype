@@ -180,6 +180,16 @@ fn hierarchy_pad_m(res: h3o::Resolution) -> f64 {
     }
 }
 
+/// `Some(distance to the alert's cell)` when even the nearest point of that cell is farther than
+/// the reach plus the position's accuracy; `None` when it may be within reach (or the cell does
+/// not parse, which the alert checks reject elsewhere).
+pub(crate) fn beyond_reach_m(lat: f64, lon: f64, accuracy_m: f64, reach_m: u64, cell: &str) -> Option<f64> {
+    let c: h3o::CellIndex = cell.parse().ok()?;
+    let d = metres_to_cell(lat, lon, c);
+    let slack = if accuracy_m.is_finite() && accuracy_m > 0.0 { accuracy_m } else { 0.0 };
+    (d > reach_m as f64 + slack).then_some(d)
+}
+
 /// Every cell at `res` that reaches within `reach_m` metres of `(lat, lon)`, grown outward from the
 /// home cell; stops early once more than `cap` cells are needed.
 fn cover_at(lat: f64, lon: f64, reach_m: f64, res: h3o::Resolution, cap: usize) -> (h3o::CellIndex, Vec<h3o::CellIndex>) {
@@ -8515,6 +8525,13 @@ fn responder(mut n: Node) -> i32 {
             Ok(a) if a.fallback_height < cur_h + funding_margin() => {
                 n.log("alert whose funding fallback is too near; ignored")
             }
+            // beyond my reach: the subscribed cells overshoot the reach circle a little, and the
+            // alert's own (finest) cell says how far it is to within a cell, before any location is
+            // asked for; like a bounty under my minimum, it is dropped quietly
+            Ok(a) if beyond_reach_m(lat, lon, pos_accuracy_m, reach_m, &a.cell).is_some() => {
+                let d = beyond_reach_m(lat, lon, pos_accuracy_m, reach_m, &a.cell).unwrap_or(0.0);
+                n.log(&format!("alert beyond my reach ({:.0} m to its cell, reach {reach_m} m); ignored", d))
+            }
             Ok(a) if a.template.pots[2] >= min_bounty
                 && amt("--bond", RESPONDER_BOND) < case::exposure_bond(&a, crate::sats(BOND_FLOOR)) =>
             {
@@ -9556,6 +9573,17 @@ mod auto_accept_tests {
         assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
         assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), target, 0, pots, 0, 0, 0).is_err());
         assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), None, 200, pots, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn alerts_beyond_the_reach_are_dropped_by_their_cell() {
+        let (lat, lon) = (13.6929, -89.2182);
+        let near = cell_of(lat + 900.0 / 111_320.0, lon).to_string();
+        let far = cell_of(lat + 2_000.0 / 111_320.0, lon).to_string();
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, &near).is_none(), "900 m alert is within a 1 km reach");
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, &far).is_some(), "2 km alert is beyond a 1 km reach");
+        assert!(beyond_reach_m(lat, lon, 1_500.0, 1_000, &far).is_none(), "a poor fix widens the margin");
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, "not-a-cell").is_none());
     }
 
     #[test]
