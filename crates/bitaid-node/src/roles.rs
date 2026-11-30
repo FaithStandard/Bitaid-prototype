@@ -3024,6 +3024,23 @@ fn sign_set(
 }
 
 /// Waits for the oracle's attestations and completes and broadcasts the matching payouts.
+/// How long to wait for the attested outcome: `--settle-wait` seconds, but never less than the
+/// case's own windows (attending vote, reveal, dispute and review delay, plus a few blocks for the
+/// pool to attest) at twice the chain's block spacing. A fixed wait in seconds ran out on a slower
+/// chain seconds before the attestation came, and then no one broadcast the payouts.
+fn settle_wait(n: &Node, a: &Alerted) -> Duration {
+    let t = &a.template;
+    let blocks = (t.commit_blocks + t.reveal_blocks + t.dispute_blocks + t.review_delay + 6) as u64;
+    let block_secs: u64 = match &n.light {
+        Some(cl) => cl.median_block_spacing_secs().max(1),
+        None => match n.rpc.network() {
+            bitcoin::Network::Regtest => 2,
+            _ => 600,
+        },
+    };
+    secs(num("--settle-wait", 7200u64).max(blocks * block_secs * 2))
+}
+
 fn settle(
     n: &mut Node,
     a: &Alerted,
@@ -3058,7 +3075,7 @@ fn settle(
         &indices,
         // the outcome is attested once the case is final, which may be several tiers on: waited for
         // as long as a case may take, and over as soon as the attestations come
-        secs(num("--settle-wait", 7200u64)),
+        settle_wait(n, a),
     );
     for note in &notes {
         n.log(note);

@@ -288,6 +288,9 @@ class BitaidService : Service() {
             put("--exit-after"); put("86400")
             put("--settle-wait"); put("1800")
             if (cfg.role == "responder") {
+                // a payee broadcasts its own payouts once attested, rather than relying on the caller
+                // still being online (it may have stopped waiting, or lost its connection)
+                put("--broadcast")
                 put("--ask-accept")
                 put("--ask-vote")
                 if (cfg.reachM > 0L) {
