@@ -90,8 +90,8 @@ internal fun OfflineMapsforgeReachView(
 
             // Keep index 0 (TileRendererLayer), rebuild lightweight H3 + reach overlays cleanly.
             val layers = mv.layerManager.layers
-            while (layers.size > 1) {
-                layers.remove(layers.size - 1)
+            while (layers.size() > 1) {
+                layers.remove(layers.size() - 1)
             }
 
             val gf = AndroidGraphicFactory.INSTANCE
