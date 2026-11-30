@@ -27,6 +27,7 @@ pub enum Event {
         deposit: u64,
         reward: u64,
         bounty: u64,
+        intervener_pct: u8,
         distance_m: Option<u32>,
         position_age_secs: Option<u64>,
         my_lat: Option<f64>,
@@ -44,6 +45,7 @@ pub enum Event {
         deposit: u64,
         reward: u64,
         bounty: u64,
+        intervener_pct: u8,
     },
     /// the exact location, opened the moment it arrives (§13): what the responder drives to
     Location { node: String, case: String, lat: f64, lon: f64 },

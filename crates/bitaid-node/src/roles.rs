@@ -7677,7 +7677,8 @@ fn caller(mut n: Node) -> i32 {
             amt("--reward", 600_000),
             amt("--bounty", 300_000),
         ],
-        intervener_pct: 70,
+        // interveners' share of the bounty (the rest to documenters), as the caller chose: 50..=90
+        intervener_pct: num("--intervener-pct", 70u8).clamp(50, 90),
         good_faith_pct: 50,
         max_signers: num("--max-signers", 5u8),
         joining_window: num("--window", 15u32),
@@ -8716,6 +8717,7 @@ fn responder(mut n: Node) -> i32 {
                                 deposit: a.template.pots[0],
                                 reward: a.template.pots[1],
                                 bounty: a.template.pots[2],
+                                intervener_pct: a.template.intervener_pct,
                             });
                             break (a, sealed_point, loc_detail, req_t.elapsed());
                         }
@@ -8742,6 +8744,7 @@ fn responder(mut n: Node) -> i32 {
                     deposit: a.template.pots[0],
                     reward: a.template.pots[1],
                     bounty: a.template.pots[2],
+                    intervener_pct: a.template.intervener_pct,
                     distance_m: dist_m,
                     position_age_secs: pos_age,
                     my_lat: Some(lat),

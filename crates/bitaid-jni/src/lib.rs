@@ -184,6 +184,7 @@ enum WireEvent {
         deposit: u64,
         reward: u64,
         bounty: u64,
+        intervener_pct: u8,
         distance_m: Option<u32>,
         position_age_secs: Option<u64>,
         my_lat: Option<f64>,
@@ -200,6 +201,7 @@ enum WireEvent {
         deposit: u64,
         reward: u64,
         bounty: u64,
+        intervener_pct: u8,
     },
     Location {
         node: String,
@@ -287,6 +289,7 @@ impl From<Event> for WireEvent {
                 deposit,
                 reward,
                 bounty,
+                intervener_pct,
                 distance_m,
                 position_age_secs,
                 my_lat,
@@ -301,6 +304,7 @@ impl From<Event> for WireEvent {
                 deposit,
                 reward,
                 bounty,
+                intervener_pct,
                 distance_m,
                 position_age_secs,
                 my_lat,
@@ -317,6 +321,7 @@ impl From<Event> for WireEvent {
                 deposit,
                 reward,
                 bounty,
+                intervener_pct,
             } => WireEvent::AutoAccepted {
                 node,
                 case,
@@ -325,6 +330,7 @@ impl From<Event> for WireEvent {
                 deposit,
                 reward,
                 bounty,
+                intervener_pct,
             },
             Event::Location {
                 node,

@@ -1,6 +1,7 @@
 package com.bitaid.app
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -44,6 +45,8 @@ import com.bitaid.app.ui.DarkBitaidPalette
 import com.bitaid.app.ui.LightBitaidPalette
 import com.bitaid.app.ui.MainAppScaffold
 import com.bitaid.app.ui.PairByQrScreen
+import com.bitaid.app.ui.PermissionChecklistState
+import com.bitaid.app.ui.PermissionsChecklistScreen
 import com.bitaid.app.ui.ResponderEquipmentCheckScreen
 import com.bitaid.app.ui.RoleChoiceScreen
 import com.journeyapps.barcodescanner.ScanContract
@@ -71,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingSosCountdown by mutableStateOf<Pair<String, Long>?>(null)
     private var mapCenter by mutableStateOf<Pair<Double, Double>?>(null)
     private var navPrivacyAck by mutableStateOf(false)
+    private var showPermissionsSheet by mutableStateOf(false)
     private var bioPromptActive = false
     private var abandonedSosAttempts = 0
 
@@ -83,7 +87,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestRuntimePermissions()
+        // Allow full-screen emergency alerts to wake a locked phone (Android 8.1+).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         try {
             secretStore = KeystoreSecretStore(applicationContext)
         } catch (e: Exception) {
@@ -138,6 +146,12 @@ class MainActivity : AppCompatActivity() {
                 val freeMb = freeStorageMb()
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 val needsBattery = !pm.isIgnoringBatteryOptimizations(packageName)
+                val permState = buildPermissionChecklistState(
+                    hasFineLoc = hasFineLoc,
+                    hasCamPerm = hasCamPerm,
+                    hasMicPerm = hasMicPerm,
+                    hasBattery = !needsBattery,
+                )
 
                 // Single-shot map position when opening Responder Home (no continuous background tracking)
                 LaunchedEffect(onboardingStep, activeTab) {
@@ -182,6 +196,23 @@ class MainActivity : AppCompatActivity() {
                             completeOnboarding(goToTab = "settings")
                         },
                         onContinue = {
+                            onboardingStep = STEP_PERMS
+                        },
+                    )
+                    STEP_PERMS -> PermissionsChecklistScreen(
+                        state = permState,
+                        isOnboarding = true,
+                        onRequestFineLocation = { requestFineLocationPermission() },
+                        onRequestBackgroundLocation = { requestBackgroundLocationPermission() },
+                        onRequestNotifications = { requestNotificationsPermission() },
+                        onRequestMicrophone = { requestSinglePermission(Manifest.permission.RECORD_AUDIO, 204) },
+                        onRequestCamera = { requestSinglePermission(Manifest.permission.CAMERA, 205) },
+                        onRequestBatteryExemption = { requestBatteryExemption() },
+                        onOpenFullScreenIntentSettings = { openFullScreenIntentSettings() },
+                        onOpenAlertChannelDndSettings = { openAlertChannelSettings() },
+                        onOpenAppInfo = { openAppSettings() },
+                        onBack = { onboardingStep = STEP_PAIR },
+                        onContinue = {
                             if (selectedRole == MODE_RESPONDER) {
                                 onboardingStep = STEP_EQUIP
                             } else {
@@ -194,11 +225,27 @@ class MainActivity : AppCompatActivity() {
                         hasCameraPermission = hasCamPerm,
                         hasMicPermission = hasMicPerm,
                         freeStorageMb = freeMb,
-                        onBack = { onboardingStep = STEP_PAIR },
+                        onBack = { onboardingStep = STEP_PERMS },
                         onRequestPermissions = { requestEquipmentPermissions() },
                         onContinue = { completeOnboarding(goToTab = MODE_RESPONDER) },
                     )
-                    else -> MainAppScaffold(
+                    else -> if (showPermissionsSheet) {
+                        PermissionsChecklistScreen(
+                            state = permState,
+                            isOnboarding = false,
+                            onRequestFineLocation = { requestFineLocationPermission() },
+                            onRequestBackgroundLocation = { requestBackgroundLocationPermission() },
+                            onRequestNotifications = { requestNotificationsPermission() },
+                            onRequestMicrophone = { requestSinglePermission(Manifest.permission.RECORD_AUDIO, 204) },
+                            onRequestCamera = { requestSinglePermission(Manifest.permission.CAMERA, 205) },
+                            onRequestBatteryExemption = { requestBatteryExemption() },
+                            onOpenFullScreenIntentSettings = { openFullScreenIntentSettings() },
+                            onOpenAlertChannelDndSettings = { openAlertChannelSettings() },
+                            onOpenAppInfo = { openAppSettings() },
+                            onBack = { showPermissionsSheet = false },
+                            onContinue = { showPermissionsSheet = false },
+                        )
+                    } else MainAppScaffold(
                         activeTab = activeTab,
                         onSelectTab = { tab ->
                             activeTab = tab
@@ -295,6 +342,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         },
                         onAcceptAlert = { a ->
+                            EmergencyAlarm.stop(this)
                             BitaidState.markAcceptedNow()
                             NativeBridge.sendAccept(a.caseId)
                             BitaidState.update {
@@ -305,6 +353,7 @@ class MainActivity : AppCompatActivity() {
                                         deposit = a.deposit,
                                         bounty = a.bounty,
                                         reward = a.reward,
+                                        intervenerPct = a.intervenerPct,
                                     ),
                                     status = ServiceStatus.ACTIVE_CASE,
                                     statusDetail = "Confirmed — joining case",
@@ -312,6 +361,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         },
                         onDeclineAlert = { a ->
+                            EmergencyAlarm.stop(this)
                             NativeBridge.sendDecline(a.caseId)
                             BitaidState.update { it.copy(alert = null) }
                         },
@@ -336,6 +386,8 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                         },
+                        onSilenceAlarm = { EmergencyAlarm.stop(this) },
+                        onOpenPermissions = { showPermissionsSheet = true },
                         onScanQr = { launchQrScanner() },
                         onPasteConfig = { pasteLightConfigFromClipboard() },
                         onCopyReport = { copyLogsToClipboard() },
@@ -679,6 +731,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_MIN_BOUNTY, f.minBounty.trim().toLongOrNull() ?: 1L)
             putExtra(BitaidService.EXTRA_CALLER_DEPOSIT, f.callerDeposit)
             putExtra(BitaidService.EXTRA_CALLER_BOUNTY, f.callerBounty)
+            putExtra(BitaidService.EXTRA_CALLER_INTERVENER_PCT, f.callerIntervenerPct)
             putExtra(BitaidService.EXTRA_CALLER_REWARD, f.callerReward)
             if (pos != null) {
                 putExtra(BitaidService.EXTRA_HAS_LOC, true)
@@ -946,6 +999,7 @@ class MainActivity : AppCompatActivity() {
             callerDeposit = p.getLong("caller_deposit", 100_000L),
             callerBounty = p.getLong("caller_bounty", 300_000L),
             callerReward = p.getLong("caller_reward", 600_000L),
+            callerIntervenerPct = p.getInt("caller_intervener_pct", 70).coerceIn(50, 90),
             sosFallback = p.getString("sos_fallback", "hold").orEmpty(),
             normalPin = p.getString("normal_pin", "").orEmpty(),
             duressPin = p.getString("duress_pin", "").orEmpty(),
@@ -1012,6 +1066,7 @@ class MainActivity : AppCompatActivity() {
             .putLong("caller_deposit", f.callerDeposit)
             .putLong("caller_bounty", f.callerBounty)
             .putLong("caller_reward", f.callerReward)
+            .putInt("caller_intervener_pct", f.callerIntervenerPct)
             .putString("sos_fallback", f.sosFallback)
             .putString("normal_pin", f.normalPin)
             .putString("duress_pin", f.duressPin)
@@ -1021,12 +1076,101 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
+    private fun buildPermissionChecklistState(
+        hasFineLoc: Boolean,
+        hasCamPerm: Boolean,
+        hasMicPerm: Boolean,
+        hasBattery: Boolean,
+    ): PermissionChecklistState {
+        val hasBgLoc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+        } else {
+            hasFineLoc
+        }
+        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val hasFsi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.canUseFullScreenIntent()
+        } else {
+            true
+        }
+        val mfg = Build.MANUFACTURER.lowercase()
+        val isXiaomi = mfg.contains("xiaomi") || mfg.contains("redmi") || mfg.contains("poco")
+        return PermissionChecklistState(
+            hasFineLocation = hasFineLoc,
+            hasBackgroundLocation = hasBgLoc,
+            hasNotifications = hasNotif,
+            hasMicrophone = hasMicPerm,
+            hasCamera = hasCamPerm,
+            hasBatteryExemption = hasBattery,
+            hasFullScreenIntent = hasFsi,
+            alarmVolumeZero = EmergencyAlarm.isAlarmVolumeZero(this),
+            isXiaomiDevice = isXiaomi,
+        )
+    }
+
+    private fun requestFineLocationPermission() {
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+            201,
+        )
+    }
+
+    private fun requestBackgroundLocationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+                202,
+            )
+        }
+    }
+
+    private fun requestNotificationsPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                203,
+            )
+        }
+    }
+
+    private fun requestSinglePermission(perm: String, reqCode: Int) {
+        ActivityCompat.requestPermissions(this, arrayOf(perm), reqCode)
+    }
+
+    private fun openFullScreenIntentSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            runCatching { startActivity(intent) }.onFailure { openAppSettings() }
+        } else {
+            openAppSettings()
+        }
+    }
+
+    private fun openAlertChannelSettings() {
+        val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, BitaidService.CHANNEL_ALERT)
+        }
+        runCatching { startActivity(intent) }.onFailure { openAppSettings() }
+    }
+
     companion object {
         private const val PREFS = "bitaid_ui_prefs"
         private const val MODE_CALLER = "caller"
         private const val MODE_RESPONDER = "responder"
         private const val STEP_ROLE = "role"
         private const val STEP_PAIR = "pair"
+        private const val STEP_PERMS = "perms"
         private const val STEP_EQUIP = "equip"
         private const val STEP_MAIN = "main"
     }
