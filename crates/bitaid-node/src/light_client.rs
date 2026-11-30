@@ -358,6 +358,7 @@ struct CachedOutput {
 struct LightState {
     headers: HeaderChain,
     credible_tip: (u32, String),
+    last_answer: Option<Instant>,
     txs: HashMap<Txid, CachedTx>,
     outputs: HashMap<OutPoint, CachedOutput>,
     records: HashMap<String, Vec<Trusted<ProvenRecord>>>,
@@ -387,6 +388,8 @@ pub struct CoreLight {
     /// Serializes outbound `LightAsk` round-trips so two threads never race overlapping locators.
     syncing: Mutex<()>,
     asks: AtomicU64,
+    /// answers accepted (verified and applied), to tell lost or slow answers from a quiet chain
+    answers: AtomicU64,
 }
 
 impl CoreLight {
@@ -430,6 +433,7 @@ impl CoreLight {
             state: Mutex::new(LightState {
                 headers,
                 credible_tip: (h, bh.to_string()),
+                last_answer: None,
                 txs: HashMap::new(),
                 outputs: HashMap::new(),
                 records: HashMap::new(),
@@ -445,6 +449,7 @@ impl CoreLight {
             tip_sources: Mutex::new(Vec::new()),
             syncing: Mutex::new(()),
             asks: AtomicU64::new(0),
+            answers: AtomicU64::new(0),
         })
     }
 
@@ -696,10 +701,20 @@ impl CoreLight {
                     }
                     if last_stats.elapsed() >= Duration::from_secs(60) {
                         last_stats = Instant::now();
+                        let (tip, headers_tip, age) = {
+                            let st = cl.state.lock().unwrap();
+                            (
+                                st.credible_tip.0,
+                                st.headers.tip().0,
+                                st.last_answer.map(|t| t.elapsed().as_secs()),
+                            )
+                        };
                         crate::say!(
-                            "chain stats: rpc_calls={}, light_asks={}",
+                            "chain stats: rpc_calls={}, light_asks={}, answers={}, Core tip {tip}, headers {headers_tip}, last answer {}",
                             rpc.call_count(),
-                            cl.ask_count()
+                            cl.ask_count(),
+                            cl.answers.load(Ordering::Relaxed),
+                            age.map(|a| format!("{a} s ago")).unwrap_or_else(|| "never".into())
                         );
                     }
                 }
@@ -852,6 +867,8 @@ impl CoreLight {
             ));
         }
         st.credible_tip = (*tip_height, tip_hash.clone());
+        st.last_answer = Some(Instant::now());
+        self.answers.fetch_add(1, Ordering::Relaxed);
 
         for p in txs {
             if let (Ok(tx), Ok(bh)) = (

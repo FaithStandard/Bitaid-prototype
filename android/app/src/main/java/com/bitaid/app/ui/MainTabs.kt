@@ -193,6 +193,25 @@ fun MainAppScaffold(
                 onToggleQuickTheme = onToggleQuickTheme,
             )
 
+            // a case screen that was put aside stays one tap away, from any tab, until the case ends
+            if (activeLoc != null && enRouteMinimizedCase == activeLoc.caseId) {
+                Button(
+                    onClick = {
+                        enRouteMinimizedCase = null
+                        if (activeTab != "responder") onSelectTab("responder")
+                    },
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
+                ) {
+                    Text(
+                        text = if (snap.ballotDue != null) "Back to your case: your vote is due" else "Back to your case",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
             if (needsPreciseLocation) {
                 Surface(
                     modifier = Modifier
