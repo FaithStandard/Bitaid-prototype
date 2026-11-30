@@ -231,6 +231,9 @@ pub struct LinkTipSource {
     signer_pubkey: String,
     link: LocalLink,
     link_id: u64,
+    /// the worker's address: a link that drops and reconnects comes back under a new link ID, so
+    /// the ID is looked up by address on every check (the one from setup is only a fallback)
+    peer: Option<String>,
     keys: Keypair,
     timeout: Duration,
 }
@@ -247,10 +250,22 @@ impl LinkTipSource {
             signer_pubkey: signer_pubkey.to_ascii_lowercase(),
             link,
             link_id,
+            peer: None,
             keys,
             timeout,
         }
     }
+
+    pub fn with_peer(mut self, peer: String) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+}
+
+/// The current link ID for `peer` (it changes when the link reconnects), else `fallback`.
+fn live_link_id(link: &LocalLink, peer: Option<&str>, fallback: u64) -> u64 {
+    peer.and_then(|p| link.outbound_peers().into_iter().find(|(_, a)| a == p).map(|(id, _)| id))
+        .unwrap_or(fallback)
 }
 
 impl TipSource for LinkTipSource {
@@ -272,7 +287,8 @@ impl TipSource for LinkTipSource {
         };
         let ask_hash = light_ask_hash(&ask);
         let raw = wire::sign(&self.keys, 0, ask);
-        self.link.send_to(self.link_id, &raw)?;
+        let link_id = live_link_id(&self.link, self.peer.as_deref(), self.link_id);
+        self.link.send_to(link_id, &raw)?;
         let deadline = Instant::now() + self.timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -282,7 +298,7 @@ impl TipSource for LinkTipSource {
             let Some((lid, env)) = self.link.recv_answer(left) else {
                 return Err(format!("tip source {} timed out", crate::pre(&self.signer_pubkey, 12)));
             };
-            if lid != self.link_id {
+            if lid != link_id {
                 continue;
             }
             if env.sender.to_ascii_lowercase() != self.signer_pubkey {
@@ -381,6 +397,8 @@ struct LightState {
 pub struct CoreLight {
     core_pubkey: String,
     core_link_id: Mutex<Option<u64>>,
+    /// the Core's address, to find its link again after a reconnect (new link ID)
+    core_peer: Mutex<Option<String>>,
     link: LocalLink,
     keys: Keypair,
     state: Mutex<LightState>,
@@ -428,6 +446,7 @@ impl CoreLight {
         Ok(Self {
             core_pubkey,
             core_link_id: Mutex::new(None),
+            core_peer: Mutex::new(None),
             link,
             keys,
             state: Mutex::new(LightState {
@@ -455,6 +474,10 @@ impl CoreLight {
 
     pub fn ask_count(&self) -> u64 {
         self.asks.load(Ordering::Relaxed)
+    }
+
+    pub fn set_core_peer(&self, peer: String) {
+        *self.core_peer.lock().unwrap() = Some(peer);
     }
 
     pub fn set_core_link(&self, link_id: u64) {
@@ -1302,8 +1325,10 @@ impl CoreLight {
         let tip_h = self.height();
         let raw = wire::sign(&self.keys, tip_h, ask);
         self.asks.fetch_add(1, Ordering::Relaxed);
-        let link_id = match *self.core_link_id.lock().unwrap() {
+        let core_id = *self.core_link_id.lock().unwrap();
+        let link_id = match core_id {
             Some(id) => {
+                let id = live_link_id(&self.link, self.core_peer.lock().unwrap().as_deref(), id);
                 self.link.send_to(id, &raw)?;
                 id
             }
