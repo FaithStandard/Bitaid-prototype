@@ -284,7 +284,16 @@ alert)
   BITAID_WALLET=caller target/release/bitaid-node --role caller --name caller-pc $P --mine --window ${WINDOW:-120} \
       --dispute-blocks ${DISPUTE_BLOCKS:-3} --commit-blocks ${COMMIT_BLOCKS:-20} --reveal-blocks ${REVEAL_BLOCKS:-6} \
       --settle-wait 1800 --min-arbs 0 --lat ${APP_LAT:-13.6929} --lon ${APP_LON:--89.2182} \
-      2>"$L/caller.log" | tee "$L/caller.out"
+      2>"$L/caller.log" >"$L/caller.out" &
+  CP=$!
+  # the case's milestones as they happen (a run takes about half an hour: joining window, signing,
+  # the attending vote over ~30 blocks, then settlement); the PASS/FAIL summary follows at the end
+  echo "Case running; milestones below as they happen (the whole run takes about 30 minutes)."
+  tail -n +1 -f --pid=$CP "$L/caller.log" 2>/dev/null | grep --line-buffered -E \
+    'ALERT case|sealed location|accepted by|declined|ROSTER|co-signed|incident transaction|evidence|ballot|vote|attest|broadcast|settled|PASS|FAIL' \
+    | sed -u 's/^\[caller-pc *\([0-9.]*s\)\]/[\1]/'
+  wait $CP 2>/dev/null
+  echo; cat "$L/caller.out"
   ;;
 audit)
   # two nodes that saw nothing of the run read every arbitrator's record: one from its links, one from
