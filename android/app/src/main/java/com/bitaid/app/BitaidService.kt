@@ -522,11 +522,14 @@ class BitaidService : Service() {
             .setContentTitle("Incoming Bitaid Alert")
             .setContentText(body)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
             .build()
+        EmergencyAlarm.start(this)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(ALERT_NOTIF_ID, notif)
     }
@@ -682,6 +685,7 @@ class BitaidService : Service() {
     }
 
     override fun onDestroy() {
+        EmergencyAlarm.stop(this)
         wantOnDuty.set(false)
         pendingRelaunch = null
         stopDutyLocationUpdates()
@@ -726,7 +730,7 @@ class BitaidService : Service() {
         const val EXTRA_CALLER_REWARD = "caller_reward"
 
         private const val CHANNEL_DUTY = "bitaid_duty"
-        private const val CHANNEL_ALERT = "bitaid_alert"
+        const val CHANNEL_ALERT = "bitaid_alert"
         private const val NOTIF_ID = 1001
         private const val ALERT_NOTIF_ID = 1002
         private const val BALLOT_NOTIF_ID = 1003

@@ -19,6 +19,7 @@ data class AlertPrompt(
     val deposit: Long,
     val reward: Long,
     val bounty: Long,
+    val intervenerPct: Int = 70,
     val distanceM: Int? = null,
     val positionAgeSecs: Long? = null,
     val myLat: Double? = null,
@@ -56,6 +57,7 @@ data class ActiveCaseOffer(
     val deposit: Long,
     val bounty: Long,
     val reward: Long,
+    val intervenerPct: Int = 70,
 )
 
 data class AppSnapshot(
@@ -226,6 +228,7 @@ object BitaidState {
                             deposit = obj.optLong("deposit"),
                             reward = obj.optLong("reward"),
                             bounty = obj.optLong("bounty"),
+                            intervenerPct = obj.optInt("intervener_pct", 70).coerceIn(0, 100),
                             distanceM = dist,
                             positionAgeSecs = posAge,
                             myLat = myLat,
@@ -251,6 +254,7 @@ object BitaidState {
                             deposit = obj.optLong("deposit"),
                             bounty = obj.optLong("bounty"),
                             reward = obj.optLong("reward"),
+                            intervenerPct = obj.optInt("intervener_pct", 70).coerceIn(0, 100),
                         ),
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )

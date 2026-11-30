@@ -2,11 +2,23 @@ package com.bitaid.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.provider.Settings as AndroidSettings
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -96,6 +108,7 @@ data class AppFormState(
     val callerDeposit: Long = 100_000L,
     val callerBounty: Long = 300_000L,
     val callerReward: Long = 600_000L,
+    val callerIntervenerPct: Int = 70,
     val sosFallback: String = "hold",
     val normalPin: String = "",
     val duressPin: String = "",
@@ -141,6 +154,8 @@ fun MainAppScaffold(
     onConfirmNavPrivacy: () -> Unit,
     onOpenMaps: (Double, Double) -> Unit,
     onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
+    onSilenceAlarm: () -> Unit,
+    onOpenPermissions: () -> Unit,
     onScanQr: () -> Unit,
     onPasteConfig: () -> Unit,
     onCopyReport: () -> Unit,
@@ -172,6 +187,36 @@ fun MainAppScaffold(
         return
     }
 
+    var alarmPulseActive by remember(snap.alert?.caseId) { mutableStateOf(snap.alert != null) }
+    val silenceAll: () -> Unit = {
+        if (alarmPulseActive) alarmPulseActive = false
+        onSilenceAlarm()
+    }
+    LaunchedEffect(snap.alert?.caseId) {
+        val a = snap.alert
+        if (a == null) {
+            alarmPulseActive = false
+            onSilenceAlarm()
+        } else if (a.windowSecs > 0L) {
+            val remMs = ((a.receivedAtMs + a.windowSecs * 1000L) - System.currentTimeMillis()).coerceAtLeast(0L)
+            delay(remMs)
+            alarmPulseActive = false
+            onSilenceAlarm()
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(snap.alert?.caseId) {
+                if (snap.alert != null) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        silenceAll()
+                    }
+                }
+            },
+    ) {
     Scaffold(
         containerColor = BitaidBg,
         bottomBar = {
@@ -255,6 +300,9 @@ fun MainAppScaffold(
                     onChangeOffer = { d, b, r ->
                         onFormChange(form.copy(callerDeposit = d, callerBounty = b, callerReward = r))
                     },
+                    onChangeIntervenerPct = { pct ->
+                        onFormChange(form.copy(callerIntervenerPct = pct))
+                    },
                     onStartCaller = onStartCaller,
                     onFingerprintSos = onFingerprintSos,
                     onGestureTriggered = onBeginSos,
@@ -292,6 +340,7 @@ fun MainAppScaffold(
                     onCopyPhonePubkey = onCopyPhonePubkey,
                     onDownloadRegionMap = onDownloadRegionMap,
                     onDeleteOfflineMap = onDeleteOfflineMap,
+                    onOpenPermissions = onOpenPermissions,
                     onScanQr = onScanQr,
                     onPasteConfig = onPasteConfig,
                     onCopyReport = onCopyReport,
@@ -300,6 +349,60 @@ fun MainAppScaffold(
             }
         }
     }
+    if (alarmPulseActive && snap.alert != null) {
+        EmergencyAlarmPulseTopOverlay(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(170.dp)
+                .align(Alignment.TopCenter),
+        )
+    }
+    }
+}
+
+/**
+ * Saturated orange gradient from the top fading downward, pulsing at ~1.5 Hz (well below the
+ * 3 Hz WCAG 2.3.1 photosensitive-epilepsy cap), falling back to a steady orange band when the
+ * system "Remove animations" setting (`ANIMATOR_DURATION_SCALE == 0`) is enabled.
+ */
+@Composable
+private fun EmergencyAlarmPulseTopOverlay(modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    val animationsOff = remember(ctx) {
+        runCatching {
+            AndroidSettings.Global.getFloat(
+                ctx.contentResolver,
+                AndroidSettings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+    val alpha = if (animationsOff) {
+        0.72f
+    } else {
+        val inf = rememberInfiniteTransition(label = "alarmOrangePulse")
+        val a by inf.animateFloat(
+            initialValue = 0.18f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 333), // ~1.5 Hz full cycle (666 ms)
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "alarmAlpha",
+        )
+        a
+    }
+    Box(
+        modifier = modifier.background(
+            Brush.verticalGradient(
+                colors = listOf(
+                    BitaidOrange.copy(alpha = alpha),
+                    BitaidOrange.copy(alpha = alpha * 0.45f),
+                    Color.Transparent,
+                ),
+            ),
+        ),
+    )
 }
 
 @Composable
@@ -470,6 +573,7 @@ private fun CallerTabBody(
     snap: AppSnapshot,
     form: AppFormState,
     onChangeOffer: (Long, Long, Long) -> Unit,
+    onChangeIntervenerPct: (Int) -> Unit,
     onStartCaller: () -> Unit,
     onFingerprintSos: () -> Unit,
     onGestureTriggered: (String, Long) -> Unit,
@@ -523,8 +627,10 @@ private fun CallerTabBody(
                 deposit = form.callerDeposit,
                 bounty = form.callerBounty,
                 reward = form.callerReward,
+                intervenerPct = form.callerIntervenerPct,
                 fiatQuote = snap.fiatQuote,
                 onChangeAmounts = onChangeOffer,
+                onChangeIntervenerPct = onChangeIntervenerPct,
                 onFundEscrows = onStartCaller,
             )
         }
@@ -617,11 +723,14 @@ internal fun IncomingAlertCard(
                     shape = RoundedCornerShape(14.dp),
                     color = BitaidBg,
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OfferRow("Caller deposit", "${formatSats(alert.deposit)} sats", fiatQuote?.formatApprox(alert.deposit))
-                        OfferRow("Bounty (shared)", "${formatSats(alert.bounty)} sats", fiatQuote?.formatApprox(alert.bounty))
-                        OfferRow("Outcome reward", "${formatSats(alert.reward)} sats", fiatQuote?.formatApprox(alert.reward))
-                    }
+                    PaymentPacketRows(
+                        deposit = alert.deposit,
+                        bounty = alert.bounty,
+                        reward = alert.reward,
+                        intervenerPct = alert.intervenerPct,
+                        fiatQuote = fiatQuote,
+                        modifier = Modifier.padding(12.dp),
+                    )
                 }
 
                 if (showDetails) {
@@ -840,6 +949,7 @@ private fun SettingsTabBody(
     onCopyPhonePubkey: () -> Unit,
     onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
     onDeleteOfflineMap: () -> Unit,
+    onOpenPermissions: () -> Unit,
     onScanQr: () -> Unit,
     onPasteConfig: () -> Unit,
     onCopyReport: () -> Unit,
@@ -1282,7 +1392,13 @@ private fun SettingsTabBody(
         }
     }
 
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+    ) {
+        TextButton(onClick = onOpenPermissions) {
+            Text("Permissions checklist", color = BitaidOrange, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
         TextButton(onClick = onRunOnboardingAgain) {
             Text("Run first-time setup again", color = BitaidMuted, fontSize = 13.sp)
         }

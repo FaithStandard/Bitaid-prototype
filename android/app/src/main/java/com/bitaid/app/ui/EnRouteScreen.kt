@@ -224,9 +224,8 @@ internal fun EnRouteTakeoverScreen(
             )
         }
 
-        // Bounty package summary
+        // Bounty package summary (shared 4-line PaymentPacketRows matching Alert & Caller Setup)
         snap.activeOffer?.let { offer ->
-            val q = snap.fiatQuote
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -235,18 +234,15 @@ internal fun EnRouteTakeoverScreen(
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("Case offer", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                    Text(
-                        text = "Bounty: ${satsWithApprox(offer.bounty, q)}",
-                        fontSize = 13.sp,
-                        color = BitaidDark,
-                    )
-                    Text(
-                        text = "Outcome reward: ${satsWithApprox(offer.reward, q)} · Deposit: ${satsWithApprox(offer.deposit, q)}",
-                        fontSize = 12.sp,
-                        color = BitaidMuted,
+                    Text("Payment packet", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    PaymentPacketRows(
+                        deposit = offer.deposit,
+                        bounty = offer.bounty,
+                        reward = offer.reward,
+                        intervenerPct = offer.intervenerPct,
+                        fiatQuote = snap.fiatQuote,
                     )
                 }
             }

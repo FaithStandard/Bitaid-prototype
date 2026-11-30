@@ -24,8 +24,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -61,16 +64,22 @@ import com.bitaid.app.ServiceStatus
 import kotlinx.coroutines.delay
 
 /**
- * Caller Step 1 of 4 (CallerSetup.dc.html): three expandable offer cards
- * (Deposit, Bounty, Outcome reward) + locked total + 4-step progress bar.
+ * Caller Step 1 of 4 (`CallerSetup.dc.html` + 4-line Payment Packet redesign):
+ * Matches the responder Alert and En-route payment packet line-for-line in pot order:
+ *   1   · Deposit stake (bond) — neutral (caller's stake)
+ *   2.A · Documentation        — paid accent (shared among documenters)
+ *   2.B · Intervention         — paid accent (shared among interveners, live split slider)
+ *   3   · Success              — paid accent (paid when resolved)
  */
 @Composable
 fun CallerSetupCard(
     deposit: Long,
     bounty: Long,
     reward: Long,
+    intervenerPct: Int,
     fiatQuote: FiatQuote?,
     onChangeAmounts: (Long, Long, Long) -> Unit,
+    onChangeIntervenerPct: (Int) -> Unit,
     onFundEscrows: () -> Unit,
 ) {
     var openTier by remember { mutableStateOf<String?>("bounty") }
@@ -196,77 +205,208 @@ fun CallerSetupCard(
             lineHeight = 20.sp,
         )
 
-        OfferTierCard(
-            name = "Deposit",
-            short = "Comes back to you",
-            amount = formatSats(deposit),
-            fiat = fiatQuote?.formatApprox(deposit),
-            detail = "Returned when the case closes. Seized only if arbitrators find misuse: a false alert, a staged incident, or a fight you started.",
-            typical = "Kept small",
-            tint = Color(0xFFEEF0EA),
-            glyph = "↺",
-            expanded = openTier == "deposit",
-            onToggle = { openTier = if (openTier == "deposit") null else "deposit" },
-            onChangeAmount = {
-                editInFiat = false
-                editText = deposit.toString()
-                editingTier = "Deposit"
-            },
-        )
-        OfferTierCard(
-            name = "Bounty",
-            short = "For those who come",
-            amount = formatSats(bounty),
-            fiat = fiatQuote?.formatApprox(bounty),
-            detail = "Split among the responders who were really there, as their recordings and the attending vote show. Someone who accepts and never arrives gets nothing; if nobody eligible came, it returns to you.",
-            typical = "Draws responders fastest",
-            tint = Color(0xFFFCE3C2),
-            glyph = "🏃",
-            expanded = openTier == "bounty",
-            onToggle = { openTier = if (openTier == "bounty") null else "bounty" },
-            onChangeAmount = {
-                editInFiat = false
-                editText = bounty.toString()
-                editingTier = "Bounty"
-            },
-        )
-        OfferTierCard(
-            name = "Outcome reward",
-            short = "For resolving it",
-            amount = formatSats(reward),
-            fiat = fiatQuote?.formatApprox(reward),
-            detail = "Paid when the emergency is resolved, or at a good-faith share when it could not be through no fault of the responders, as arbitrators judge from the evidence.",
-            typical = "Paid on the result",
-            tint = Color(0xFFE4E2DC),
-            glyph = "🛡",
-            expanded = openTier == "reward",
-            onToggle = { openTier = if (openTier == "reward") null else "reward" },
-            onChangeAmount = {
-                editInFiat = false
-                editText = reward.toString()
-                editingTier = "Outcome reward"
-            },
-        )
+        val paidColor = paidAmountColor()
+        val pct = intervenerPct.coerceIn(50, 90)
+        val (docSats, intSats) = splitBountyPots(bounty, pct)
 
+        // 1 · Deposit stake (bond) — neutral color (caller's stake, not a responder payout)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .clickable { openTier = if (openTier == "deposit") null else "deposit" },
+            shape = RoundedCornerShape(18.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, if (openTier == "deposit") BitaidDark else BitaidBorder),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PaymentPacketLine(
+                    icon = { BondCardBtcIcon(size = 24.dp, color = BitaidMuted) },
+                    title = "1 · Deposit stake",
+                    hint = "Caller's stake · returned on honest use",
+                    sats = deposit,
+                    fiatQuote = fiatQuote,
+                    amountColor = BitaidDark,
+                    isPaid = false,
+                )
+                if (openTier == "deposit") {
+                    Text(
+                        text = "Returned when the case closes honestly. Forfeited only if arbitrators find misuse (a false alert, staged incident, or a fight you started). Not a payment to responders.",
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = BitaidMuted,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            editInFiat = false
+                            editText = deposit.toString()
+                            editingTier = "Deposit"
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Edit deposit stake", color = BitaidDark, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        // 2.A · Documentation + 2.B · Intervention (grouped Arrival Bounty pot with split slider)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .clickable { openTier = if (openTier == "bounty") null else "bounty" },
+            shape = RoundedCornerShape(18.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, if (openTier == "bounty") BitaidOrange else BitaidBorder),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                PaymentPacketLine(
+                    icon = { VideoCameraIcon(size = 24.dp, color = paidColor) },
+                    title = "2.A · Documentation",
+                    hint = "Shared among documenters (${100 - pct}%)",
+                    sats = docSats,
+                    fiatQuote = fiatQuote,
+                    amountColor = paidColor,
+                    isPaid = true,
+                )
+                HorizontalDivider(color = BitaidBorder.copy(alpha = 0.5f))
+                PaymentPacketLine(
+                    icon = { BitaidShieldIcon(size = 24.dp, shieldColor = paidColor) },
+                    title = "2.B · Intervention",
+                    hint = "Shared among interveners ($pct%)",
+                    sats = intSats,
+                    fiatQuote = fiatQuote,
+                    amountColor = paidColor,
+                    isPaid = true,
+                )
+                if (openTier == "bounty") {
+                    Text(
+                        text = "Both lines come from one arrival bounty pot (${formatShortSats(bounty)}), split by the template's ratio. Documenters record evidence; interveners act to protect. Anyone who accepts and never arrives gets nothing.",
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = BitaidMuted,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Documentation ${100 - pct}%", fontSize = 12.sp, color = BitaidMuted)
+                            Text("Intervention $pct%", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = paidColor)
+                        }
+                        Slider(
+                            value = pct.toFloat(),
+                            onValueChange = { v -> onChangeIntervenerPct((v / 5f).toInt() * 5) },
+                            valueRange = 50f..90f,
+                            steps = 7,
+                            colors = SliderDefaults.colors(
+                                thumbColor = BitaidOrange,
+                                activeTrackColor = BitaidOrange,
+                                inactiveTrackColor = BitaidBorder,
+                            ),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            editInFiat = false
+                            editText = bounty.toString()
+                            editingTier = "Bounty"
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Edit arrival bounty (${formatShortSats(bounty)})", color = BitaidDark, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        // 3 · Success (Outcome reward pot)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .clickable { openTier = if (openTier == "reward") null else "reward" },
+            shape = RoundedCornerShape(18.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, if (openTier == "reward") BitaidOrange else BitaidBorder),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PaymentPacketLine(
+                    icon = { TrophyIcon(size = 24.dp, color = paidColor) },
+                    title = "3 · Success",
+                    hint = "Paid when resolved",
+                    sats = reward,
+                    fiatQuote = fiatQuote,
+                    amountColor = paidColor,
+                    isPaid = true,
+                )
+                if (openTier == "reward") {
+                    Text(
+                        text = "Paid when the emergency is resolved, or at a good-faith share if responders tried but could not resolve it through no fault of their own.",
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = BitaidMuted,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            editInFiat = false
+                            editText = reward.toString()
+                            editingTier = "Outcome reward"
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Edit success reward", color = BitaidDark, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        val maxPaidSats = bounty + reward
+        val maxPaidFiat = fiatQuote?.formatApprox(maxPaidSats)
         val totalSats = deposit + bounty + reward
         val totalFiat = fiatQuote?.formatApprox(totalSats)
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text("Locked in total", fontSize = 14.sp, color = BitaidMuted)
-            Column(horizontalAlignment = Alignment.End) {
-                Text("${formatSats(totalSats)} sats", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                if (totalFiat != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Paid to responders (up to)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = totalFiat.text,
-                        fontSize = 12.sp,
-                        color = if (totalFiat.stale) BitaidMuted.copy(alpha = 0.65f) else BitaidMuted,
+                        text = if (maxPaidFiat != null && !maxPaidFiat.stale) {
+                            "${maxPaidFiat.text.removePrefix("≈ ").trim()} · ${formatShortSats(maxPaidSats)}"
+                        } else {
+                            formatShortSats(maxPaidSats)
+                        },
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = paidColor,
                     )
                 }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Locked in escrow (incl. deposit)", fontSize = 13.sp, color = BitaidMuted)
+                Text(
+                    text = if (totalFiat != null && !totalFiat.stale) {
+                        "${totalFiat.text.removePrefix("≈ ").trim()} · ${formatShortSats(totalSats)}"
+                    } else {
+                        formatShortSats(totalSats)
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = BitaidDark,
+                )
             }
         }
 
