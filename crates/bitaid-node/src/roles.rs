@@ -7677,7 +7677,8 @@ fn caller(mut n: Node) -> i32 {
             amt("--reward", 600_000),
             amt("--bounty", 300_000),
         ],
-        intervener_pct: 70,
+        // interveners' share of the bounty (the rest to documenters), as the caller chose: 50..=90
+        intervener_pct: num("--intervener-pct", 70u8).clamp(50, 90),
         good_faith_pct: 50,
         max_signers: num("--max-signers", 5u8),
         joining_window: num("--window", 15u32),

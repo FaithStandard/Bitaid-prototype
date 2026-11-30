@@ -731,6 +731,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_MIN_BOUNTY, f.minBounty.trim().toLongOrNull() ?: 1L)
             putExtra(BitaidService.EXTRA_CALLER_DEPOSIT, f.callerDeposit)
             putExtra(BitaidService.EXTRA_CALLER_BOUNTY, f.callerBounty)
+            putExtra(BitaidService.EXTRA_CALLER_INTERVENER_PCT, f.callerIntervenerPct)
             putExtra(BitaidService.EXTRA_CALLER_REWARD, f.callerReward)
             if (pos != null) {
                 putExtra(BitaidService.EXTRA_HAS_LOC, true)

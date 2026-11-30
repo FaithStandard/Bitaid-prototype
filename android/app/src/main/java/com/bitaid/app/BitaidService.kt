@@ -83,6 +83,7 @@ class BitaidService : Service() {
         val minBounty: Long = 1L,
         val callerDeposit: Long = 100_000L,
         val callerBounty: Long = 300_000L,
+        val callerIntervenerPct: Int = 70,
         val callerReward: Long = 600_000L,
     )
 
@@ -144,6 +145,7 @@ class BitaidService : Service() {
                     minBounty = intent.getLongExtra(EXTRA_MIN_BOUNTY, 1L),
                     callerDeposit = intent.getLongExtra(EXTRA_CALLER_DEPOSIT, 100_000L),
                     callerBounty = intent.getLongExtra(EXTRA_CALLER_BOUNTY, 300_000L),
+                    callerIntervenerPct = intent.getIntExtra(EXTRA_CALLER_INTERVENER_PCT, 70).coerceIn(50, 90),
                     callerReward = intent.getLongExtra(EXTRA_CALLER_REWARD, 600_000L),
                 )
                 consecutiveQuickFails = 0
@@ -321,6 +323,7 @@ class BitaidService : Service() {
                 put("--ask-alert")
                 put("--deposit"); put(cfg.callerDeposit.toString())
                 put("--bounty"); put(cfg.callerBounty.toString())
+                put("--intervener-pct"); put(cfg.callerIntervenerPct.toString())
                 put("--reward"); put(cfg.callerReward.toString())
             }
         }
@@ -727,6 +730,7 @@ class BitaidService : Service() {
         const val EXTRA_MIN_BOUNTY = "min_bounty"
         const val EXTRA_CALLER_DEPOSIT = "caller_deposit"
         const val EXTRA_CALLER_BOUNTY = "caller_bounty"
+        const val EXTRA_CALLER_INTERVENER_PCT = "caller_intervener_pct"
         const val EXTRA_CALLER_REWARD = "caller_reward"
 
         private const val CHANNEL_DUTY = "bitaid_duty"
