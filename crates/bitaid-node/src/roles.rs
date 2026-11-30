@@ -605,6 +605,9 @@ fn init_responder_light(n: &Node) -> Option<std::sync::Arc<crate::light_client::
 
     if let Some(id) = core_lid {
         cl.set_core_link(id);
+        if let Some((_, addr)) = peers.iter().find(|(pid, _)| *pid == id) {
+            cl.set_core_peer(addr.clone());
+        }
     }
     if !tip_items.is_empty() {
         let non_core: Vec<(u64, String)> = peers
@@ -613,20 +616,23 @@ fn init_responder_light(n: &Node) -> Option<std::sync::Arc<crate::light_client::
             .cloned()
             .collect();
         for (idx, item) in tip_items.iter().enumerate() {
-            let (pk, lid) = if let Some((pk, addr)) = item.split_once('@') {
-                let lid = peers.iter().find(|(_, p)| p == addr).map(|(id, _)| *id);
-                (pk.trim().to_string(), lid)
+            let (pk, found) = if let Some((pk, addr)) = item.split_once('@') {
+                let found = peers.iter().find(|(_, p)| p == addr).cloned();
+                (pk.trim().to_string(), found)
             } else {
-                ((*item).to_string(), non_core.get(idx).map(|(id, _)| *id))
+                ((*item).to_string(), non_core.get(idx).cloned())
             };
-            if let Some(lid) = lid {
-                cl.add_tip_source(Box::new(crate::light_client::LinkTipSource::new(
-                    pk,
-                    link.clone(),
-                    lid,
-                    n.keys,
-                    Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
-                )));
+            if let Some((lid, addr)) = found {
+                cl.add_tip_source(Box::new(
+                    crate::light_client::LinkTipSource::new(
+                        pk,
+                        link.clone(),
+                        lid,
+                        n.keys,
+                        Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+                    )
+                    .with_peer(addr),
+                ));
             }
         }
     }
