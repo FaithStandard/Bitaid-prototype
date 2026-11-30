@@ -1,0 +1,26 @@
+# Example Docker Compose stack for Bitaid Core (Umbrel / Start9 / home Linux box).
+# Pairs with an existing pruned bitcoind (prune=20000, blocksonly=0) over RPC.
+services:
+  bitaid-core:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.core
+    image: bitaid-core-app:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7490:7490"
+      - "127.0.0.1:7482:7482"
+    environment:
+      BITAID_CORE_DATA: /data
+      BITAID_CORE_BIND: 0.0.0.0:7490
+      BITAID_TIER2_BIND: 0.0.0.0:7482
+      BITAID_RPC: "${BITAID_RPC:-http://bitaid:bitaid@host.docker.internal:38332}"
+      BITAID_WALLET: "${BITAID_WALLET:-w}"
+      BITAID_CORE_ONION: "${BITAID_CORE_ONION:-}"
+      BITAID_TIP_SOURCES: "${BITAID_TIP_SOURCES:-}"
+      BITAID_PINNED_POOL_KEY: "${BITAID_PINNED_POOL_KEY:-}"
+    volumes:
+      - bitaid_core_data:/data
+
+volumes:
+  bitaid_core_data:
