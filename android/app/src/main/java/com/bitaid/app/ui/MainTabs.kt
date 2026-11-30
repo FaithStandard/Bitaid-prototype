@@ -136,6 +136,9 @@ fun MainAppScaffold(
     onToggleDuty: (Boolean) -> Unit,
     onAcceptAlert: (AlertPrompt) -> Unit,
     onDeclineAlert: (AlertPrompt) -> Unit,
+    navAppLabel: String,
+    navPrivacyAck: Boolean,
+    onConfirmNavPrivacy: () -> Unit,
     onOpenMaps: (Double, Double) -> Unit,
     onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
     onScanQr: () -> Unit,
@@ -148,6 +151,23 @@ fun MainAppScaffold(
         CallerSendingOverlay(
             onSendNow = { onRaiseAlert(kind, ms) },
             onCancel = { onCancelSosCountdown(kind) },
+        )
+        return
+    }
+
+    var enRouteMinimizedCase by remember { mutableStateOf<String?>(null) }
+    val activeLoc = snap.location
+    if (activeTab == "responder" && activeLoc != null && enRouteMinimizedCase != activeLoc.caseId) {
+        EnRouteTakeoverScreen(
+            snap = snap,
+            location = activeLoc,
+            responderPos = mapCenter,
+            navAppLabel = navAppLabel,
+            navPrivacyAck = navPrivacyAck,
+            onConfirmNavPrivacy = onConfirmNavPrivacy,
+            onNavigate = onOpenMaps,
+            onSubmitVote = onSubmitVote,
+            onMinimizeToStatus = { enRouteMinimizedCase = activeLoc.caseId },
         )
         return
     }
@@ -973,10 +993,10 @@ private fun SettingsTabBody(
         }
     }
 
-    // Offline regional OpenStreetMap card (downloaded once over Tor, verified by SHA-256, 100% offline)
+    // Offline regional OpenStreetMap card (downloaded once over Tor, Mapsforge header checked + optional SHA-256)
     SettingsCard(
         "Offline street map",
-        "Downloaded once over Tor and verified before use. Renders 100% offline with zero network calls. Map data © OpenStreetMap contributors (ODbL).",
+        "Downloaded once over Tor and rendered 100% offline with zero network calls. Built-in regions check the Mapsforge file header; supply a dated SHA-256 below for full digest verification. Map data © OpenStreetMap contributors (ODbL).",
     ) {
         val ms = snap.offlineMap
         if (ms.installedMapPath != null) {
@@ -1198,6 +1218,11 @@ private fun SettingsTabBody(
             }
             PlainField("Manual latitude", "Optional override", form.lat) { onFormChange(form.copy(lat = it)) }
             PlainField("Manual longitude", "Optional override", form.lon) { onFormChange(form.copy(lon = it)) }
+            Text(
+                text = "Manual coordinates have no GPS fix age, so automatic acceptance stays off (manual accept still works).",
+                fontSize = 11.sp,
+                color = BitaidMuted,
+            )
         }
     }
 

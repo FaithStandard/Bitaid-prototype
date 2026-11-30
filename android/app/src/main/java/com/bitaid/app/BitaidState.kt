@@ -51,6 +51,13 @@ data class CheckLine(
     val detail: String,
 )
 
+data class ActiveCaseOffer(
+    val caseId: String,
+    val deposit: Long,
+    val bounty: Long,
+    val reward: Long,
+)
+
 data class AppSnapshot(
     val status: ServiceStatus = ServiceStatus.OFF_DUTY,
     val statusDetail: String = "Off duty",
@@ -58,6 +65,7 @@ data class AppSnapshot(
     val warning: String? = null,
     val alert: AlertPrompt? = null,
     val location: VerifiedLocation? = null,
+    val activeOffer: ActiveCaseOffer? = null,
     val ballotDue: BallotPrompt? = null,
     val callerActiveCase: String? = null,
     val callerSentAtMs: Long = 0L,
@@ -190,7 +198,16 @@ object BitaidState {
                         // a new listening round: the last case's prompt and location are over
                         alert = null,
                         location = null,
+                        activeOffer = null,
                         ballotDue = null,
+                        listeningHome = home,
+                        listeningCells = cells,
+                    )
+                }
+                "ListeningCells" -> {
+                    val home = obj.optString("home")
+                    val cells = obj.optInt("cells")
+                    cur.copy(
                         listeningHome = home,
                         listeningCells = cells,
                     )
@@ -229,6 +246,12 @@ object BitaidState {
                         status = ServiceStatus.ACTIVE_CASE,
                         statusDetail = "Accepted automatically (within $distM m) — waiting for exact location",
                         alert = null,
+                        activeOffer = ActiveCaseOffer(
+                            caseId = caseId,
+                            deposit = obj.optLong("deposit"),
+                            bounty = obj.optLong("bounty"),
+                            reward = obj.optLong("reward"),
+                        ),
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
@@ -328,6 +351,7 @@ object BitaidState {
                     cur.copy(
                         alert = null,
                         location = null,
+                        activeOffer = null,
                         ballotDue = null,
                         callerActiveCase = null,
                         callerResponders = 0,

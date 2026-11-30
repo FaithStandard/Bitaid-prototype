@@ -240,30 +240,42 @@ pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, 
 }
 
 /// Returns the exact H3 cells and their 6-vertex `(lat, lon)` boundary polygons that
-/// `reach_cells(lat, lon, reach_m)` subscribes to, as JSON for the Android map overlay.
+/// `reach_cells(lat, lon, reach_m)` subscribes to (`"subscribed": true`), plus a 2-ring
+/// surrounding context grid at the same H3 resolution (`"subscribed": false`) for map orientation.
 pub fn reach_cell_polygons_json(lat: f64, lon: f64, reach_m: u64) -> String {
     if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-        return r#"{"resolution":0,"cells":[]}"#.into();
+        return r#"{"resolution":0,"subscribed_count":0,"cells":[]}"#.into();
     }
     let (home, ids) = reach_cells(lat, lon, reach_m);
     let home_str = home.to_string();
-    let mut cells_json = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Ok(cell) = h3o::CellIndex::from_str(&id) {
-            let pts: Vec<[f64; 2]> = cell
-                .boundary()
-                .iter()
-                .map(|ll| [ll.lat(), ll.lng()])
-                .collect();
-            cells_json.push(serde_json::json!({
-                "id": id,
-                "home": id == home_str,
-                "boundary": pts,
-            }));
+    let sub_set: std::collections::HashSet<String> = ids.iter().cloned().collect();
+    let mut all_cells: std::collections::BTreeSet<h3o::CellIndex> = std::collections::BTreeSet::new();
+    for id in &ids {
+        if let Ok(cell) = h3o::CellIndex::from_str(id) {
+            all_cells.insert(cell);
+            for nbr in cell.grid_disk::<Vec<_>>(2) {
+                all_cells.insert(nbr);
+            }
         }
+    }
+    let mut cells_json = Vec::with_capacity(all_cells.len());
+    for cell in all_cells {
+        let id = cell.to_string();
+        let pts: Vec<[f64; 2]> = cell
+            .boundary()
+            .iter()
+            .map(|ll| [ll.lat(), ll.lng()])
+            .collect();
+        cells_json.push(serde_json::json!({
+            "id": id,
+            "home": id == home_str,
+            "subscribed": sub_set.contains(&id),
+            "boundary": pts,
+        }));
     }
     serde_json::json!({
         "resolution": u8::from(home.resolution()),
+        "subscribed_count": sub_set.len(),
         "cells": cells_json,
     })
     .to_string()
@@ -8480,6 +8492,11 @@ fn responder(mut n: Node) -> i32 {
                         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
                     );
                     n.log(&format!("moved; alert subscription now {} cells around {home}", cells.len()));
+                    crate::events::emit(crate::events::Event::ListeningCells {
+                        node: n.name.clone(),
+                        home: home.to_string(),
+                        cells: cells.len(),
+                    });
                 }
             }
         }

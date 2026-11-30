@@ -68,11 +68,13 @@ const val LARGE_REACH_WARN_M = 10_000L
 internal data class H3CellPoly(
     val id: String,
     val isHome: Boolean,
+    val isSubscribed: Boolean,
     val boundary: List<Pair<Double, Double>>,
 )
 
 private data class H3OverlayData(
     val resolution: Int,
+    val subscribedCount: Int,
     val cells: List<H3CellPoly>,
 )
 
@@ -307,7 +309,9 @@ fun ResponderHomeBody(
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
             ) {
                 val installedPath = snap.offlineMap.installedMapPath
-                if (installedPath != null && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
+                val inMapBounds = installedPath != null && mapCenter != null &&
+                    mapFileContains(installedPath, mapCenter.first, mapCenter.second)
+                if (installedPath != null && inMapBounds && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
                     OfflineMapsforgeReachView(
                         mapFilePath = installedPath,
                         centerLat = mapCenter.first,
@@ -396,7 +400,10 @@ fun ResponderHomeBody(
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = BitaidOrange)
                     }
                 }
-            } else if (mapState.installedMapPath == null) {
+            } else if (mapState.installedMapPath == null ||
+                (mapCenter != null && !mapFileContains(mapState.installedMapPath, mapCenter.first, mapCenter.second))
+            ) {
+                val outsideCurrent = mapState.installedMapPath != null
                 val suggested = mapCenter?.let { OfflineMapStore.regionForPosition(it.first, it.second) }
                     ?: OfflineMapStore.REGIONS.first()
                 Column(
@@ -405,6 +412,14 @@ fun ResponderHomeBody(
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (outsideCurrent) {
+                        Text(
+                            text = "You're outside the ${mapState.installedRegionName ?: "installed"} map.",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = BitaidOrange,
+                        )
+                    }
                     OutlinedButton(
                         onClick = {
                             onDownloadRegionMap(
@@ -431,6 +446,16 @@ fun ResponderHomeBody(
                 }
             }
 
+            // Plain-language orientation label for orange subscribed cells vs faint grey grid
+            Text(
+                text = "Alerts reach you from the orange cells.",
+                fontSize = 12.sp,
+                color = BitaidMuted,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+            )
+
             // Live reach slider (300 m to 30 km, logarithmic scale for smooth control at both ends)
             val sliderPos = reachToSlider(reachM)
             Column(
@@ -450,11 +475,10 @@ fun ResponderHomeBody(
                         fontWeight = FontWeight.SemiBold,
                         color = BitaidDark,
                     )
-                    val cellCount = overlayData?.cells?.size ?: snap.listeningCells
-                    val resLabel = overlayData?.resolution?.takeIf { it > 0 }?.let { " · res $it" } ?: ""
+                    val cellCount = if (snap.listeningCells > 0) snap.listeningCells else (overlayData?.subscribedCount ?: 0)
                     if (cellCount > 0) {
                         Text(
-                            text = "$cellCount cells$resLabel",
+                            text = "$cellCount cells",
                             fontSize = 12.sp,
                             color = BitaidMuted,
                         )
@@ -570,10 +594,22 @@ private fun ReachMapCanvas(
             return Offset(px, py)
         }
 
-        // 1. Draw exact H3 subscribed cells from `reach_cells` (outer cells first, home cell last)
-        val strokePx = 1.8.dp.toPx()
+        // 1a. Faint grey surrounding context grid (no fill)
+        val ctxStrokePx = 1.1.dp.toPx()
         for (cell in cells) {
-            if (cell.isHome || cell.boundary.size < 3) continue
+            if (cell.isSubscribed || cell.boundary.size < 3) continue
+            val path = Path()
+            cell.boundary.forEachIndexed { idx, (la, lo) ->
+                val pt = latLonToOffset(la, lo)
+                if (idx == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
+            }
+            path.close()
+            drawPath(path, color = palette.hexOuterStroke, style = Stroke(width = ctxStrokePx))
+        }
+        // 1b. Draw exact H3 subscribed cells from `reach_cells` (outer cells first, home cell last)
+        val strokePx = 2.0.dp.toPx()
+        for (cell in cells) {
+            if (!cell.isSubscribed || cell.isHome || cell.boundary.size < 3) continue
             val path = Path()
             cell.boundary.forEachIndexed { idx, (la, lo) ->
                 val pt = latLonToOffset(la, lo)
@@ -712,12 +748,14 @@ private fun sliderToReach(pos: Float): Long {
 private fun parseH3Overlay(json: String): H3OverlayData? {
     val obj = runCatching { JSONObject(json) }.getOrNull() ?: return null
     val res = obj.optInt("resolution", 0)
+    val subCount = obj.optInt("subscribed_count", 0)
     val arr = obj.optJSONArray("cells") ?: return null
     val list = ArrayList<H3CellPoly>(arr.length())
     for (i in 0 until arr.length()) {
         val c = arr.optJSONObject(i) ?: continue
         val id = c.optString("id")
         val home = c.optBoolean("home", false)
+        val subscribed = c.optBoolean("subscribed", true)
         val bArr = c.optJSONArray("boundary") ?: continue
         val pts = ArrayList<Pair<Double, Double>>(bArr.length())
         for (j in 0 until bArr.length()) {
@@ -727,10 +765,11 @@ private fun parseH3Overlay(json: String): H3OverlayData? {
             }
         }
         if (pts.size >= 3) {
-            list.add(H3CellPoly(id = id, isHome = home, boundary = pts))
+            list.add(H3CellPoly(id = id, isHome = home, isSubscribed = subscribed, boundary = pts))
         }
     }
-    return H3OverlayData(resolution = res, cells = list)
+    val actualSub = if (subCount > 0) subCount else list.count { it.isSubscribed }
+    return H3OverlayData(resolution = res, subscribedCount = actualSub, cells = list)
 }
 
 private fun formatDistanceLabel(metres: Long): String {

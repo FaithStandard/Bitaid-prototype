@@ -1,0 +1,346 @@
+package com.bitaid.app.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.bitaid.app.AppSnapshot
+import com.bitaid.app.FiatDisplay
+import com.bitaid.app.VerifiedLocation
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToLong
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Full-screen "En route" takeover shown automatically once the responder accepts an alert and
+ * the caller's sealed verified location arrives (`handoff/to-neon/2026-11-30-offline-map-feedback.md`).
+ */
+@Composable
+internal fun EnRouteTakeoverScreen(
+    snap: AppSnapshot,
+    location: VerifiedLocation,
+    responderPos: Pair<Double, Double>?,
+    navAppLabel: String,
+    navPrivacyAck: Boolean,
+    onConfirmNavPrivacy: () -> Unit,
+    onNavigate: (Double, Double) -> Unit,
+    onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
+    onMinimizeToStatus: () -> Unit,
+) {
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+
+    val distM = remember(responderPos, location.lat, location.lon) {
+        responderPos?.let { haversineMeters(it.first, it.second, location.lat, location.lon).roundToLong() }
+    }
+    val distLabel = distM?.let { m ->
+        if (m >= 1000L) "%.1f km".format(m / 1000.0) else "$m m"
+    }
+    val etaLabel = distM?.let { m ->
+        val driveMin = ((m / 500.0).roundToLong()).coerceAtLeast(1L)
+        val walkMin = ((m / 80.0).roundToLong()).coerceAtLeast(1L)
+        if (m <= 1200L) "~$walkMin min walk · ~$driveMin min drive" else "~$driveMin min drive"
+    }
+
+    if (showPrivacyDialog) {
+        AlertDialog(
+            onDismissRequest = { showPrivacyDialog = false },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Share location with $navAppLabel?", color = BitaidDark) },
+            text = {
+                Text(
+                    "Opening turn-by-turn navigation hands the caller's coordinates (${location.lat}, ${location.lon}) " +
+                        "to $navAppLabel.\n\n" +
+                        "For offline navigation without Google, install OsmAnd or Organic Maps.",
+                    color = BitaidDark,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showPrivacyDialog = false
+                    onConfirmNavPrivacy()
+                    onNavigate(location.lat, location.lon)
+                }) {
+                    Text("Open $navAppLabel", color = BitaidOrange, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPrivacyDialog = false }) {
+                    Text("Cancel", color = BitaidMuted)
+                }
+            },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BitaidBg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Header bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text("En route", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                Text(
+                    text = if (distLabel != null && etaLabel != null) {
+                        "$distLabel · $etaLabel"
+                    } else {
+                        "Verified location · case ${location.caseId.take(8)}"
+                    },
+                    fontSize = 13.sp,
+                    color = BitaidOrange,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            OutlinedButton(
+                onClick = onMinimizeToStatus,
+                shape = RoundedCornerShape(99.dp),
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Text("Status", fontSize = 12.sp, color = BitaidDark)
+            }
+        }
+
+        // Offline map hero centered on caller + responder + straight connecting line
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(310.dp)
+                    .clip(RoundedCornerShape(20.dp)),
+            ) {
+                val installedPath = snap.offlineMap.installedMapPath
+                val inBounds = installedPath != null && mapFileContains(installedPath, location.lat, location.lon)
+                if (installedPath != null && inBounds) {
+                    OfflineMapsforgeEnRouteView(
+                        mapFilePath = installedPath,
+                        callerLat = location.lat,
+                        callerLon = location.lon,
+                        responderPos = responderPos,
+                        distanceM = distM,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Text(
+                        text = "© OpenStreetMap contributors",
+                        fontSize = 10.sp,
+                        color = BitaidDark,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(BitaidCard.copy(alpha = 0.85f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                } else {
+                    EnRouteFallbackCanvas(
+                        hasResponder = responderPos != null,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                // Exact coordinates badge
+                Text(
+                    text = "%.5f, %.5f".format(location.lat, location.lon),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = BitaidDark,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BitaidCard.copy(alpha = 0.90f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+
+        // One large primary Navigate button
+        Button(
+            onClick = {
+                if (navPrivacyAck) {
+                    onNavigate(location.lat, location.lon)
+                } else {
+                    showPrivacyDialog = true
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
+        ) {
+            Text(
+                text = "Navigate ($navAppLabel)",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+
+        // Bounty package summary
+        snap.activeOffer?.let { offer ->
+            val q = snap.fiatQuote
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("Case offer", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Text(
+                        text = "Bounty: ${satsWithApprox(offer.bounty, q)}",
+                        fontSize = 13.sp,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = "Outcome reward: ${satsWithApprox(offer.reward, q)} · Deposit: ${satsWithApprox(offer.deposit, q)}",
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                    )
+                }
+            }
+        }
+
+        // Live caller updates (poll answers, text notes, duress)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Live updates from caller", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                if (snap.callerUpdates.isEmpty()) {
+                    Text("No updates yet — poll answers or messages from the caller will appear here.", fontSize = 12.sp, color = BitaidMuted)
+                } else {
+                    HorizontalDivider(color = BitaidBorder)
+                    snap.callerUpdates.forEach { upd ->
+                        val isDuress = upd.startsWith("DURESS:")
+                        Text(
+                            text = "• $upd",
+                            fontSize = 13.sp,
+                            fontWeight = if (isDuress) FontWeight.Bold else FontWeight.Normal,
+                            color = if (isDuress) BitaidRed else BitaidDark,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Ballot prompt appears inline if voting opens while still on En route screen
+        snap.ballotDue?.let { bp ->
+            BallotDueCard(prompt = bp, onSubmitVote = onSubmitVote)
+        }
+    }
+}
+
+@Composable
+private fun EnRouteFallbackCanvas(
+    hasResponder: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val bg = Color(0xFF1E1E22)
+    val grid = Color(0xFF2E2E34)
+    val lineColor = BitaidOrange
+    val respColor = Color(0xFF2E7D32)
+    Canvas(modifier = modifier.background(bg)) {
+        val w = size.width
+        val h = size.height
+        val step = 36.dp.toPx()
+        var x = step
+        while (x < w) {
+            drawLine(grid, Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
+            x += step
+        }
+        var y = step
+        while (y < h) {
+            drawLine(grid, Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+            y += step
+        }
+        val callerPt = if (hasResponder) Offset(w * 0.68f, h * 0.34f) else Offset(w * 0.5f, h * 0.5f)
+        if (hasResponder) {
+            val respPt = Offset(w * 0.30f, h * 0.68f)
+            drawLine(
+                color = lineColor,
+                start = respPt,
+                end = callerPt,
+                strokeWidth = 3.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(16f, 12f)),
+            )
+            drawCircle(Color.White, radius = 10.dp.toPx(), center = respPt)
+            drawCircle(respColor, radius = 7.dp.toPx(), center = respPt)
+        }
+        drawCircle(lineColor.copy(alpha = 0.25f), radius = 22.dp.toPx(), center = callerPt)
+        drawCircle(Color.White, radius = 11.dp.toPx(), center = callerPt)
+        drawCircle(lineColor, radius = 8.dp.toPx(), center = callerPt)
+    }
+}
+
+private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    val r = 6_371_000.0
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a = sin(dLat / 2.0) * sin(dLat / 2.0) +
+        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+        sin(dLon / 2.0) * sin(dLon / 2.0)
+    return 2.0 * r * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+}
+
+private fun satsWithApprox(sats: Long, q: com.bitaid.app.FiatQuote?): String {
+    val fiat = q?.formatApprox(sats)?.text
+    return if (fiat != null) "${formatSats(sats)} sats ($fiat)" else "${formatSats(sats)} sats"
+}
