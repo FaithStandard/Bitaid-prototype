@@ -146,12 +146,13 @@ impl ElectrumFallback {
     }
 
     /// Fetches `txid` and its Merkle branch at `height` over Tor, verifies both against
-    /// `raw_header` (our own `bitcoind`'s 80-byte block header), and returns a verified
-    /// `ElectrumProof` ready to store in `ProofCache`.
+    /// `raw_header` (our own `bitcoind`'s 80-byte block header) and `n_tx` (from `getblockheader`,
+    /// still present on pruned nodes), and returns a verified `ElectrumProof` ready for `ProofCache`.
     pub fn fetch_verified_tx_proof(
         &self,
         txid: &str,
         height: u32,
+        n_tx: u32,
         raw_header: &[u8],
     ) -> Result<ElectrumProof, String> {
         let socks = self
@@ -192,7 +193,7 @@ impl ElectrumFallback {
                 .as_u64()
                 .ok_or("Electrum get_merkle missing 'pos'")? as u32;
 
-            verify_electrum_proof(txid, height, &raw_tx_hex, &branch_hex, pos, raw_header)
+            verify_electrum_proof(txid, height, n_tx, &raw_tx_hex, &branch_hex, pos, raw_header)
         })();
 
         match &res {
@@ -203,11 +204,23 @@ impl ElectrumFallback {
     }
 }
 
+pub fn merkle_tree_depth(n_tx: u32) -> usize {
+    let mut d = 0usize;
+    let mut w = n_tx;
+    while w > 1 {
+        w = w.div_ceil(2);
+        d += 1;
+    }
+    d
+}
+
 /// Verifies an Electrum `(raw_tx_hex, branch_hex, pos)` response against our own 80-byte block
-/// header and builds a consensus `PartialMerkleTree` proving `txid` under `header.merkle_root`.
+/// header and real `n_tx` (from `getblockheader`), closing CVE-2017-12842 (64-byte leaf-node
+/// ambiguity), and builds a consensus `PartialMerkleTree` proving `txid` under `header.merkle_root`.
 pub fn verify_electrum_proof(
     txid_hex: &str,
     height: u32,
+    n_tx: u32,
     raw_tx_hex: &str,
     branch_hex: &[String],
     pos: u32,
@@ -216,11 +229,25 @@ pub fn verify_electrum_proof(
     if raw_header.len() != 80 {
         return Err("block header must be 80 bytes".into());
     }
+    if n_tx == 0 || pos >= n_tx {
+        return Err(format!("pos {pos} out of range for block n_tx {n_tx}"));
+    }
+    let want_depth = merkle_tree_depth(n_tx);
+    if branch_hex.len() != want_depth {
+        return Err(format!(
+            "Electrum Merkle branch length {} does not match expected depth {} for n_tx={n_tx}",
+            branch_hex.len(),
+            want_depth
+        ));
+    }
     let header = Header::consensus_decode(&mut &raw_header[..])
         .map_err(|e| format!("invalid block header: {e}"))?;
     let want_txid = Txid::from_str(txid_hex.trim()).map_err(|e| format!("bad txid: {e}"))?;
 
     let raw_tx = hex::decode(raw_tx_hex.trim()).map_err(|e| format!("bad raw_tx hex: {e}"))?;
+    if raw_tx.len() == 64 {
+        return Err("rejecting 64-byte raw transaction (CVE-2017-12842)".into());
+    }
     let tx = Transaction::consensus_decode(&mut raw_tx.as_slice())
         .map_err(|e| format!("invalid raw tx: {e}"))?;
     if tx.compute_txid() != want_txid {
@@ -260,9 +287,8 @@ pub fn verify_electrum_proof(
         return Err("Electrum Merkle branch does not match our block header merkle_root".into());
     }
 
-    // Construct a consensus-valid PartialMerkleTree for `(want_txid, branch, pos)`.
-    let pmt_bytes = build_pmt_from_branch(want_txid.to_byte_array(), &branch, pos)?;
-    // Sanity-verify our constructed PMT decodes and extracts the exact same txid + merkle_root.
+    // Construct a consensus-valid PartialMerkleTree using the block's real `n_tx`.
+    let pmt_bytes = build_pmt_from_branch(want_txid.to_byte_array(), &branch, pos, n_tx)?;
     let pmt = PartialMerkleTree::consensus_decode(&mut pmt_bytes.as_slice())
         .map_err(|e| format!("constructed PMT decode failed: {e}"))?;
     let mut matches = Vec::new();
@@ -282,44 +308,32 @@ pub fn verify_electrum_proof(
     })
 }
 
-/// Converts a single-tx Electrum Merkle branch `(txid_internal, branch_internal, pos)` into a
-/// consensus-serialized Bitcoin `PartialMerkleTree`.
-///
-/// Chooses the minimal valid `nTransactions` that matches the branch depth and position so
-/// `PartialMerkleTree::extract_matches` passes Bitcoin's consensus checks without needing the
-/// pruned block's original transaction count.
+fn width_at(n_tx: u32, height: usize) -> u32 {
+    (n_tx.saturating_add((1u32 << height) - 1)) >> height
+}
+
+/// Converts a single-tx Electrum Merkle branch `(txid_internal, branch_internal, pos, n_tx)` into a
+/// consensus-serialized Bitcoin `PartialMerkleTree` using the block's real `n_tx`.
 fn build_pmt_from_branch(
     txid_internal: [u8; 32],
     branch: &[[u8; 32]],
     pos: u32,
+    n_tx: u32,
 ) -> Result<Vec<u8>, String> {
     let depth = branch.len();
-    if depth >= 31 {
-        return Err("merkle branch too deep".into());
-    }
-    // `n_tx` must produce a tree of height `depth` and contain `pos`.
-    // When `depth == 0`, `n_tx = 1`. Otherwise `2^(depth-1) < n_tx <= 2^depth` and `n_tx > pos`.
-    // Note: if any right-sibling in `branch` equals the left node (trailing duplicate in an odd
-    // level), we omit the right-child flag at that level by choosing `n_tx = pos + 1`? Simpler:
-    // use `n_tx = (1u32 << depth)` when no sibling duplicates occur along the right edge, which
-    // gives a full binary tree of height `depth` where every node has both left and right children!
-    let n_tx: u32 = if depth == 0 {
-        1
-    } else {
-        1u32 << depth
-    };
-    if pos >= n_tx {
-        return Err("pos out of range for branch depth".into());
+    if depth >= 31 || n_tx == 0 || pos >= n_tx {
+        return Err("invalid n_tx/pos/depth".into());
     }
 
     let mut flags: Vec<bool> = Vec::new();
     let mut hashes: Vec<[u8; 32]> = Vec::new();
 
-    // Depth-first pre-order traversal from root (height = depth) down to leaf (height = 0).
+    // Exact BIP37 pre-order DFS traversal from root (`height = depth`) down to leaf (`height = 0`).
     fn traverse(
         height: usize,
         node_pos: u32,
         target_pos: u32,
+        n_tx: u32,
         txid: [u8; 32],
         branch: &[[u8; 32]],
         flags: &mut Vec<bool>,
@@ -332,7 +346,6 @@ fn build_pmt_from_branch(
             return;
         }
         if !on_path {
-            // Sibling hash at this height lives at `branch[height]`.
             hashes.push(branch[height]);
             return;
         }
@@ -340,23 +353,27 @@ fn build_pmt_from_branch(
             height - 1,
             node_pos * 2,
             target_pos,
+            n_tx,
             txid,
             branch,
             flags,
             hashes,
         );
-        traverse(
-            height - 1,
-            node_pos * 2 + 1,
-            target_pos,
-            txid,
-            branch,
-            flags,
-            hashes,
-        );
+        if node_pos * 2 + 1 < width_at(n_tx, height - 1) {
+            traverse(
+                height - 1,
+                node_pos * 2 + 1,
+                target_pos,
+                n_tx,
+                txid,
+                branch,
+                flags,
+                hashes,
+            );
+        }
     }
 
-    traverse(depth, 0, pos, txid_internal, branch, &mut flags, &mut hashes);
+    traverse(depth, 0, pos, n_tx, txid_internal, branch, &mut flags, &mut hashes);
 
     // Pack flags LSB-first into bytes as required by BIP37 / Bitcoin consensus.
     let flag_bytes_len = flags.len().div_ceil(8);
@@ -400,7 +417,7 @@ fn electrum_rpc(
         .flush()
         .map_err(|e| format!("electrum flush {method}: {e}"))?;
 
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut resp_line = String::new();
     reader
         .take(512 * 1024)
@@ -541,7 +558,7 @@ mod tests {
 
     #[test]
     fn electrum_branch_verifies_and_builds_valid_pmt_across_block_sizes() {
-        for count in [1usize, 2, 4, 8] {
+        for count in [1usize, 2, 3, 4, 5, 7, 8] {
             let txs: Vec<Transaction> = (0..count as u32).map(make_tx).collect();
             let txids: Vec<Txid> = txs.iter().map(|t| t.compute_txid()).collect();
             let root = bitcoin::merkle_tree::calculate_root(txids.iter().copied()).unwrap();
@@ -563,6 +580,7 @@ mod tests {
                 let proof = verify_electrum_proof(
                     &txids[pos].to_string(),
                     500,
+                    count as u32,
                     &hex::encode(&raw_tx),
                     &branch,
                     pos as u32,
@@ -582,10 +600,38 @@ mod tests {
             assert!(verify_electrum_proof(
                 &txids[0].to_string(),
                 500,
+                count as u32,
                 &hex::encode(&raw_tx0),
                 &branch0,
                 0,
                 &bad_hdr,
+            )
+            .is_err());
+
+            // Wrong n_tx / branch depth mismatch must fail.
+            if count > 1 {
+                assert!(verify_electrum_proof(
+                    &txids[0].to_string(),
+                    500,
+                    1,
+                    &hex::encode(&raw_tx0),
+                    &branch0,
+                    0,
+                    &raw_hdr,
+                )
+                .is_err());
+            }
+
+            // 64-byte raw transaction must be rejected (CVE-2017-12842).
+            let fake64 = "00".repeat(64);
+            assert!(verify_electrum_proof(
+                &txids[0].to_string(),
+                500,
+                count as u32,
+                &fake64,
+                &branch0,
+                0,
+                &raw_hdr,
             )
             .is_err());
         }

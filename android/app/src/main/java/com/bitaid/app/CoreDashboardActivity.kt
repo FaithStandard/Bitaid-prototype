@@ -80,9 +80,9 @@ class CoreDashboardActivity : AppCompatActivity() {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column {
-                            Text("Bitaid Core (Home Node)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                            Text("Bitaid Core (preview)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
                             Text(
-                                text = if (host.running) "Running · LAN code ${host.lanCode.ifBlank { "local" }}" else "Stopped",
+                                text = if (host.running) "Loopback dashboard running (127.0.0.1:7490)" else "Stopped · dashboard & proof-cache preview",
                                 fontSize = 12.sp,
                                 color = BitaidMuted,
                                 fontFamily = FontFamily.Monospace,
@@ -204,7 +204,7 @@ class CoreDashboardActivity : AppCompatActivity() {
     private fun startCoreService() {
         val intent = Intent(this, CoreHostService::class.java).apply {
             action = CoreHostService.ACTION_START
-            putExtra(CoreHostService.EXTRA_LAN, true)
+            putExtra(CoreHostService.EXTRA_LAN, false)
         }
         ContextCompat.startForegroundService(this, intent)
     }

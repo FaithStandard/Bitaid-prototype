@@ -62,7 +62,8 @@ class CoreHostService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val lan = intent.getBooleanExtra(EXTRA_LAN, true)
+                // Loopback (127.0.0.1) is strictly the default so the per-run secret never crosses Wi-Fi in cleartext.
+                val lan = intent.getBooleanExtra(EXTRA_LAN, false)
                 val rpcUrl = intent.getStringExtra(EXTRA_RPC_URL).orEmpty()
                 val onionPeer = intent.getStringExtra(EXTRA_ONION_PEER).orEmpty()
                 val tipSources = intent.getStringExtra(EXTRA_TIP_SOURCES).orEmpty()

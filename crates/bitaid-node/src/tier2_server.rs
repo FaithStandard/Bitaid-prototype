@@ -15,6 +15,7 @@
 use crate::light_server::{answer_ask, LightBackend};
 use crate::wire::{self, Msg};
 use bitcoin::secp256k1::Keypair;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -116,6 +117,44 @@ impl TokenBucket {
     }
 }
 
+struct Tier2Buckets {
+    anon: TokenBucket,
+    keyed: HashMap<String, TokenBucket>,
+    rate: f64,
+    burst: f64,
+}
+
+impl Tier2Buckets {
+    fn new(rate: f64, burst: f64) -> Self {
+        Self {
+            anon: TokenBucket::new(rate, burst),
+            keyed: HashMap::new(),
+            rate,
+            burst,
+        }
+    }
+
+    /// Keyed (signed) asks get a separate per-pubkey bucket so an anonymous flood can never
+    /// starve known askers; anonymous asks share the `anon` pool bucket.
+    fn take(&mut self, sender_key: Option<&str>) -> bool {
+        match sender_key {
+            Some(key) => {
+                if self.keyed.len() > 4_096 && !self.keyed.contains_key(key) {
+                    let now = Instant::now();
+                    self.keyed
+                        .retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(600));
+                }
+                let b = self
+                    .keyed
+                    .entry(key.to_string())
+                    .or_insert_with(|| TokenBucket::new(self.rate, self.burst));
+                b.take()
+            }
+            None => self.anon.take(),
+        }
+    }
+}
+
 pub struct Tier2Handle {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -160,7 +199,7 @@ pub fn spawn<B: LightBackend + 'static>(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Tier2Stats::default());
-    let bucket = Arc::new(Mutex::new(TokenBucket::new(cfg.rate_per_sec, cfg.burst)));
+    let buckets = Arc::new(Mutex::new(Tier2Buckets::new(cfg.rate_per_sec, cfg.burst)));
 
     let stop_bg = stop.clone();
     let stats_bg = stats.clone();
@@ -177,22 +216,13 @@ pub fn spawn<B: LightBackend + 'static>(
                             drop(stream);
                             continue;
                         }
-                        let allowed = bucket
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        if !allowed {
-                            stats_bg.active.fetch_sub(1, Ordering::AcqRel);
-                            stats_bg.rate_limited.fetch_add(1, Ordering::Relaxed);
-                            drop(stream);
-                            continue;
-                        }
                         let b = backend.clone();
                         let s = stats_bg.clone();
+                        let bk = buckets.clone();
                         let _ = std::thread::Builder::new()
                             .name("bitaid-tier2-req".into())
                             .spawn(move || {
-                                handle_one(stream, &*b, &keys, &s);
+                                handle_one(stream, &*b, &keys, &s, &bk);
                                 s.active.fetch_sub(1, Ordering::AcqRel);
                             });
                     }
@@ -215,6 +245,7 @@ fn handle_one<B: LightBackend>(
     backend: &B,
     keys: &Keypair,
     stats: &Tier2Stats,
+    buckets: &Mutex<Tier2Buckets>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(TIER2_IO_TIMEOUT));
@@ -236,13 +267,22 @@ fn handle_one<B: LightBackend>(
         return;
     }
 
-    let ask_msg = match decode_tier2_ask(&payload) {
-        Ok(m) => m,
+    let (sender_key, ask_msg) = match decode_tier2_ask(&payload) {
+        Ok(pair) => pair,
         Err(_) => {
             stats.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
     };
+
+    let allowed = buckets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(sender_key.as_deref());
+    if !allowed {
+        stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
 
     match answer_ask(backend, keys, &ask_msg) {
         Ok((_, signed)) => {
@@ -262,17 +302,18 @@ fn handle_one<B: LightBackend>(
     }
 }
 
-/// Decodes either an anonymous CBOR `Msg::LightAsk` or a signed `wire::Envelope` containing one.
-pub fn decode_tier2_ask(bytes: &[u8]) -> Result<Msg, String> {
+/// Decodes either an anonymous CBOR `Msg::LightAsk` (`None`) or a signed `wire::Envelope`
+/// carrying one (`Some(sender_pubkey_hex)`).
+pub fn decode_tier2_ask(bytes: &[u8]) -> Result<(Option<String>, Msg), String> {
     if let Ok(msg) = ciborium::from_reader::<Msg, _>(bytes) {
         if matches!(msg, Msg::LightAsk { .. }) {
-            return Ok(msg);
+            return Ok((None, msg));
         }
         return Err("expected Msg::LightAsk".into());
     }
     let env = wire::verify(bytes)?;
     if matches!(env.msg, Msg::LightAsk { .. }) {
-        Ok(env.msg)
+        Ok((Some(env.sender), env.msg))
     } else {
         Err("envelope does not contain Msg::LightAsk".into())
     }
@@ -449,10 +490,25 @@ mod tests {
             other => panic!("expected LightAnswer, got {other:?}"),
         }
 
-        // Immediate second ask hits the burst=1.0 rate limit and is shed.
+        // Immediate second anonymous ask hits the anon burst=1.0 rate limit and is shed.
         assert!(ask_once(handle.local_addr(), &ask).is_err());
+
+        // A keyed (signed) ask from a known key still succeeds (separate per-key bucket).
+        let caller_kp = Keypair::new(&secp, &mut rand::thread_rng());
+        let signed_ask = wire::sign(&caller_kp, 1, ask.clone());
+        let mut stream = TcpStream::connect_timeout(&handle.local_addr(), TIER2_IO_TIMEOUT).unwrap();
+        stream.write_all(&(signed_ask.len() as u32).to_be_bytes()).unwrap();
+        stream.write_all(&signed_ask).unwrap();
+        stream.flush().unwrap();
+        let mut lb = [0u8; 4];
+        stream.read_exact(&mut lb).unwrap();
+        let mut ab = vec![0u8; u32::from_be_bytes(lb) as usize];
+        stream.read_exact(&mut ab).unwrap();
+        let keyed_env = wire::verify(&ab).expect("keyed ask must not be starved by anon flood");
+        assert_eq!(keyed_env.sender, kp.x_only_public_key().0.to_string());
+
         let st = handle.stats();
-        assert_eq!(st.served, 1);
+        assert_eq!(st.served, 2);
         assert!(st.rate_limited >= 1);
     }
 }

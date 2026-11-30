@@ -60,7 +60,7 @@
         <activity
             android:name=".CoreDashboardActivity"
             android:exported="true"
-            android:label="Bitaid Core"
+            android:label="Bitaid Core (preview)"
             android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -5,7 +5,7 @@
 //! - Monitors `bitcoind` (sync, prune depth, `assumeutxo` state) and generates recommended
 //!   `bitcoin.conf` for PC/Pi (`prune=20000`) or recycled Android phone (`prune=10000`,
 //!   `chainstate/` on internal flash, `blocks/` on microSD, battery charge-limit guidance).
-//! - Manages Core's persistent identity key and paired phone keys (`own_keys.txt`, directly
+//! - Manages Core's persistent identity key and paired phone keys (`own.keys`, directly
 //!   consumed by `light_server::AskScheduler` via `BITAID_OWN_KEYS_FILE`).
 //! - Displays phone pairing config (`Core peer / Core pubkey / Tip sources / Anchor`) — never
 //!   exposing wallet RPC credentials on mainnet.
@@ -262,7 +262,7 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<Keypair, String> {
     Ok(kp)
 }
 
-/// Reads all valid 64-hex paired phone pubkeys from `own_keys.txt`.
+/// Reads all valid 64-hex paired phone pubkeys from `own.keys`.
 pub fn list_paired_phones(own_keys_path: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(own_keys_path) else {
         return Vec::new();
@@ -277,7 +277,7 @@ pub fn list_paired_phones(own_keys_path: &Path) -> Vec<String> {
     out
 }
 
-/// Atomically adds a 64-hex phone pubkey to `own_keys.txt` (`BITAID_OWN_KEYS_FILE`).
+/// Atomically adds a 64-hex phone pubkey to `own.keys` (`BITAID_OWN_KEYS_FILE`).
 pub fn add_paired_phone(own_keys_path: &Path, pubkey_hex: &str) -> Result<Vec<String>, String> {
     let k = pubkey_hex.trim().to_ascii_lowercase();
     if k.len() != 64 || hex::decode(&k).is_err() {
@@ -291,7 +291,7 @@ pub fn add_paired_phone(own_keys_path: &Path, pubkey_hex: &str) -> Result<Vec<St
     Ok(keys)
 }
 
-/// Atomically removes a 64-hex phone pubkey from `own_keys.txt`.
+/// Atomically removes a 64-hex phone pubkey from `own.keys`.
 pub fn remove_paired_phone(own_keys_path: &Path, pubkey_hex: &str) -> Result<Vec<String>, String> {
     let k = pubkey_hex.trim().to_ascii_lowercase();
     let mut keys = list_paired_phones(own_keys_path);
@@ -336,8 +336,8 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 
 pub fn generate_lan_code() -> String {
     const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut out = String::with_capacity(8);
-    for _ in 0..8 {
+    let mut out = String::with_capacity(16);
+    for _ in 0..16 {
         let idx = (rand::random::<u8>() as usize) % CHARS.len();
         out.push(CHARS[idx] as char);
     }
@@ -346,6 +346,9 @@ pub fn generate_lan_code() -> String {
 
 struct CoreRuntime {
     cfg: CoreAppConfig,
+    auth_code: String,
+    bound_port: u16,
+    is_loopback_bind: bool,
     core_pubkey: String,
     own_keys_path: PathBuf,
     proof_cache: Arc<ProofCache>,
@@ -514,25 +517,38 @@ pub fn spawn_background(cfg: CoreAppConfig) -> Result<CoreAppHandle, String> {
 
     let server = Server::http(&cfg.http_bind)
         .map_err(|e| format!("bind Core dashboard on {}: {e}", cfg.http_bind))?;
-    let bound = server
-        .server_addr()
-        .to_ip()
+    let bound_ip = server.server_addr().to_ip();
+    let bound = bound_ip
         .map(|a| a.to_string())
         .unwrap_or_else(|| cfg.http_bind.clone());
+    let bound_port = bound_ip.map(|a| a.port()).unwrap_or(7490);
+    let is_loopback_bind = bound_ip
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or_else(|| cfg.http_bind.starts_with("127.0.0.1:") || cfg.http_bind.starts_with("[::1]:"));
+
+    // Always require a per-run secret, even on loopback, to block browser CSRF, DNS rebinding,
+    // and unauthorized local apps on Android.
+    let auth_code = cfg
+        .lan_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(generate_lan_code);
     let dashboard_url = format!("http://{bound}/");
-    let lan_code = cfg.lan_code.clone();
-    eprintln!("bitaid-core-app: dashboard at {dashboard_url}");
+    eprintln!("bitaid-core-app: dashboard at {dashboard_url}?code={auth_code}");
     eprintln!("bitaid-core-app: Core pubkey {core_pubkey}");
     eprintln!("bitaid-core-app: BITAID_OWN_KEYS_FILE={}", own_keys_path.display());
-    if let Some(code) = &lan_code {
-        eprintln!("bitaid-core-app: LAN pairing code = {code} (open {dashboard_url}?code={code})");
-    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
     let pubkey_ret = core_pubkey.clone();
+    let auth_ret = auth_code.clone();
     let rt = CoreRuntime {
         cfg,
+        auth_code,
+        bound_port,
+        is_loopback_bind,
         core_pubkey,
         own_keys_path,
         proof_cache,
@@ -556,7 +572,7 @@ pub fn spawn_background(cfg: CoreAppConfig) -> Result<CoreAppHandle, String> {
     Ok(CoreAppHandle {
         dashboard_url,
         core_pubkey: pubkey_ret,
-        lan_code,
+        lan_code: Some(auth_ret),
         stop,
     })
 }
@@ -570,24 +586,67 @@ pub fn run(cfg: CoreAppConfig) -> Result<(), String> {
     }
 }
 
-fn check_auth(rt: &CoreRuntime, req: &Request) -> bool {
-    let Some(expected) = rt.cfg.lan_code.as_deref() else {
-        return true;
+/// Validates `Host` (blocks DNS rebinding) and `Origin` (blocks cross-origin CSRF).
+pub fn check_host_and_origin(
+    bound_port: u16,
+    is_loopback_bind: bool,
+    host_hdr: Option<&str>,
+    origin_hdr: Option<&str>,
+) -> Result<(), &'static str> {
+    let host = host_hdr.map(str::trim).filter(|s| !s.is_empty()).ok_or("missing Host header")?;
+    let port_suffix = format!(":{bound_port}");
+    let host_only = host
+        .strip_suffix(&port_suffix)
+        .ok_or("Host header port mismatch")?;
+    let host_ok = if is_loopback_bind {
+        host_only.eq_ignore_ascii_case("127.0.0.1")
+            || host_only.eq_ignore_ascii_case("localhost")
+            || host_only == "[::1]"
+    } else {
+        host_only.eq_ignore_ascii_case("localhost")
+            || host_only.parse::<std::net::Ipv4Addr>().is_ok()
+            || (host_only.starts_with('[')
+                && host_only.ends_with(']')
+                && host_only[1..host_only.len() - 1]
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok())
     };
-    if let Some(hdr) = req
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("X-Bitaid-Code"))
-    {
-        if ct_eq(hdr.value.as_str().trim(), expected) {
+    if !host_ok {
+        return Err("forbidden Host header (DNS rebinding guard)");
+    }
+    if let Some(origin) = origin_hdr.map(str::trim).filter(|s| !s.is_empty()) {
+        let orig_host = origin
+            .strip_prefix("http://")
+            .ok_or("forbidden Origin scheme")?;
+        if !orig_host.eq_ignore_ascii_case(host) {
+            return Err("forbidden cross-origin request");
+        }
+    }
+    Ok(())
+}
+
+/// Enforces the per-run secret:
+/// - `X-Bitaid-Code` header is accepted on every route/method.
+/// - `?code=` query param is ONLY accepted on `GET /` (never on `POST`, `DELETE`, or `/api/*`).
+pub fn check_request_auth(
+    expected: &str,
+    method: &Method,
+    path: &str,
+    url: &str,
+    x_code_hdr: Option<&str>,
+) -> bool {
+    if let Some(h) = x_code_hdr {
+        if ct_eq(h.trim(), expected) {
             return true;
         }
     }
-    if let Some((_, q)) = req.url().split_once('?') {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "code" && ct_eq(v.trim(), expected) {
-                    return true;
+    if *method == Method::Get && path == "/" {
+        if let Some((_, q)) = url.split_once('?') {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "code" && ct_eq(v.trim(), expected) {
+                        return true;
+                    }
                 }
             }
         }
@@ -596,15 +655,40 @@ fn check_auth(rt: &CoreRuntime, req: &Request) -> bool {
 }
 
 fn handle_http(rt: &CoreRuntime, mut req: Request) {
-    if !check_auth(rt, &req) {
+    let host_hdr = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str().to_string());
+    let origin_hdr = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().to_string());
+    if let Err(why) = check_host_and_origin(
+        rt.bound_port,
+        rt.is_loopback_bind,
+        host_hdr.as_deref(),
+        origin_hdr.as_deref(),
+    ) {
+        let _ = req.respond(Response::from_string(why).with_status_code(StatusCode(403)));
+        return;
+    }
+
+    let path = req.url().split('?').next().unwrap_or("/").to_string();
+    let x_code = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Bitaid-Code"))
+        .map(|h| h.value.as_str().to_string());
+    if !check_request_auth(&rt.auth_code, req.method(), &path, req.url(), x_code.as_deref()) {
         let _ = req.respond(
-            Response::from_string("Unauthorized: supply LAN pairing code via ?code=... or X-Bitaid-Code header")
+            Response::from_string("Unauthorized: supply per-run secret via X-Bitaid-Code header (or GET /?code=...)")
                 .with_status_code(StatusCode(401)),
         );
         return;
     }
 
-    let path = req.url().split('?').next().unwrap_or("/").to_string();
     let query = req.url().split_once('?').map(|x| x.1).unwrap_or("").to_string();
 
     match (req.method().clone(), path.as_str()) {
@@ -746,6 +830,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="row"><span>Pruned / Disk</span><strong id="bPrune">—</strong></div>
       <div class="row"><span>assumeutxo active</span><strong id="bUtxo">—</strong></div>
       <div class="row"><span>Cached confirmed proofs</span><strong id="proofCount">0</strong></div>
+      <p class="muted">Pruned fallback: ProofCache + <code>getblockfrompeer</code> ready; Tor Electrum fallback staged (not yet wired).</p>
       <div id="bErr" class="warnbox" style="display:none"></div>
       <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
         <button class="sec" onclick="loadConf('pc')">PC bitcoin.conf (20 GB)</button>
@@ -796,6 +881,9 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 
 <script>
 const code = new URLSearchParams(location.search).get('code') || '';
+if (code && history.replaceState) {
+  history.replaceState({}, '', '/');
+}
 const hdrs = code ? {'X-Bitaid-Code': code} : {};
 async function api(path, opts={}) {
   opts.headers = Object.assign({}, hdrs, opts.headers || {});
@@ -964,5 +1052,26 @@ mod tests {
         assert!(ct_eq("ABCD1234", "ABCD1234"));
         assert!(!ct_eq("ABCD1234", "ABCD1235"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_blocks_csrf_dns_rebinding_and_query_post() {
+        // Loopback Host checks (DNS rebinding guard)
+        assert!(check_host_and_origin(7490, true, Some("127.0.0.1:7490"), None).is_ok());
+        assert!(check_host_and_origin(7490, true, Some("localhost:7490"), Some("http://localhost:7490")).is_ok());
+        assert!(check_host_and_origin(7490, true, Some("evil.com:7490"), None).is_err());
+        assert!(check_host_and_origin(7490, true, None, None).is_err());
+        // Cross-origin CSRF guard
+        assert!(check_host_and_origin(7490, true, Some("127.0.0.1:7490"), Some("https://evil.com")).is_err());
+        assert!(check_host_and_origin(7490, true, Some("127.0.0.1:7490"), Some("http://evil.com:7490")).is_err());
+
+        // Per-run secret enforcement: query param only on GET /, never on POST/DELETE or /api/*
+        let sec = "ABCDEFGH23456789";
+        assert!(check_request_auth(sec, &Method::Get, "/", "/?code=ABCDEFGH23456789", None));
+        assert!(!check_request_auth(sec, &Method::Get, "/", "/", None));
+        assert!(!check_request_auth(sec, &Method::Get, "/api/status", "/api/status?code=ABCDEFGH23456789", None));
+        assert!(!check_request_auth(sec, &Method::Post, "/api/phones", "/api/phones?code=ABCDEFGH23456789", None));
+        assert!(!check_request_auth(sec, &Method::Delete, "/api/phones/aa", "/api/phones/aa?code=ABCDEFGH23456789", None));
+        assert!(check_request_auth(sec, &Method::Post, "/api/phones", "/api/phones", Some(sec)));
     }
 }
