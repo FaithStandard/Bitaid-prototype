@@ -174,7 +174,9 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
   rm -f "$L"/*.log "$L"/*.out
   # bonded links: the Core demands a proof of stake from every peer; a proof names the address the
   # peer dialled, so the Core accepts its own onion address besides the local port
-  BITAID_PUBKEY_FILE="$L/core.pub" BITAID_LINK_NAMES="${ONION%.onion}.onion:7700" BITAID_WALLET=w nohup target/release/bitaid-node --role core --name core-pc --listen-gossip 127.0.0.1:7700 >/dev/null 2>"$L/core.log" </dev/null &
+  # the owner's own phones (paired with  sh scripts/net_pc.sh pair <key>) ask at the owner's budget
+  mkdir -p "$HOME/bitaid-light"
+  BITAID_OWN_KEYS_FILE="$HOME/bitaid-light/own.keys" BITAID_PUBKEY_FILE="$L/core.pub" BITAID_LINK_NAMES="${ONION%.onion}.onion:7700" BITAID_WALLET=w nohup target/release/bitaid-node --role core --name core-pc --listen-gossip 127.0.0.1:7700 >/dev/null 2>"$L/core.log" </dev/null &
   sleep 1
   # (APP=1: pool1 and pool2 also listen on gossip, each with its own onion port, and answer the app's
   # tip checks: the light client signs only when 2 independent sources agree with its Core)
@@ -263,6 +265,14 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
   # (an if, not `[ … ] && echo`: as the last command of start, a false test made the whole script exit 1,
   # and PC_20's `start && … && sleep` then closed the PC side straight away)
   if [ "$CHAIN" = public ]; then echo "RPC_PASS=$PASS"; fi
+  ;;
+pair)
+  # register the phone's identity key (Settings > This phone's key) as the owner's own device;
+  # the running Core re-reads the file, no restart needed
+  KEY=$(printf %s "${2:-}" | tr -d ' \r\n' | tr 'A-F' 'a-f')
+  if ! printf %s "$KEY" | grep -Eq '^[0-9a-f]{64}$'; then echo "PAIR_FAILED: expected the 64-character key the app shows"; exit 1; fi
+  mkdir -p "$HOME/bitaid-light"; touch "$HOME/bitaid-light/own.keys"
+  if grep -qx "$KEY" "$HOME/bitaid-light/own.keys"; then echo "PAIRED (already): ${KEY%"${KEY#????????}"}…"; else echo "$KEY" >> "$HOME/bitaid-light/own.keys"; echo "PAIRED: ${KEY%"${KEY#????????}"}…"; fi
   ;;
 alert)
   # the app's run (APP=1): a caller on this machine at the position the app was set to, once the app
