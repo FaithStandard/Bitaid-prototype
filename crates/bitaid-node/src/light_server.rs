@@ -25,6 +25,22 @@ pub const ASK_BURST: f64 = 4.0;
 pub const OWN_ASK_RATE: f64 = 4.0;
 pub const OWN_ASK_BURST: f64 = 16.0;
 const MAX_PENDING_OWN: usize = 64;
+/// An ask older than this is dropped unanswered: its asker waits this long
+/// (`light_client::REFRESH_TIMEOUT_SECS`) and then asks again.
+const STALE_ASK: Duration = Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS);
+
+/// What the Core's light server did with the asks it got, logged once a minute.
+#[derive(Default, Debug, Clone)]
+pub struct AskStats {
+    pub received: u64,
+    pub over_budget: u64,
+    pub queue_full: u64,
+    pub stale: u64,
+    pub answered: u64,
+    pub failed: u64,
+    pub answer_ms_total: u64,
+    pub answer_ms_max: u64,
+}
 const MAX_PENDING_STRANGER: usize = 64;
 
 /// Per-link token bucket + priority queue for `LightAsk`s:
@@ -39,8 +55,10 @@ pub struct AskScheduler {
     own_files: Vec<String>,
     own_read: Option<Instant>,
     buckets: HashMap<u64, (f64, Instant)>,
-    own_queue: VecDeque<(u64, wire::Envelope)>,
-    stranger_queue: VecDeque<(u64, wire::Envelope)>,
+    own_queue: VecDeque<(u64, wire::Envelope, Instant)>,
+    stranger_queue: VecDeque<(u64, wire::Envelope, Instant)>,
+    /// counters for the Core's periodic `light-server stats` line
+    pub stats: AskStats,
 }
 
 impl AskScheduler {
@@ -57,6 +75,7 @@ impl AskScheduler {
             buckets: HashMap::new(),
             own_queue: VecDeque::new(),
             stranger_queue: VecDeque::new(),
+            stats: AskStats::default(),
         }
     }
 
@@ -120,7 +139,9 @@ impl AskScheduler {
         let elapsed = now.saturating_duration_since(entry.1).as_secs_f64();
         entry.0 = (entry.0 + elapsed * rate).min(burst);
         entry.1 = now;
+        self.stats.received += 1;
         if entry.0 < 1.0 {
+            self.stats.over_budget += 1;
             return false;
         }
         entry.0 -= 1.0;
@@ -130,17 +151,33 @@ impl AskScheduler {
             (&mut self.stranger_queue, MAX_PENDING_STRANGER)
         };
         if q.len() >= cap {
+            self.stats.queue_full += 1;
             return false;
         }
-        q.push_back((link_id, env));
+        q.push_back((link_id, env, now));
         true
     }
 
-    /// Pops the next ask to serve: own devices always go ahead of strangers.
+    /// Pops the next ask to serve: own devices always go ahead of strangers. An ask that waited
+    /// longer than its asker waits for an answer (`STALE_ASK`) is dropped unanswered: the asker
+    /// has given up on it, and answering it would only delay the asks still being waited for.
     pub fn pop_next(&mut self) -> Option<(u64, wire::Envelope)> {
-        self.own_queue
-            .pop_front()
-            .or_else(|| self.stranger_queue.pop_front())
+        self.pop_next_at(Instant::now())
+    }
+
+    pub fn pop_next_at(&mut self, now: Instant) -> Option<(u64, wire::Envelope)> {
+        loop {
+            let (link_id, env, at) = self.own_queue.pop_front().or_else(|| self.stranger_queue.pop_front())?;
+            if now.saturating_duration_since(at) > STALE_ASK {
+                self.stats.stale += 1;
+                continue;
+            }
+            return Some((link_id, env));
+        }
+    }
+
+    pub fn queued(&self) -> usize {
+        self.own_queue.len() + self.stranger_queue.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -506,7 +543,19 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
         .name("bitaid-light-server".into())
         .spawn(move || {
             let mut sched = AskScheduler::from_env();
+            let mut last_stats = Instant::now();
             loop {
+                if last_stats.elapsed() >= Duration::from_secs(60) {
+                    last_stats = Instant::now();
+                    let st = &sched.stats;
+                    if st.received > 0 {
+                        let avg = st.answer_ms_total.checked_div(st.answered).unwrap_or(0);
+                        crate::say!(
+                            "light-server stats: received {}, answered {} (avg {} ms, max {} ms), dropped: over budget {}, queue full {}, stale {}; failed {}; queued now {}",
+                            st.received, st.answered, avg, st.answer_ms_max, st.over_budget, st.queue_full, st.stale, st.failed, sched.queued()
+                        );
+                    }
+                }
                 if sched.is_empty() {
                     if let Some((link_id, env)) = link.recv_ask(Duration::from_secs(60)) {
                         sched.enqueue_at(link_id, env, Instant::now());
@@ -518,13 +567,20 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                 let Some((link_id, env)) = sched.pop_next() else {
                     continue;
                 };
-                match answer_ask(&*rpc, &keys, &env.msg) {
+                let t0 = Instant::now();
+                let res = answer_ask(&*rpc, &keys, &env.msg);
+                let ms = t0.elapsed().as_millis() as u64;
+                match res {
                     Ok((_, signed)) => {
+                        sched.stats.answered += 1;
+                        sched.stats.answer_ms_total += ms;
+                        sched.stats.answer_ms_max = sched.stats.answer_ms_max.max(ms);
                         if let Err(e) = link.send_to(link_id, &signed) {
                             crate::say!("light-server: send to link {link_id} failed ({e})");
                         }
                     }
                     Err(e) => {
+                        sched.stats.failed += 1;
                         crate::say!("light-server: cannot answer ask on link {link_id} ({e})");
                     }
                 }
@@ -1090,6 +1146,15 @@ mod tests {
         // After 1 second refill, stranger link is admitted again.
         assert!(sched.enqueue_at(10, mk_env(&stranger_kp, 5), t0 + Duration::from_secs(1)));
         assert!(!sched.enqueue_at(10, mk_env(&stranger_kp, 6), t0 + Duration::from_secs(1)));
+
+        // An ask that waited past its asker's timeout is dropped, not answered late.
+        let mut q = AskScheduler::new(HashSet::new());
+        assert!(q.enqueue_at(40, mk_env(&stranger_kp, 1), t0));
+        assert!(q.enqueue_at(40, mk_env(&stranger_kp, 2), t0 + Duration::from_secs(25)));
+        let (_, e) = q.pop_next_at(t0 + Duration::from_secs(40)).expect("the fresh ask is served");
+        assert!(matches!(e.msg, Msg::LightAsk { .. }));
+        assert_eq!(q.stats.stale, 1);
+        assert!(q.pop_next_at(t0 + Duration::from_secs(40)).is_none());
 
         // A device whose key file appears after the Core started gets the owner's budget once
         // the file is re-read (at most once a second).
