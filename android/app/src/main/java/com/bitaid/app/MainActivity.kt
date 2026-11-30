@@ -701,6 +701,35 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        if (action != BitaidService.ACTION_START_RESPONDER && pos == null) {
+            // a call for help never goes out without a position: the role would otherwise fall back to
+            // its built-in test coordinates and send responders to the wrong place. Ask the GPS for a
+            // fix (15 s), then take the newest fix the phone has of any age, and only then give up.
+            BitaidState.update {
+                it.copy(status = ServiceStatus.CONNECTING, statusDetail = "Getting your location...")
+            }
+            requestFreshFix(timeoutMs = 15_000L) { fix ->
+                if (fix != null) {
+                    launchRoleServiceIntent(action, manual = false, pos = fix, recent = recentLastKnownFix(maxAgeMs = 5 * 60 * 1000L))
+                } else {
+                    val stale = recentLastKnownFix(maxAgeMs = Long.MAX_VALUE)
+                    if (stale != null) {
+                        BitaidState.update {
+                            it.copy(logs = (it.logs + "[app] No fresh fix; calling with the last known position (${stale.ageMs / 60_000} min old, ±${stale.accuracyM.toInt()} m)").takeLast(200))
+                        }
+                        launchRoleServiceIntent(action, manual = false, pos = Pair(stale.lat, stale.lon), recent = stale)
+                    } else {
+                        BitaidState.update {
+                            it.copy(
+                                status = ServiceStatus.OFF_DUTY,
+                                statusDetail = "No location yet: step outside or near a window and try again, or enter coordinates in Settings",
+                            )
+                        }
+                    }
+                }
+            }
+            return
+        }
         launchRoleServiceIntent(action, manual = manual != null, pos = pos, recent = recent)
     }
 
