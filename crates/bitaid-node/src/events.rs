@@ -74,6 +74,8 @@ pub enum Event {
     /// the responder has found the pool, posted its bond and now listens for alerts in these cells:
     /// what an app shows as on duty (before it, the node is still connecting)
     Listening { node: String, home: String, cells: usize },
+    /// the responder moved and re-subscribed to a new H3 cell set (updates count without clearing case state)
+    ListeningCells { node: String, home: String, cells: usize },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

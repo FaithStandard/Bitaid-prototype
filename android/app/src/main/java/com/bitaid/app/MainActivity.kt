@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var resumeTick by mutableIntStateOf(0)
     private var pendingSosCountdown by mutableStateOf<Pair<String, Long>?>(null)
     private var mapCenter by mutableStateOf<Pair<Double, Double>?>(null)
+    private var navPrivacyAck by mutableStateOf(false)
     private var bioPromptActive = false
     private var abandonedSosAttempts = 0
 
@@ -299,6 +300,12 @@ class MainActivity : AppCompatActivity() {
                             BitaidState.update {
                                 it.copy(
                                     alert = null,
+                                    activeOffer = ActiveCaseOffer(
+                                        caseId = a.caseId,
+                                        deposit = a.deposit,
+                                        bounty = a.bounty,
+                                        reward = a.reward,
+                                    ),
                                     status = ServiceStatus.ACTIVE_CASE,
                                     statusDetail = "Confirmed — joining case",
                                 )
@@ -308,10 +315,15 @@ class MainActivity : AppCompatActivity() {
                             NativeBridge.sendDecline(a.caseId)
                             BitaidState.update { it.copy(alert = null) }
                         },
-                        onOpenMaps = { la, lo ->
-                            val uri = Uri.parse("geo:$la,$lo?q=$la,$lo(Bitaid+Alert)")
-                            startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        navAppLabel = resolveNavAppLabel(),
+                        navPrivacyAck = navPrivacyAck,
+                        onConfirmNavPrivacy = {
+                            navPrivacyAck = true
+                            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                                .putBoolean("nav_privacy_ack", true)
+                                .apply()
                         },
+                        onOpenMaps = { la, lo -> launchTurnByTurnNavigation(la, lo) },
                         onSubmitVote = { caseId, classes, achieved, misuse ->
                             val arr = JSONArray()
                             classes.forEach { arr.put(it) }
@@ -940,12 +952,39 @@ class MainActivity : AppCompatActivity() {
             fiatCurrency = p.getString("fiat_currency", "USD").orEmpty().ifBlank { "USD" },
             appearance = p.getString("appearance", "system").orEmpty().ifBlank { "system" },
         )
+        navPrivacyAck = p.getBoolean("nav_privacy_ack", false)
         val savedMode = p.getString("ui_mode", "").orEmpty()
         selectedRole = if (savedMode == MODE_CALLER) MODE_CALLER else MODE_RESPONDER
         activeTab = selectedRole
         val done = p.getBoolean("onboarding_done", false) || formState.peer.isNotBlank()
         onboardingStep = if (done) STEP_MAIN else STEP_ROLE
         refreshRpcStatus()
+    }
+
+    private fun resolveNavAppLabel(): String {
+        val gmaps = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=0,0"))
+            .setPackage("com.google.android.apps.maps")
+        if (gmaps.resolveActivity(packageManager) != null) {
+            return "Google Maps"
+        }
+        val geo = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=0,0(Bitaid)"))
+        val ri = geo.resolveActivityInfo(packageManager, 0)
+        return ri?.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: "Maps app"
+    }
+
+    private fun launchTurnByTurnNavigation(lat: Double, lon: Double) {
+        val gmaps = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$lat,$lon"))
+            .setPackage("com.google.android.apps.maps")
+        if (gmaps.resolveActivity(packageManager) != null) {
+            startActivity(gmaps)
+            return
+        }
+        val geo = Intent(Intent.ACTION_VIEW, Uri.parse("geo:$lat,$lon?q=$lat,$lon(Bitaid+Alert)"))
+        if (geo.resolveActivity(packageManager) != null) {
+            startActivity(geo)
+        } else {
+            Toast.makeText(this, "No navigation app installed (try OsmAnd or Organic Maps)", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun savePrefs() {
