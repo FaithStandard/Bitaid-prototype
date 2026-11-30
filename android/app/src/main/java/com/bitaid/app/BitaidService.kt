@@ -164,13 +164,21 @@ class BitaidService : Service() {
                 pendingRelaunch = null
                 stopDutyLocationUpdates()
                 NativeBridge.sendOffDuty()
-                BitaidState.update {
-                    it.copy(
-                        status = ServiceStatus.OFF_DUTY,
-                        statusDetail = "Going off duty...",
-                        alert = null,
-                        ballotDue = null,
-                    )
+                if (BitaidState.inCase) {
+                    // an accepted case is not dropped: its vote is owed and its pay is collected, and
+                    // the role exits after that; the case screen and any ballot stay up meanwhile
+                    BitaidState.update {
+                        it.copy(statusDetail = "Going off duty after this case: its vote and payout finish first")
+                    }
+                } else {
+                    BitaidState.update {
+                        it.copy(
+                            status = ServiceStatus.OFF_DUTY,
+                            statusDetail = "Going off duty...",
+                            alert = null,
+                            ballotDue = null,
+                        )
+                    }
                 }
             }
         }
@@ -414,7 +422,14 @@ class BitaidService : Service() {
             // Previous role is still winding down; wait for RoleExited rather than faulting.
             pendingRelaunch = cfg
             BitaidState.update {
-                it.copy(status = ServiceStatus.CONNECTING, statusDetail = "Waiting for previous role to finish...")
+                it.copy(
+                status = ServiceStatus.CONNECTING,
+                statusDetail = if (BitaidState.inCase) {
+                    "Back on duty once the current case's vote and payout finish"
+                } else {
+                    "Waiting for the previous session to finish..."
+                },
+            )
             }
             return
         }
