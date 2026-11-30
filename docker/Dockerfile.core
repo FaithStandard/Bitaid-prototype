@@ -1,0 +1,23 @@
+# Bitaid Core app (Linux / Umbrel / Start9 container image)
+# Build from repository root:
+#   docker build -f docker/Dockerfile.core -t bitaid-core-app .
+FROM rust:1.83-bookworm AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked --bin bitaid-core-app --bin bitaid-node
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN useradd -m -u 1000 bitaid
+COPY --from=builder /src/target/release/bitaid-core-app /usr/local/bin/bitaid-core-app
+COPY --from=builder /src/target/release/bitaid-node /usr/local/bin/bitaid-node
+
+USER bitaid
+WORKDIR /data
+VOLUME ["/data"]
+ENV BITAID_CORE_DATA=/data
+ENV BITAID_CORE_BIND=0.0.0.0:7490
+ENV BITAID_TIER2_BIND=0.0.0.0:7482
+EXPOSE 7490 7482
+
+ENTRYPOINT ["bitaid-core-app"]

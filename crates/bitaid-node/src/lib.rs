@@ -175,6 +175,14 @@ pub mod ledger;
 pub mod light_client;
 /// Core-side server answering link-local `LightAsk` requests from its own `bitcoind` (§7.2, M4).
 pub mod light_server;
+/// Persistent confirmation proof cache + `getblockfrompeer` fallback for pruned Cores (`design/core_app.md`).
+pub mod proof_cache;
+/// Tor-only Electrum Fallback 2 on pruned-block misses (`design/core_app.md`).
+pub mod electrum_fallback;
+/// Stateless Tier-2 `LightAsk` listener on a dedicated port off the 64-slot gossip port (`design/core_app.md`).
+pub mod tier2_server;
+/// Bitaid Core app daemon and local browser dashboard (`design/core_app.md`).
+pub mod core_app;
 pub mod market;
 pub mod node;
 pub mod nostr;

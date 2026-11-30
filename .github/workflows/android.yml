@@ -3,7 +3,7 @@
 name: android
 on:
   push:
-    branches: [main, "m4-*"]
+    branches: [main, "m4-*", core-app]
     paths: ["android/**", "crates/**", "Cargo.lock", "Cargo.toml", ".github/workflows/android.yml"]
   workflow_dispatch:
 

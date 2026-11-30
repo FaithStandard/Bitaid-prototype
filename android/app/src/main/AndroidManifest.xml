@@ -37,6 +37,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Bitaid (Signet)"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.Bitaid">
 
@@ -57,6 +58,26 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Emergency safety responder alerting and in-process Tor peer reachability while on duty" />
+        </service>
+
+        <activity
+            android:name=".CoreDashboardActivity"
+            android:exported="true"
+            android:label="Bitaid Core (preview)"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".CoreHostService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Recycled-phone Bitaid Core home node dashboard and confirmation proof cache" />
         </service>
 
     </application>
