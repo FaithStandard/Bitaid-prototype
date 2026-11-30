@@ -160,6 +160,7 @@ object BitaidState {
                         status = ServiceStatus.FAULT,
                         statusDetail = "FATAL: $text",
                         alert = null,
+                        location = null,
                         ballotDue = null,
                         logs = (cur.logs + "[FATAL] $text").takeLast(MAX_LOGS),
                     )
@@ -177,6 +178,10 @@ object BitaidState {
                     cur.copy(
                         status = ServiceStatus.ON_DUTY,
                         statusDetail = "On duty — listening on $cells cells ($home)",
+                        // a new listening round: the last case's prompt and location are over
+                        alert = null,
+                        location = null,
+                        ballotDue = null,
                         listeningHome = home,
                         listeningCells = cells,
                     )
@@ -312,6 +317,7 @@ object BitaidState {
                     val line = "[app] role exited with code $code"
                     cur.copy(
                         alert = null,
+                        location = null,
                         ballotDue = null,
                         callerActiveCase = null,
                         callerResponders = 0,
