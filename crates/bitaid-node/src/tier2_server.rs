@@ -15,7 +15,6 @@
 use crate::light_server::{answer_ask, LightBackend};
 use crate::wire::{self, Msg};
 use bitcoin::secp256k1::Keypair;
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -119,37 +118,23 @@ impl TokenBucket {
 
 struct Tier2Buckets {
     anon: TokenBucket,
-    keyed: HashMap<String, TokenBucket>,
-    rate: f64,
-    burst: f64,
+    /// every signed ask from a key this port does not know shares ONE bucket: a key costs nothing
+    /// to mint, so a bucket per key would let one asker sign each ask with a fresh key and never
+    /// be limited. Signed and anonymous asks are kept apart, so neither flood starves the other.
+    signed: TokenBucket,
 }
 
 impl Tier2Buckets {
     fn new(rate: f64, burst: f64) -> Self {
         Self {
             anon: TokenBucket::new(rate, burst),
-            keyed: HashMap::new(),
-            rate,
-            burst,
+            signed: TokenBucket::new(rate, burst),
         }
     }
 
-    /// Keyed (signed) asks get a separate per-pubkey bucket so an anonymous flood can never
-    /// starve known askers; anonymous asks share the `anon` pool bucket.
     fn take(&mut self, sender_key: Option<&str>) -> bool {
         match sender_key {
-            Some(key) => {
-                if self.keyed.len() > 4_096 && !self.keyed.contains_key(key) {
-                    let now = Instant::now();
-                    self.keyed
-                        .retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(600));
-                }
-                let b = self
-                    .keyed
-                    .entry(key.to_string())
-                    .or_insert_with(|| TokenBucket::new(self.rate, self.burst));
-                b.take()
-            }
+            Some(_) => self.signed.take(),
             None => self.anon.take(),
         }
     }
@@ -493,7 +478,7 @@ mod tests {
         // Immediate second anonymous ask hits the anon burst=1.0 rate limit and is shed.
         assert!(ask_once(handle.local_addr(), &ask).is_err());
 
-        // A keyed (signed) ask from a known key still succeeds (separate per-key bucket).
+        // A signed ask still succeeds: signed asks have their own bucket, apart from anonymous ones.
         let caller_kp = Keypair::new(&secp, &mut rand::thread_rng());
         let signed_ask = wire::sign(&caller_kp, 1, ask.clone());
         let mut stream = TcpStream::connect_timeout(&handle.local_addr(), TIER2_IO_TIMEOUT).unwrap();
@@ -506,6 +491,17 @@ mod tests {
         stream.read_exact(&mut ab).unwrap();
         let keyed_env = wire::verify(&ab).expect("keyed ask must not be starved by anon flood");
         assert_eq!(keyed_env.sender, kp.x_only_public_key().0.to_string());
+
+        // A second signed ask under a FRESH key is still shed: keys are free to mint, so signed
+        // asks share one bucket instead of getting one each.
+        let other_kp = Keypair::new(&secp, &mut rand::thread_rng());
+        let signed_again = wire::sign(&other_kp, 1, ask.clone());
+        let mut s2 = TcpStream::connect_timeout(&handle.local_addr(), TIER2_IO_TIMEOUT).unwrap();
+        s2.write_all(&(signed_again.len() as u32).to_be_bytes()).unwrap();
+        s2.write_all(&signed_again).unwrap();
+        s2.flush().unwrap();
+        let mut lb2 = [0u8; 4];
+        assert!(s2.read_exact(&mut lb2).is_err(), "a fresh key must not buy a fresh budget");
 
         let st = handle.stats();
         assert_eq!(st.served, 2);
