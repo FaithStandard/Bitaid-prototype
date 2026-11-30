@@ -167,6 +167,8 @@ pub mod commands;
 pub mod events;
 /// Display-only BTC/fiat price fetcher over Tor (M4 Step 4).
 pub mod fiat;
+/// Offline regional OpenStreetMap (Mapsforge `.map`) manifest & Tor downloader.
+pub mod maps;
 pub mod gossip;
 pub mod ledger;
 /// Phone-side light client (`ChainSource`, `CoreLight`, 2-source tip cross-check, sign gate; §7.2, M4).

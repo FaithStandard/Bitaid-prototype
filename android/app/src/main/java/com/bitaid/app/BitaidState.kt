@@ -66,6 +66,7 @@ data class AppSnapshot(
     val listeningHome: String = "",
     val listeningCells: Int = 0,
     val fiatQuote: FiatQuote? = null,
+    val offlineMap: OfflineMapState = OfflineMapState(),
     val passed: Int = 0,
     val failed: Int = 0,
     val checks: List<CheckLine> = emptyList(),

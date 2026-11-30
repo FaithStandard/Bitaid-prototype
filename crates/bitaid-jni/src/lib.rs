@@ -793,6 +793,72 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_reachCellPolygons(
     .unwrap_or_else(|_| to_jstring(&mut env, r#"{"resolution":0,"cells":[]}"#))
 }
 
+/// Derives the 64-hex x-only identity pubkey from a 64-hex secret key (never logs the secret).
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_derivePubkeyHex(
+    mut env: JNIEnv,
+    _class: JClass,
+    secret_hex: JString,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(sec) = get_string(&mut env, &secret_hex) else {
+            return to_jstring(&mut env, "");
+        };
+        let pub_hex = bitaid_node::roles::derive_xonly_pubkey_hex(&sec).unwrap_or_default();
+        to_jstring(&mut env, &pub_hex)
+    }))
+    .unwrap_or_else(|_| to_jstring(&mut env, ""))
+}
+
+/// Downloads a regional offline Mapsforge `.map` file over in-process Arti Tor (`q-map` circuit),
+/// verifies its Mapsforge header and SHA-256, and reports progress to `cb.onProgress(done, total)`.
+/// Returns `""` on success or an error message on failure (deleting any corrupted file).
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_downloadOfflineMap(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    dest_path: JString,
+    expected_sha256: JString,
+    cb: JObject,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(u) = get_string(&mut env, &url) else {
+            return to_jstring(&mut env, "invalid URL");
+        };
+        let Some(dest) = get_string(&mut env, &dest_path) else {
+            return to_jstring(&mut env, "invalid dest_path");
+        };
+        let sha = get_string(&mut env, &expected_sha256).unwrap_or_default();
+        let Some(tor) = TOR.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return to_jstring(&mut env, "tor_not_running");
+        };
+        let socks = tor.listener.socks("q-map");
+        let res = bitaid_node::maps::download_and_verify_via_socks(
+            &u,
+            std::path::Path::new(&dest),
+            &sha,
+            &socks,
+            |done, total| {
+                if !cb.is_null() {
+                    let _ = env.call_method(
+                        &cb,
+                        "onProgress",
+                        "(JJ)V",
+                        &[JValue::Long(done as i64), JValue::Long(total as i64)],
+                    );
+                    let _ = clear_exc(&mut env);
+                }
+            },
+        );
+        match res {
+            Ok(_) => to_jstring(&mut env, ""),
+            Err(e) => to_jstring(&mut env, &e),
+        }
+    }))
+    .unwrap_or_else(|_| to_jstring(&mut env, "internal error downloading map"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_onion_target;

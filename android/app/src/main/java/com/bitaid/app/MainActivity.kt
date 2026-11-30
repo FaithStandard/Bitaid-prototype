@@ -62,6 +62,7 @@ class MainActivity : AppCompatActivity() {
 
     private var formState by mutableStateOf(AppFormState())
     private var rpcStoredState by mutableStateOf(false)
+    private var phonePubkeyHex by mutableStateOf("")
     private var onboardingStep by mutableStateOf(STEP_MAIN)
     private var selectedRole by mutableStateOf(MODE_RESPONDER)
     private var activeTab by mutableStateOf(MODE_RESPONDER)
@@ -93,6 +94,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         loadPrefs()
+        refreshPhonePubkey()
+        OfflineMapStore.refreshInstalled(this)
         FiatPriceStore.loadCached(this, formState.fiatCurrency)?.let { cached ->
             BitaidState.update { it.copy(fiatQuote = cached) }
         }
@@ -214,8 +217,12 @@ class MainActivity : AppCompatActivity() {
                         form = formState,
                         onFormChange = { next ->
                             val curChanged = !next.fiatCurrency.equals(formState.fiatCurrency, ignoreCase = true)
+                            val nameChanged = next.name.trim() != formState.name.trim()
                             formState = next
                             savePrefs()
+                            if (nameChanged) {
+                                refreshPhonePubkey()
+                            }
                             if (curChanged) {
                                 FiatPriceStore.clearForCurrencyChange(this)
                                 FiatPriceStore.maybeRefreshForeground(
@@ -243,6 +250,15 @@ class MainActivity : AppCompatActivity() {
                         },
                         mapCenter = mapCenter,
                         onLocate = { locateMapOnce(forceFresh = true) },
+                        phonePubkeyHex = phonePubkeyHex,
+                        onCopyPhonePubkey = { copyPhonePubkeyToClipboard() },
+                        onDownloadRegionMap = { id, name, url, sha ->
+                            OfflineMapStore.startDownload(this, id, name, url, sha)
+                        },
+                        onDeleteOfflineMap = {
+                            OfflineMapStore.deleteInstalled(this)
+                            Toast.makeText(this, "Offline map removed", Toast.LENGTH_SHORT).show()
+                        },
                         onStartCaller = {
                             savePrefs()
                             startRoleService(BitaidService.ACTION_START_CALLER)
@@ -546,6 +562,22 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun refreshPhonePubkey() {
+        phonePubkeyHex = try {
+            val sec = secretStore?.getOrCreateIdentityHex(formState.name.trim().ifEmpty { "phone1" }).orEmpty()
+            if (sec.length == 64) NativeBridge.derivePubkeyHex(sec) else ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun copyPhonePubkeyToClipboard() {
+        if (phonePubkeyHex.isBlank()) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Bitaid Phone Key", phonePubkeyHex))
+        Toast.makeText(this, "Phone public key copied", Toast.LENGTH_SHORT).show()
     }
 
     private fun freeStorageMb(): Long = try {

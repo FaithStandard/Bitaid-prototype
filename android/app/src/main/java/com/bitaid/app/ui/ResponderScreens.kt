@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.bitaid.app.AlertPrompt
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.NativeBridge
+import com.bitaid.app.OfflineMapStore
 import com.bitaid.app.ServiceStatus
 import org.json.JSONObject
 import kotlin.math.PI
@@ -63,7 +65,7 @@ const val MIN_REACH_M = 300L
 const val MAX_REACH_M = 30_000L
 const val LARGE_REACH_WARN_M = 10_000L
 
-private data class H3CellPoly(
+internal data class H3CellPoly(
     val id: String,
     val isHome: Boolean,
     val boundary: List<Pair<Double, Double>>,
@@ -86,6 +88,7 @@ fun ResponderHomeBody(
     form: AppFormState,
     mapCenter: Pair<Double, Double>?,
     onLocate: () -> Unit,
+    onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
     needsBatteryExemption: Boolean,
     onRequestBatteryExemption: () -> Unit,
     onToggleDuty: (Boolean) -> Unit,
@@ -303,7 +306,29 @@ fun ResponderHomeBody(
                     .height(276.dp)
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
             ) {
-                if (mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
+                val installedPath = snap.offlineMap.installedMapPath
+                if (installedPath != null && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
+                    OfflineMapsforgeReachView(
+                        mapFilePath = installedPath,
+                        centerLat = mapCenter.first,
+                        centerLon = mapCenter.second,
+                        reachM = reachM,
+                        cells = overlayData.cells,
+                        onDuty = isListening,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Text(
+                        text = "© OpenStreetMap contributors",
+                        fontSize = 10.sp,
+                        color = BitaidDark,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(BitaidCard.copy(alpha = 0.85f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                } else if (mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
                     ReachMapCanvas(
                         centerLat = mapCenter.first,
                         centerLon = mapCenter.second,
@@ -341,6 +366,68 @@ fun ResponderHomeBody(
                         color = BitaidDark,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     )
+                }
+            }
+
+            // One-tap offline street map download prompt (never automatic over mobile data)
+            val mapState = snap.offlineMap
+            if (mapState.downloadingRegionId != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    val doneMb = mapState.downloadedBytes / (1024.0 * 1024.0)
+                    val totalMb = mapState.totalBytes / (1024.0 * 1024.0)
+                    val label = if (mapState.totalBytes > 0L) {
+                        "Downloading offline map over Tor: %.1f / %.1f MB".format(doneMb, totalMb)
+                    } else {
+                        "Downloading offline map over Tor: %.1f MB…".format(doneMb)
+                    }
+                    Text(label, fontSize = 12.sp, color = BitaidMuted)
+                    if (mapState.totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { (mapState.downloadedBytes.toFloat() / mapState.totalBytes.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = BitaidOrange,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = BitaidOrange)
+                    }
+                }
+            } else if (mapState.installedMapPath == null) {
+                val suggested = mapCenter?.let { OfflineMapStore.regionForPosition(it.first, it.second) }
+                    ?: OfflineMapStore.REGIONS.first()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onDownloadRegionMap(
+                                suggested.id,
+                                suggested.name,
+                                suggested.defaultUrl,
+                                suggested.sha256,
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Text(
+                            text = "Download offline street map (${suggested.name}, ~${suggested.approxMb} MB over Tor)",
+                            fontSize = 12.sp,
+                            color = BitaidDark,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    if (!mapState.error.isNullOrBlank()) {
+                        Text(mapState.error, fontSize = 11.sp, color = BitaidRed)
+                    }
                 }
             }
 
@@ -583,7 +670,7 @@ private fun ResponderReachHexFallbackCanvas(
     }
 }
 
-private fun pickZoomForReach(lat: Double, reachM: Long): Int {
+internal fun pickZoomForReach(lat: Double, reachM: Long): Int {
     // Target ~100 dp radius for the reach ring inside a 276 dp tall map (1 tile = 256 dp).
     val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.1)
     for (z in 16 downTo 9) {

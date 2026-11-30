@@ -25,6 +25,13 @@ interface EventCallback {
 }
 
 /**
+ * Callback invoked from Rust during an offline map download over Tor.
+ */
+interface MapDownloadCallback {
+    fun onProgress(downloadedBytes: Long, totalBytes: Long)
+}
+
+/**
  * Thin JNI bridge to `libbitaid_jni.so`.
  * The Tor SOCKS secret never crosses this boundary: `startRole` injects `BITAID_SOCKS` inside Rust.
  */
@@ -60,4 +67,11 @@ object NativeBridge {
     external fun sendCallerUpdate(kind: String, body: String)
     external fun fetchFiatPrices(currency: String): String
     external fun reachCellPolygons(lat: Double, lon: Double, reachM: Long): String
+    external fun derivePubkeyHex(secretHex: String): String
+    external fun downloadOfflineMap(
+        url: String,
+        destPath: String,
+        expectedSha256: String,
+        cb: MapDownloadCallback,
+    ): String
 }

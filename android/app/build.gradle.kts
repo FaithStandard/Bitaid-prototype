@@ -53,6 +53,12 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     // Offline QR scanner for pairing app_light.txt (Apache-2.0, zero Google Play Services)
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Offline OpenStreetMap vector renderer (Mapsforge, LGPL-3.0; pure JVM, zero native .so bloat)
+    implementation("org.mapsforge:mapsforge-core:0.23.0")
+    implementation("org.mapsforge:mapsforge-map:0.23.0")
+    implementation("org.mapsforge:mapsforge-map-reader:0.23.0")
+    implementation("org.mapsforge:mapsforge-map-android:0.23.0")
+    implementation("org.mapsforge:mapsforge-themes:0.23.0")
     // Google Tink (Apache-2.0): hardware-backed Android Keystore master key + AES256-GCM AEAD
     implementation("com.google.crypto.tink:tink-android:1.15.0")
 }

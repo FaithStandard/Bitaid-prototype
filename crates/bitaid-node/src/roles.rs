@@ -137,27 +137,106 @@ pub(crate) fn alert_hierarchy_tags(fine: h3o::CellIndex) -> Vec<String> {
     tags
 }
 
-/// Picks the coarsest H3 resolution (5..=9) and ring size `k` (1 or 2, so 7–19 cells) that covers
-/// `reach_m` metres around `(lat, lon)` with boundary padding for H3 parent distortion.
-pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, Vec<String>) {
-    let (res, k) = match reach_m {
-        0..=500 => (h3o::Resolution::Nine, 1u32),
-        501..=900 => (h3o::Resolution::Nine, 2u32),
-        901..=1_500 => (h3o::Resolution::Eight, 1u32),
-        1_501..=3_500 => (h3o::Resolution::Seven, 1u32),
-        3_501..=10_000 => (h3o::Resolution::Six, 1u32),
-        10_001..=25_000 => (h3o::Resolution::Five, 1u32),
-        _ => (h3o::Resolution::Five, 2u32),
-    };
-    let home = h3o::LatLng::new(lat, lon)
-        .expect("lat/lon")
-        .to_cell(res);
-    let cells = home
-        .grid_disk::<Vec<_>>(k)
-        .into_iter()
-        .map(|c| c.to_string())
+/// Most cells a responder subscribes to: the finest resolution whose cover of the reach stays
+/// within this is used (fine cells overshoot the reach less than coarse ones).
+const REACH_MAX_CELLS: usize = 30;
+
+/// Distance in metres from `(lat, lon)` to the nearest point of `cell` (0 inside it), on a local
+/// flat projection, which is accurate to well under 1% at the reaches used here (<= ~50 km).
+fn metres_to_cell(lat: f64, lon: f64, cell: h3o::CellIndex) -> f64 {
+    let ky = 111_320.0;
+    let kx = 111_320.0 * lat.to_radians().cos();
+    let pts: Vec<(f64, f64)> = cell
+        .boundary()
+        .iter()
+        .map(|v| ((v.lng() - lon) * kx, (v.lat() - lat) * ky))
         .collect();
-    (home, cells)
+    let n = pts.len();
+    let mut inside = false;
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[(i + 1) % n];
+        if (ay > 0.0) != (by > 0.0) && 0.0 < ax + (0.0 - ay) * (bx - ax) / (by - ay) {
+            inside = !inside;
+        }
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 { (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let (px, py) = (ax + t * dx, ay + t * dy);
+        best = best.min((px * px + py * py).sqrt());
+    }
+    if inside { 0.0 } else { best }
+}
+
+/// An alert is tagged with the parents of its resolution-9 cell, and an H3 parent does not exactly
+/// contain its children: a point can sit geometrically in one coarse cell while its fine cell's
+/// parent is the neighbour. The overhang is at most about one cell of the next finer resolution
+/// (plus a shrinking series below it), so the cover is widened by that much.
+fn hierarchy_pad_m(res: h3o::Resolution) -> f64 {
+    match res.succ() {
+        Some(finer) if u8::from(res) < 9 => 1.3 * finer.edge_length_m(),
+        _ => 0.0,
+    }
+}
+
+/// `Some(distance to the alert's cell)` when even the nearest point of that cell is farther than
+/// the reach plus the position's accuracy; `None` when it may be within reach (or the cell does
+/// not parse, which the alert checks reject elsewhere).
+pub(crate) fn beyond_reach_m(lat: f64, lon: f64, accuracy_m: f64, reach_m: u64, cell: &str) -> Option<f64> {
+    let c: h3o::CellIndex = cell.parse().ok()?;
+    let d = metres_to_cell(lat, lon, c);
+    let slack = if accuracy_m.is_finite() && accuracy_m > 0.0 { accuracy_m } else { 0.0 };
+    (d > reach_m as f64 + slack).then_some(d)
+}
+
+/// Every cell at `res` that reaches within `reach_m` metres of `(lat, lon)`, grown outward from the
+/// home cell; stops early once more than `cap` cells are needed.
+fn cover_at(lat: f64, lon: f64, reach_m: f64, res: h3o::Resolution, cap: usize) -> (h3o::CellIndex, Vec<h3o::CellIndex>) {
+    let home = h3o::LatLng::new(lat, lon).expect("lat/lon").to_cell(res);
+    let mut seen = std::collections::HashSet::from([home]);
+    let mut out = vec![home];
+    let mut frontier = vec![home];
+    while !frontier.is_empty() && out.len() <= cap {
+        let mut next = Vec::new();
+        for c in frontier {
+            for nb in c.grid_disk::<Vec<_>>(1) {
+                if seen.insert(nb) && metres_to_cell(lat, lon, nb) <= reach_m {
+                    out.push(nb);
+                    next.push(nb);
+                }
+            }
+        }
+        frontier = next;
+    }
+    (home, out)
+}
+
+/// The H3 cells a responder listens on: every cell that comes within `reach_m` metres of
+/// `(lat, lon)`, at the finest resolution (9 down to 5) that needs at most `REACH_MAX_CELLS` cells.
+/// Alerts carry their parents at resolutions 5 to 9, so any alert inside the reach matches one of
+/// these cells wherever in its home cell the responder stands. (A fixed ring around the home cell
+/// covered as little as ~35-40% of the reach when standing near the home cell's edge.)
+pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, Vec<String>) {
+    let r = reach_m.max(1) as f64;
+    let mut last = None;
+    for res in [
+        h3o::Resolution::Nine,
+        h3o::Resolution::Eight,
+        h3o::Resolution::Seven,
+        h3o::Resolution::Six,
+        h3o::Resolution::Five,
+    ] {
+        let (home, cells) = cover_at(lat, lon, r + hierarchy_pad_m(res), res, REACH_MAX_CELLS);
+        if cells.len() <= REACH_MAX_CELLS {
+            return (home, cells.into_iter().map(|c| c.to_string()).collect());
+        }
+        last = Some(res);
+    }
+    // beyond what REACH_MAX_CELLS resolution-5 cells cover (over ~35 km): the full cover at resolution 5
+    let res = last.unwrap_or(h3o::Resolution::Five);
+    let (home, cells) = cover_at(lat, lon, r + hierarchy_pad_m(res), res, usize::MAX);
+    (home, cells.into_iter().map(|c| c.to_string()).collect())
 }
 
 /// Returns the exact H3 cells and their 6-vertex `(lat, lon)` boundary polygons that
@@ -188,6 +267,16 @@ pub fn reach_cell_polygons_json(lat: f64, lon: f64, reach_m: u64) -> String {
         "cells": cells_json,
     })
     .to_string()
+}
+
+/// Derives the 64-char lowercase x-only public key hex from a 64-char secret key hex,
+/// so the Android app can display its identity pubkey for `BITAID_OWN_KEYS_FILE` pairing.
+pub fn derive_xonly_pubkey_hex(secret_hex: &str) -> Option<String> {
+    let bytes = hex::decode(secret_hex.trim()).ok()?;
+    let secp = Secp256k1::new();
+    let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &bytes).ok()?;
+    let (xonly, _) = kp.x_only_public_key();
+    Some(hex::encode(xonly.serialize()))
 }
 
 /// Computes the age of a position timestamp in seconds. Returns `None` if `pos_at == 0`
@@ -7510,7 +7599,13 @@ fn caller(mut n: Node) -> i32 {
     n.log(&format!(
         "pool ready; alerting in {delay} s so responders can start listening"
     ));
-    std::thread::sleep(secs(delay));
+    let delay_end = Instant::now() + secs(delay);
+    while Instant::now() < delay_end {
+        let left = delay_end
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250));
+        n.pull(left);
+    }
     // --min-arbs N: wait (up to --setup-wait) until N arbitrators have registered their bonds, so an
     // escalation finds enough to seat; on a slow chain some post theirs an hour after the pool forms
     let min_arbs = num("--min-arbs", 0usize);
@@ -8360,14 +8455,14 @@ fn responder(mut n: Node) -> i32 {
                 pos_accuracy_m = accuracy_m as f64;
                 pos_at_secs = at;
                 let (new_home, new_cells) = reach_cells(lat, lon, reach_m);
-                if new_home != home {
+                if new_cells != cells {
                     home = new_home;
                     cells = new_cells;
                     n.subscribe(
                         "alerts",
                         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
                     );
-                    n.log(&format!("moved to cell {home}; re-centred alert subscription"));
+                    n.log(&format!("moved; alert subscription now {} cells around {home}", cells.len()));
                 }
             }
         }
@@ -8429,6 +8524,13 @@ fn responder(mut n: Node) -> i32 {
         match checked {
             Ok(a) if a.fallback_height < cur_h + funding_margin() => {
                 n.log("alert whose funding fallback is too near; ignored")
+            }
+            // beyond my reach: the subscribed cells overshoot the reach circle a little, and the
+            // alert's own (finest) cell says how far it is to within a cell, before any location is
+            // asked for; like a bounty under my minimum, it is dropped quietly
+            Ok(a) if beyond_reach_m(lat, lon, pos_accuracy_m, reach_m, &a.cell).is_some() => {
+                let d = beyond_reach_m(lat, lon, pos_accuracy_m, reach_m, &a.cell).unwrap_or(0.0);
+                n.log(&format!("alert beyond my reach ({:.0} m to its cell, reach {reach_m} m); ignored", d))
             }
             Ok(a) if a.template.pots[2] >= min_bounty
                 && amt("--bond", RESPONDER_BOND) < case::exposure_bond(&a, crate::sats(BOND_FLOOR)) =>
@@ -9474,6 +9576,42 @@ mod auto_accept_tests {
     }
 
     #[test]
+    fn alerts_beyond_the_reach_are_dropped_by_their_cell() {
+        let (lat, lon) = (13.6929, -89.2182);
+        let near = cell_of(lat + 900.0 / 111_320.0, lon).to_string();
+        let far = cell_of(lat + 2_000.0 / 111_320.0, lon).to_string();
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, &near).is_none(), "900 m alert is within a 1 km reach");
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, &far).is_some(), "2 km alert is beyond a 1 km reach");
+        assert!(beyond_reach_m(lat, lon, 1_500.0, 1_000, &far).is_none(), "a poor fix widens the margin");
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, "not-a-cell").is_none());
+    }
+
+    #[test]
+    fn reach_cells_cover_the_whole_reach_from_anywhere_in_the_home_cell() {
+        // Deterministic sweep: positions across a city, alerts at 99% of the reach in 72 directions.
+        let mut miss = Vec::new();
+        for reach in [300u64, 500, 900, 1_500, 3_500, 10_000, 25_000, 30_000] {
+            for i in 0..12 {
+                let lat = 13.60 + 0.017 * i as f64;
+                let lon = -89.30 + 0.013 * ((i * 7) % 12) as f64;
+                let (_, sub) = reach_cells(lat, lon, reach);
+                assert!(sub.len() <= REACH_MAX_CELLS, "reach {reach}: {} cells", sub.len());
+                for a in 0..72 {
+                    let th = (a as f64 * 5.0).to_radians();
+                    let d = reach as f64 * 0.99;
+                    let alat = lat + d * th.cos() / 111_320.0;
+                    let alon = lon + d * th.sin() / (111_320.0 * lat.to_radians().cos());
+                    let tags = alert_hierarchy_tags(cell_of(alat, alon));
+                    if !tags.iter().any(|t| sub.contains(t)) {
+                        miss.push((reach, i, a));
+                    }
+                }
+            }
+        }
+        assert!(miss.is_empty(), "alerts inside the reach not heard: {:?}", &miss[..miss.len().min(10)]);
+    }
+
+    #[test]
     fn h3_hierarchy_matches_neighbourhood_city_and_village_reaches() {
         let (lat, lon) = (13.6929, -89.2182);
         // Alert ~100 m away: heard at 300 m (res 9), 3 km (res 7), and 30 km (res 5).
@@ -9481,7 +9619,7 @@ mod auto_accept_tests {
         assert_eq!(near_tags.len(), 5, "must publish res 9, 8, 7, 6, 5 parent tags");
         for reach in [300u64, 3_000, 30_000] {
             let (_, sub) = reach_cells(lat, lon, reach);
-            assert!(sub.len() <= 19, "reach {reach} m must use <= 19 cells, got {}", sub.len());
+            assert!(sub.len() <= REACH_MAX_CELLS, "reach {reach} m must use <= {REACH_MAX_CELLS} cells, got {}", sub.len());
             assert!(
                 near_tags.iter().any(|t| sub.contains(t)),
                 "alert 100 m away must match responder subscription at reach {reach} m"
