@@ -217,6 +217,9 @@ fn cover_at(lat: f64, lon: f64, reach_m: f64, res: h3o::Resolution, cap: usize) 
 /// Alerts carry their parents at resolutions 5 to 9, so any alert inside the reach matches one of
 /// these cells wherever in its home cell the responder stands. (A fixed ring around the home cell
 /// covered as little as ~35-40% of the reach when standing near the home cell's edge.)
+/// The least time a person gets to decide on an alert prompt (`--ask-accept`).
+const HUMAN_PROMPT_SECS: u64 = 90;
+
 pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, Vec<String>) {
     let r = reach_m.max(1) as f64;
     let mut last = None;
@@ -8132,7 +8135,7 @@ fn caller(mut n: Node) -> i32 {
         template.min_labor_score,
         template.stepdown_if_unfilled,
     );
-    let mut seated: Vec<(String, musig2::secp256k1::PublicKey, String)> = ranked_seated
+    let mut seated: Vec<_> = ranked_seated
         .iter()
         .filter_map(|rc| accepts.iter().find(|a| a.0 == rc.pubkey).cloned())
         .collect();
@@ -8794,7 +8797,16 @@ fn responder(mut n: Node) -> i32 {
                         min_distance_to_cell_m(lat, lon, &a.cell)
                             .map(|d| (d + acc_pad).round() as u32)
                     });
-                let window = Duration::from_secs(a.template.joining_window as u64).saturating_sub(got.elapsed());
+                // a person deciding on a prompt gets at least HUMAN_PROMPT_SECS: the caller's window opens
+                // at its FIRST acceptance and it waits minutes for that one, so a short ranking window
+                // must not cut a person off at the prompt (2026-12-01, tablet: the accept came ~10 s in,
+                // after a 15 s window). An accept after the roster closed lands on standby.
+                let prompt_secs = if flag("--ask-accept") {
+                    (a.template.joining_window as u64).max(HUMAN_PROMPT_SECS)
+                } else {
+                    a.template.joining_window as u64
+                };
+                let window = Duration::from_secs(prompt_secs).saturating_sub(got.elapsed());
                 crate::events::emit(crate::events::Event::Alert {
                     node: n.name.clone(),
                     case: a.case_hex.clone(),

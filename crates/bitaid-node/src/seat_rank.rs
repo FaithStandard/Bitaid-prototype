@@ -77,7 +77,8 @@ pub fn coarse_eta_band(eta_secs: u32) -> u8 {
 
 /// Seat deadline in seconds from seating: `stated ETA + max(5 min, 0.5 * ETA)` (= `max(ETA + 5m, 1.5 * ETA)`).
 pub fn seat_deadline_secs(claimed_eta_secs: u32) -> u32 {
-    let margin = (claimed_eta_secs / 2).max(MIN_DEADLINE_MARGIN_SECS);
+    // §5.2: the stated time plus a margin of the greater of 5 minutes and 1.5 times the stated time
+    let margin = (claimed_eta_secs.saturating_mul(3) / 2).max(MIN_DEADLINE_MARGIN_SECS);
     claimed_eta_secs.saturating_add(margin)
 }
 
