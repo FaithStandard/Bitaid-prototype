@@ -92,7 +92,10 @@ impl Rpc {
         // answer) is asked again: it changed nothing, so asking again is safe for every method. Up
         // to about 4 minutes, Tor's worst case for a fresh circuit (public signet run, 2026-11-23:
         // one 30 s timeout on listunspent left the incident unbroadcast and the case without a pot).
-        let mut wait = 5;
+        // A short, flat pause between tries (not a doubling one): each try already waits up to 30 s
+        // for Tor, and the circuit is usually ready a moment after a failure, so a doubling pause only
+        // added minutes of idle waiting (a tablet's first duty, 2026-12-01: 305 s for one call).
+        let wait = 5;
         let t0 = std::time::Instant::now();
         let r = loop {
             let r = crate::http_for(&url)
@@ -100,10 +103,11 @@ impl Rpc {
                 .set("Authorization", &self.auth)
                 .send_string(&body.to_string());
             match &r {
-                Err(ureq::Error::Transport(t)) if wait <= 80 && never_sent(t) => {
+                Err(ureq::Error::Transport(t))
+                    if t0.elapsed() < std::time::Duration::from_secs(240) && never_sent(t) =>
+                {
                     crate::say!("chain node not reached for {method} ({t}); asking again in {wait} s");
                     std::thread::sleep(std::time::Duration::from_secs(wait));
-                    wait *= 2;
                 }
                 _ => break r,
             }
