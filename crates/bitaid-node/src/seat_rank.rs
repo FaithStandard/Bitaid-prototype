@@ -253,10 +253,30 @@ struct CaseReplayAcc {
     ever_seated: HashSet<String>,
     /// Responder pubkey -> release height
     releases: HashMap<String, u32>,
+    /// Responder pubkey -> (accept height, claimed ETA), its first Accept: a release counts as timely
+    /// only before that seat's deadline (§5.2), so the seat could still go to someone else
+    accepts: HashMap<String, (u32, u32)>,
     /// Attending ballot reveals: sender -> (ballot, reveal_height)
     ballot_reveals: HashMap<String, (crate::wire::Ballot, u32)>,
     /// Arbitration verdict reveals (non-review tiers < 100): tier -> sender -> (verdict, height)
     verdict_reveals: HashMap<u32, HashMap<String, (crate::wire::Ballot, u32)>>,
+}
+
+/// Blocks per seat deadline when replaying: heights are all a replay has, so the deadline in seconds
+/// is counted at the nominal block spacing (600 s) plus one block of grace. On faster test chains
+/// this is only more lenient.
+const NOMINAL_BLOCK_SECS: u32 = 600;
+
+/// Whether `pk`'s release in this case came before its seat's deadline (§5.2). With no Accept on
+/// record the release is taken as timely: the replay cannot judge it.
+fn release_is_timely(acc: &CaseReplayAcc, pk: &str, rel_h: u32) -> bool {
+    match acc.accepts.get(pk) {
+        Some(&(acc_h, eta)) => {
+            let blocks = seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 1;
+            rel_h <= acc_h.saturating_add(blocks)
+        }
+        None => true,
+    }
 }
 
 /// Replays settled cases from signed message history (`n.history`) to compute each responder's
@@ -302,6 +322,11 @@ pub fn replay_responder_standings(
                 if replace {
                     acc.final_roster = Some((*set_version, seats.clone(), env.height));
                 }
+            }
+            Msg::Accept { claimed_eta_secs, .. } => {
+                acc.accepts
+                    .entry(env.sender.clone())
+                    .or_insert((env.height, *claimed_eta_secs));
             }
             Msg::Release { at_height, .. } => {
                 let h = (*at_height).max(env.height);
@@ -430,9 +455,11 @@ pub fn replay_responder_standings(
                 entry
                     .1
                     .record(settled_h, SettledSeatOutcome::AttendedOrExcused);
-            } else if let Some(&rel_h) = acc.releases.get(pk) {
+            } else if let Some(&rel_h) = acc.releases.get(pk).filter(|&&h| release_is_timely(&acc, pk, h)) {
                 entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
             } else {
+                // no release, or one logged after the seat's deadline, once the rescue it held
+                // up was over: not coming (§5.2)
                 entry.1.record(settled_h, SettledSeatOutcome::SilentNoShow);
             }
         }
@@ -595,5 +622,49 @@ mod tests {
         let (ls_early, st_early) = &standings["r_early"];
         assert_eq!(*ls_early, 0);
         assert_eq!(st_early.status_at(120), StandingStatus::Clean);
+        // A release logged after the seat's deadline, once the rescue is over, is a silent no-show;
+        // one inside the deadline stays free.
+        let mk_accept = |cid: &str, eta: u32| Msg::Accept {
+            case_id: cid.into(),
+            musig_key: String::new(),
+            bond: String::new(),
+            bond_scoped: String::new(),
+            bond_cold: String::new(),
+            bond_fallback: 0,
+            payout_spk: String::new(),
+            mode: "walk".into(),
+            claimed_eta_secs: eta,
+            lat: None,
+            lon: None,
+            accuracy_m: None,
+        };
+        let mk_release = |cid: &str, h: u32| Msg::Release {
+            case_id: cid.into(),
+            reason: "late".into(),
+            at_height: h,
+            seq: 1,
+        };
+        let none_ballot = Ballot {
+            acts: vec![
+                Act { seat: 0, class: Class::None, footage: None },
+                Act { seat: 1, class: Class::None, footage: None },
+            ],
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![],
+        };
+        // ETA 600 s: deadline 600 + 900 = 1500 s -> 3 blocks at 600 s, +1 grace = accept height + 4
+        let history = vec![
+            mk_env(200, "r_late", mk_accept("c2", 600)),
+            mk_env(200, "r_ok", mk_accept("c2", 600)),
+            mk_env(201, "caller2", mk_roster("c2", 0, vec!["r_late", "r_ok"])),
+            mk_env(203, "r_ok", mk_release("c2", 203)),
+            mk_env(230, "r_late", mk_release("c2", 230)),
+            mk_env(240, "arb1", Msg::VerdictReveal { case_id: "c2".into(), tier: 1, verdict: none_ballot.clone(), salt: "22".repeat(32) }),
+            mk_env(240, "arb2", Msg::VerdictReveal { case_id: "c2".into(), tier: 1, verdict: none_ballot, salt: "33".repeat(32) }),
+        ];
+        let standings = replay_responder_standings(&history);
+        assert_eq!(standings["r_ok"].1.status_at(250), StandingStatus::Clean, "a release inside the deadline is free");
+        assert_eq!(standings["r_late"].1.status_at(250), StandingStatus::Demoted, "a release after the deadline is a no-show");
     }
 }
