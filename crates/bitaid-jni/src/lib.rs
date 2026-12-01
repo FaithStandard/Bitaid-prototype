@@ -227,6 +227,11 @@ enum WireEvent {
         node: String,
         case: String,
     },
+    AlertPassed {
+        node: String,
+        case: String,
+        timed_out: bool,
+    },
     ReadyToAlert {
         node: String,
     },
@@ -370,6 +375,7 @@ impl From<Event> for WireEvent {
                 remaining_secs,
             },
             Event::BallotClosed { node, case } => WireEvent::BallotClosed { node, case },
+            Event::AlertPassed { node, case, timed_out } => WireEvent::AlertPassed { node, case, timed_out },
             Event::ReadyToAlert { node } => WireEvent::ReadyToAlert { node },
             Event::CallerActive {
                 node,

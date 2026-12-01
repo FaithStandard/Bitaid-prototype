@@ -646,6 +646,7 @@ internal fun IncomingAlertCard(
 ) {
     var tick by remember(alert.caseId) { mutableIntStateOf(0) }
     var showDetails by remember(alert.caseId) { mutableStateOf(false) }
+    var confirmPass by remember(alert.caseId) { mutableStateOf(false) }
     LaunchedEffect(alert.caseId, alert.receivedAtMs) {
         while (true) {
             delay(1000L)
@@ -742,26 +743,56 @@ internal fun IncomingAlertCard(
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = onPass,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(52.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.5.dp, BitaidDark),
-                    ) {
-                        Text("Pass", color = BitaidDark, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                // Accept is one tap; Pass asks again, so a slipped finger cannot drop a case. Colour,
+                // icon and word all say which is which.
+                val acceptGreen = Color(0xFF2F8F4E)
+                val passRed = Color(0xFFC8352A)
+                if (!confirmPass) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { confirmPass = true },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(56.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(2.dp, passRed),
+                        ) {
+                            Text("✕  Pass", color = passRed, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Button(
+                            onClick = onGo,
+                            modifier = Modifier
+                                .weight(1.6f)
+                                .height(56.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = acceptGreen, contentColor = Color.White),
+                        ) {
+                            Text("✓  Accept", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
-                    Button(
-                        onClick = onGo,
-                        modifier = Modifier
-                            .weight(1.6f)
-                            .height(52.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
-                    ) {
-                        Text("Go", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                } else {
+                    Text("Pass on this alert?", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { confirmPass = false },
+                            modifier = Modifier
+                                .weight(1.6f)
+                                .height(56.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = acceptGreen, contentColor = Color.White),
+                        ) {
+                            Text("Back to the alert", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onPass,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(56.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(2.dp, passRed),
+                        ) {
+                            Text("✕  Yes, pass", color = passRed, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
                 TextButton(onClick = { showDetails = !showDetails }, modifier = Modifier.align(Alignment.End)) {

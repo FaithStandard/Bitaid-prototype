@@ -67,6 +67,9 @@ pub enum Event {
     },
     /// the ballot commit window closed without a vote (or after the prompt ended)
     BallotClosed { node: String, case: String },
+    /// the responder passed on an alert: the user declined, or its joining window closed before an
+    /// accept (an accept tapped after this is too late, and the app must not show the case as joined)
+    AlertPassed { node: String, case: String, timed_out: bool },
     /// the caller's pool is ready: with `--ask-alert` the role waits for RaiseAlert
     ReadyToAlert { node: String },
     /// the caller's alert is live on the network, with the current count of confirmed responders
