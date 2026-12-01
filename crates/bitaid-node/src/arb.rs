@@ -781,9 +781,16 @@ pub struct Replay {
     pub prior_overturns: HashMap<String, usize>,
     /// the bonded arbitrator that flagged the case, if the draw passed it over (§10.3)
     pub flagger: Option<String>,
-    /// each attendee's bond and its pre-signed loser-pays forfeiture (§9), checked
-    /// each attendee's bond and its pre-signed forfeitures: [loser-pays fee, lapse (25%), whole bond]
+    /// each attendee's bond and its pre-signed forfeitures: [loser-pays fee, lapse (25%), whole bond, no-show]
     pub loser_pays: HashMap<String, (Bond, Vec<String>)>,
+    /// caller's per-case refund script for §12 capped no-show restitution
+    pub caller_spk: Option<ScriptBuf>,
+    /// each responder's first Accept (height, claimed_eta_secs) for timely-release replay
+    pub seat_accepts: HashMap<String, (u32, u32)>,
+    /// each responder's first Release height for timely-release replay
+    pub seat_releases: HashMap<String, u32>,
+    /// height of the case's roster (fallback when Accept is absent from local history)
+    pub roster_height: Option<u32>,
     /// the case's pots and template, to price a harmed responder's loss (§12)
     pub pots: [u64; 3],
     pub template: wire::Template,
@@ -912,6 +919,10 @@ impl Replay {
             released: vec![],
             review_pool: usize::MAX,
             loser_pays: HashMap::new(),
+            caller_spk: caller_restitution_spk(a),
+            seat_accepts: HashMap::new(),
+            seat_releases: HashMap::new(),
+            roster_height: None,
             ballots: HashMap::new(),
             loser_fee: loser_fee(a),
             pots: a.template.pots,
@@ -923,6 +934,25 @@ impl Replay {
             .iter()
             .filter(|e| e.msg.case_id() == Some(case.as_str()))
             .collect();
+        for e in &mine {
+            match &e.msg {
+                Msg::Accept { claimed_eta_secs, .. } => {
+                    rp.seat_accepts
+                        .entry(e.sender.clone())
+                        .or_insert((e.height, *claimed_eta_secs));
+                }
+                Msg::Release { at_height, .. } => {
+                    let h = (*at_height).max(e.height);
+                    rp.seat_releases.entry(e.sender.clone()).or_insert(h);
+                }
+                Msg::Roster { set_version, .. }
+                    if *set_version == r.set_version && e.sender == a.caller =>
+                {
+                    rp.roster_height.get_or_insert(e.height);
+                }
+                _ => {}
+            }
+        }
         // the attending vote and each attendee's loser-pays forfeiture (§9)
         let vote = attending_vote(&mine, a, r, rpc);
         if let Some(v) = &vote {
@@ -1503,6 +1533,57 @@ impl Replay {
                 tx,
                 digest,
             });
+        }
+        // Silent no-show forfeiture (§5.2, §11.5, §12): a seated responder classified as Class::None
+        // by the final ruling (no Q1 attendance, and not a caller-misuse alert) who did not log a
+        // timely Release forfeits their full exposure bond (capped restitution to caller, remainder
+        // to seizure), using the same timely-release rule as seat_rank standing replay.
+        if !fv.misuse {
+            if let Some(caller_spk) = &self.caller_spk {
+                for (seat_idx, (w, _)) in self.parties.iter().skip(1).enumerate() {
+                    if faulted.contains(&w.as_str()) {
+                        continue;
+                    }
+                    let attended = fv.acts.iter().any(|act| {
+                        act.seat as usize == seat_idx
+                            && matches!(
+                                act.class,
+                                wire::Class::Documentation | wire::Class::Intervention
+                            )
+                    });
+                    if attended {
+                        continue;
+                    }
+                    let timely_release = self.seat_releases.get(w).is_some_and(|&rel_h| {
+                        crate::seat_rank::release_is_timely_at(
+                            self.seat_accepts.get(w).copied(),
+                            self.roster_height,
+                            rel_h,
+                        )
+                    });
+                    if timely_release {
+                        continue;
+                    }
+                    let Some((b, pre)) = self.loser_pays.get(w) else {
+                        continue;
+                    };
+                    let (tx, digest) = no_show_forfeit_tx(b, &self.oracle, lf, caller_spk, &spk);
+                    let Some(sig) = pre.get(3).filter(|sg| schnorr_ok(&b.scoped, &digest, sg)) else {
+                        continue;
+                    };
+                    faulted.push(w.as_str());
+                    out.push(Penalty {
+                        arbitrator: w.clone(),
+                        tier: 0,
+                        step: b.value,
+                        amount: b.value,
+                        bond: b.clone(),
+                        pre: sig.clone(),
+                        tx,
+                        digest,
+                    });
+                }
+            }
         }
         for (w, (b, pre)) in &self.loser_pays {
             let pre = &pre[0];

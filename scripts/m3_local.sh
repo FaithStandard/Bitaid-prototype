@@ -26,7 +26,8 @@ else
 fi
 sleep 0.5
 # protocol deadlines are block heights: on regtest a block clock makes a block every BLOCK seconds
-# (default 2), as a real chain would, beside the blocks nodes mine on demand
+# (default 2, or 20 in RELEASE_PROMOTE=1 so v0 stays unconfirmed during pre-conf replacement)
+[ -n "${RELEASE_PROMOTE:-}" ] && BLOCK=${BLOCK:-20}
 [ "$CHAIN" = signet ] || { CLI="$CLI" BLOCK=${BLOCK:-2} sh scripts/block_producer.sh & PIDS="$PIDS $!"; }
 # oracle pool: 4 members, threshold 3; member 3 stalls on co-signing, member 4 attests a different outcome
 for i in 1 2 3 4; do
@@ -89,9 +90,18 @@ if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STA
     CALLER_PEERS="$LIGHT_PEERS"
   fi
 fi
+# RELEASE_PROMOTE=1: pre-confirmation Release + standby promotion end-to-end test (PR #48):
+# caller holds v0 unconfirmed (max_signers=2), r1 releases on v0, standby r3 is promoted into v1.
+if [ -n "${RELEASE_PROMOTE:-}" ]; then
+  R1X="$R1X --release-on-v0"
+  R3X="--accept-delay-ms 300"
+  CX="$CX --max-signers 2 --hold-incident --preconf-wait-secs 6 --preconf-batch-secs 2"
+else
+  R3X="--bad-partial --accept-delay-ms 300"
+fi
 env $R1_ENV BITAID_RPC_DELAY_MS=${R1_RPC_DELAY_MS:-0} BITAID_WALLET=r1 $R1 $R1X --role responder --name r1 $COMMON $R1_PEERS --ballot I,D --lat 13.6935 --lon -89.2190 --broadcast > m3logs/r1.out 2>m3logs/r1.log & RP="$!"
 BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON --ballot I,D --lat 13.6920 --lon -89.2170 > m3logs/r2.out 2>m3logs/r2.log & RP="$RP $!"
-BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --ballot I,D --bad-partial --accept-delay-ms 300 > m3logs/r3.out 2>m3logs/r3.log & RP="$RP $!"
+BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --ballot I,D $R3X > m3logs/r3.out 2>m3logs/r3.log & RP="$RP $!"
 sleep 2
 env $CALLER_ENV BITAID_RPC_DELAY_MS=${CALLER_RPC_DELAY_MS:-0} BITAID_WALLET=caller $CALLER $CX --role caller --name caller $COMMON $CALLER_PEERS --alert-delay ${ALERT_DELAY:-3} --window ${WINDOW:-6} --dispute-blocks 3 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} > m3logs/caller.out 2>m3logs/caller.log
 for p in $RP; do wait $p; done

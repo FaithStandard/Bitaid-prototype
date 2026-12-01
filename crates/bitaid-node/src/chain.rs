@@ -765,6 +765,15 @@ impl Rpc {
     /// as it is now. Where the node has no estimate, 20,000 sats (divided on a faucet-funded chain,
     /// at least 1,000); BITAID_CHILD_FEE fixes it.
     pub fn package_within(&self, parent: &Transaction, target: u32) -> Result<Txid, String> {
+        self.package_within_bump(parent, target, 0)
+    }
+
+    pub fn package_within_bump(
+        &self,
+        parent: &Transaction,
+        target: u32,
+        bump_sats: u64,
+    ) -> Result<Txid, String> {
         let anchor = parent
             .output
             .iter()
@@ -784,7 +793,8 @@ impl Rpc {
                     .map(|r| ((parent.vsize() as f64 + 160.0) * r).ceil() as u64)
             })
             .unwrap_or_else(|| crate::sats(20_000))
-            .max(1_000);
+            .max(1_000)
+            .saturating_add(bump_sats);
         // only coins that can pay the fee, and no more of them than a busy machine could have in use
         let utxos = self.wcall(
             "listunspent",
