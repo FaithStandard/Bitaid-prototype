@@ -932,7 +932,8 @@ internal fun BallotDueCard(
                     color = BitaidDark,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf("I" to "Intervened", "D" to "Documented", "N" to "Neither").forEach { (code, label) ->
+                    // "There": on the scene but no credited act (no pay, never a no-show); "Absent": not on the scene
+                    listOf("I" to "Intervened", "D" to "Documented", "P" to "There", "N" to "Absent").forEach { (code, label) ->
                         val sel = choices.getOrNull(i) == code
                         OutlinedButton(
                             onClick = { if (i < choices.size) choices[i] = code },

@@ -471,12 +471,24 @@ pub fn replay_responder_standings(
             } else {
                 5 * attended_votes >= 4 * final_seats.len()
             };
+            // on the scene without a credited act (Class::Present): no labor, but not a no-show either
+            let present_votes = ballots
+                .iter()
+                .filter(|b| b.acts.iter().any(|act| act.seat as usize == seat_idx && act.class == Class::Present))
+                .count();
+            let present = if is_panel {
+                2 * (attended_votes + present_votes) > ballots.len()
+            } else {
+                5 * (attended_votes + present_votes) >= 4 * final_seats.len()
+            };
             let entry = out.entry(pk.clone()).or_default();
             if attended {
                 entry.0 = entry.0.saturating_add(1);
                 entry
                     .1
                     .record(settled_h, SettledSeatOutcome::AttendedOrExcused);
+            } else if present {
+                entry.1.record(settled_h, SettledSeatOutcome::AttendedOrExcused);
             } else if let Some(&rel_h) = acc.releases.get(pk).filter(|&&h| release_is_timely(&acc, pk, h)) {
                 entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
             } else {

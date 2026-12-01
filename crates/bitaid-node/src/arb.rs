@@ -1548,7 +1548,9 @@ impl Replay {
                         act.seat as usize == seat_idx
                             && matches!(
                                 act.class,
-                                wire::Class::Documentation | wire::Class::Intervention
+                                wire::Class::Documentation
+                                    | wire::Class::Intervention
+                                    | wire::Class::Present
                             )
                     });
                     if attended {
@@ -1801,7 +1803,7 @@ impl Replay {
             let rank = |c: &wire::Class| match c {
                 wire::Class::Intervention => 2,
                 wire::Class::Documentation => 1,
-                wire::Class::None => 0,
+                wire::Class::None | wire::Class::Present => 0,
             };
             let harmed: Vec<ScriptBuf> = match before(ft).0.filter(|_| overturned) {
                 Some(old) => fv

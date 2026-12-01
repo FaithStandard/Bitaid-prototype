@@ -122,6 +122,9 @@ pub enum Class {
     Intervention,
     Documentation,
     None,
+    /// attested on the scene (Q1) but no contracted action credited (Q2 false): no pay and no
+    /// penalty (§11.5), and never a silent no-show. Appended last so older ballots still decode.
+    Present,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

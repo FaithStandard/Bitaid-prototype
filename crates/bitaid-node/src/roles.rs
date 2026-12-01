@@ -3263,6 +3263,7 @@ fn class_of(s: &str) -> Class {
     match s.trim() {
         "I" => Class::Intervention,
         "D" => Class::Documentation,
+        "P" => Class::Present,
         _ => Class::None,
     }
 }
@@ -3311,6 +3312,7 @@ fn ballot_from_args(seats: usize, my_seat: usize) -> Ballot {
         .map(|s| match s.trim() {
             "I" => Class::Intervention,
             "D" => Class::Documentation,
+            "P" => Class::Present,
             _ => Class::None,
         })
         .collect();
@@ -5242,6 +5244,7 @@ fn verdict_classes(v: &Ballot) -> String {
             Class::Intervention => "I",
             Class::Documentation => "D",
             Class::None => "-",
+            Class::Present => "P",
         })
         .collect::<Vec<_>>()
         .join(",")
