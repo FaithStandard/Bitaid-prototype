@@ -267,16 +267,38 @@ struct CaseReplayAcc {
 /// this is only more lenient.
 const NOMINAL_BLOCK_SECS: u32 = 600;
 
-/// Whether `pk`'s release in this case came before its seat's deadline (§5.2). With no Accept on
-/// record the release is taken as timely: the replay cannot judge it.
-fn release_is_timely(acc: &CaseReplayAcc, pk: &str, rel_h: u32) -> bool {
-    match acc.accepts.get(pk) {
-        Some(&(acc_h, eta)) => {
+/// Whether a release logged at `rel_h` came before the seat's deadline (§5.2), counted at the
+/// nominal 600 s/block spacing plus one block of grace.
+///
+/// Uses the responder's first `Accept` `(accept_h, claimed_eta_secs)` when present; if `Accept` is
+/// absent from local history, falls back to `roster_h` with the minimum 5-minute deadline margin so
+/// missing local history cannot turn a late release into a free one.
+pub(crate) fn release_is_timely_at(
+    accept: Option<(u32, u32)>,
+    roster_h: Option<u32>,
+    rel_h: u32,
+) -> bool {
+    match accept {
+        Some((acc_h, eta)) => {
             let blocks = seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 1;
             rel_h <= acc_h.saturating_add(blocks)
         }
-        None => true,
+        None => match roster_h {
+            Some(rh) => {
+                let blocks = seat_deadline_secs(0).div_ceil(NOMINAL_BLOCK_SECS) + 1;
+                rel_h <= rh.saturating_add(blocks)
+            }
+            None => true,
+        },
     }
+}
+
+fn release_is_timely(acc: &CaseReplayAcc, pk: &str, rel_h: u32) -> bool {
+    release_is_timely_at(
+        acc.accepts.get(pk).copied(),
+        acc.final_roster.as_ref().map(|(_, _, h)| *h),
+        rel_h,
+    )
 }
 
 /// Replays settled cases from signed message history (`n.history`) to compute each responder's
@@ -449,12 +471,24 @@ pub fn replay_responder_standings(
             } else {
                 5 * attended_votes >= 4 * final_seats.len()
             };
+            // on the scene without a credited act (Class::Present): no labor, but not a no-show either
+            let present_votes = ballots
+                .iter()
+                .filter(|b| b.acts.iter().any(|act| act.seat as usize == seat_idx && act.class == Class::Present))
+                .count();
+            let present = if is_panel {
+                2 * (attended_votes + present_votes) > ballots.len()
+            } else {
+                5 * (attended_votes + present_votes) >= 4 * final_seats.len()
+            };
             let entry = out.entry(pk.clone()).or_default();
             if attended {
                 entry.0 = entry.0.saturating_add(1);
                 entry
                     .1
                     .record(settled_h, SettledSeatOutcome::AttendedOrExcused);
+            } else if present {
+                entry.1.record(settled_h, SettledSeatOutcome::AttendedOrExcused);
             } else if let Some(&rel_h) = acc.releases.get(pk).filter(|&&h| release_is_timely(&acc, pk, h)) {
                 entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
             } else {
@@ -666,5 +700,9 @@ mod tests {
         let standings = replay_responder_standings(&history);
         assert_eq!(standings["r_ok"].1.status_at(250), StandingStatus::Clean, "a release inside the deadline is free");
         assert_eq!(standings["r_late"].1.status_at(250), StandingStatus::Demoted, "a release after the deadline is a no-show");
+
+        // Missing Accept falls back to roster height (min 5m margin = 1 block + 1 grace = +2 blocks)
+        assert!(release_is_timely_at(None, Some(300), 302));
+        assert!(!release_is_timely_at(None, Some(300), 310));
     }
 }

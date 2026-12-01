@@ -26,6 +26,12 @@ pub enum Command {
     Position { lat: f64, lon: f64, accuracy_m: f32, at: u64 },
     /// caller one-tap triage poll answer, text note, audio hash, or duress signal
     CallerUpdate { kind: String, body: String },
+    /// text post to the coordination room (seated + standby responders; <= 280 B; §5.2, PR #49)
+    CoordPost { case: String, text: String },
+    /// tactical scene channel button call (`hold`/`clear`/`contact`/`bang`/`taser`/`shots`/`challenge`/`assign`)
+    SceneCall { case: String, call: String, detail: String },
+    /// seated unit adding a standby/recruit/drone device to its seat mid-case (§5.2, PR #49)
+    AddUnitMember { case: String, member_device_key: String, role: String },
 }
 
 static QUEUE: Mutex<Vec<Command>> = Mutex::new(Vec::new());

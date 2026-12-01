@@ -111,7 +111,7 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
                 .unwrap_or(Class::None)
         };
         let mut best: Option<(Class, usize)> = None;
-        for c in [Class::Intervention, Class::Documentation, Class::None] {
+        for c in [Class::Intervention, Class::Documentation, Class::Present, Class::None] {
             let cnt = ballots.iter().filter(|b| class_of(b) == c).count();
             if best.as_ref().map(|b| cnt > b.1).unwrap_or(true) {
                 best = Some((c, cnt));
@@ -133,7 +133,7 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
         return Decision::Escalate("no 80% agreement on the outcome".into());
     };
     // a seat found at fault keeps its class but loses its share, which its pool's others take
-    let paid = |i: usize, c: &Class| !zero.contains(&i) && *c != Class::None;
+    let paid = |i: usize, c: &Class| !zero.contains(&i) && matches!(c, Class::Intervention | Class::Documentation);
     let interveners = classes
         .iter()
         .enumerate()
@@ -158,7 +158,7 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
         .map(|(_, c)| match c {
             Class::Intervention => wi,
             Class::Documentation => wd,
-            Class::None => 0.0,
+            Class::None | Class::Present => 0.0,
         })
         .collect();
     let units = 100 / step_for(k);
@@ -432,5 +432,44 @@ mod tests {
             decide_unpaid_dissent(3, t.pots, &t, &[honest, dissent]),
             Decision::Escalate(_)
         ));
+    }
+
+    #[test]
+    fn a_present_seat_settles_unpaid_like_none() {
+        use crate::wire::Act;
+        let t = crate::wire::Template {
+            pots: [100_000, 600_000, 300_000],
+            intervener_pct: 70,
+            good_faith_pct: 50,
+            max_signers: 2,
+            joining_window: 15,
+            dispute_blocks: 3,
+            arb_fee: 20_000,
+            refund_delay: 12_960,
+            refund_xpub: String::new(),
+            commit_blocks: 4,
+            reveal_blocks: 3,
+            review_delay: 2,
+            review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
+        };
+        let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };
+        let with = |c: Class| Ballot {
+            acts: vec![act(0, Class::Intervention), act(1, c)],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+        };
+        let present = decide(2, t.pots, &t, &[with(Class::Present), with(Class::Present)]);
+        let none = decide(2, t.pots, &t, &[with(Class::None), with(Class::None)]);
+        match (present, none) {
+            (Decision::Settled(p), Decision::Settled(n)) => {
+                let lp: Vec<_> = p.iter().map(|e| e.label.clone()).collect();
+                let ln: Vec<_> = n.iter().map(|e| e.label.clone()).collect();
+                assert_eq!(lp, ln, "Present pays exactly what None pays: nothing");
+            }
+            other => panic!("both should settle: {other:?}"),
+        }
     }
 }

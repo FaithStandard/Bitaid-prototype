@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -19,6 +20,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.FiatDisplay
+import com.bitaid.app.NativeBridge
 import com.bitaid.app.VerifiedLocation
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -65,6 +68,7 @@ internal fun EnRouteTakeoverScreen(
 ) {
     var showPrivacyDialog by remember { mutableStateOf(false) }
     var showReleaseDialog by remember { mutableStateOf(false) }
+    var coordDraft by remember { mutableStateOf("") }
 
     val distM = remember(responderPos, location.lat, location.lon) {
         responderPos?.let { haversineMeters(it.first, it.second, location.lat, location.lon).roundToLong() }
@@ -305,6 +309,174 @@ internal fun EnRouteTakeoverScreen(
                             fontWeight = if (isDuress) FontWeight.Bold else FontWeight.Normal,
                             color = if (isDuress) BitaidRed else BitaidDark,
                         )
+                    }
+                }
+            }
+        }
+
+        // Confirmation-aware closer-standby prompt (§5.2, PR #49):
+        // Pre-confirmation -> one-tap timely release to seat the closer standby unit;
+        // Post-confirmation -> seats are fixed, offer UnitMember sub-hire instead.
+        snap.closerStandby?.let { offer ->
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.5.dp, BitaidOrange),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (offer.confirmed) {
+                            "Closer standby unit available — add to your seat?"
+                        } else {
+                            "Closer unit on standby — release your seat to it?"
+                        },
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = if (offer.confirmed) {
+                            "Incident is confirmed (seats fixed). You can add ${offer.standbyPubkey.take(8)} as a UnitMember under your bond."
+                        } else {
+                            "Unit ${offer.standbyPubkey.take(8)} (ETA band ${offer.etaBand}) is waiting. Releasing now is free and lets the caller seat it."
+                        },
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                    )
+                    Button(
+                        onClick = {
+                            if (offer.confirmed) {
+                                NativeBridge.sendAddUnitMember(location.caseId, offer.standbyPubkey, "standby")
+                            } else {
+                                onReleaseSeat("released to closer standby unit")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
+                    ) {
+                        Text(
+                            text = if (offer.confirmed) "Add to my seat (UnitMember)" else "Release seat to closer unit",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Tactical scene channel (seated units + UnitMembers + caller ONLY; §5.2, PR #49)
+        if (snap.seatStatus != "standby") {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Tactical scene channel", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("hold", "clear", "contact", "challenge", "bang", "taser", "shots").forEach { call ->
+                            val isDanger = call == "hold" || call == "challenge" || call == "shots"
+                            OutlinedButton(
+                                onClick = { NativeBridge.sendSceneCall(location.caseId, call, "") },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (isDanger) BitaidRed else BitaidBorder),
+                            ) {
+                                Text(
+                                    text = call.uppercase(),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isDanger) BitaidRed else BitaidDark,
+                                )
+                            }
+                        }
+                    }
+                    if (snap.unitMembers.isNotEmpty()) {
+                        Text(
+                            text = "Unit members: ${snap.unitMembers.joinToString(", ")}",
+                            fontSize = 12.sp,
+                            color = BitaidMuted,
+                        )
+                    }
+                    if (snap.sceneMessages.isNotEmpty()) {
+                        HorizontalDivider(color = BitaidBorder)
+                        snap.sceneMessages.takeLast(8).forEach { msg ->
+                            Text(
+                                text = "• [${msg.kind.uppercase()}] ${msg.sender.take(8)}: ${msg.body}",
+                                fontSize = 12.sp,
+                                color = BitaidDark,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Coordination room (separate coord_key, seated + standby responders; text <= 280 B; §5.2, PR #49)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Coordination room (seated + standby)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                if (snap.coordMessages.isEmpty()) {
+                    Text(
+                        text = "Units can coordinate sub-hires or seat handoffs here (280 chars max, hashed to BCAEN).",
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                    )
+                } else {
+                    HorizontalDivider(color = BitaidBorder)
+                    snap.coordMessages.takeLast(10).forEach { msg ->
+                        Text(
+                            text = "• ${msg.sender.take(8)}: ${msg.text}",
+                            fontSize = 12.sp,
+                            color = BitaidDark,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = coordDraft,
+                        onValueChange = { if (it.length <= 280) coordDraft = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        placeholder = { Text("Message (${coordDraft.length}/280)", fontSize = 12.sp) },
+                    )
+                    Button(
+                        onClick = {
+                            val trimmed = coordDraft.trim()
+                            if (trimmed.isNotEmpty()) {
+                                NativeBridge.sendCoordPost(location.caseId, trimmed)
+                                coordDraft = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
+                    ) {
+                        Text("Send", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

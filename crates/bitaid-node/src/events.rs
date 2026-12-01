@@ -84,6 +84,15 @@ pub enum Event {
     /// seat ranking outcome for a responder who accepted an alert (§5.2):
     /// status is "pending", "seated", "standby", or "released"
     SeatStatus { node: String, case: String, status: String, detail: String },
+    /// a decrypted message from the coordination room (seated + standby; §5.2, PR #49)
+    CoordMessage { node: String, case: String, sender: String, text: String },
+    /// a decrypted tactical event from the scene channel (seated + UnitMembers + caller; §5.2, PR #49)
+    SceneMessage { node: String, case: String, sender: String, kind: String, body: String },
+    /// a seated unit registered a delegated `UnitMember` device on the scene channel (§5.2, PR #49)
+    UnitMemberAdded { node: String, case: String, seat: String, member_device_key: String, role: String },
+    /// a closer standby unit is waiting: pre-confirmation (`confirmed == false`) offers one-tap
+    /// timely release; post-confirmation (`confirmed == true`) offers `UnitMember` sub-hire (§5.2, PR #49)
+    CloserStandby { node: String, case: String, standby_pubkey: String, eta_band: u8, confirmed: bool },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

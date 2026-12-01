@@ -122,6 +122,9 @@ pub enum Class {
     Intervention,
     Documentation,
     None,
+    /// attested on the scene (Q1) but no contracted action credited (Q2 false): no pay and no
+    /// penalty (§11.5), and never a silent no-show. Appended last so older ballots still decode.
+    Present,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -271,6 +274,40 @@ pub enum Msg {
         reason: String,
         at_height: u32,
         seq: u32,
+    },
+    /// Caller, sealing the coordination room key (`coord_key`, strictly separate from the tactical
+    /// scene/case key) to a responder with a valid Accept (seated or standby; §5.2, PR #49).
+    CoordKey {
+        case_id: Hex32,
+        sealed: String,
+    },
+    /// Coordination room text post (<= 280 B plaintext, encrypted with `coord_key`, hashed to BCAEN;
+    /// seated + standby responders only; §5.2, PR #49).
+    CoordPost {
+        case_id: Hex32,
+        sealed: String,
+        byte_len: u16,
+    },
+    /// Seated unit adding a device (standby responder, recruit, drone) to its seat mid-case
+    /// (§5.2, PR #49). Max 8 per seat; seals the tactical `scene_key` to `member_device_key`.
+    UnitMember {
+        case_id: Hex32,
+        seat_key: Hex32,
+        member_device_key: Hex32,
+        role: String,
+        sealed_scene_key: String,
+    },
+    /// Tactical scene channel event (encrypted with `scene_key`/`case_key`; seated units, their
+    /// `UnitMember` devices, and caller ONLY; §5.2, PR #49): button calls (`hold`, `clear`,
+    /// `contact`, `bang`, `taser`, `shots`, `challenge`, `assign`), coarse positions (`pos`),
+    /// directory (`dir`), or fallback voice (`voice`, <= 15 s).
+    SceneEvent {
+        case_id: Hex32,
+        kind: String,
+        sealed: String,
+        byte_len: u16,
+        #[serde(default)]
+        voice_secs: u16,
     },
     /// Caller proposes one unused index of the pool's nonce batch per pot; each member that reserves
     /// them for this case answers with the nonce points (B.2 "Nonce assignment").
@@ -430,6 +467,14 @@ pub enum Msg {
         blobs: Vec<(Hex32, u64)>,
         slice_roots: Vec<Hex32>,
         archivists: Vec<String>,
+        /// If `Some`, declared third-party sourced evidence (CCTV, doorbell, bystander, aerial;
+        /// never proves Q1, may earn Q2 documentation credit; §11.5, PR #49).
+        #[serde(default)]
+        source_declaration: Option<String>,
+        /// When uploaded by a delegated `UnitMember` device, commits to the `Msg::UnitMember` note
+        /// hash so archivist receipt order proves delegation preceded footage (§5.2, PR #49).
+        #[serde(default)]
+        unit_member_note_hash: Option<Hex32>,
     },
     /// Attendee, blind ballot commitment, then the reveal.
     BallotCommit {
@@ -838,6 +883,10 @@ impl Msg {
             Msg::LocationRequest { .. } => "location-request",
             Msg::Accept { .. } => "accept",
             Msg::Release { .. } => "release",
+            Msg::CoordKey { .. } => "coord-key",
+            Msg::CoordPost { .. } => "coord-post",
+            Msg::UnitMember { .. } => "unit-member",
+            Msg::SceneEvent { .. } => "scene-event",
             Msg::NonceRequest { .. } => "nonce-request",
             Msg::NonceAssignment { .. } => "nonce-assignment",
             Msg::Roster { .. } => "roster",
@@ -901,6 +950,10 @@ impl Msg {
             | Msg::LocationRequest { case_id, .. }
             | Msg::Accept { case_id, .. }
             | Msg::Release { case_id, .. }
+            | Msg::CoordKey { case_id, .. }
+            | Msg::CoordPost { case_id, .. }
+            | Msg::UnitMember { case_id, .. }
+            | Msg::SceneEvent { case_id, .. }
             | Msg::Place { case_id, .. }
             | Msg::CallerUpdate { case_id, .. }
             | Msg::NonceRequest { case_id, .. }
