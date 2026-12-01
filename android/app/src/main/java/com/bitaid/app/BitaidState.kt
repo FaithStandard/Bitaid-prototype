@@ -75,6 +75,8 @@ data class AppSnapshot(
     val callerUpdates: List<String> = emptyList(),
     val listeningHome: String = "",
     val listeningCells: Int = 0,
+    val seatStatus: String = "",
+    val seatStatusDetail: String = "",
     val fiatQuote: FiatQuote? = null,
     val offlineMap: OfflineMapState = OfflineMapState(),
     val passed: Int = 0,
@@ -212,6 +214,19 @@ object BitaidState {
                     cur.copy(
                         listeningHome = home,
                         listeningCells = cells,
+                    )
+                }
+                "SeatStatus" -> {
+                    val st = obj.optString("status")
+                    val det = obj.optString("detail")
+                    val line = "[app] seat: $st ($det)"
+                    // released or on standby: no case to finish before going off duty
+                    if (st == "released" || st == "standby") inCase = false
+                    cur.copy(
+                        seatStatus = st,
+                        seatStatusDetail = det,
+                        location = if (st == "released") null else cur.location,
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
                 "Alert" -> {

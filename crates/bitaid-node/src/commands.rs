@@ -18,6 +18,8 @@ pub enum Command {
     /// `D` documented, `N` neither), one per seat; whether the outcome was achieved; whether it saw
     /// force misused. A ballot with the wrong number of seats is refused, and no ballot is cast
     Vote { case: String, classes: Vec<String>, achieved: bool, misuse: bool },
+    /// responder tapped "Release seat" before its deadline (§5.2), freeing the seat at 0 penalty
+    ReleaseSeat { case: String, reason: String },
     /// stop listening for new alerts (a case already accepted runs to its end)
     OffDuty,
     /// live GPS position update while a responder is on duty (`at` is Unix epoch seconds)

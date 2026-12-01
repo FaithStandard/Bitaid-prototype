@@ -231,6 +231,25 @@ fun ResponderHomeBody(
         }
     }
 
+    if (snap.seatStatus == "pending" || snap.seatStatus == "standby") {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = BitaidOrange.copy(alpha = 0.14f),
+            border = BorderStroke(1.5.dp, BitaidOrange),
+        ) {
+            Text(
+                text = snap.seatStatusDetail.ifBlank {
+                    if (snap.seatStatus == "pending") "Seat pending: ranking at window close…" else "Standby: you'll join if a seat opens"
+                },
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BitaidDark,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
+    }
+
     // Active emergency cards stay above the reach map so they never sit below the fold
     snap.alert?.let { a ->
         IncomingAlertCard(

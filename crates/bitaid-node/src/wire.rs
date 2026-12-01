@@ -20,6 +20,10 @@ pub const VERSION: u8 = 1;
 
 pub type Hex32 = String;
 
+fn default_true() -> bool {
+    true
+}
+
 /// What a caller commits to at registration (the template of §3): the pots, the split rule and the
 /// bounds of the case. Its hash is committed in the registration and checked by every signer.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -55,6 +59,12 @@ pub struct Template {
     /// (§10.3). A test setting: production cases carry none
     #[serde(default)]
     pub review_pct: Option<u8>,
+    /// minimum Labor Score required for seated responders (0 = open to all bonded; §3.2 / §5.2)
+    #[serde(default)]
+    pub min_labor_score: u32,
+    /// if true (default), unfilled seats step down gracefully after the ranking window (§5.2)
+    #[serde(default = "default_true")]
+    pub stepdown_if_unfilled: bool,
 }
 
 impl Template {
@@ -240,6 +250,27 @@ pub enum Msg {
         bond_fallback: u32,
         /// where this responder's shares are paid
         payout_spk: String,
+        /// travel mode ("walk", "bike", "car"; default "walk") signed for deterministic ranking (§5.2)
+        #[serde(default)]
+        mode: String,
+        /// claimed arrival ETA in seconds (coarse band is computed by verifiers, never trusted directly)
+        #[serde(default)]
+        claimed_eta_secs: u32,
+        /// responder's stated position and GPS accuracy at acceptance
+        #[serde(default)]
+        lat: Option<f64>,
+        #[serde(default)]
+        lon: Option<f64>,
+        #[serde(default)]
+        accuracy_m: Option<f32>,
+    },
+    /// Seated responder explicitly releases its seat before its deadline (§5.2), freeing the seat
+    /// for standby/late responders at zero bond penalty.
+    Release {
+        case_id: Hex32,
+        reason: String,
+        at_height: u32,
+        seq: u32,
     },
     /// Caller proposes one unused index of the pool's nonce batch per pot; each member that reserves
     /// them for this case answers with the nonce points (B.2 "Nonce assignment").
@@ -806,6 +837,7 @@ impl Msg {
             Msg::CallerUpdate { .. } => "caller-update",
             Msg::LocationRequest { .. } => "location-request",
             Msg::Accept { .. } => "accept",
+            Msg::Release { .. } => "release",
             Msg::NonceRequest { .. } => "nonce-request",
             Msg::NonceAssignment { .. } => "nonce-assignment",
             Msg::Roster { .. } => "roster",
@@ -868,6 +900,7 @@ impl Msg {
             Msg::Alert { case_id, .. }
             | Msg::LocationRequest { case_id, .. }
             | Msg::Accept { case_id, .. }
+            | Msg::Release { case_id, .. }
             | Msg::Place { case_id, .. }
             | Msg::CallerUpdate { case_id, .. }
             | Msg::NonceRequest { case_id, .. }

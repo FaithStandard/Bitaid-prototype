@@ -217,6 +217,9 @@ fn cover_at(lat: f64, lon: f64, reach_m: f64, res: h3o::Resolution, cap: usize) 
 /// Alerts carry their parents at resolutions 5 to 9, so any alert inside the reach matches one of
 /// these cells wherever in its home cell the responder stands. (A fixed ring around the home cell
 /// covered as little as ~35-40% of the reach when standing near the home cell's edge.)
+/// The least time a person gets to decide on an alert prompt (`--ask-accept`).
+const HUMAN_PROMPT_SECS: u64 = 90;
+
 pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, Vec<String>) {
     let r = reach_m.max(1) as f64;
     let mut last = None;
@@ -1568,6 +1571,7 @@ fn pool_member(mut n: Node) -> i32 {
                 bond_cold,
                 bond_fallback,
                 payout_spk,
+                ..
             } => {
                 // a responder's first Accept stands, as the replay reads it (review N3)
                 accepted.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(
@@ -7681,7 +7685,7 @@ fn caller(mut n: Node) -> i32 {
         intervener_pct: num("--intervener-pct", 70u8).clamp(50, 90),
         good_faith_pct: 50,
         max_signers: num("--max-signers", 5u8),
-        joining_window: num("--window", 15u32),
+        joining_window: num("--window", 20u32),
         dispute_blocks: num("--dispute-blocks", 3u32),
         arb_fee: amt("--arb-fee", 20_000),
         refund_delay: 12_960,
@@ -7690,6 +7694,8 @@ fn caller(mut n: Node) -> i32 {
         reveal_blocks: num("--reveal-blocks", 3u32),
         review_delay: num("--review-delay", 2u32),
         review_pct: arg("--review-pct").and_then(|x| x.parse().ok()),
+        min_labor_score: num("--min-labor-score", 0u32),
+        stepdown_if_unfilled: !flag("--no-stepdown"),
     };
     let total: u64 = template.pots.iter().sum();
     let tip_now = light
@@ -7918,8 +7924,11 @@ fn caller(mut n: Node) -> i32 {
             bc: String,
             bf: u32,
             spk: String,
+            eta_secs: u32,
+            accept_hash: String,
         },
     }
+    let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> = std::collections::HashMap::new();
     // The window is not counted from the alert: how long the alert and an acceptance take to cross
     // the links is not the caller's to know, and over Tor it is at times longer than any window worth
     // the name (public signet run, 2026-11-15: every responder accepted, after the 30 s had gone).
@@ -7943,7 +7952,7 @@ fn caller(mut n: Node) -> i32 {
             }
         }
         let left = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
-        let got = n.wait(left, |env, _| match &env.msg {
+        let got = n.wait(left, |env, ev| match &env.msg {
             Msg::LocationRequest {
                 case_id,
                 bond,
@@ -7965,6 +7974,8 @@ fn caller(mut n: Node) -> i32 {
                 bond_cold,
                 bond_fallback,
                 payout_spk,
+                claimed_eta_secs,
+                ..
             } if *case_id == c => Some(CallerJoinMsg::Accept {
                 who: env.sender.clone(),
                 mk: musig_key.clone(),
@@ -7973,6 +7984,8 @@ fn caller(mut n: Node) -> i32 {
                 bc: bond_cold.clone(),
                 bf: *bond_fallback,
                 spk: payout_spk.clone(),
+                eta_secs: *claimed_eta_secs,
+                accept_hash: ev.id.clone(),
             }),
             _ => None,
         });
@@ -8017,6 +8030,8 @@ fn caller(mut n: Node) -> i32 {
                 bc,
                 bf,
                 spk,
+                eta_secs,
+                accept_hash,
             } => {
                 if accepts.iter().any(|x| x.0 == who) {
                     continue;
@@ -8028,6 +8043,11 @@ fn caller(mut n: Node) -> i32 {
                     ));
                     continue;
                 }
+                let bond_sats = OutPoint::from_str(&bond)
+                    .ok()
+                    .and_then(|op| n.rpc.output(&op))
+                    .map(|(v, _)| v)
+                    .unwrap_or(0);
                 let Some(p) = point_from(&mk) else { continue };
                 // a responder's first valid Accept stands (review N3)
                 if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who) {
@@ -8037,7 +8057,13 @@ fn caller(mut n: Node) -> i32 {
                     first_accept = Some(alert_t.elapsed());
                     end = Instant::now() + window.max(alert_t.elapsed() * 3);
                 }
-                n.log(&format!("accepted by {} (bond {})", crate::pre(&who, 8), crate::pre(&bond, 12)));
+                n.log(&format!(
+                    "accepted by {} (bond {}, eta {} s)",
+                    crate::pre(&who, 8),
+                    crate::pre(&bond, 12),
+                    eta_secs
+                ));
+                rank_meta.insert(who.clone(), (eta_secs, accept_hash, bond_sats));
                 // If an older responder skipped LocationRequest, still seal the location on Accept.
                 if sealed_bonds.insert(bond.clone()) {
                     if let Some(to) = wire::xonly(&who) {
@@ -8085,7 +8111,42 @@ fn caller(mut n: Node) -> i32 {
     // ------------------------------------------------ roster and signing, re-rolled if a signer fails
     let case_key: [u8; 32] = rand::random();
     n.add_case_key(&c, case_key);
-    let mut seated = accepts.clone();
+    // Deterministically rank all accepts received during the window (§5.2, PR #48)
+    let rank_cands: Vec<crate::seat_rank::SeatCandidate> = accepts
+        .iter()
+        .map(|(who, _, _)| {
+            let (eta, ah, bond_sats) = rank_meta
+                .get(who)
+                .cloned()
+                .unwrap_or_else(|| (0, who.clone(), 0));
+            crate::seat_rank::SeatCandidate {
+                pubkey: who.clone(),
+                labor_score: 0,
+                clean_no_show: true,
+                claimed_eta_secs: eta,
+                bond_sats,
+                accept_hash: ah,
+            }
+        })
+        .collect();
+    let (ranked_seated, ranked_standby) = crate::seat_rank::rank_seats(
+        &rank_cands,
+        template.max_signers as usize,
+        template.min_labor_score,
+        template.stepdown_if_unfilled,
+    );
+    let mut seated: Vec<_> = ranked_seated
+        .iter()
+        .filter_map(|rc| accepts.iter().find(|a| a.0 == rc.pubkey).cloned())
+        .collect();
+    if !ranked_standby.is_empty() {
+        n.log(&format!(
+            "ranked {} accept(s): {} seated, {} on standby",
+            accepts.len(),
+            seated.len(),
+            ranked_standby.len()
+        ));
+    }
     let mut version = 0u32;
     // the caller's pot key: fresh for this case, never the scoped key (review finding 16)
     let pot_k = random_scalar();
@@ -8736,7 +8797,16 @@ fn responder(mut n: Node) -> i32 {
                         min_distance_to_cell_m(lat, lon, &a.cell)
                             .map(|d| (d + acc_pad).round() as u32)
                     });
-                let window = Duration::from_secs(a.template.joining_window as u64).saturating_sub(got.elapsed());
+                // a person deciding on a prompt gets at least HUMAN_PROMPT_SECS: the caller's window opens
+                // at its FIRST acceptance and it waits minutes for that one, so a short ranking window
+                // must not cut a person off at the prompt (2026-12-01, tablet: the accept came ~10 s in,
+                // after a 15 s window). An accept after the roster closed lands on standby.
+                let prompt_secs = if flag("--ask-accept") {
+                    (a.template.joining_window as u64).max(HUMAN_PROMPT_SECS)
+                } else {
+                    a.template.joining_window as u64
+                };
+                let window = Duration::from_secs(prompt_secs).saturating_sub(got.elapsed());
                 crate::events::emit(crate::events::Event::Alert {
                     node: n.name.clone(),
                     case: a.case_hex.clone(),
@@ -8849,6 +8919,16 @@ fn responder(mut n: Node) -> i32 {
     let sk = random_scalar();
     keep_case_key(&n, &c, "seat", &sk);
     let payout = n.rpc.new_spk().expect("payout address");
+    let mode = crate::seat_rank::TravelMode::parse(&arg("--mode").unwrap_or_else(|| "walk".into()));
+    let est_dist_m = h3o::CellIndex::from_str(&a.cell)
+        .ok()
+        .and_then(|cell| {
+            let origin = h3o::LatLng::new(lat, lon).ok()?;
+            let target = h3o::LatLng::from(cell);
+            Some(origin.distance_m(target))
+        })
+        .unwrap_or(1_000.0);
+    let claimed_eta_secs = crate::seat_rank::estimate_eta_secs(est_dist_m, mode);
     let acc = Msg::Accept {
         case_id: c.clone(),
         musig_key: point_hex(&(sk * G)),
@@ -8857,17 +8937,64 @@ fn responder(mut n: Node) -> i32 {
         bond_cold: hex::encode(xo(&bond_cold).serialize()),
         bond_fallback: bf,
         payout_spk: payout.to_hex_string(),
+        mode: mode.as_str().into(),
+        claimed_eta_secs,
+        lat: Some(lat),
+        lon: Some(lon),
+        accuracy_m: if pos_accuracy_m > 0.0 {
+            Some(pos_accuracy_m as f32)
+        } else {
+            None
+        },
     };
     n.send_case(&c, std::slice::from_ref(&a.caller), acc, false);
+    crate::events::emit(crate::events::Event::SeatStatus {
+        node: n.name.clone(),
+        case: c.clone(),
+        status: "pending".into(),
+        detail: format!("Seat pending: ranking at window close (ETA ~{} min, {})", claimed_eta_secs.div_ceil(60), mode.as_str()),
+    });
     n.log(&format!(
-        "ACCEPT sent ({:.2} s after asking)",
-        confirm_after_ask.as_secs_f64()
+        "ACCEPT sent ({:.2} s after asking; mode={}, eta={} s)",
+        confirm_after_ask.as_secs_f64(),
+        mode.as_str(),
+        claimed_eta_secs
     ));
 
     // ------------------------------------------------ rosters until a set completes with me in it
     let corrupt = flag("--bad-partial");
     let caller_id = a.caller.clone();
     let (set, r, my_seat) = loop {
+        // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
+        if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::ReleaseSeat { .. })
+            })
+        {
+            let h = light
+                .as_ref()
+                .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                .unwrap_or_else(|| n.rpc.height());
+            n.send_case(
+                &c,
+                std::slice::from_ref(&caller_id),
+                Msg::Release {
+                    case_id: c.clone(),
+                    reason: reason.clone(),
+                    at_height: h,
+                    seq: 1,
+                },
+                false,
+            );
+            crate::events::emit(crate::events::Event::SeatStatus {
+                node: n.name.clone(),
+                case: c.clone(),
+                status: "released".into(),
+                detail: "Seat released cleanly before deadline".into(),
+            });
+            n.log(&format!("RELEASE sent ({reason}) at height {h}"));
+            return n.summary();
+        }
         // the roster comes once the joining window has closed (the template's window from the
         // first acceptance, or longer on slow links) and the pool has reserved nonces: the window
         // and then a reply's worth, never less
@@ -8881,13 +9008,25 @@ fn responder(mut n: Node) -> i32 {
             return n.summary();
         };
         let Some(seat) = r.seats.iter().position(|s| *s == me) else {
-            n.log(&format!("roster v{} does not seat me", r.set_version));
+            n.log(&format!("roster v{} does not seat me (standby)", r.set_version));
+            crate::events::emit(crate::events::Event::SeatStatus {
+                node: n.name.clone(),
+                case: c.clone(),
+                status: "standby".into(),
+                detail: format!("Standby: {} higher-ranked units took the seats; you'll join if one opens", r.seats.len()),
+            });
             if corrupt {
                 n.check("dropped from the set after sending a bad partial signature (expected for this test)", true, "");
                 return n.summary();
             }
             continue;
         };
+        crate::events::emit(crate::events::Event::SeatStatus {
+            node: n.name.clone(),
+            case: c.clone(),
+            status: "seated".into(),
+            detail: format!("Seated (seat #{})", seat + 1),
+        });
         let Some(key) = hex::decode(&r.sealed_keys[seat]).ok().and_then(|k| {
             wire::unseal(&n.keys, &wire::xonly(&caller_id).unwrap(), c.as_bytes(), &k)
         }) else {

@@ -56,6 +56,7 @@ object NativeBridge {
     external fun sendRaiseAlert(hasLoc: Boolean, lat: Double, lon: Double)
     external fun sendAccept(caseId: String)
     external fun sendDecline(caseId: String)
+    external fun sendReleaseSeat(caseId: String, reason: String)
     external fun sendVote(
         caseId: String,
         classesJson: String,

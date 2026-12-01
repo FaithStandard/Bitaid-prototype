@@ -270,6 +270,8 @@ mod tests {
             reveal_blocks: 2,
             review_delay: 2,
             review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
         }
     }
     fn ballot(classes: &[Class], ok: bool) -> Ballot {
@@ -343,6 +345,8 @@ mod tests {
             reveal_blocks: 3,
             review_delay: 2,
             review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
         };
         let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![] };
         let Decision::Settled(ends) = decide_panel(3, t.pots, &t, &v) else {
@@ -408,6 +412,8 @@ mod tests {
             reveal_blocks: 3,
             review_delay: 2,
             review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
         };
         t.max_signers = 3;
         let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };

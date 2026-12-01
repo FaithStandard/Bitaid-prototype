@@ -191,6 +191,8 @@ pub mod relay;
 /// Every role the node runs (caller, responder, pool member, archivist, arbitrator, audit), driven by
 /// its arguments: the binary's whole program, callable from an app (M4).
 pub mod roles;
+/// Deterministic seat ranking, timely release, and silent no-show standing tracker (§5.2, §11.5).
+pub mod seat_rank;
 /// Where secrets made while running are kept: files, or an app's encrypted store (M4).
 pub mod secrets;
 pub mod settle;
