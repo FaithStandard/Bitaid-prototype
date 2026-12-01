@@ -1091,7 +1091,7 @@ fn pool_member(mut n: Node) -> i32 {
     let every = Duration::from_secs(num("--reannounce", crate::config::var("BITAID_REANNOUNCE").ok().and_then(|v| v.parse().ok()).unwrap_or(3600u64)));
     let mut announced = Instant::now();
     loop {
-        if last.elapsed() > secs(idle) {
+        if ready_at.is_empty() && last.elapsed() > secs(idle) {
             return 0;
         }
         if announced.elapsed() >= every {
@@ -9497,7 +9497,7 @@ fn responder(mut n: Node) -> i32 {
     let corrupt = flag("--bad-partial");
     let caller_id = a.caller.clone();
     let mut coord_key: Option<[u8; 32]> = None;
-    let mut scene_key: Option<[u8; 32]> = None;
+    let mut scene_key: Option<[u8; 32]>;
     let mut chan_rl = crate::scene::ChannelRateLimiter::default();
     let mut member_reg = crate::scene::UnitMemberRegistry::default();
     let mut seen_hist: usize = 0;
@@ -9700,9 +9700,10 @@ fn responder(mut n: Node) -> i32 {
             s.verify_all(),
             &format!("{} payouts", s.len()),
         );
-        // Wait for Msg::Incident (or a pre-confirmation replacement Msg::Roster with higher version).
+        // Wait for Msg::Incident matching this roster's txid (or a pre-confirmation replacement Msg::Roster).
         let cid = caller_id.clone();
         let cur_v = r.set_version;
+        let expected_txid = r.incident_txid.to_string();
         enum IncOrReplace {
             Incident(String),
             Replace(Rostered),
@@ -9712,7 +9713,7 @@ fn responder(mut n: Node) -> i32 {
                 return None;
             }
             match &env.msg {
-                Msg::Incident { case_id, txid } if *case_id == c => {
+                Msg::Incident { case_id, txid } if *case_id == c && *txid == expected_txid => {
                     Some(IncOrReplace::Incident(txid.clone()))
                 }
                 Msg::Roster { case_id, set_version, .. }
