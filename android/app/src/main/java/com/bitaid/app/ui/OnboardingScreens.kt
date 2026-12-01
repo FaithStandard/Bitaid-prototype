@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -222,10 +224,14 @@ fun PairByQrScreen(
         Spacer(Modifier.height(22.dp))
 
         // Dark viewfinder card with embedded camera preview + orange brackets (`design/Pair.dc.html`)
+        // square, as wide as the screen allows (capped on tablets): a wide, short strip cropped the
+        // camera image and magnified it, so the code had to be held far away to fit the decode area
         Box(
             modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .widthIn(max = 420.dp)
                 .fillMaxWidth()
-                .height(240.dp)
+                .aspectRatio(1f)
                 .clip(RoundedCornerShape(22.dp))
                 .background(
                     Brush.radialGradient(
@@ -252,7 +258,7 @@ fun PairByQrScreen(
                     },
                 )
             }
-            Canvas(modifier = Modifier.size(160.dp)) {
+            Canvas(modifier = Modifier.fillMaxSize(0.86f)) {
                 val w = size.width
                 val h = size.height
                 val arm = 32.dp.toPx()
@@ -515,6 +521,9 @@ private fun EmbeddedQrScannerView(
                 statusView?.visibility = View.GONE
                 viewFinder?.visibility = View.GONE
                 barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                // decode across (nearly) the whole square, not the library's default inner box,
+                // so the code is read wherever it sits inside the brackets
+                barcodeView.marginFraction = 0.04
                 decodeContinuous(object : BarcodeCallback {
                     override fun barcodeResult(result: BarcodeResult?) {
                         val txt = result?.text?.trim().orEmpty()
