@@ -13,7 +13,7 @@ spec already says who reads the chain (§7.2, "Who runs a node"): every worker r
 and for a responder's phone that node is the user's Core. The phone should ask, the Core should
 answer in one exchange, and the phone should check what it is told.
 
-## Albert's rule, and where the line falls (agreed with Neon, 2026-11-27)
+## FaithStandard's rule, and where the line falls (agreed with Neon, 2026-11-27)
 
 "It's more important that it's credible than confirmed 100% true, so it's fast, as long as
 verification can happen afterwards and those dishonest are punished."

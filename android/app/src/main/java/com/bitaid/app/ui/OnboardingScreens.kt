@@ -375,7 +375,7 @@ private fun PairingCheckRow(label: String, checked: Boolean) {
 }
 
 /**
- * Responder onboarding equipment check (Albert's POV phone-camera audit):
+ * Responder onboarding equipment check (FaithStandard's POV phone-camera audit):
  * confirms the phone's own camera, microphone, and free storage are ready for POV evidence.
  */
 @Composable

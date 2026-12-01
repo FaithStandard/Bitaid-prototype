@@ -153,7 +153,7 @@ the position the app was set to.
 
 - The app's responder: in-process Arti, its link to the PC's Core over Tor, its bond posted, then
   listening. Wi-Fi was switched off and on while it listened; it stayed on duty.
-- The alert came up as a notification. Albert accepted it in the app, and the **acceptance reached
+- The alert came up as a notification. FaithStandard accepted it in the app, and the **acceptance reached
   the caller 7.57 s after the alert**. The verified location opened in Maps.
 - **The caller passed all 11 checks, 0 failed:** the pool found and checked; registration; the app's
   acceptance with its bond checked on chain; the pre-signed set complete across the PC and the phone

@@ -63,7 +63,7 @@ prices its own stake and raises it while its slots stay full, so a lasting eclip
 without putting real stake at risk in cases. Eviction, if any, should pick among bare link stakes only,
 at random, never by idleness.
 
-### Slots by tier (proposed by Albert, 2026-11-22)
+### Slots by tier (proposed by FaithStandard, 2026-11-22)
 
 A Core sorts incoming links by what their stake shows, and gives each tier its own share of the slots,
 so a crowd in one tier can never take the slots of another:

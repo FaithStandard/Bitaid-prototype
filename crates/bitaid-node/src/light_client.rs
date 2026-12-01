@@ -1,6 +1,6 @@
 //! Phone-side light client of its own Core (Specification §7.2, `design/phone_light.md`).
 //!
-//! Implements Albert's split:
+//! Implements FaithStandard's split:
 //! - **Credible first, verified after:** alerts, accepting, opening location, moving can read
 //!   signed `LightAnswer` data as `Trust::Credible` as soon as it arrives while proofs check.
 //! - **Verified before signing:** `sign_set` and `Msg::Forfeits` call `sign_gate`, which requires

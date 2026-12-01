@@ -46,7 +46,7 @@ location shown at once. Off by default: accepting puts the bond at stake for a n
 forfeitures), so auto-dispatch is for people actually on duty. The prototype's responder already accepts
 automatically once an alert passes its checks.
 
-## 6. Burst relay of the emergency path (Albert, 2026-11-23)
+## 6. Burst relay of the emergency path (FaithStandard, 2026-11-23)
 
 Measured on Nov 23: the location reached the PC's responder in 4.8 s and the tablet in 55.9 s (whether
 on the tablet's link or in its node is being measured). Still faster than a dispatcher's call, but
@@ -89,7 +89,7 @@ Weighed and dropped:
 Kept:
 - **A foreground service for responders on duty** (Android keeps it running with a permanent
   notification): always linked, no third party, at the cost of battery. Off duty, the app may sleep.
-- **Clear-net links, opt-in, where running Bitaid is lawful** (Albert): Cores, and devices whose
+- **Clear-net links, opt-in, where running Bitaid is lawful** (FaithStandard): Cores, and devices whose
   owners choose it, also link over ordinary TLS to Cores they name, besides Tor. Every message is
   signed and the location sealed, so nothing about the content or its integrity depends on the path;
   the cost is only that a named Core learns the device's IP address. Cores are public infrastructure

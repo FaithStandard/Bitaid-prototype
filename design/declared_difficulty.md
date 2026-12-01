@@ -1,6 +1,6 @@
 # Design note: arbitrators declare a case's difficulty with their vote
 
-Status: idea (Albert, 2026-11-22). Closed: both forms were simulated and fail (`sim/e2j_declared_difficulty.py`,
+Status: idea (FaithStandard, 2026-11-22). Closed: both forms were simulated and fail (`sim/e2j_declared_difficulty.py`,
 `sim/e2k_overturn_difficulty.py`); see the last section for why, and what it teaches.
 
 ## Why it matters
