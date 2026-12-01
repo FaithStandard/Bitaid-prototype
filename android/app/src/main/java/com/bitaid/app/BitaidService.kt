@@ -324,6 +324,10 @@ class BitaidService : Service() {
                 put("--deposit"); put(cfg.callerDeposit.toString())
                 put("--bounty"); put(cfg.callerBounty.toString())
                 put("--intervener-pct"); put(cfg.callerIntervenerPct.toString())
+                // the joining window: how long responders have to accept after the alert. The role's
+                // default (15 s) is for scripted tests; a person who hears the alarm needs longer
+                // (2026-12-01: an accept tapped ~10 s in arrived after a 15 s window had closed)
+                put("--window"); put("120")
                 put("--reward"); put(cfg.callerReward.toString())
             }
         }

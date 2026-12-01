@@ -305,6 +305,31 @@ object BitaidState {
                         cur
                     }
                 }
+                "AlertPassed" -> {
+                    // the role passed on this alert; if the app had already shown it as joined (an
+                    // accept tapped after the joining window closed), undo that and say why
+                    val passedCase = obj.optString("case")
+                    val timedOut = obj.optBoolean("timed_out")
+                    val wasShownJoined = cur.activeOffer?.caseId == passedCase
+                    if (wasShownJoined) inCase = false
+                    val line = if (timedOut) {
+                        "[app] Alert ${passedCase.take(8)}: the caller's joining window closed before your accept"
+                    } else {
+                        "[app] Alert ${passedCase.take(8)} passed"
+                    }
+                    cur.copy(
+                        alert = cur.alert?.takeIf { it.caseId != passedCase },
+                        activeOffer = cur.activeOffer?.takeIf { it.caseId != passedCase },
+                        location = cur.location?.takeIf { !wasShownJoined },
+                        status = if (wasShownJoined) ServiceStatus.ON_DUTY else cur.status,
+                        statusDetail = if (wasShownJoined && timedOut) {
+                            "Too late for that case: its joining window had closed. Still on duty."
+                        } else {
+                            cur.statusDetail
+                        },
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
                 "BallotClosed" -> {
                     val closedCase = obj.optString("case")
                     val keep = cur.ballotDue?.takeIf { it.caseId != closedCase }

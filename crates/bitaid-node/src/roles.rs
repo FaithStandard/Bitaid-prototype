@@ -8762,6 +8762,11 @@ fn responder(mut n: Node) -> i32 {
                 // (an alert queued behind another prompt has had part of its window already)
                 let cs = a.case_hex.clone();
                 if window.is_zero() {
+                    crate::events::emit(crate::events::Event::AlertPassed {
+                        node: n.name.clone(),
+                        case: a.case_hex.clone(),
+                        timed_out: true,
+                    });
                     n.log(&format!("alert {}: its joining window passed before it could be shown", crate::pre(&a.case_hex, 8)));
                     continue;
                 }
@@ -8786,9 +8791,19 @@ fn responder(mut n: Node) -> i32 {
                         n.log("off duty");
                         return n.summary();
                     }
-                    _ => {
+                    other => {
                         passed_alerts += 1;
-                        n.log(&format!("alert {} passed on (did not confirm)", crate::pre(&a.case_hex, 8)));
+                        let timed_out = other.is_none();
+                        crate::events::emit(crate::events::Event::AlertPassed {
+                            node: n.name.clone(),
+                            case: a.case_hex.clone(),
+                            timed_out,
+                        });
+                        n.log(&format!(
+                            "alert {} passed on ({})",
+                            crate::pre(&a.case_hex, 8),
+                            if timed_out { "the joining window closed before an accept" } else { "declined" }
+                        ));
                     }
                 }
             }
