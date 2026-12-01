@@ -11,7 +11,7 @@
 //! Supports optional caller-configured `min_labor_score` with graceful step-down when
 //! `stepdown_if_unfilled == true` (default).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Soft rolling-window cap on free `Release` opt-outs per responder over their last 20 seated cases.
 pub const RELEASE_WINDOW_CASES: usize = 20;
@@ -244,6 +244,203 @@ pub fn is_release_timely(claimed_eta_secs: u32, elapsed_secs: u32, block_grace_s
     elapsed_secs <= seat_deadline_secs(claimed_eta_secs).saturating_add(block_grace_secs)
 }
 
+#[derive(Default)]
+struct CaseReplayAcc {
+    caller: Option<String>,
+    /// Highest-version roster: (set_version, seats, roster_height)
+    final_roster: Option<(u32, Vec<String>, u32)>,
+    /// Every pubkey seated in any roster version of this case (for pre-conf release accounting)
+    ever_seated: HashSet<String>,
+    /// Responder pubkey -> release height
+    releases: HashMap<String, u32>,
+    /// Attending ballot reveals: sender -> (ballot, reveal_height)
+    ballot_reveals: HashMap<String, (crate::wire::Ballot, u32)>,
+    /// Arbitration verdict reveals (non-review tiers < 100): tier -> sender -> (verdict, height)
+    verdict_reveals: HashMap<u32, HashMap<String, (crate::wire::Ballot, u32)>>,
+}
+
+/// Replays settled cases from signed message history (`n.history`) to compute each responder's
+/// deterministic `(labor_score, ResponderStanding)` (§5.2, §11.5, PR #48).
+///
+/// - Seated responders with Q1+Q2 (`Documentation`) or Q1+Q3 (`Intervention`) attested by the
+///   deciding vote earn `+1` Labor Score and record `AttendedOrExcused`.
+/// - Seated responders who sent `Msg::Release` (including before confirmation in an earlier roster
+///   version) record `TimelyRelease` so the 2-in-20 anti-address-farming cap is enforced.
+/// - Seated responders in a settled case with neither Q1 attendance nor `Msg::Release` record
+///   `SilentNoShow` (driving the 1st-demote / 2nd-cooldown / 3rd-suspend ladder).
+pub fn replay_responder_standings(
+    history: &[crate::wire::Envelope],
+) -> HashMap<String, (u32, ResponderStanding)> {
+    use crate::wire::{Class, Msg};
+
+    let mut cases: HashMap<String, CaseReplayAcc> = HashMap::new();
+    for env in history {
+        let Some(cid) = env.msg.case_id() else {
+            continue;
+        };
+        let acc = cases.entry(cid.to_string()).or_default();
+        match &env.msg {
+            Msg::Alert { .. } => {
+                acc.caller.get_or_insert_with(|| env.sender.clone());
+            }
+            Msg::Roster {
+                set_version,
+                seats,
+                ..
+            } => {
+                if acc.caller.as_ref().is_some_and(|c| c != &env.sender) {
+                    continue;
+                }
+                for pk in seats {
+                    acc.ever_seated.insert(pk.clone());
+                }
+                let replace = acc
+                    .final_roster
+                    .as_ref()
+                    .map(|(v, _, _)| *set_version >= *v)
+                    .unwrap_or(true);
+                if replace {
+                    acc.final_roster = Some((*set_version, seats.clone(), env.height));
+                }
+            }
+            Msg::Release { at_height, .. } => {
+                let h = (*at_height).max(env.height);
+                acc.releases.entry(env.sender.clone()).or_insert(h);
+            }
+            Msg::BallotReveal { ballot, .. } => {
+                acc.ballot_reveals
+                    .entry(env.sender.clone())
+                    .or_insert_with(|| (ballot.clone(), env.height));
+            }
+            Msg::VerdictReveal { tier, verdict, .. } if *tier < 100 => {
+                acc.verdict_reveals
+                    .entry(*tier)
+                    .or_default()
+                    .entry(env.sender.clone())
+                    .or_insert_with(|| (verdict.clone(), env.height));
+            }
+            _ => {}
+        }
+    }
+
+    // Order cases chronologically by settled height (tie-break by case_id) for the rolling 20-case window
+    let mut ordered: Vec<(u32, String, CaseReplayAcc)> = cases
+        .into_iter()
+        .map(|(cid, acc)| {
+            let max_verdict_h = acc
+                .verdict_reveals
+                .values()
+                .flat_map(|m| m.values().map(|(_, h)| *h))
+                .max();
+            let max_ballot_h = acc.ballot_reveals.values().map(|(_, h)| *h).max();
+            let roster_h = acc.final_roster.as_ref().map(|(_, _, h)| *h).unwrap_or(0);
+            let max_rel_h = acc.releases.values().copied().max().unwrap_or(0);
+            let settled_h = max_verdict_h
+                .or(max_ballot_h)
+                .unwrap_or_else(|| roster_h.max(max_rel_h));
+            (settled_h, cid, acc)
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out: HashMap<String, (u32, ResponderStanding)> = HashMap::new();
+
+    for (settled_h, _cid, acc) in ordered {
+        let final_seats: Vec<String> = acc
+            .final_roster
+            .as_ref()
+            .map(|(_, s, _)| s.clone())
+            .unwrap_or_default();
+
+        // 1. Account for pre-confirmation releases by responders who were seated in an earlier
+        //    roster version and replaced before final roster.
+        let mut early_released: Vec<(&String, u32)> = acc
+            .ever_seated
+            .iter()
+            .filter(|pk| !final_seats.contains(*pk))
+            .filter_map(|pk| acc.releases.get(pk).map(|&h| (pk, h)))
+            .collect();
+        early_released.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        for (pk, rel_h) in early_released {
+            let entry = out.entry(pk.clone()).or_default();
+            entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
+        }
+
+        if final_seats.is_empty() {
+            continue;
+        }
+
+        // 2. Pick authoritative deciding vote: highest arbitration tier verdicts if any, else
+        //    attending ballots reaching 80% supermajority of seats.
+        let best_tier = acc
+            .verdict_reveals
+            .iter()
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(t, _)| *t)
+            .max();
+
+        let (ballots, is_panel): (Vec<&crate::wire::Ballot>, bool) = if let Some(t) = best_tier {
+            let v: Vec<&crate::wire::Ballot> =
+                acc.verdict_reveals[&t].values().map(|(b, _)| b).collect();
+            (v, true)
+        } else {
+            let seated_reveals: Vec<&crate::wire::Ballot> = acc
+                .ballot_reveals
+                .iter()
+                .filter(|(sender, _)| final_seats.contains(*sender))
+                .map(|(_, (b, _))| b)
+                .collect();
+            if 5 * seated_reveals.len() >= 4 * final_seats.len() && !seated_reveals.is_empty() {
+                (seated_reveals, false)
+            } else {
+                (Vec::new(), false)
+            }
+        };
+
+        if ballots.is_empty() {
+            // Unsettled / open case: still record explicit timely releases by seated responders.
+            for pk in &final_seats {
+                if let Some(&rel_h) = acc.releases.get(pk) {
+                    let entry = out.entry(pk.clone()).or_default();
+                    entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
+                }
+            }
+            continue;
+        }
+
+        // 3. Score each final seat deterministically.
+        for (seat_idx, pk) in final_seats.iter().enumerate() {
+            let attended_votes = ballots
+                .iter()
+                .filter(|b| {
+                    b.acts.iter().any(|act| {
+                        act.seat as usize == seat_idx
+                            && matches!(act.class, Class::Documentation | Class::Intervention)
+                    })
+                })
+                .count();
+            let attended = if is_panel {
+                2 * attended_votes > ballots.len()
+            } else {
+                5 * attended_votes >= 4 * final_seats.len()
+            };
+            let entry = out.entry(pk.clone()).or_default();
+            if attended {
+                entry.0 = entry.0.saturating_add(1);
+                entry
+                    .1
+                    .record(settled_h, SettledSeatOutcome::AttendedOrExcused);
+            } else if let Some(&rel_h) = acc.releases.get(pk) {
+                entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
+            } else {
+                entry.1.record(settled_h, SettledSeatOutcome::SilentNoShow);
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,8 +520,80 @@ mod tests {
         assert_eq!(st2.status_at(701), StandingStatus::Suspended);
 
         // Timely vs late release deadline check
-        assert!(is_release_timely(200, 500, 0));   // 200 + max(300, 100) = 500s
+        assert!(is_release_timely(200, 500, 0));   // 200 + max(300, 300) = 500s
         assert!(!is_release_timely(200, 501, 0));
         assert!(is_release_timely(200, 560, 60));  // within 60s block grace
+    }
+
+    #[test]
+    fn replay_standings_counts_labor_releases_and_silent_noshow() {
+        use crate::wire::{Act, Ballot, Class, Envelope, Msg, VERSION};
+
+        let mk_env = |height: u32, sender: &str, msg: Msg| Envelope {
+            v: VERSION,
+            height,
+            sender: sender.into(),
+            msg,
+        };
+        let mk_roster = |cid: &str, ver: u32, seats: Vec<&str>| Msg::Roster {
+            case_id: cid.into(),
+            set_version: ver,
+            seats: seats.into_iter().map(String::from).collect(),
+            musig_keys: vec![],
+            payout_spks: vec![],
+            oracle_nonces: vec![],
+            refund_height: 200,
+            incident_txid: "00".repeat(32),
+            sealed_keys: vec![],
+            archivists: vec![],
+            caller_musig: String::new(),
+        };
+        let ballot_case1 = Ballot {
+            acts: vec![
+                Act { seat: 0, class: Class::Intervention, footage: None },
+                Act { seat: 1, class: Class::None, footage: None },
+            ],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+        };
+        let history = vec![
+            // Roster v0 had r_early seated; r_early sent Release and was replaced by r_noshow in v1
+            mk_env(100, "caller1", mk_roster("c1", 0, vec!["r_honest", "r_early"])),
+            mk_env(100, "r_early", Msg::Release {
+                case_id: "c1".into(),
+                reason: "flat tire".into(),
+                at_height: 100,
+                seq: 1,
+            }),
+            mk_env(101, "caller1", mk_roster("c1", 1, vec!["r_honest", "r_noshow"])),
+            // Panel verdict settles c1: seat 0 (r_honest) attended, seat 1 (r_noshow) did not
+            mk_env(110, "arb1", Msg::VerdictReveal {
+                case_id: "c1".into(),
+                tier: 1,
+                verdict: ballot_case1.clone(),
+                salt: "00".repeat(32),
+            }),
+            mk_env(110, "arb2", Msg::VerdictReveal {
+                case_id: "c1".into(),
+                tier: 1,
+                verdict: ballot_case1,
+                salt: "11".repeat(32),
+            }),
+        ];
+
+        let standings = replay_responder_standings(&history);
+        let (ls_honest, st_honest) = &standings["r_honest"];
+        assert_eq!(*ls_honest, 1);
+        assert_eq!(st_honest.status_at(120), StandingStatus::Clean);
+
+        let (ls_noshow, st_noshow) = &standings["r_noshow"];
+        assert_eq!(*ls_noshow, 0);
+        assert_eq!(st_noshow.status_at(120), StandingStatus::Demoted);
+
+        // Pre-conf release still counted in 20-case window (first release is free -> Clean)
+        let (ls_early, st_early) = &standings["r_early"];
+        assert_eq!(*ls_early, 0);
+        assert_eq!(st_early.status_at(120), StandingStatus::Clean);
     }
 }
