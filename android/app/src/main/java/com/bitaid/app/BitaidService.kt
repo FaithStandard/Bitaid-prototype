@@ -77,6 +77,7 @@ class BitaidService : Service() {
         val posAccuracyM: Float = -1f,
         val autoAccept: Boolean = false,
         val reachM: Long = 1500L,
+        val travelMode: String = "walk",
         val maxDistanceM: Long = 0L,
         val minDeposit: Long = 0L,
         val minReward: Long = 0L,
@@ -139,6 +140,7 @@ class BitaidService : Service() {
                     posAccuracyM = intent.getFloatExtra(EXTRA_POS_ACCURACY_M, -1f),
                     autoAccept = intent.getBooleanExtra(EXTRA_AUTO_ACCEPT, false),
                     reachM = intent.getLongExtra(EXTRA_REACH_M, 1500L),
+                    travelMode = intent.getStringExtra(EXTRA_TRAVEL_MODE).orEmpty().ifBlank { "walk" },
                     maxDistanceM = intent.getLongExtra(EXTRA_MAX_DISTANCE_M, 0L),
                     minDeposit = intent.getLongExtra(EXTRA_MIN_DEPOSIT, 0L),
                     minReward = intent.getLongExtra(EXTRA_MIN_REWARD, 0L),
@@ -306,6 +308,7 @@ class BitaidService : Service() {
                 if (cfg.reachM > 0L) {
                     put("--reach-m"); put(cfg.reachM.toString())
                 }
+                put("--mode"); put(cfg.travelMode.ifBlank { "walk" })
                 if (cfg.autoAccept && cfg.maxDistanceM > 0L) {
                     put("--auto-accept")
                     put("--max-distance-m"); put(cfg.maxDistanceM.toString())
@@ -324,10 +327,9 @@ class BitaidService : Service() {
                 put("--deposit"); put(cfg.callerDeposit.toString())
                 put("--bounty"); put(cfg.callerBounty.toString())
                 put("--intervener-pct"); put(cfg.callerIntervenerPct.toString())
-                // the joining window: how long responders have to accept after the alert. The role's
-                // default (15 s) is for scripted tests; a person who hears the alarm needs longer
-                // (2026-12-01: an accept tapped ~10 s in arrived after a 15 s window had closed)
-                put("--window"); put("120")
+                // 20 s ranking window (PR #48 §5.2): collects accepts, ranks Labor-Score-first,
+                // seats top N, and places remaining responders on standby.
+                put("--window"); put("20")
                 put("--reward"); put(cfg.callerReward.toString())
             }
         }
@@ -728,6 +730,7 @@ class BitaidService : Service() {
         const val EXTRA_POS_ACCURACY_M = "pos_accuracy_m"
         const val EXTRA_AUTO_ACCEPT = "auto_accept"
         const val EXTRA_REACH_M = "reach_m"
+        const val EXTRA_TRAVEL_MODE = "travel_mode"
         const val EXTRA_MAX_DISTANCE_M = "max_distance_m"
         const val EXTRA_MIN_DEPOSIT = "min_deposit"
         const val EXTRA_MIN_REWARD = "min_reward"

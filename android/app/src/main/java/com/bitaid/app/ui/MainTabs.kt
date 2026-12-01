@@ -101,6 +101,7 @@ data class AppFormState(
     val autoAccept: Boolean = false,
     val autoAcceptAck: Boolean = false,
     val reachM: String = "1500",
+    val travelMode: String = "walk",
     val maxDistanceM: String = "1000",
     val minDeposit: String = "0",
     val minReward: String = "0",
@@ -153,6 +154,7 @@ fun MainAppScaffold(
     navPrivacyAck: Boolean,
     onConfirmNavPrivacy: () -> Unit,
     onOpenMaps: (Double, Double) -> Unit,
+    onReleaseSeat: (String) -> Unit,
     onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
     onSilenceAlarm: () -> Unit,
     onOpenPermissions: () -> Unit,
@@ -181,6 +183,7 @@ fun MainAppScaffold(
             navPrivacyAck = navPrivacyAck,
             onConfirmNavPrivacy = onConfirmNavPrivacy,
             onNavigate = onOpenMaps,
+            onReleaseSeat = onReleaseSeat,
             onSubmitVote = onSubmitVote,
             onMinimizeToStatus = { enRouteMinimizedCase = activeLoc.caseId },
         )
@@ -1343,6 +1346,23 @@ private fun SettingsTabBody(
             }
             PlainField("Listening reach (metres)", "How far around you this phone listens for alerts (default 1500 m).", form.reachM, KeyboardType.Number) {
                 onFormChange(form.copy(reachM = it))
+            }
+            Text("Travel mode (for ETA ranking)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("walk" to "Walk", "bike" to "Bike", "car" to "Car").forEach { (code, label) ->
+                    val sel = form.travelMode.equals(code, ignoreCase = true)
+                    OutlinedButton(
+                        onClick = { onFormChange(form.copy(travelMode = code)) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                        ),
+                    ) {
+                        Text(label, fontSize = 13.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                    }
+                }
             }
             PlainField("Maximum distance (metres)", "For automatic acceptance (true distance + GPS accuracy).", form.maxDistanceM, KeyboardType.Number) {
                 onFormChange(form.copy(maxDistanceM = it))

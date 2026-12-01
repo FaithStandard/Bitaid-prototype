@@ -81,6 +81,9 @@ pub enum Event {
     Listening { node: String, home: String, cells: usize },
     /// the responder moved and re-subscribed to a new H3 cell set (updates count without clearing case state)
     ListeningCells { node: String, home: String, cells: usize },
+    /// seat ranking outcome for a responder who accepted an alert (§5.2):
+    /// status is "pending", "seated", "standby", or "released"
+    SeatStatus { node: String, case: String, status: String, detail: String },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

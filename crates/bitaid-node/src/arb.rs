@@ -3042,6 +3042,41 @@ pub fn fault_tx(bond: &Bond, oracle: &XOnlyPublicKey, s: wire::Severity, seizure
     bond.penalty_tx(oracle, fault_amount(bond.value, s), seizure)
 }
 
+/// Silent no-show forfeiture (§5.2, §11.5, §12): forfeits the whole exposure bond on a settled
+/// silent no-show (no timely `Release`, Q1 not attested, no arbitration excuse).
+///
+/// Anti-baiting split (§12): direct restitution to `caller_spk` is capped at `caller_restitution_cap`
+/// (provisionally the case's loser-pays fee) so a fake caller can never profit by jamming responders;
+/// the remainder goes to `seizure`.
+pub fn no_show_forfeit_tx(
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    caller_restitution_cap: u64,
+    caller_spk: &ScriptBuf,
+    seizure: &ScriptBuf,
+) -> (Transaction, [u8; 32]) {
+    let t = bond.tree(oracle);
+    let dust = bitaid_core::payouts::DUST;
+    let cap = caller_restitution_cap.min(bond.value);
+    let outs = if cap >= dust && bond.value.saturating_sub(cap) >= dust {
+        vec![
+            (cap, caller_spk.clone()),
+            (bond.value - cap, seizure.clone()),
+        ]
+    } else {
+        // Too small to split cleanly above dust: whole bond goes to seizure (never uncapped to caller).
+        vec![(bond.value, seizure.clone())]
+    };
+    let tx = txbuild::payout(bond.op, &outs);
+    let d = txbuild::scriptspend_digest(
+        &tx,
+        0,
+        &[txbuild::txout(bond.value, t.script_pubkey())],
+        &t.scripts[bond_leaf::FORFEIT],
+    );
+    (tx, d)
+}
+
 /// The digests an attendee pre-signs at acceptance, in order: the loser-pays fee, a lapse, the whole.
 pub fn attendee_forfeit_digests(bond: &Bond, oracle: &XOnlyPublicKey, fee: u64, seizure: &ScriptBuf) -> Vec<[u8; 32]> {
     vec![
@@ -3049,6 +3084,20 @@ pub fn attendee_forfeit_digests(bond: &Bond, oracle: &XOnlyPublicKey, fee: u64, 
         fault_tx(bond, oracle, wire::Severity::Lapse, seizure).1,
         fault_tx(bond, oracle, wire::Severity::Misconduct, seizure).1,
     ]
+}
+
+/// Extended attendee pre-signed forfeiture digests including the 4th digest: full exposure-bond
+/// silent no-show forfeiture (§5.2, §11.5, §12) with capped caller restitution + seizure remainder.
+pub fn attendee_forfeit_digests_with_noshow(
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    fee: u64,
+    caller_spk: &ScriptBuf,
+    seizure: &ScriptBuf,
+) -> Vec<[u8; 32]> {
+    let mut ds = attendee_forfeit_digests(bond, oracle, fee, seizure);
+    ds.push(no_show_forfeit_tx(bond, oracle, fee, caller_spk, seizure).1);
+    ds
 }
 
 /// The bond an attendee accepted the case with, as its Accept states it and the chain shows it.

@@ -256,6 +256,12 @@ enum WireEvent {
         home: String,
         cells: usize,
     },
+    SeatStatus {
+        node: String,
+        case: String,
+        status: String,
+        detail: String,
+    },
     RoleExited {
         code: i32,
     },
@@ -399,6 +405,7 @@ impl From<Event> for WireEvent {
             },
             Event::Listening { node, home, cells } => WireEvent::Listening { node, home, cells },
             Event::ListeningCells { node, home, cells } => WireEvent::ListeningCells { node, home, cells },
+            Event::SeatStatus { node, case, status, detail } => WireEvent::SeatStatus { node, case, status, detail },
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
         }
@@ -721,6 +728,21 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendVote(
         JNI_TRUE
     }))
     .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendReleaseSeat(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    reason: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(case) = get_string(&mut env, &case_id) {
+            let r = get_string(&mut env, &reason).unwrap_or_else(|| "released by responder".into());
+            commands::send(Command::ReleaseSeat { case, reason: r });
+        }
+    }));
 }
 
 #[no_mangle]

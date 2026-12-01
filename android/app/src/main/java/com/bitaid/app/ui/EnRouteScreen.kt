@@ -59,10 +59,12 @@ internal fun EnRouteTakeoverScreen(
     navPrivacyAck: Boolean,
     onConfirmNavPrivacy: () -> Unit,
     onNavigate: (Double, Double) -> Unit,
+    onReleaseSeat: (String) -> Unit,
     onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
     onMinimizeToStatus: () -> Unit,
 ) {
     var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showReleaseDialog by remember { mutableStateOf(false) }
 
     val distM = remember(responderPos, location.lat, location.lon) {
         responderPos?.let { haversineMeters(it.first, it.second, location.lat, location.lon).roundToLong() }
@@ -103,6 +105,37 @@ internal fun EnRouteTakeoverScreen(
             dismissButton = {
                 TextButton(onClick = { showPrivacyDialog = false }) {
                     Text("Cancel", color = BitaidMuted)
+                }
+            },
+        )
+    }
+
+    if (showReleaseDialog) {
+        AlertDialog(
+            onDismissRequest = { showReleaseDialog = false },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Release your seat?", color = BitaidDark) },
+            text = {
+                Text(
+                    "If you cannot reach the scene (breakdown, traffic, or unsafe), releasing your seat " +
+                        "before your deadline frees it for a standby responder at zero bond penalty.\n\n" +
+                        "Holding a seat silently without arriving forfeits your exposure bond at settlement.",
+                    color = BitaidDark,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showReleaseDialog = false
+                    onReleaseSeat(location.caseId)
+                }) {
+                    Text("Release seat", color = BitaidRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReleaseDialog = false }) {
+                    Text("Stay en route", color = BitaidMuted)
                 }
             },
         )
@@ -280,6 +313,16 @@ internal fun EnRouteTakeoverScreen(
         // Ballot prompt appears inline if voting opens while still on En route screen
         snap.ballotDue?.let { bp ->
             BallotDueCard(prompt = bp, onSubmitVote = onSubmitVote)
+        }
+
+        // Explicit opt-out button (§5.2): free release before deadline vs. silent no-show seizure
+        OutlinedButton(
+            onClick = { showReleaseDialog = true },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Text("Can't make it? Release seat", color = BitaidMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
