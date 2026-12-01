@@ -991,6 +991,7 @@ fn pool_member(mut n: Node) -> i32 {
     // per case, what each responder's signed Accept committed to; and the cases whose incident this
     // member has co-signed (their roster can no longer be replaced)
     let mut accepted: HashMap<String, HashMap<String, case::AcceptInfo>> = HashMap::new();
+    let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut cosigned: std::collections::HashSet<String> = Default::default();
     let mut commit_best: HashMap<(String, u32), usize> = HashMap::new();
     let mut assigned: HashMap<String, Vec<u32>> = HashMap::new();
@@ -1585,6 +1586,12 @@ fn pool_member(mut n: Node) -> i32 {
                     },
                 );
             }
+            Msg::Release { case_id, .. } => {
+                seat_releases
+                    .entry(case_id.clone())
+                    .or_default()
+                    .insert(s.clone());
+            }
             Msg::Announce { role, .. } if role == "archivist" => {
                 archivists_known.insert(s.clone());
             }
@@ -1600,15 +1607,38 @@ fn pool_member(mut n: Node) -> i32 {
                 if rosters.get(case_id).is_some_and(|h| h.set_version >= r.set_version) {
                     continue;
                 }
-                // once the incident is co-signed, the set is fixed: a replacement could seat the
-                // caller's own identities and steer the vote (review finding: roster swap)
+                // once the incident is co-signed, the set is fixed unless the prior incident tx is
+                // still unconfirmed (confirmations == 0), set_version <= 3, and every removed seat
+                // explicitly signed Msg::Release (§5.2, PR #48: never lets caller drop honest seats)
                 if cosigned.contains(case_id) {
+                    let prev = rosters.get(case_id);
+                    let prev_unconfirmed = prev
+                        .map(|pr| n.rpc.confirmations(&pr.incident_txid) == 0)
+                        .unwrap_or(false);
+                    let rel = seat_releases.get(case_id);
+                    let safe_replacement = prev_unconfirmed
+                        && r.set_version <= 3
+                        && prev.is_some_and(|pr| {
+                            let all_non_released_kept = pr.seats.iter().all(|seat| {
+                                r.seats.contains(seat)
+                                    || rel.is_some_and(|rs| rs.contains(seat))
+                            });
+                            all_non_released_kept && r.seats != pr.seats
+                        });
+                    if !safe_replacement {
+                        n.log(&format!(
+                            "roster v{} for {} refused: the incident is already co-signed",
+                            r.set_version,
+                            crate::pre(&case_id, 8)
+                        ));
+                        continue;
+                    }
                     n.log(&format!(
-                        "roster v{} for {} refused: the incident is already co-signed",
+                        "roster v{} for {} accepted as pre-confirmation replacement",
                         r.set_version,
                         crate::pre(&case_id, 8)
                     ));
-                    continue;
+                    cosigned.remove(case_id);
                 }
                 // the case's archivists convene its review and hold its seizure output: each must be
                 // an archivist the log knows, never a key the caller made up (review finding 12)
@@ -1787,7 +1817,7 @@ fn pool_member(mut n: Node) -> i32 {
                                     fallback: acc.bond_fallback,
                                     payout: bitcoin::ScriptBuf::from_hex(&acc.payout_spk).ok()?,
                                 };
-                                let ds = arb::attendee_forfeit_digests(&b, &wire::xonly(&a.oracle_key)?, fee, seizure.as_ref()?);
+                                let ds = arb::attendee_forfeit_digests_for_case(a, &b, &wire::xonly(&a.oracle_key)?, fee, seizure.as_ref()?);
                                 n.history.iter().rev().find_map(|e| match &e.msg {
                                     Msg::Forfeits { case_id: cc, tier: 0, sigs, .. }
                                         if cc == case_id && e.sender == **w && sigs.len() == ds.len() =>
@@ -7927,8 +7957,13 @@ fn caller(mut n: Node) -> i32 {
             eta_secs: u32,
             accept_hash: String,
         },
+        Release {
+            who: String,
+            reason: String,
+        },
     }
     let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> = std::collections::HashMap::new();
+    let mut released_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The window is not counted from the alert: how long the alert and an acceptance take to cross
     // the links is not the caller's to know, and over Tor it is at times longer than any window worth
     // the name (public signet run, 2026-11-15: every responder accepted, after the 30 s had gone).
@@ -7986,6 +8021,10 @@ fn caller(mut n: Node) -> i32 {
                 spk: payout_spk.clone(),
                 eta_secs: *claimed_eta_secs,
                 accept_hash: ev.id.clone(),
+            }),
+            Msg::Release { case_id, reason, .. } if *case_id == c => Some(CallerJoinMsg::Release {
+                who: env.sender.clone(),
+                reason: reason.clone(),
             }),
             _ => None,
         });
@@ -8083,6 +8122,22 @@ fn caller(mut n: Node) -> i32 {
                     responders: accepts.len(),
                 });
             }
+            CallerJoinMsg::Release { who, reason } => {
+                released_pks.insert(who.clone());
+                let before = accepts.len();
+                accepts.retain(|x| x.0 != who);
+                if accepts.len() != before {
+                    n.log(&format!(
+                        "RELEASE from {} during joining window ({reason}); seat reopened",
+                        crate::pre(&who, 8)
+                    ));
+                    crate::events::emit(crate::events::Event::CallerActive {
+                        node: n.name.clone(),
+                        case: c.clone(),
+                        responders: accepts.len(),
+                    });
+                }
+            }
         }
     }
     n.check(
@@ -8112,21 +8167,48 @@ fn caller(mut n: Node) -> i32 {
     let case_key: [u8; 32] = rand::random();
     n.add_case_key(&c, case_key);
     // Deterministically rank all accepts received during the window (§5.2, PR #48)
+    // using settled-case Labor Score and standing replayed from signed history.
+    let standings = crate::seat_rank::replay_responder_standings(&n.history);
+    let rank_h = light
+        .as_ref()
+        .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+        .unwrap_or_else(|| n.rpc.height());
     let rank_cands: Vec<crate::seat_rank::SeatCandidate> = accepts
         .iter()
-        .map(|(who, _, _)| {
+        .filter(|(who, _, _)| !released_pks.contains(who))
+        .filter_map(|(who, _, _)| {
+            let (ls, clean) = match standings.get(who) {
+                Some((ls, st)) => match st.status_at(rank_h) {
+                    crate::seat_rank::StandingStatus::Suspended => {
+                        n.log(&format!(
+                            "excluding {} from ranking: suspended for repeated silent no-shows",
+                            crate::pre(who, 8)
+                        ));
+                        return None;
+                    }
+                    crate::seat_rank::StandingStatus::CooldownUntil(until) => {
+                        n.log(&format!(
+                            "excluding {} from ranking: in cooldown until block {until}",
+                            crate::pre(who, 8)
+                        ));
+                        return None;
+                    }
+                    _ => (*ls, st.is_clean_at(rank_h)),
+                },
+                None => (0, true),
+            };
             let (eta, ah, bond_sats) = rank_meta
                 .get(who)
                 .cloned()
                 .unwrap_or_else(|| (0, who.clone(), 0));
-            crate::seat_rank::SeatCandidate {
+            Some(crate::seat_rank::SeatCandidate {
                 pubkey: who.clone(),
-                labor_score: 0,
-                clean_no_show: true,
+                labor_score: ls,
+                clean_no_show: clean,
                 claimed_eta_secs: eta,
                 bond_sats,
                 accept_hash: ah,
-            }
+            })
         })
         .collect();
     let (ranked_seated, ranked_standby) = crate::seat_rank::rank_seats(
@@ -8139,6 +8221,10 @@ fn caller(mut n: Node) -> i32 {
         .iter()
         .filter_map(|rc| accepts.iter().find(|a| a.0 == rc.pubkey).cloned())
         .collect();
+    if seated.is_empty() {
+        n.check("at least one eligible responder seated", false, "all responders released or ineligible");
+        return n.summary();
+    }
     if !ranked_standby.is_empty() {
         n.log(&format!(
             "ranked {} accept(s): {} seated, {} on standby",
@@ -8148,10 +8234,12 @@ fn caller(mut n: Node) -> i32 {
         ));
     }
     let mut version = 0u32;
+    let mut cosign_session = 1u32;
     // the caller's pot key: fresh for this case, never the scoped key (review finding 16)
     let pot_k = random_scalar();
     keep_case_key(&n, &c, "pot", &pot_k);
-    let (set, roster) = loop {
+    let (set, _roster) = loop {
+        let (set, roster) = loop {
         // each version a full refund delay from now: a re-rolled set may come many blocks later
         let cur_h = light
             .as_ref()
@@ -8251,7 +8339,7 @@ fn caller(mut n: Node) -> i32 {
                     .and_then(|x| x.split(':').next())
                     .and_then(|x| x.parse().ok());
                 match bad {
-                    Some(j) if j >= 1 && version < 2 => {
+                    Some(j) if j >= 1 && version < 3 => {
                         n.check(&format!("signer {j} caught sending an invalid partial signature; its seat is given up and the set re-signed"), true, &e);
                         seated.remove(j - 1);
                         version += 1;
@@ -8291,7 +8379,7 @@ fn caller(mut n: Node) -> i32 {
         leaf,
     );
     let t_co = Instant::now();
-    let osig = match pool::cosign(&mut n, &view, &c, &serialize_hex(&inc), 0, &dd, 1) {
+    let osig = match pool::cosign(&mut n, &view, &c, &serialize_hex(&inc), 0, &dd, cosign_session) {
         Ok((sig, sessions, signers)) => {
             n.check(
                 &format!(
@@ -8341,6 +8429,194 @@ fn caller(mut n: Node) -> i32 {
         "time from alert to a funded, fully pre-signed incident: {:.2} s",
         alert_t.elapsed().as_secs_f64()
     ));
+    cosign_session += 1;
+
+    // Pre-confirmation batched roster replacement (§5.2, PR #48):
+    // While the incident tx is still unconfirmed (confirmations == 0) and version < 3, act on
+    // Msg::Release from seated responders and late Msg::Accept when seats are open/reopened.
+    // Once confirmed (confirmations >= 1), pot outputs are n-of-n MuSig2 and cannot be replaced.
+    let confirmed_now = light
+        .as_ref()
+        .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &roster.incident_txid))
+        .is_some()
+        || n.rpc.confirmations(&roster.incident_txid) >= 1;
+    if confirmed_now || version >= 3 {
+        break (set, roster);
+    }
+    let mut changed = false;
+    let mut batch_end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < batch_end {
+        let confirmed_during = light
+            .as_ref()
+            .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &roster.incident_txid))
+            .is_some()
+            || n.rpc.confirmations(&roster.incident_txid) >= 1;
+        if confirmed_during {
+            changed = false;
+            break;
+        }
+        let left = batch_end
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(500));
+        let got = n.wait(left, |env, ev| match &env.msg {
+            Msg::Release { case_id, reason, .. } if *case_id == c => {
+                Some(CallerJoinMsg::Release {
+                    who: env.sender.clone(),
+                    reason: reason.clone(),
+                })
+            }
+            Msg::Accept {
+                case_id,
+                musig_key,
+                bond,
+                bond_scoped,
+                bond_cold,
+                bond_fallback,
+                payout_spk,
+                claimed_eta_secs,
+                ..
+            } if *case_id == c => Some(CallerJoinMsg::Accept {
+                who: env.sender.clone(),
+                mk: musig_key.clone(),
+                bond: bond.clone(),
+                bs: bond_scoped.clone(),
+                bc: bond_cold.clone(),
+                bf: *bond_fallback,
+                spk: payout_spk.clone(),
+                eta_secs: *claimed_eta_secs,
+                accept_hash: ev.id.clone(),
+            }),
+            _ => None,
+        });
+        match got {
+            Some(CallerJoinMsg::Release { who, reason }) => {
+                if released_pks.insert(who.clone()) {
+                    n.log(&format!(
+                        "pre-confirmation RELEASE from {} ({reason})",
+                        crate::pre(&who, 8)
+                    ));
+                    if roster.seats.contains(&who) {
+                        if !changed {
+                            batch_end = Instant::now() + Duration::from_secs(15);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            Some(CallerJoinMsg::Accept {
+                who,
+                mk,
+                bond,
+                bs,
+                bc,
+                bf,
+                spk,
+                eta_secs,
+                accept_hash,
+            }) => {
+                if !released_pks.contains(&who)
+                    && !accepts.iter().any(|x| x.0 == who)
+                    && bitcoin::ScriptBuf::from_hex(&spk).is_ok()
+                    && verify_bond(&n, &bond, &bs, &bc, bf)
+                {
+                    if let Some(p) = point_from(&mk) {
+                        let bond_sats = OutPoint::from_str(&bond)
+                            .ok()
+                            .and_then(|op| n.rpc.output(&op))
+                            .map(|(v, _)| v)
+                            .unwrap_or(0);
+                        rank_meta.insert(who.clone(), (eta_secs, accept_hash, bond_sats));
+                        if sealed_bonds.insert(bond.clone()) {
+                            if let Some(to) = wire::xonly(&who) {
+                                let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                                let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                                n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                            }
+                        }
+                        for (uk, ub) in &pending_updates {
+                            send_update_to(&mut n, &who, uk, ub);
+                        }
+                        accepts.push((who, p, spk));
+                        if seated.len() < template.max_signers as usize {
+                            if !changed {
+                                batch_end = Instant::now() + Duration::from_secs(15);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        break (set, roster);
+    }
+    // Pin all non-released currently seated responders (honoring the pool's anti-swap invariant)
+    // and fill open/reopened seats from standby/late accepts via rank_seats.
+    let mut pinned: Vec<_> = seated
+        .iter()
+        .filter(|x| !released_pks.contains(&x.0))
+        .cloned()
+        .collect();
+    let open_slots = (template.max_signers as usize).saturating_sub(pinned.len());
+    if open_slots > 0 {
+        let standings_now = crate::seat_rank::replay_responder_standings(&n.history);
+        let h_now = light
+            .as_ref()
+            .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+            .unwrap_or_else(|| n.rpc.height());
+        let pool_cands: Vec<crate::seat_rank::SeatCandidate> = accepts
+            .iter()
+            .filter(|(who, _, _)| {
+                !released_pks.contains(who) && !pinned.iter().any(|p| p.0 == *who)
+            })
+            .filter_map(|(who, _, _)| {
+                let (ls, clean) = match standings_now.get(who) {
+                    Some((ls, st)) => match st.status_at(h_now) {
+                        crate::seat_rank::StandingStatus::Suspended
+                        | crate::seat_rank::StandingStatus::CooldownUntil(_) => return None,
+                        _ => (*ls, st.is_clean_at(h_now)),
+                    },
+                    None => (0, true),
+                };
+                let (eta, ah, bond_sats) = rank_meta
+                    .get(who)
+                    .cloned()
+                    .unwrap_or_else(|| (0, who.clone(), 0));
+                Some(crate::seat_rank::SeatCandidate {
+                    pubkey: who.clone(),
+                    labor_score: ls,
+                    clean_no_show: clean,
+                    claimed_eta_secs: eta,
+                    bond_sats,
+                    accept_hash: ah,
+                })
+            })
+            .collect();
+        let (promoted, _) = crate::seat_rank::rank_seats(
+            &pool_cands,
+            open_slots,
+            template.min_labor_score,
+            template.stepdown_if_unfilled,
+        );
+        for rc in promoted {
+            if let Some(entry) = accepts.iter().find(|a| a.0 == rc.pubkey).cloned() {
+                pinned.push(entry);
+            }
+        }
+    }
+    let new_seats: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+    if pinned.is_empty() || new_seats == roster.seats {
+        break (set, roster);
+    }
+    seated = pinned;
+    version += 1;
+    n.log(&format!(
+        "pre-confirmation roster replacement v{version}: {} seat(s) (re-signing & replacing unconfirmed incident tx)",
+        seated.len()
+    ));
+    };
 
     // ------------------------------------------------ evidence, then wait for settlement
     upload_evidence(
@@ -8977,7 +9253,7 @@ fn responder(mut n: Node) -> i32 {
                 .unwrap_or_else(|| n.rpc.height());
             n.send_case(
                 &c,
-                std::slice::from_ref(&caller_id),
+                &[],
                 Msg::Release {
                     case_id: c.clone(),
                     reason: reason.clone(),
@@ -9112,10 +9388,10 @@ fn responder(mut n: Node) -> i32 {
             if let Some((st, _)) =
                 arb::seizure_tree(&r.archivists, &wire::xonly(&okey).unwrap(), &case::parties_key(&a, &r), &case::party_keys(&a, &r))
             {
-                // and, apart from it, the forfeitures a panel's fault finding takes (§11.8): a quarter
-                // of the bond for a lapse, the whole for misconduct
+                // and, apart from it, the forfeitures a panel's fault finding takes (§11.8) and the
+                // full exposure-bond silent no-show forfeiture (§5.2, §11.5, §12)
                 let fee = arb::loser_fee(&a);
-                let ds = arb::attendee_forfeit_digests(&my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
+                let ds = arb::attendee_forfeit_digests_for_case(&a, &my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
                 n.send_case(
                     &c,
                     &[],
@@ -9251,6 +9527,32 @@ fn responder(mut n: Node) -> i32 {
         let wall_cap = Instant::now() + secs(crate::slow(3600));
         let mut last_h = cur_h;
         let got_vote = loop {
+            if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =
+                crate::commands::take(Duration::ZERO, |x| {
+                    matches!(x, crate::commands::Command::ReleaseSeat { .. })
+                })
+            {
+                let h = n.tip();
+                n.send_case(
+                    &c,
+                    &[],
+                    Msg::Release {
+                        case_id: c.clone(),
+                        reason: reason.clone(),
+                        at_height: h,
+                        seq: 1,
+                    },
+                    false,
+                );
+                crate::events::emit(crate::events::Event::SeatStatus {
+                    node: n.name.clone(),
+                    case: c.clone(),
+                    status: "released".into(),
+                    detail: "Seat released cleanly before deadline".into(),
+                });
+                n.log(&format!("RELEASE sent ({reason}) at height {h}"));
+                return n.summary();
+            }
             if let Some(cmd) = crate::commands::take(Duration::ZERO, |x| {
                 matches!(x, crate::commands::Command::Vote { case, .. } if *case == cs)
             }) {

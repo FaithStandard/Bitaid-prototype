@@ -944,7 +944,7 @@ impl Replay {
                     // only a complete set counts, every signature valid: the digests are fixed by the
                     // bond and the case, so any complete set is as good as any other, and neither a
                     // partial one sent first nor the order of arrival changes what the bond owes
-                    let ds = attendee_forfeit_digests(&b, &oracle, loser_fee(a), &spk);
+                    let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
                     if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| schnorr_ok(&b.scoped, d, sg)) {
                         rp.loser_pays.insert(e.sender.clone(), (b, sigs.clone()));
                     }
@@ -3100,6 +3100,28 @@ pub fn attendee_forfeit_digests_with_noshow(
     ds
 }
 
+/// Derives the caller's per-case refund script for §12 capped no-show restitution.
+pub fn caller_restitution_spk(a: &Alerted) -> Option<ScriptBuf> {
+    let xpub = bitcoin::bip32::Xpub::from_str(&a.template.refund_xpub).ok()?;
+    Some(bitaid_core::payouts::caller_refund_spk(&xpub, &a.case_id))
+}
+
+/// Returns the attendee pre-signed forfeiture digests for case `a`:
+/// `[loser_pays, lapse, misconduct, no_show]` when `a.template.refund_xpub` is valid,
+/// or the legacy 3 digests if `refund_xpub` cannot be parsed.
+pub fn attendee_forfeit_digests_for_case(
+    a: &Alerted,
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    fee: u64,
+    seizure: &ScriptBuf,
+) -> Vec<[u8; 32]> {
+    match caller_restitution_spk(a) {
+        Some(caller_spk) => attendee_forfeit_digests_with_noshow(bond, oracle, fee, &caller_spk, seizure),
+        None => attendee_forfeit_digests(bond, oracle, fee, seizure),
+    }
+}
+
 /// The bond an attendee accepted the case with, as its Accept states it and the chain shows it.
 pub fn accepted_bond(mine: &[&Envelope], who: &str, rpc: &Rpc) -> Option<Bond> {
     mine.iter().find_map(|e| match &e.msg {
@@ -3880,5 +3902,44 @@ mod record_tests {
         let mut spent = reg(bond.value, real);
         spent.at.spent = Some(1_005);
         assert_eq!(count(spent), 0);
+    }
+
+    #[test]
+    fn no_show_forfeit_splits_capped_restitution_and_seizure() {
+        let oracle = key(1);
+        let caller_spk = ScriptBuf::new_p2tr_tweaked(
+            bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(key(2)),
+        );
+        let seizure_spk = ScriptBuf::new_p2tr_tweaked(
+            bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(key(3)),
+        );
+        let bond = Bond {
+            op: op(10),
+            value: 100_000,
+            scoped: key(4),
+            cold: key(5),
+            fallback: 9_000,
+            payout: ScriptBuf::new(),
+        };
+
+        // Normal split: capped restitution to caller + remainder to seizure (+ P2A anchor)
+        let (tx, d_ns) = no_show_forfeit_tx(&bond, &oracle, 10_000, &caller_spk, &seizure_spk);
+        assert_eq!(tx.output.len(), 3);
+        assert_eq!(tx.output[0].value.to_sat(), 10_000);
+        assert_eq!(tx.output[0].script_pubkey, caller_spk);
+        assert_eq!(tx.output[1].value.to_sat(), 90_000);
+        assert_eq!(tx.output[1].script_pubkey, seizure_spk);
+        assert_eq!(tx.output[2].value.to_sat(), 0); // P2A anchor
+
+        // Sub-dust remainder: whole bond goes to seizure, never uncapped to caller
+        let (tx_small, _) = no_show_forfeit_tx(&bond, &oracle, 99_900, &caller_spk, &seizure_spk);
+        assert_eq!(tx_small.output.len(), 2);
+        assert_eq!(tx_small.output[0].value.to_sat(), 100_000);
+        assert_eq!(tx_small.output[0].script_pubkey, seizure_spk);
+
+        // attendee_forfeit_digests_with_noshow appends the 4th digest at index 3
+        let ds = attendee_forfeit_digests_with_noshow(&bond, &oracle, 10_000, &caller_spk, &seizure_spk);
+        assert_eq!(ds.len(), 4);
+        assert_eq!(ds[3], d_ns);
     }
 }
