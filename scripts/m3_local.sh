@@ -26,8 +26,8 @@ else
 fi
 sleep 0.5
 # protocol deadlines are block heights: on regtest a block clock makes a block every BLOCK seconds
-# (default 2, or 20 in RELEASE_PROMOTE=1 so v0 stays unconfirmed during pre-conf replacement)
-[ -n "${RELEASE_PROMOTE:-}" ] && BLOCK=${BLOCK:-20}
+# (default 2, or 10 in RELEASE_PROMOTE=1 so v0 stays unconfirmed during pre-conf replacement)
+[ -n "${RELEASE_PROMOTE:-}" ] && BLOCK=${BLOCK:-10}
 [ "$CHAIN" = signet ] || { CLI="$CLI" BLOCK=${BLOCK:-2} sh scripts/block_producer.sh & PIDS="$PIDS $!"; }
 # oracle pool: 4 members, threshold 3; member 3 stalls on co-signing, member 4 attests a different outcome
 for i in 1 2 3 4; do
