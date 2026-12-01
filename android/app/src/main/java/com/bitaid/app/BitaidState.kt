@@ -220,10 +220,11 @@ object BitaidState {
                     val st = obj.optString("status")
                     val det = obj.optString("detail")
                     val line = "[app] seat: $st ($det)"
+                    // released or on standby: no case to finish before going off duty
+                    if (st == "released" || st == "standby") inCase = false
                     cur.copy(
                         seatStatus = st,
                         seatStatusDetail = det,
-                        inCase = if (st == "released" || st == "standby") false else cur.inCase,
                         location = if (st == "released") null else cur.location,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
