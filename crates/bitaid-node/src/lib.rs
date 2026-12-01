@@ -193,6 +193,8 @@ pub mod relay;
 pub mod roles;
 /// Deterministic seat ranking, timely release, and silent no-show standing tracker (§5.2, §11.5).
 pub mod seat_rank;
+/// Coordination room, tactical scene channel, unit sub-hires, and sourced-evidence provenance (§5.2, §11.5, PR #49).
+pub mod scene;
 /// Where secrets made while running are kept: files, or an app's encrypted store (M4).
 pub mod secrets;
 pub mod settle;

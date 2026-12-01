@@ -3449,6 +3449,8 @@ fn upload_evidence(
             blobs: list,
             slice_roots: roots,
             archivists: urls,
+            source_declaration: None,
+            unit_member_note_hash: None,
         },
         true,
     );
@@ -7964,6 +7966,9 @@ fn caller(mut n: Node) -> i32 {
     }
     let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> = std::collections::HashMap::new();
     let mut released_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Separate key for the coordination room (seated + standby responders; §5.2, PR #49).
+    // Never shared with the tactical scene/case key (`case_key`, sealed only to seated units).
+    let coord_key: [u8; 32] = rand::random();
     // The window is not counted from the alert: how long the alert and an acceptance take to cross
     // the links is not the caller's to know, and over Tor it is at times longer than any window worth
     // the name (public signet run, 2026-11-15: every responder accepted, after the 30 s had gone).
@@ -8110,6 +8115,24 @@ fn caller(mut n: Node) -> i32 {
                         let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
                         n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
                     }
+                }
+                // Seal the separate coordination room key to every valid accepter (seated + standby).
+                if let Some(to) = wire::xonly(&who) {
+                    let sealed_ck = hex::encode(wire::seal(
+                        &n.keys,
+                        &to,
+                        format!("{c}/coord").as_bytes(),
+                        &coord_key,
+                    ));
+                    n.send_case(
+                        &c,
+                        std::slice::from_ref(&who),
+                        Msg::CoordKey {
+                            case_id: c.clone(),
+                            sealed: sealed_ck,
+                        },
+                        false,
+                    );
                 }
                 // Flush any caller updates queued before this responder confirmed.
                 for (uk, ub) in &pending_updates {
@@ -8534,6 +8557,23 @@ fn caller(mut n: Node) -> i32 {
                                 let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
                                 n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
                             }
+                        }
+                        if let Some(to) = wire::xonly(&who) {
+                            let sealed_ck = hex::encode(wire::seal(
+                                &n.keys,
+                                &to,
+                                format!("{c}/coord").as_bytes(),
+                                &coord_key,
+                            ));
+                            n.send_case(
+                                &c,
+                                std::slice::from_ref(&who),
+                                Msg::CoordKey {
+                                    case_id: c.clone(),
+                                    sealed: sealed_ck,
+                                },
+                                false,
+                            );
                         }
                         for (uk, ub) in &pending_updates {
                             send_update_to(&mut n, &who, uk, ub);
