@@ -991,6 +991,7 @@ fn pool_member(mut n: Node) -> i32 {
     // per case, what each responder's signed Accept committed to; and the cases whose incident this
     // member has co-signed (their roster can no longer be replaced)
     let mut accepted: HashMap<String, HashMap<String, case::AcceptInfo>> = HashMap::new();
+    let mut accepted_meta: HashMap<String, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut cosigned: std::collections::HashSet<String> = Default::default();
     let mut commit_best: HashMap<(String, u32), usize> = HashMap::new();
@@ -1572,6 +1573,7 @@ fn pool_member(mut n: Node) -> i32 {
                 bond_cold,
                 bond_fallback,
                 payout_spk,
+                claimed_eta_secs,
                 ..
             } => {
                 // a responder's first Accept stands, as the replay reads it (review N3)
@@ -1585,22 +1587,67 @@ fn pool_member(mut n: Node) -> i32 {
                         bond_fallback: *bond_fallback,
                     },
                 );
-            }
-            Msg::Release { case_id, .. } => {
-                seat_releases
+                accepted_meta
                     .entry(case_id.clone())
                     .or_default()
-                    .insert(s.clone());
+                    .entry(s.clone())
+                    .or_insert((env.height, *claimed_eta_secs));
+            }
+            Msg::Release { case_id, at_height, .. } => {
+                let rel_h = (*at_height).max(env.height);
+                let acc_opt = accepted_meta.get(case_id).and_then(|m| m.get(&s)).copied();
+                if crate::seat_rank::release_is_timely_at(acc_opt, roster_at.get(case_id).copied(), rel_h) {
+                    seat_releases
+                        .entry(case_id.clone())
+                        .or_default()
+                        .insert(s.clone());
+                }
             }
             Msg::Announce { role, .. } if role == "archivist" => {
                 archivists_known.insert(s.clone());
             }
-            Msg::Roster { case_id, .. } => {
+            Msg::Roster {
+                case_id,
+                dropped_releases,
+                ..
+            } => {
                 let (Some(a), Some(r)) = (alerts.get(case_id), Rostered::from_msg(&env.msg)) else {
                     continue;
                 };
                 if a.caller != s {
                     continue;
+                }
+                // Verify any self-contained BIP340-signed Msg::Release proofs attached to the
+                // replacement roster so gossip reordering can never stall pre-confirmation replacement.
+                for proof in dropped_releases {
+                    if let Some(raw) = wire::unb64(proof) {
+                        if let Ok(rel_env) = wire::verify(&raw) {
+                            if let Msg::Release {
+                                case_id: cc,
+                                at_height,
+                                ..
+                            } = rel_env.msg
+                            {
+                                if cc == *case_id {
+                                    let rel_h = at_height.max(rel_env.height);
+                                    let acc_opt = accepted_meta
+                                        .get(case_id)
+                                        .and_then(|m| m.get(&rel_env.sender))
+                                        .copied();
+                                    if crate::seat_rank::release_is_timely_at(
+                                        acc_opt,
+                                        roster_at.get(case_id).copied(),
+                                        rel_h,
+                                    ) {
+                                        seat_releases
+                                            .entry(case_id.clone())
+                                            .or_default()
+                                            .insert(rel_env.sender);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // links reorder messages (over Tor, a roster and its replacement can arrive either
                 // way round): a version older than, or the same as, the one held is not taken
@@ -1609,22 +1656,26 @@ fn pool_member(mut n: Node) -> i32 {
                 }
                 // once the incident is co-signed, the set is fixed unless the prior incident tx is
                 // still unconfirmed (confirmations == 0), set_version <= 3, and every removed seat
-                // explicitly signed Msg::Release (§5.2, PR #48: never lets caller drop honest seats)
+                // explicitly signed a timely Msg::Release (§5.2, PR #48)
                 if cosigned.contains(case_id) {
                     let prev = rosters.get(case_id);
                     let prev_unconfirmed = prev
                         .map(|pr| n.rpc.confirmations(&pr.incident_txid) == 0)
                         .unwrap_or(false);
                     let rel = seat_releases.get(case_id);
-                    let safe_replacement = prev_unconfirmed
-                        && r.set_version <= 3
-                        && prev.is_some_and(|pr| {
-                            let all_non_released_kept = pr.seats.iter().all(|seat| {
-                                r.seats.contains(seat)
-                                    || rel.is_some_and(|rs| rs.contains(seat))
-                            });
-                            all_non_released_kept && r.seats != pr.seats
-                        });
+                    let all_non_released_kept = prev.is_some_and(|pr| {
+                        pr.seats.iter().all(|seat| {
+                            r.seats.contains(seat)
+                                || rel.is_some_and(|rs| rs.contains(seat))
+                        })
+                    });
+                    let changed = prev.is_some_and(|pr| r.seats != pr.seats);
+                    if prev_unconfirmed && r.set_version <= 3 && changed && !all_non_released_kept && dropped_releases.is_empty() {
+                        // Backstop for callers without attached proofs: park briefly in case Release is in flight
+                        later!();
+                    }
+                    let safe_replacement =
+                        prev_unconfirmed && r.set_version <= 3 && all_non_released_kept && changed;
                     if !safe_replacement {
                         n.log(&format!(
                             "roster v{} for {} refused: the incident is already co-signed",
@@ -8173,10 +8224,12 @@ fn caller(mut n: Node) -> i32 {
         Release {
             who: String,
             reason: String,
+            proof: String,
         },
     }
     let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> = std::collections::HashMap::new();
     let mut released_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut released_proofs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Separate key for the coordination room (seated + standby responders; §5.2, PR #49).
     // Never shared with the tactical scene/case key (`case_key`, sealed only to seated units).
     let coord_key: [u8; 32] = rand::random();
@@ -8241,6 +8294,7 @@ fn caller(mut n: Node) -> i32 {
             Msg::Release { case_id, reason, .. } if *case_id == c => Some(CallerJoinMsg::Release {
                 who: env.sender.clone(),
                 reason: reason.clone(),
+                proof: ev.content.clone(),
             }),
             _ => None,
         });
@@ -8356,8 +8410,9 @@ fn caller(mut n: Node) -> i32 {
                     responders: accepts.len(),
                 });
             }
-            CallerJoinMsg::Release { who, reason } => {
+            CallerJoinMsg::Release { who, reason, proof } => {
                 released_pks.insert(who.clone());
+                released_proofs.entry(who.clone()).or_insert(proof);
                 let before = accepts.len();
                 accepts.retain(|x| x.0 != who);
                 if accepts.len() != before {
@@ -8533,6 +8588,7 @@ fn caller(mut n: Node) -> i32 {
             sealed_keys: sealed.clone(),
             archivists: r.archivists.clone(),
             caller_musig: point_hex(&(pot_k * G)),
+            dropped_releases: released_proofs.values().cloned().collect(),
         };
         r.sealed_keys = sealed;
         n.send_case(&c, &r.seats.clone(), msg, false);
@@ -8699,6 +8755,7 @@ fn caller(mut n: Node) -> i32 {
                 Some(CallerJoinMsg::Release {
                     who: env.sender.clone(),
                     reason: reason.clone(),
+                    proof: ev.content.clone(),
                 })
             }
             Msg::Accept {
@@ -8725,7 +8782,8 @@ fn caller(mut n: Node) -> i32 {
             _ => None,
         });
         match got {
-            Some(CallerJoinMsg::Release { who, reason }) => {
+            Some(CallerJoinMsg::Release { who, reason, proof }) => {
+                released_proofs.entry(who.clone()).or_insert(proof);
                 if released_pks.insert(who.clone()) {
                     n.log(&format!(
                         "pre-confirmation RELEASE from {} ({reason})",
@@ -9501,6 +9559,7 @@ fn responder(mut n: Node) -> i32 {
     let mut chan_rl = crate::scene::ChannelRateLimiter::default();
     let mut member_reg = crate::scene::UnitMemberRegistry::default();
     let mut seen_hist: usize = 0;
+    let mut saw_standby = false;
     let mut pending_roster: Option<Rostered> = None;
     let (set, r, my_seat, inc) = loop {
         // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
@@ -9545,6 +9604,10 @@ fn responder(mut n: Node) -> i32 {
                         .then(|| Rostered::from_msg(&env.msg))
                         .flatten()
                 }) else {
+                    if saw_standby {
+                        n.log("standby: case proceeded without needing my seat");
+                        return n.summary();
+                    }
                     n.check("seated in a roster", false, "no roster");
                     return n.summary();
                 };
@@ -9552,6 +9615,7 @@ fn responder(mut n: Node) -> i32 {
             }
         };
         let Some(seat) = r.seats.iter().position(|s| *s == me) else {
+            saw_standby = true;
             n.log(&format!("roster v{} does not seat me (standby)", r.set_version));
             crate::events::emit(crate::events::Event::SeatStatus {
                 node: n.name.clone(),

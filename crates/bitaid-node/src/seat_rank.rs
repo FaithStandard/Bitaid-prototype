@@ -608,6 +608,7 @@ mod tests {
             sealed_keys: vec![],
             archivists: vec![],
             caller_musig: String::new(),
+            dropped_releases: vec![],
         };
         let ballot_case1 = Ballot {
             acts: vec![

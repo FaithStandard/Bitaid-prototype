@@ -91,16 +91,19 @@ if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STA
   fi
 fi
 # RELEASE_PROMOTE=1: pre-confirmation Release + standby promotion end-to-end test (PR #48):
-# caller holds v0 unconfirmed (max_signers=2), r1 releases on v0, standby r3 is promoted into v1.
+# r1 and r2 post a larger bond (4M vs 2M) so rank_seats deterministically seats {r1, r2} in v0
+# and places r3 on standby; caller holds v0 unconfirmed, r1 releases on v0, r3 is promoted into v1.
 if [ -n "${RELEASE_PROMOTE:-}" ]; then
-  R1X="$R1X --release-on-v0"
+  R1X="$R1X --bond 4000000 --release-on-v0"
+  R2X="--bond 4000000"
   R3X="--accept-delay-ms 300"
   CX="$CX --max-signers 2 --hold-incident --preconf-wait-secs 6 --preconf-batch-secs 2"
 else
+  R2X=""
   R3X="--bad-partial --accept-delay-ms 300"
 fi
 env $R1_ENV BITAID_RPC_DELAY_MS=${R1_RPC_DELAY_MS:-0} BITAID_WALLET=r1 $R1 $R1X --role responder --name r1 $COMMON $R1_PEERS --ballot I,D --lat 13.6935 --lon -89.2190 --broadcast > m3logs/r1.out 2>m3logs/r1.log & RP="$!"
-BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON --ballot I,D --lat 13.6920 --lon -89.2170 > m3logs/r2.out 2>m3logs/r2.log & RP="$RP $!"
+BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON $R2X --ballot I,D --lat 13.6920 --lon -89.2170 > m3logs/r2.out 2>m3logs/r2.log & RP="$RP $!"
 BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --ballot I,D $R3X > m3logs/r3.out 2>m3logs/r3.log & RP="$RP $!"
 sleep 2
 env $CALLER_ENV BITAID_RPC_DELAY_MS=${CALLER_RPC_DELAY_MS:-0} BITAID_WALLET=caller $CALLER $CX --role caller --name caller $COMMON $CALLER_PEERS --alert-delay ${ALERT_DELAY:-3} --window ${WINDOW:-6} --dispute-blocks 3 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} > m3logs/caller.out 2>m3logs/caller.log

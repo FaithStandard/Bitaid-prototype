@@ -341,6 +341,11 @@ pub enum Msg {
         /// signs only the incident transaction (review finding 16)
         #[serde(default)]
         caller_musig: String,
+        /// base64-encoded BIP340-signed `Msg::Release` envelopes of seats dropped in a
+        /// pre-confirmation replacement roster, making the replacement self-contained against
+        /// gossip reordering (§5.2, PR #48)
+        #[serde(default)]
+        dropped_releases: Vec<String>,
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:
