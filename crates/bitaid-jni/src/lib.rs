@@ -262,6 +262,33 @@ enum WireEvent {
         status: String,
         detail: String,
     },
+    CoordMessage {
+        node: String,
+        case: String,
+        sender: String,
+        text: String,
+    },
+    SceneMessage {
+        node: String,
+        case: String,
+        sender: String,
+        kind: String,
+        body: String,
+    },
+    UnitMemberAdded {
+        node: String,
+        case: String,
+        seat: String,
+        member_device_key: String,
+        role: String,
+    },
+    CloserStandby {
+        node: String,
+        case: String,
+        standby_pubkey: String,
+        eta_band: u8,
+        confirmed: bool,
+    },
     RoleExited {
         code: i32,
     },
@@ -406,6 +433,14 @@ impl From<Event> for WireEvent {
             Event::Listening { node, home, cells } => WireEvent::Listening { node, home, cells },
             Event::ListeningCells { node, home, cells } => WireEvent::ListeningCells { node, home, cells },
             Event::SeatStatus { node, case, status, detail } => WireEvent::SeatStatus { node, case, status, detail },
+            Event::CoordMessage { node, case, sender, text } => WireEvent::CoordMessage { node, case, sender, text },
+            Event::SceneMessage { node, case, sender, kind, body } => WireEvent::SceneMessage { node, case, sender, kind, body },
+            Event::UnitMemberAdded { node, case, seat, member_device_key, role } => {
+                WireEvent::UnitMemberAdded { node, case, seat, member_device_key, role }
+            }
+            Event::CloserStandby { node, case, standby_pubkey, eta_band, confirmed } => {
+                WireEvent::CloserStandby { node, case, standby_pubkey, eta_band, confirmed }
+            }
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
         }
@@ -741,6 +776,61 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendReleaseSeat(
         if let Some(case) = get_string(&mut env, &case_id) {
             let r = get_string(&mut env, &reason).unwrap_or_else(|| "released by responder".into());
             commands::send(Command::ReleaseSeat { case, reason: r });
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendCoordPost(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    text: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(case), Some(t)) = (get_string(&mut env, &case_id), get_string(&mut env, &text))
+        {
+            commands::send(Command::CoordPost { case, text: t });
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneCall(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    call: JString,
+    detail: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(case), Some(c)) = (get_string(&mut env, &case_id), get_string(&mut env, &call))
+        {
+            let d = get_string(&mut env, &detail).unwrap_or_default();
+            commands::send(Command::SceneCall { case, call: c, detail: d });
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendAddUnitMember(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    member_device_key: JString,
+    role: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(case), Some(mk)) = (
+            get_string(&mut env, &case_id),
+            get_string(&mut env, &member_device_key),
+        ) {
+            let r = get_string(&mut env, &role).unwrap_or_else(|| "standby".into());
+            commands::send(Command::AddUnitMember {
+                case,
+                member_device_key: mk,
+                role: r,
+            });
         }
     }));
 }

@@ -75,6 +75,56 @@ impl SceneCall {
     }
 }
 
+/// Encrypts a coordination-room or tactical-scene payload with a 32-byte symmetric channel key
+/// (`coord_key` or `scene_key`), binding `case_id/channel_tag` as AAD and prefixing a random
+/// 12-byte nonce. Returns hex-encoded `nonce || ciphertext`.
+pub fn seal_channel(key: &[u8; 32], case_id: &str, channel_tag: &str, plaintext: &[u8]) -> String {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    let nonce_bytes: [u8; 12] = rand::random();
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let aad = format!("{case_id}/{channel_tag}");
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .expect("chacha20poly1305 encrypt");
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    hex::encode(out)
+}
+
+/// Decrypts a hex-encoded `nonce || ciphertext` produced by `seal_channel`.
+pub fn open_channel(
+    key: &[u8; 32],
+    case_id: &str,
+    channel_tag: &str,
+    hex_ct: &str,
+) -> Option<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    let raw = hex::decode(hex_ct).ok()?;
+    if raw.len() < 12 + 16 {
+        return None;
+    }
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let aad = format!("{case_id}/{channel_tag}");
+    cipher
+        .decrypt(
+            Nonce::from_slice(&raw[..12]),
+            Payload {
+                msg: &raw[12..],
+                aad: aad.as_bytes(),
+            },
+        )
+        .ok()
+}
+
 /// Deterministic BCAEN transcript hash for either the coordination room (`"coord"`) or the
 /// tactical scene channel (`"scene"`).
 pub fn transcript_hash(
@@ -440,5 +490,20 @@ mod tests {
         let h_scene = transcript_hash("scene", "case1", &entries);
         assert_eq!(h_coord, h_coord2);
         assert_ne!(h_coord, h_scene);
+    }
+
+    #[test]
+    fn channel_seal_open_roundtrips_and_rejects_wrong_channel_or_key() {
+        let k_coord = [7u8; 32];
+        let k_scene = [9u8; 32];
+        let ct = seal_channel(&k_coord, "case42", "coord", b"2 min away on bike");
+        assert_eq!(
+            open_channel(&k_coord, "case42", "coord", &ct).as_deref(),
+            Some(b"2 min away on bike".as_slice())
+        );
+        // Cross-channel AAD mismatch fails
+        assert_eq!(open_channel(&k_coord, "case42", "scene", &ct), None);
+        // Wrong key fails
+        assert_eq!(open_channel(&k_scene, "case42", "coord", &ct), None);
     }
 }

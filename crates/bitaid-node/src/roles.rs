@@ -3456,6 +3456,214 @@ fn upload_evidence(
     );
 }
 
+/// Pumps PR #49 coordination room (`coord_key`) and tactical scene channel (`scene_key`) messages
+/// and commands for a responder, enforcing `ChannelRateLimiter` and `UnitMemberRegistry`.
+#[allow(clippy::too_many_arguments)]
+fn pump_responder_channels(
+    n: &mut Node,
+    case_id: &str,
+    me: &str,
+    caller_id: &str,
+    seats: &[String],
+    coord_key: &mut Option<[u8; 32]>,
+    scene_key: Option<&[u8; 32]>,
+    rl: &mut crate::scene::ChannelRateLimiter,
+    reg: &mut crate::scene::UnitMemberRegistry,
+    seen_hist: &mut usize,
+) {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // 1. Scan newly arrived envelopes in n.history
+    let end = n.history.len();
+    for i in *seen_hist..end {
+        let env = n.history[i].clone();
+        match &env.msg {
+            Msg::CoordKey { case_id: cc, sealed }
+                if cc == case_id && env.sender == caller_id && coord_key.is_none() =>
+            {
+                if let (Some(from), Ok(raw)) = (wire::xonly(caller_id), hex::decode(sealed)) {
+                    if let Some(k) =
+                        wire::unseal(&n.keys, &from, format!("{case_id}/coord").as_bytes(), &raw)
+                            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                    {
+                        *coord_key = Some(k);
+                    }
+                }
+            }
+            Msg::UnitMember {
+                case_id: cc,
+                seat_key,
+                member_device_key,
+                role,
+                ..
+            } if cc == case_id && env.sender == *seat_key && seats.contains(seat_key) => {
+                let note_hash = format!("{case_id}:{seat_key}:{member_device_key}:{i}");
+                if reg.register(seat_key, member_device_key, &note_hash, role, i as u64)
+                    == crate::scene::RegisterMemberResult::Registered
+                {
+                    crate::events::emit(crate::events::Event::UnitMemberAdded {
+                        node: n.name.clone(),
+                        case: case_id.to_string(),
+                        seat: seat_key.clone(),
+                        member_device_key: member_device_key.clone(),
+                        role: role.clone(),
+                    });
+                }
+            }
+            Msg::CoordPost {
+                case_id: cc,
+                sealed,
+                byte_len,
+            } if cc == case_id => {
+                if let Some(ck) = coord_key.as_ref() {
+                    if rl.allow_coord_post(&env.sender, true, *byte_len as usize, now_ts) {
+                        if let Some(pt) =
+                            crate::scene::open_channel(ck, case_id, "coord", sealed)
+                        {
+                            if let Ok(text) = String::from_utf8(pt) {
+                                crate::events::emit(crate::events::Event::CoordMessage {
+                                    node: n.name.clone(),
+                                    case: case_id.to_string(),
+                                    sender: env.sender.clone(),
+                                    text,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Msg::SceneEvent {
+                case_id: cc,
+                kind,
+                sealed,
+                byte_len,
+                voice_secs,
+            } if cc == case_id => {
+                if let Some(sk) = scene_key {
+                    let is_seated_or_caller = env.sender == caller_id
+                        || seats.contains(&env.sender)
+                        || reg.parent_seat(&env.sender).is_some();
+                    let bucket = reg
+                        .parent_seat(&env.sender)
+                        .unwrap_or(env.sender.as_str());
+                    if rl.allow_scene_event(
+                        bucket,
+                        is_seated_or_caller,
+                        kind,
+                        *byte_len as usize,
+                        *voice_secs,
+                        now_ts,
+                    ) {
+                        if let Some(pt) =
+                            crate::scene::open_channel(sk, case_id, "scene", sealed)
+                        {
+                            if let Ok(body) = String::from_utf8(pt) {
+                                crate::events::emit(crate::events::Event::SceneMessage {
+                                    node: n.name.clone(),
+                                    case: case_id.to_string(),
+                                    sender: env.sender.clone(),
+                                    kind: kind.clone(),
+                                    body,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    *seen_hist = end;
+
+    // 2. Drain outgoing CoordPost commands (available to seated + standby with coord_key)
+    while let Some(crate::commands::Command::CoordPost { text, .. }) =
+        crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::CoordPost { case, .. } if case == case_id)
+        })
+    {
+        let trimmed: String = text.chars().take(crate::scene::COORD_TEXT_MAX_BYTES).collect();
+        if trimmed.is_empty() || trimmed.len() > crate::scene::COORD_TEXT_MAX_BYTES {
+            continue;
+        }
+        if let Some(ck) = coord_key.as_ref() {
+            let sealed = crate::scene::seal_channel(ck, case_id, "coord", trimmed.as_bytes());
+            n.send_case(
+                case_id,
+                &[],
+                Msg::CoordPost {
+                    case_id: case_id.to_string(),
+                    sealed,
+                    byte_len: trimmed.len() as u16,
+                },
+                false,
+            );
+        }
+    }
+
+    // 3. Drain outgoing SceneCall commands (seated units only)
+    while let Some(crate::commands::Command::SceneCall { call, detail, .. }) =
+        crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::SceneCall { case, .. } if case == case_id)
+        })
+    {
+        if let Some(sk) = scene_key {
+            let body = if detail.is_empty() {
+                call.clone()
+            } else {
+                format!("{call}: {detail}")
+            };
+            let body_bytes = body.as_bytes();
+            if body_bytes.len() <= crate::scene::COORD_TEXT_MAX_BYTES {
+                let sealed = crate::scene::seal_channel(sk, case_id, "scene", body_bytes);
+                n.send_case(
+                    case_id,
+                    &[],
+                    Msg::SceneEvent {
+                        case_id: case_id.to_string(),
+                        kind: call,
+                        sealed,
+                        byte_len: body_bytes.len() as u16,
+                        voice_secs: 0,
+                    },
+                    false,
+                );
+            }
+        }
+    }
+
+    // 4. Drain outgoing AddUnitMember commands (seated units only, max 8/seat)
+    while let Some(crate::commands::Command::AddUnitMember {
+        member_device_key,
+        role,
+        ..
+    }) = crate::commands::take(Duration::ZERO, |x| {
+        matches!(x, crate::commands::Command::AddUnitMember { case, .. } if case == case_id)
+    }) {
+        if let (Some(sk), Some(to)) = (scene_key, wire::xonly(&member_device_key)) {
+            let sealed_scene_key = hex::encode(wire::seal(
+                &n.keys,
+                &to,
+                format!("{case_id}/scene").as_bytes(),
+                sk,
+            ));
+            n.send_case(
+                case_id,
+                &[],
+                Msg::UnitMember {
+                    case_id: case_id.to_string(),
+                    seat_key: me.to_string(),
+                    member_device_key,
+                    role,
+                    sealed_scene_key,
+                },
+                false,
+            );
+        }
+    }
+}
+
 /// Commit, wait for every seat's commitment, reveal.
 fn vote(n: &mut Node, a: &Alerted, r: &Rostered, ballot: Ballot) {
     let c = a.case_hex.clone();
@@ -9285,6 +9493,11 @@ fn responder(mut n: Node) -> i32 {
     // ------------------------------------------------ rosters until a set completes with me in it
     let corrupt = flag("--bad-partial");
     let caller_id = a.caller.clone();
+    let mut coord_key: Option<[u8; 32]> = None;
+    let mut scene_key: Option<[u8; 32]> = None;
+    let mut chan_rl = crate::scene::ChannelRateLimiter::default();
+    let mut member_reg = crate::scene::UnitMemberRegistry::default();
+    let mut seen_hist: usize = 0;
     let mut pending_roster: Option<Rostered> = None;
     let (set, r, my_seat, inc) = loop {
         // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
@@ -9361,7 +9574,8 @@ fn responder(mut n: Node) -> i32 {
             n.check("case key unsealed", false, "");
             return n.summary();
         };
-        n.add_case_key(&c, key);
+        n.add_case_key(&c, key.clone());
+        scene_key = <[u8; 32]>::try_from(key).ok();
         // the roster must be the template's: same incident txid as I compute
         if case::incident_tx(&a, &r).compute_txid() != r.incident_txid {
             n.check(
@@ -9700,6 +9914,18 @@ fn responder(mut n: Node) -> i32 {
         let wall_cap = Instant::now() + secs(crate::slow(3600));
         let mut last_h = cur_h;
         let got_vote = loop {
+            pump_responder_channels(
+                &mut n,
+                &c,
+                &me,
+                &caller_id,
+                &r.seats,
+                &mut coord_key,
+                scene_key.as_ref(),
+                &mut chan_rl,
+                &mut member_reg,
+                &mut seen_hist,
+            );
             if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =
                 crate::commands::take(Duration::ZERO, |x| {
                     matches!(x, crate::commands::Command::ReleaseSeat { .. })

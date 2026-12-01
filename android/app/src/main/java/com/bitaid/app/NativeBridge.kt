@@ -57,6 +57,9 @@ object NativeBridge {
     external fun sendAccept(caseId: String)
     external fun sendDecline(caseId: String)
     external fun sendReleaseSeat(caseId: String, reason: String)
+    external fun sendCoordPost(caseId: String, text: String)
+    external fun sendSceneCall(caseId: String, call: String, detail: String)
+    external fun sendAddUnitMember(caseId: String, memberDeviceKey: String, role: String)
     external fun sendVote(
         caseId: String,
         classesJson: String,

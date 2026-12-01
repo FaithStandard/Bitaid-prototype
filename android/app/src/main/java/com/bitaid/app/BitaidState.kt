@@ -60,6 +60,24 @@ data class ActiveCaseOffer(
     val intervenerPct: Int = 70,
 )
 
+data class CoordChatMsg(
+    val sender: String,
+    val text: String,
+)
+
+data class SceneCallMsg(
+    val sender: String,
+    val kind: String,
+    val body: String,
+)
+
+data class CloserStandbyOffer(
+    val caseId: String,
+    val standbyPubkey: String,
+    val etaBand: Int,
+    val confirmed: Boolean,
+)
+
 data class AppSnapshot(
     val status: ServiceStatus = ServiceStatus.OFF_DUTY,
     val statusDetail: String = "Off duty",
@@ -77,6 +95,10 @@ data class AppSnapshot(
     val listeningCells: Int = 0,
     val seatStatus: String = "",
     val seatStatusDetail: String = "",
+    val coordMessages: List<CoordChatMsg> = emptyList(),
+    val sceneMessages: List<SceneCallMsg> = emptyList(),
+    val unitMembers: List<String> = emptyList(),
+    val closerStandby: CloserStandbyOffer? = null,
     val fiatQuote: FiatQuote? = null,
     val offlineMap: OfflineMapState = OfflineMapState(),
     val passed: Int = 0,
@@ -388,6 +410,43 @@ object BitaidState {
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
+                "CoordMessage" -> {
+                    val sender = obj.optString("sender")
+                    val text = obj.optString("text")
+                    val line = "[coord:${sender.take(8)}] $text"
+                    cur.copy(
+                        coordMessages = (cur.coordMessages + CoordChatMsg(sender, text)).takeLast(60),
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
+                "SceneMessage" -> {
+                    val sender = obj.optString("sender")
+                    val kind = obj.optString("kind")
+                    val body = obj.optString("body")
+                    val line = "[scene:${sender.take(8)}] ($kind) $body"
+                    cur.copy(
+                        sceneMessages = (cur.sceneMessages + SceneCallMsg(sender, kind, body)).takeLast(60),
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
+                "UnitMemberAdded" -> {
+                    val mk = obj.optString("member_device_key")
+                    val role = obj.optString("role")
+                    val line = "[unit] added ${mk.take(8)} ($role)"
+                    cur.copy(
+                        unitMembers = (cur.unitMembers + "$role:${mk.take(8)}").distinct().takeLast(8),
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
+                "CloserStandby" -> {
+                    val cid = obj.optString("case")
+                    val pk = obj.optString("standby_pubkey")
+                    val band = obj.optInt("eta_band", 0)
+                    val confirmed = obj.optBoolean("confirmed", false)
+                    cur.copy(
+                        closerStandby = CloserStandbyOffer(cid, pk, band, confirmed),
+                    )
+                }
                 "RoleExited" -> {
                     val code = obj.optInt("code")
                     val line = "[app] role exited with code $code"
@@ -400,6 +459,10 @@ object BitaidState {
                         callerActiveCase = null,
                         callerResponders = 0,
                         callerUpdates = emptyList(),
+                        coordMessages = emptyList(),
+                        sceneMessages = emptyList(),
+                        unitMembers = emptyList(),
+                        closerStandby = null,
                         listeningHome = "",
                         listeningCells = 0,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
