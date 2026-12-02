@@ -202,6 +202,20 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                // Keep a live GPS fix while SOS is ready, so the press sends the latest position at once
+                // instead of waiting for a fresh fix.
+                LaunchedEffect(onboardingStep, activeTab, snap.status, resumeTick) {
+                    if (onboardingStep == STEP_MAIN &&
+                        activeTab == MODE_CALLER &&
+                        (snap.status == ServiceStatus.CALLER_READY || snap.status == ServiceStatus.CONNECTING ||
+                            snap.status == ServiceStatus.BOOTSTRAPPING_TOR)
+                    ) {
+                        startCallerGpsWarm()
+                    } else {
+                        stopCallerGpsWarm()
+                    }
+                }
+
                 when (onboardingStep) {
                     STEP_ROLE -> RoleChoiceScreen(
                         selectedRole = selectedRole,
@@ -457,6 +471,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        stopCallerGpsWarm()
         savePrefs()
         if (BitaidState.snapshot.status == ServiceStatus.OFF_DUTY) {
             NativeBridge.setTorDormant(true)
@@ -548,6 +563,16 @@ class MainActivity : AppCompatActivity() {
                 statusDetail = "Getting your GPS location (up to 10 s)...",
                 logs = (it.logs + line).takeLast(200),
             )
+        }
+        // A live fix from the caller-ready GPS watch goes out at once; only without one do we wait.
+        val live = liveCallerFix()
+        if (live != null) {
+            val ageS = ((SystemClock.elapsedRealtimeNanos() - live.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000_000L
+            BitaidState.update {
+                it.copy(logs = (it.logs + "[app] using live fix (${ageS}s old, ±${live.accuracy.toInt()} m)").takeLast(200))
+            }
+            NativeBridge.sendRaiseAlert(true, live.latitude, live.longitude)
+            return
         }
         requestFreshFix { fix ->
             if (fix != null) {
@@ -945,6 +970,58 @@ class MainActivity : AppCompatActivity() {
             logLocationDiagnostics()
             finish(null)
         }
+    }
+
+    private var warmListener: LocationListener? = null
+    private var warmFix: Location? = null
+
+    /** Watches GPS (and the network provider for a quick first fix) while the caller is ready. */
+    private fun startCallerGpsWarm() {
+        if (warmListener != null) return
+        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        if (!LocationManagerCompat.isLocationEnabled(lm)) return
+        warmFix = bestLastKnownLocation(lm, hasFine, hasCoarse)
+        val listener = object : LocationListener {
+            override fun onLocationChanged(loc: Location) {
+                val cur = warmFix
+                // a newer fix wins unless it is much less accurate than one under 15 s old
+                val curAge = cur?.let { (loc.elapsedRealtimeNanos - it.elapsedRealtimeNanos) / 1_000_000_000L } ?: Long.MAX_VALUE
+                if (cur == null || curAge > 15 || loc.accuracy <= cur.accuracy * 2f) warmFix = loc
+            }
+        }
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.FUSED_PROVIDER)
+            } else if (hasFine && runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.GPS_PROVIDER)
+            }
+            if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.NETWORK_PROVIDER)
+            }
+        }
+        if (providers.isEmpty()) return
+        try {
+            providers.forEach { lm.requestLocationUpdates(it, 5_000L, 0f, listener, Looper.getMainLooper()) }
+            warmListener = listener
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun stopCallerGpsWarm() {
+        val l = warmListener ?: return
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        runCatching { lm.removeUpdates(l) }
+        warmListener = null
+    }
+
+    /** The watched fix, if it is recent and accurate enough to send without waiting. */
+    private fun liveCallerFix(): Location? {
+        val f = warmFix ?: return null
+        val ageS = (SystemClock.elapsedRealtimeNanos() - f.elapsedRealtimeNanos) / 1_000_000_000L
+        return f.takeIf { ageS in 0..30 && f.accuracy <= 100f }
     }
 
     private fun logLocationDiagnostics() {
