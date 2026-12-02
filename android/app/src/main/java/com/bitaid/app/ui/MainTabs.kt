@@ -870,7 +870,11 @@ private fun CallerTabBody(
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Preparing your escrows...", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
                     Text(
-                        "Connecting to your home node over Tor and confirming the offer on the network.",
+                        if (snap.lastProgress.isNotBlank()) {
+                            snap.lastProgress
+                        } else {
+                            "Connecting to your home node over Tor and confirming the offer on the network."
+                        },
                         fontSize = 14.sp,
                         color = BitaidMuted,
                     )
