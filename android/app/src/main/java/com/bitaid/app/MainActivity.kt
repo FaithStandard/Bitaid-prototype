@@ -373,6 +373,7 @@ class MainActivity : AppCompatActivity() {
                         },
                         onPickEmergencyContact = { pickEmergencyContact() },
                         onCallStateEmergency = { dialStateEmergencyNumber() },
+                        onStopRecording = { RecordingService.stop(this) },
                         onStopRole = { sendServiceAction(BitaidService.ACTION_STOP) },
                         onToggleDuty = { on ->
                             savePrefs()
@@ -531,6 +532,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun dispatchCallerAlert(triggerKind: String, touchToFireMs: Long) {
         val line = "[telemetry] sos_trigger=$triggerKind touch_to_fire_ms=$touchToFireMs abandoned_before=$abandonedSosAttempts"
+        // 1. Start local dual-camera recording immediately while Activity is in foreground (Android 11+ FGS rule).
+        RecordingService.start(this, BitaidState.snapshot.callerActiveCase.orEmpty())
+        // 2. If user opted into calling state emergency services, open the dialer right away (never block on GPS wait).
+        if (formState.stateEmergencyEnabled && formState.stateEmergencyNumber.isNotBlank()) {
+            dialStateEmergencyNumber()
+        }
         BitaidState.update {
             it.copy(
                 statusDetail = "Getting your GPS location (up to 10 s)...",
@@ -547,9 +554,6 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
                 }
-            }
-            if (formState.stateEmergencyEnabled && formState.stateEmergencyNumber.isNotBlank()) {
-                dialStateEmergencyNumber()
             }
         }
     }

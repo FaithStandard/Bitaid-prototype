@@ -985,6 +985,7 @@ fun CallerActiveBody(
     stateEmergencyNumber: String = "",
     stateEmergencyLabel: String = "",
     onCallStateEmergency: () -> Unit = {},
+    onStopRecording: () -> Unit = {},
     onSendUpdate: (kind: String, body: String) -> Unit,
     onRealCancel: () -> Unit,
 ) {
@@ -1009,6 +1010,7 @@ fun CallerActiveBody(
     var showTypeDialog by remember { mutableStateOf(false) }
     var noteText by remember { mutableStateOf("") }
     var showPinDialog by remember { mutableStateOf(false) }
+    var pinDialogMode by remember { mutableStateOf("cancel") } // "cancel" or "stop_rec"
     var pinInput by remember { mutableStateOf("") }
     var duressDecoyActive by remember { mutableStateOf(false) }
 
@@ -1079,10 +1081,23 @@ fun CallerActiveBody(
             containerColor = BitaidCard,
             titleContentColor = BitaidDark,
             textContentColor = BitaidDark,
-            title = { Text("Confirm you are safe", color = BitaidDark) },
+            title = {
+                Text(
+                    if (pinDialogMode == "stop_rec") "Stop local recording" else "Confirm you are safe",
+                    color = BitaidDark,
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Enter your cancel PIN to stop the alert.", fontSize = 14.sp, color = BitaidMuted)
+                    Text(
+                        if (pinDialogMode == "stop_rec") {
+                            "Enter your normal PIN to stop local recording."
+                        } else {
+                            "Enter your cancel PIN to stop the alert."
+                        },
+                        fontSize = 14.sp,
+                        color = BitaidMuted,
+                    )
                     OutlinedTextField(
                         value = pinInput,
                         onValueChange = { pinInput = it },
@@ -1098,15 +1113,18 @@ fun CallerActiveBody(
                     val entered = pinInput.trim()
                     pinInput = ""
                     showPinDialog = false
-                    if (duressPin.isNotEmpty() && entered == duressPin) {
+                    if (pinDialogMode == "stop_rec") {
+                        if (normalPin.isEmpty() || entered == normalPin) {
+                            onStopRecording()
+                        }
+                    } else if (duressPin.isNotEmpty() && entered == duressPin) {
                         // Duress PIN: show decoy cancelled screen, silently alert responders!
-                        // NEVER emits sendCancelAlert (Msg::Cancel) on duress PIN (§5.1, PR #50).
+                        // NEVER emits sendCancelAlert (Msg::Cancel) and NEVER stops RecordingService.
                         duressDecoyActive = true
                         onSendUpdate("duress", "Caller entered duress PIN (coerced cancel)")
                     } else if (normalPin.isEmpty() || entered == normalPin) {
-                        // Do NOT call ACTION_STOP (onRealCancel): keep the caller role running
-                        // until it closes the roster, co-signs, broadcasts Msg::Cancel, and settles
-                        // the arrival bounty (or exits immediately if 0 responders accepted).
+                        // Normal-PIN cancel: stop local recording, keep caller role alive to settle.
+                        onStopRecording()
                         snap.callerActiveCase?.let { cid ->
                             com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
                         }
@@ -1156,6 +1174,7 @@ fun CallerActiveBody(
                     modifier = Modifier
                         .clickable {
                             if (normalPin.isEmpty() && duressPin.isEmpty()) {
+                                onStopRecording()
                                 snap.callerActiveCase?.let { cid ->
                                     com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
                                 }
@@ -1170,6 +1189,7 @@ fun CallerActiveBody(
                                     )
                                 }
                             } else {
+                                pinDialogMode = "cancel"
                                 showPinDialog = true
                             }
                         }
@@ -1207,9 +1227,57 @@ fun CallerActiveBody(
                     fontSize = 14.sp,
                     color = Color(0xFF3D3B37),
                 )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(BitaidRed))
-                    Text("Recording", fontSize = 12.sp, color = BitaidMuted)
+                val rec = snap.recording
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        rec.active -> BitaidRed
+                                        !rec.error.isNullOrBlank() -> BitaidOrange
+                                        else -> BitaidMuted
+                                    },
+                                ),
+                        )
+                        Text(
+                            text = when {
+                                rec.active -> "Recording (${rec.modeLabel.ifBlank { "local" }})"
+                                !rec.error.isNullOrBlank() -> rec.error
+                                else -> "Not recording"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = if (rec.active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (rec.active) BitaidDark else BitaidMuted,
+                        )
+                    }
+                    if (rec.active && !snap.callerCancelling) {
+                        Text(
+                            text = "Stop",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BitaidMuted,
+                            modifier = Modifier
+                                .clickable {
+                                    if (normalPin.isEmpty()) {
+                                        onStopRecording()
+                                    } else {
+                                        pinDialogMode = "stop_rec"
+                                        showPinDialog = true
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1217,6 +1285,7 @@ fun CallerActiveBody(
         // Optional one-tap state emergency dial button (if user opted in via Settings)
         if (stateEmergencyNumber.isNotBlank() && !snap.callerCancelling) {
             val callLabel = stateEmergencyLabel.ifBlank { stateEmergencyNumber }
+            val suffix = if (snap.recording.active) "Bitaid stays recording" else "Bitaid keeps your alert live"
             Button(
                 onClick = onCallStateEmergency,
                 modifier = Modifier
@@ -1226,7 +1295,7 @@ fun CallerActiveBody(
                 colors = ButtonDefaults.buttonColors(containerColor = BitaidRed, contentColor = Color.White),
             ) {
                 Text(
-                    text = "Call $callLabel ($stateEmergencyNumber) — Bitaid stays recording",
+                    text = "Call $callLabel ($stateEmergencyNumber) — $suffix",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold,
                 )

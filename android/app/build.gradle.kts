@@ -61,4 +61,11 @@ dependencies {
     implementation("org.mapsforge:mapsforge-themes:0.23.0")
     // Google Tink (Apache-2.0): hardware-backed Android Keystore master key + AES256-GCM AEAD
     implementation("com.google.crypto.tink:tink-android:1.15.0")
+    // CameraX + LifecycleService for local dual-camera emergency recording
+    val cameraxVersion = "1.4.0"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-video:$cameraxVersion")
+    implementation("androidx.lifecycle:lifecycle-service:2.8.7")
 }

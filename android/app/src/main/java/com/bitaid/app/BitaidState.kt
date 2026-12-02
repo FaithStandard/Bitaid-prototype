@@ -78,6 +78,14 @@ data class CloserStandbyOffer(
     val confirmed: Boolean,
 )
 
+data class RecordingState(
+    val active: Boolean = false,
+    val modeLabel: String = "",
+    val error: String? = null,
+    val folderName: String = "",
+    val segmentsCompleted: Int = 0,
+)
+
 data class AppSnapshot(
     val status: ServiceStatus = ServiceStatus.OFF_DUTY,
     val statusDetail: String = "Off duty",
@@ -102,6 +110,7 @@ data class AppSnapshot(
     val closerStandby: CloserStandbyOffer? = null,
     val fiatQuote: FiatQuote? = null,
     val offlineMap: OfflineMapState = OfflineMapState(),
+    val recording: RecordingState = RecordingState(),
     val passed: Int = 0,
     val failed: Int = 0,
     val checks: List<CheckLine> = emptyList(),
