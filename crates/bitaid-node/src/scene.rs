@@ -491,22 +491,59 @@ pub fn verify_position_track(
 }
 
 /// Tracks `"resolved"` calls on the scene channel (§11.5, PR #50).
-/// Only seated units **on the scene** may vote `resolved`; once a strict majority of on-scene
-/// seated units have posted `resolved`, the template's endpoint clock starts.
+/// Only seated units verified **on the scene** via their Q5 `verify_position_track` (`EnRouteOrPresent`
+/// and within arrival radius `150 m + accuracy_m`) may vote `resolved`. Self-declared calls (`clear`,
+/// `contact`) are UI-only and never grant on-scene status. On multi-seat cases (`total_seats >= 2`),
+/// at least 2 seated units must be on scene before a majority can start the endpoint clock (blocks
+/// an early arriver from forming a unilateral "majority of 1").
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedTracker {
+    total_seats: usize,
+    tracks: HashMap<String, Vec<SignedPos>>,
     on_scene_seats: HashSet<String>,
     resolved_votes: HashSet<String>,
     resolved_at: Option<u32>,
 }
 
 impl ResolvedTracker {
-    pub fn mark_on_scene(&mut self, seat_key: &str) {
-        self.on_scene_seats.insert(seat_key.to_string());
+    pub fn set_total_seats(&mut self, n: usize) {
+        self.total_seats = n;
+    }
+
+    /// Feeds a signed `pos` update from `seat_key` and updates its Q5-verified on-scene status.
+    /// Returns `true` if the seat is verified on scene.
+    pub fn record_position(
+        &mut self,
+        seat_key: &str,
+        mode: crate::seat_rank::TravelMode,
+        pos: SignedPos,
+        alert_lat: f64,
+        alert_lon: f64,
+    ) -> bool {
+        let track = self.tracks.entry(seat_key.to_string()).or_default();
+        track.push(pos);
+        match verify_position_track(mode, alert_lat, alert_lon, track) {
+            PosTrackVerdict::EnRouteOrPresent => {
+                let d = haversine_m(pos.lat, pos.lon, alert_lat, alert_lon);
+                if d <= 150.0 + pos.accuracy_m.max(0.0) as f64 {
+                    self.on_scene_seats.insert(seat_key.to_string());
+                    return true;
+                }
+                false
+            }
+            PosTrackVerdict::FalseLocation { .. } => {
+                // Q5 speed violation revokes on-scene status and any prior resolved vote
+                self.on_scene_seats.remove(seat_key);
+                self.resolved_votes.remove(seat_key);
+                false
+            }
+            PosTrackVerdict::NotMoving => false,
+        }
     }
 
     /// Records a `"resolved"` call from `seat_key` at `height`. Ignores calls from units not yet
-    /// on scene. Returns `Some(start_height)` once a majority of on-scene seated units agree.
+    /// verified on scene via Q5 position track. Returns `Some(start_height)` once a majority of
+    /// on-scene seated units agree (requiring at least `min(2, total_seats)` units on scene).
     pub fn record_resolved(&mut self, seat_key: &str, height: u32) -> Option<u32> {
         if let Some(h) = self.resolved_at {
             return Some(h);
@@ -515,7 +552,8 @@ impl ResolvedTracker {
             return None;
         }
         self.resolved_votes.insert(seat_key.to_string());
-        if !self.on_scene_seats.is_empty()
+        let min_on_scene = if self.total_seats >= 2 { 2 } else { 1 };
+        if self.on_scene_seats.len() >= min_on_scene
             && 2 * self.resolved_votes.len() > self.on_scene_seats.len()
         {
             self.resolved_at = Some(height);
@@ -686,15 +724,50 @@ mod tests {
 
     #[test]
     fn resolved_tracker_requires_majority_of_on_scene_seats_only() {
+        use crate::seat_rank::TravelMode;
+        let alert = (13.6920, -89.2170);
         let mut rt = ResolvedTracker::default();
-        rt.mark_on_scene("seat1");
-        rt.mark_on_scene("seat2");
-        rt.mark_on_scene("seat3");
-        // En-route seat not on scene is ignored
-        assert_eq!(rt.record_resolved("seat_enroute", 100), None);
-        // 1 of 3 on-scene seats is not a majority
+        rt.set_total_seats(3);
+
+        // Seat with no verified GPS fix cannot vote resolved
+        assert_eq!(rt.record_resolved("seat_no_gps", 100), None);
+
+        // seat1 arrives on scene (within 150 m) — but cannot unilaterally form a "majority of 1"
+        // while 2 other seats are still en route!
+        assert!(rt.record_position(
+            "seat1",
+            TravelMode::Walk,
+            SignedPos { lat: 13.6921, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            alert.0,
+            alert.1,
+        ));
         assert_eq!(rt.record_resolved("seat1", 101), None);
-        // 2 of 3 on-scene seats starts the endpoint clock at 102
+
+        // Spoofed walker teleporting 500 m in 5 s (Q5 FalseLocation) is rejected from on-scene
+        assert!(!rt.record_position(
+            "seat_spoof",
+            TravelMode::Walk,
+            SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            alert.0,
+            alert.1,
+        ));
+        assert!(!rt.record_position(
+            "seat_spoof",
+            TravelMode::Walk,
+            SignedPos { lat: 13.6920, lon: -89.2170, accuracy_m: 10.0, at_secs: 1005 },
+            alert.0,
+            alert.1,
+        ));
+        assert_eq!(rt.record_resolved("seat_spoof", 101), None);
+
+        // seat2 legitimately arrives on scene -> 2 on scene, both seat1 + seat2 agree -> starts clock
+        assert!(rt.record_position(
+            "seat2",
+            TravelMode::Car,
+            SignedPos { lat: 13.6922, lon: -89.2170, accuracy_m: 10.0, at_secs: 1020 },
+            alert.0,
+            alert.1,
+        ));
         assert_eq!(rt.record_resolved("seat2", 102), Some(102));
         assert_eq!(rt.resolved_at(), Some(102));
     }
