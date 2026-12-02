@@ -153,6 +153,7 @@ fun MainAppScaffold(
     onSendCallerUpdate: (kind: String, body: String) -> Unit,
     onPickEmergencyContact: () -> Unit,
     onCallStateEmergency: () -> Unit,
+    onStopRecording: () -> Unit,
     onStopRole: () -> Unit,
     onToggleDuty: (Boolean) -> Unit,
     onAcceptAlert: (AlertPrompt) -> Unit,
@@ -343,6 +344,7 @@ fun MainAppScaffold(
                     onGestureAbandoned = onGestureAbandoned,
                     onSendUpdate = onSendCallerUpdate,
                     onCallStateEmergency = onCallStateEmergency,
+                    onStopRecording = onStopRecording,
                     onCancel = onStopRole,
                 )
                 "responder" -> ResponderHomeBody(
@@ -811,6 +813,7 @@ private fun CallerTabBody(
     onGestureAbandoned: (String) -> Unit,
     onSendUpdate: (String, String) -> Unit,
     onCallStateEmergency: () -> Unit,
+    onStopRecording: () -> Unit,
     onCancel: () -> Unit,
 ) {
     when {
@@ -822,6 +825,7 @@ private fun CallerTabBody(
                 stateEmergencyNumber = if (form.stateEmergencyEnabled) form.stateEmergencyNumber else "",
                 stateEmergencyLabel = form.stateEmergencyLabel,
                 onCallStateEmergency = onCallStateEmergency,
+                onStopRecording = onStopRecording,
                 onSendUpdate = onSendUpdate,
                 onRealCancel = onCancel,
             )
@@ -1232,6 +1236,61 @@ private fun SettingsTabBody(
     var showAutoAcceptDialog by remember { mutableStateOf(false) }
     var customMapUrl by remember { mutableStateOf("") }
     var customMapSha by remember { mutableStateOf("") }
+    val ctx = LocalContext.current
+    var recTick by remember { mutableIntStateOf(0) }
+    val recFolders = remember(recTick, openCategory, snap.recording.segmentsCompleted) {
+        com.bitaid.app.RecordingService.listFolders(ctx)
+    }
+    var deleteRecTarget by remember { mutableStateOf<String?>(null) }
+    var deleteRecPin by remember { mutableStateOf("") }
+
+    deleteRecTarget?.let { targetFolder ->
+        AlertDialog(
+            onDismissRequest = {
+                deleteRecTarget = null
+                deleteRecPin = ""
+            },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Delete recording?", color = BitaidDark) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Permanently remove '$targetFolder' from this phone.", fontSize = 13.sp, color = BitaidMuted)
+                    if (form.normalPin.isNotEmpty()) {
+                        OutlinedTextField(
+                            value = deleteRecPin,
+                            onValueChange = { deleteRecPin = it },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            placeholder = { Text("Enter normal PIN", color = BitaidMuted) },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (form.normalPin.isEmpty() || deleteRecPin.trim() == form.normalPin) {
+                        com.bitaid.app.RecordingService.deleteFolder(ctx, targetFolder)
+                        recTick++
+                    }
+                    deleteRecTarget = null
+                    deleteRecPin = ""
+                }) {
+                    Text("Delete", color = BitaidRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    deleteRecTarget = null
+                    deleteRecPin = ""
+                }) {
+                    Text("Cancel", color = BitaidMuted)
+                }
+            },
+        )
+    }
 
     if (showAutoAcceptDialog) {
         AlertDialog(
@@ -1560,7 +1619,55 @@ private fun SettingsTabBody(
         }
     }
 
-    // 6. Maps & Display
+    // 6. Local Recordings
+    val totalRecMb = recFolders.sumOf { it.totalBytes } / (1024.0 * 1024.0)
+    val recSummary = if (recFolders.isEmpty()) {
+        "None saved"
+    } else {
+        "${recFolders.size} case(s) · %.1f MB".format(totalRecMb)
+    }
+    SettingsCategoryCard(
+        title = "Recordings",
+        summary = recSummary,
+        expanded = openCategory == "recordings",
+        onToggle = { openCategory = if (openCategory == "recordings") "" else "recordings" },
+    ) {
+        Text(
+            "Saved locally on this phone only (60 s segments + SHA-256 manifest.json). Never uploaded automatically.",
+            fontSize = 12.sp,
+            color = BitaidMuted,
+        )
+        if (recFolders.isEmpty()) {
+            Text("No local recordings yet.", fontSize = 13.sp, color = BitaidMuted)
+        } else {
+            recFolders.forEach { folder ->
+                val mb = folder.totalBytes / (1024.0 * 1024.0)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(folder.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                        Text(
+                            "${folder.segmentCount} clip(s) · %.1f MB".format(mb),
+                            fontSize = 11.sp,
+                            color = BitaidMuted,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { deleteRecTarget = folder.name },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BitaidRed),
+                    ) {
+                        Text("Delete", fontSize = 12.sp, color = BitaidRed)
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Maps & Display
     val mapSummary = snap.offlineMap.installedRegionName ?: "No offline map"
     SettingsCategoryCard(
         title = "Maps & display",

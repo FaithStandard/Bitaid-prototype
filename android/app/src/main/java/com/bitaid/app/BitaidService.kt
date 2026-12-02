@@ -449,6 +449,7 @@ class BitaidService : Service() {
     }
 
     private fun finishOffDuty() {
+        RecordingService.stop(applicationContext)
         NativeBridge.setTorDormant(true)
         BitaidState.update {
             if (it.status == ServiceStatus.FAULT) it
