@@ -8193,11 +8193,10 @@ fn caller(mut n: Node) -> i32 {
                 break;
             }
             if !said {
-                n.log("waiting for the funding output to show on chain before the alert can go out");
-                crate::events::emit(crate::events::Event::Warning {
-                    node: n.name.clone(),
-                    text: "Waiting for your escrow to confirm on chain (up to one block) before SOS is ready".into(),
-                });
+                // Use Log (surfaced as progress in the Connecting card), NOT Event::Warning:
+                // Event::Warning is reserved for home-node fraud/signing-off and renders a permanent
+                // red fraud banner in the Android app.
+                n.log("Waiting for your escrow to confirm on chain (up to one block) before SOS is ready");
                 said = true;
             }
             if waited.elapsed() > limit {
