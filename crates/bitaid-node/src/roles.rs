@@ -1678,9 +1678,15 @@ fn pool_member(mut n: Node) -> i32 {
                         prev_unconfirmed && r.set_version <= 3 && all_non_released_kept && changed;
                     if !safe_replacement {
                         n.log(&format!(
-                            "roster v{} for {} refused: the incident is already co-signed",
+                            "roster v{} for {} refused: the incident is already co-signed (prior unconfirmed {}, version ok {}, seats changed {}, every dropped seat released {}; {} release proof(s) attached, {} release(s) known)",
                             r.set_version,
-                            crate::pre(&case_id, 8)
+                            crate::pre(&case_id, 8),
+                            prev_unconfirmed,
+                            r.set_version <= 3,
+                            changed,
+                            all_non_released_kept,
+                            dropped_releases.len(),
+                            rel.map(|x| x.len()).unwrap_or(0)
                         ));
                         continue;
                     }

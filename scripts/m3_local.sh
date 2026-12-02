@@ -28,7 +28,24 @@ sleep 0.5
 # protocol deadlines are block heights: on regtest a block clock makes a block every BLOCK seconds
 # (default 2, or 10 in RELEASE_PROMOTE=1 so v0 stays unconfirmed during pre-conf replacement)
 [ -n "${RELEASE_PROMOTE:-}" ] && BLOCK=${BLOCK:-10}
-[ "$CHAIN" = signet ] || { CLI="$CLI" BLOCK=${BLOCK:-2} sh scripts/block_producer.sh & PIDS="$PIDS $!"; }
+# RELEASE_PROMOTE=1: regtest mines on demand (each responder confirms its bond with its own block),
+# so r1's release lands ~4 blocks after its accept and the 2-block deadline sized for 10-minute blocks
+# would call it late; every node gets the same grace (set before any node starts)
+[ -n "${RELEASE_PROMOTE:-}" ] && export BITAID_SEAT_GRACE_BLOCKS=${BITAID_SEAT_GRACE_BLOCKS:-20}
+[ "$CHAIN" = signet ] || { CLI="$CLI" BLOCK=${BLOCK:-2} HOLD=m3logs/hold_blocks sh scripts/block_producer.sh & PIDS="$PIDS $!"; }
+# RELEASE_PROMOTE=1: the block clock must not confirm v0 while the pre-confirmation replacement is
+# under way (a 10 s clock can land a block in that ~8 s window, and the pool then rightly refuses v1). Hold blocks from roster v0 until the replacement incident is accepted (the
+# caller mines it itself), a check fails, or 120 s pass.
+if [ -n "${RELEASE_PROMOTE:-}" ]; then
+  ( t=0; until grep -q "ROSTER v0" m3logs/caller.log 2>/dev/null; do sleep 0.2; t=$((t+1)); [ $t -ge 3000 ] && exit 0; done
+    touch m3logs/hold_blocks; t=0
+    while [ $t -lt 240 ]; do
+      [ "$(grep -c "PASS incident transaction" m3logs/caller.log)" -ge 2 ] && break
+      grep -q "FAIL" m3logs/caller.log && break
+      sleep 0.5; t=$((t+1))
+    done
+    rm -f m3logs/hold_blocks ) & PIDS="$PIDS $!"
+fi
 # oracle pool: 4 members, threshold 3; member 3 stalls on co-signing, member 4 attests a different outcome
 for i in 1 2 3 4; do
   extra=""; [ $i = 3 ] && extra="--stall"; [ $i = 4 ] && extra="--liar"
@@ -91,12 +108,13 @@ if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STA
   fi
 fi
 # RELEASE_PROMOTE=1: pre-confirmation Release + standby promotion end-to-end test (PR #48):
-# r1 and r2 post a larger bond (4M vs 2M) so rank_seats deterministically seats {r1, r2} in v0
-# and places r3 on standby; caller holds v0 unconfirmed, r1 releases on v0, r3 is promoted into v1.
+# r1 and r2 post a larger bond (4M vs 2M) and r3 accepts 3 s late (the caller seats the first accepts
+# to arrive, so a quick r3 could take r1's seat and leave nothing to release): v0 seats {r1, r2} and
+# places r3 on standby; caller holds v0 unconfirmed, r1 releases on v0, r3 is promoted into v1.
 if [ -n "${RELEASE_PROMOTE:-}" ]; then
   R1X="$R1X --bond 4000000 --release-on-v0"
   R2X="--bond 4000000"
-  R3X="--accept-delay-ms 300"
+  R3X="--accept-delay-ms 3000"   # after r1 and r2, so the caller seats {r1, r2} and r3 waits on standby
   CX="$CX --max-signers 2 --hold-incident --preconf-wait-secs 6 --preconf-batch-secs 2"
 else
   R2X=""
