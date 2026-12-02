@@ -32,6 +32,8 @@ pub enum Command {
     SceneCall { case: String, call: String, detail: String },
     /// seated unit adding a standby/recruit/drone device to its seat mid-case (§5.2, PR #49)
     AddUnitMember { case: String, member_device_key: String, role: String },
+    /// caller normal-PIN cancellation ("I'm safe", §5.1 / §11.5, PR #50; never emitted on duress PIN)
+    CancelAlert { case: String, reason: String },
 }
 
 static QUEUE: Mutex<Vec<Command>> = Mutex::new(Vec::new());

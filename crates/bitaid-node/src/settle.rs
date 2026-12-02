@@ -164,6 +164,25 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
     let units = 100 / step_for(k);
     let v = buckets(&weights, units);
     let anyone = interveners + documenters > 0.0;
+    // Empty scene ("no threat found", §11.5, PR #50): when no threat existed for anyone to act on
+    // or document (interveners == 0, documenters == 0, !achieved), seated units that arrived
+    // (Class::Present, not faulted) share the arrival bounty (pot[2]) equally; pot[1] (outcome
+    // reward) and pot[0] (deposit) return to the caller.
+    let present_seats: Vec<usize> = classes
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| **c == Class::Present && !zero.contains(i))
+        .map(|(i, _)| i)
+        .collect();
+    let empty_scene_split = if !anyone && !achieved && !present_seats.is_empty() {
+        let mut pw = vec![0.0; k];
+        for &i in &present_seats {
+            pw[i] = 1.0;
+        }
+        Some(buckets(&pw, units))
+    } else {
+        None
+    };
     let mut out = Vec::new();
     for p in Pot::ALL {
         if pots[p.index()] == 0 {
@@ -176,6 +195,39 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
             Pot::Reward if interveners > 0.0 => EndingKind::GoodFaith(v.clone()),
             Pot::Reward => EndingKind::ToCaller,
             Pot::Bounty if anyone => EndingKind::Split(v.clone()),
+            Pot::Bounty if empty_scene_split.is_some() => {
+                EndingKind::Split(empty_scene_split.clone().unwrap())
+            }
+            Pot::Bounty => EndingKind::ToCaller,
+        };
+        out.push(find(k, p, &kind));
+    }
+    Decision::Settled(out)
+}
+
+/// Caller-cancelled settlement (§11.5, PR #50): when the caller cancels ("I'm safe", normal PIN)
+/// after seating, the arrival bounty (`Pot::Bounty`, pot[2]) is split equally among `eligible_seats`
+/// (seated units en route or on scene). `Pot::Reward` (outcome reward) and `Pot::Deposit` ALWAYS
+/// return to the caller.
+pub fn decide_cancel(k: usize, pots: [u64; 3], eligible_seats: &[usize]) -> Decision {
+    let units = 100 / step_for(k);
+    let mut w = vec![0.0; k];
+    let mut any = false;
+    for &i in eligible_seats {
+        if i < k {
+            w[i] = 1.0;
+            any = true;
+        }
+    }
+    let v = buckets(&w, units);
+    let mut out = Vec::new();
+    for p in Pot::ALL {
+        if pots[p.index()] == 0 {
+            continue;
+        }
+        let kind = match p {
+            Pot::Deposit | Pot::Reward => EndingKind::ToCaller,
+            Pot::Bounty if any => EndingKind::Split(v.clone()),
             Pot::Bounty => EndingKind::ToCaller,
         };
         out.push(find(k, p, &kind));
@@ -471,5 +523,51 @@ mod tests {
             }
             other => panic!("both should settle: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cancel_and_empty_scene_pay_arrival_bounty_only_never_reward() {
+        use crate::wire::Act;
+        let t = crate::wire::Template {
+            pots: [100_000, 600_000, 300_000],
+            intervener_pct: 70,
+            good_faith_pct: 50,
+            max_signers: 2,
+            joining_window: 15,
+            dispute_blocks: 3,
+            arb_fee: 20_000,
+            refund_delay: 12_960,
+            refund_xpub: String::new(),
+            commit_blocks: 4,
+            reveal_blocks: 3,
+            review_delay: 2,
+            review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
+        };
+        // 1. Cancellation: seat 0 en route, seat 1 stationary -> bounty to seat 0, reward & deposit to caller
+        let Decision::Settled(cancel_ends) = decide_cancel(2, t.pots, &[0]) else {
+            panic!("cancel should settle");
+        };
+        assert_eq!(cancel_ends[0].kind, EndingKind::ToCaller); // Deposit
+        assert_eq!(cancel_ends[1].kind, EndingKind::ToCaller); // Reward NEVER paid on cancel
+        assert!(matches!(cancel_ends[2].kind, EndingKind::Split(ref v) if v[0] > 0 && v[1] == 0));
+
+        // 2. Empty scene ("no threat found"): both seats Present, outcome_achieved = false -> equal bounty, reward to caller
+        let empty_ballot = Ballot {
+            acts: vec![
+                Act { seat: 0, class: Class::Present, footage: None },
+                Act { seat: 1, class: Class::Present, footage: None },
+            ],
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![],
+        };
+        let Decision::Settled(empty_ends) = decide(2, t.pots, &t, &[empty_ballot.clone(), empty_ballot]) else {
+            panic!("empty scene should settle");
+        };
+        assert_eq!(empty_ends[0].kind, EndingKind::ToCaller); // Deposit
+        assert_eq!(empty_ends[1].kind, EndingKind::ToCaller); // Reward NEVER paid on empty scene
+        assert!(matches!(empty_ends[2].kind, EndingKind::Split(ref v) if v[0] == v[1] && v[0] > 0));
     }
 }

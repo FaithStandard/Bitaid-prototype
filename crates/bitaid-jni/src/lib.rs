@@ -289,6 +289,17 @@ enum WireEvent {
         eta_band: u8,
         confirmed: bool,
     },
+    CaseCancelled {
+        node: String,
+        case: String,
+        at_height: u32,
+        reason: String,
+    },
+    SceneResolved {
+        node: String,
+        case: String,
+        at_height: u32,
+    },
     RoleExited {
         code: i32,
     },
@@ -440,6 +451,12 @@ impl From<Event> for WireEvent {
             }
             Event::CloserStandby { node, case, standby_pubkey, eta_band, confirmed } => {
                 WireEvent::CloserStandby { node, case, standby_pubkey, eta_band, confirmed }
+            }
+            Event::CaseCancelled { node, case, at_height, reason } => {
+                WireEvent::CaseCancelled { node, case, at_height, reason }
+            }
+            Event::SceneResolved { node, case, at_height } => {
+                WireEvent::SceneResolved { node, case, at_height }
             }
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
@@ -831,6 +848,21 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendAddUnitMember(
                 member_device_key: mk,
                 role: r,
             });
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendCancelAlert(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    reason: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(case) = get_string(&mut env, &case_id) {
+            let r = get_string(&mut env, &reason).unwrap_or_else(|| "caller safe".into());
+            commands::send(Command::CancelAlert { case, reason: r });
         }
     }));
 }

@@ -275,6 +275,15 @@ pub enum Msg {
         at_height: u32,
         seq: u32,
     },
+    /// Caller's normal-PIN cancellation ("I'm safe", §5.1 / §11.5, PR #50).
+    /// Pays the arrival bounty (`pot[2]`) equally to seated units en route or on scene, returns
+    /// outcome reward (`pot[1]`) and deposit (`pot[0]`) to the caller, and earns 0 Labor Score.
+    /// Duress-PIN cancels NEVER emit `Msg::Cancel`.
+    Cancel {
+        case_id: Hex32,
+        at_height: u32,
+        reason: String,
+    },
     /// Caller, sealing the coordination room key (`coord_key`, strictly separate from the tactical
     /// scene/case key) to a responder with a valid Accept (seated or standby; §5.2, PR #49).
     CoordKey {
@@ -888,6 +897,7 @@ impl Msg {
             Msg::LocationRequest { .. } => "location-request",
             Msg::Accept { .. } => "accept",
             Msg::Release { .. } => "release",
+            Msg::Cancel { .. } => "cancel",
             Msg::CoordKey { .. } => "coord-key",
             Msg::CoordPost { .. } => "coord-post",
             Msg::UnitMember { .. } => "unit-member",
@@ -955,6 +965,7 @@ impl Msg {
             | Msg::LocationRequest { case_id, .. }
             | Msg::Accept { case_id, .. }
             | Msg::Release { case_id, .. }
+            | Msg::Cancel { case_id, .. }
             | Msg::CoordKey { case_id, .. }
             | Msg::CoordPost { case_id, .. }
             | Msg::UnitMember { case_id, .. }

@@ -993,6 +993,7 @@ fn pool_member(mut n: Node) -> i32 {
     let mut accepted: HashMap<String, HashMap<String, case::AcceptInfo>> = HashMap::new();
     let mut accepted_meta: HashMap<String, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut cancelled: HashMap<String, u32> = HashMap::new();
     let mut cosigned: std::collections::HashSet<String> = Default::default();
     let mut commit_best: HashMap<(String, u32), usize> = HashMap::new();
     let mut assigned: HashMap<String, Vec<u32>> = HashMap::new();
@@ -1320,6 +1321,18 @@ fn pool_member(mut n: Node) -> i32 {
             // a panel's ruling settles by the panel rules (a misuse ruling seizes); ballots by §9
             let decision = if ruled && ballots.len() == 1 {
                 crate::settle::decide_panel(r.seats.len(), a.template.pots, &a.template, &ballots[0])
+            } else if !ruled && ballots.is_empty() && cancelled.contains_key(&c) {
+                // Caller cancelled after seating (§11.5, PR #50) and no one escalated within
+                // dispute_blocks: split arrival bounty (pot[2]) equally among non-released seats.
+                let rel = seat_releases.get(&c);
+                let eligible: Vec<usize> = r
+                    .seats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pk)| !rel.is_some_and(|rs| rs.contains(*pk)))
+                    .map(|(i, _)| i)
+                    .collect();
+                crate::settle::decide_cancel(r.seats.len(), a.template.pots, &eligible)
             } else {
                 // the window closed and no one paid a panel: an unpaid dissent is dropped (§9)
                 crate::settle::decide_unpaid_dissent(r.seats.len(), a.template.pots, &a.template, &ballots)
@@ -1601,6 +1614,24 @@ fn pool_member(mut n: Node) -> i32 {
                         .entry(case_id.clone())
                         .or_default()
                         .insert(s.clone());
+                }
+            }
+            Msg::Cancel { case_id, at_height, .. } => {
+                if let Some(a) = alerts.get(case_id) {
+                    if a.caller == s && !done.contains(case_id) && !esc.contains_key(case_id) {
+                        let ch = (*at_height).max(env.height).max(n.tip());
+                        cancelled.entry(case_id.clone()).or_insert(ch);
+                        if cosigned.contains(case_id) {
+                            ready_at
+                                .entry(case_id.clone())
+                                .or_insert(ch + a.template.dispute_blocks);
+                        }
+                        n.log(&format!(
+                            "case {}: caller cancelled at height {ch}; attestation at block {} unless escalated",
+                            crate::pre(case_id, 8),
+                            ch + a.template.dispute_blocks
+                        ));
+                    }
                 }
             }
             Msg::Announce { role, .. } if role == "archivist" => {
@@ -3539,6 +3570,18 @@ fn pump_responder_channels(
     for i in *seen_hist..end {
         let env = n.history[i].clone();
         match &env.msg {
+            Msg::Cancel {
+                case_id: cc,
+                at_height,
+                reason,
+            } if cc == case_id && env.sender == caller_id => {
+                crate::events::emit(crate::events::Event::CaseCancelled {
+                    node: n.name.clone(),
+                    case: case_id.to_string(),
+                    at_height: (*at_height).max(env.height),
+                    reason: reason.clone(),
+                });
+            }
             Msg::CoordKey { case_id: cc, sealed }
                 if cc == case_id && env.sender == caller_id && coord_key.is_none() =>
             {
@@ -8260,6 +8303,29 @@ fn caller(mut n: Node) -> i32 {
             for (r_hex, _, _) in &accepts {
                 send_update_to(&mut n, r_hex, &kind, &body);
             }
+        }
+        // Normal-PIN cancellation before seats close (§11.5, PR #50): owes no one anything
+        if let Some(crate::commands::Command::CancelAlert { reason, .. }) =
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::CancelAlert { .. })
+            })
+        {
+            let h = light
+                .as_ref()
+                .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                .unwrap_or_else(|| n.rpc.height());
+            n.send_case(
+                &c,
+                &[],
+                Msg::Cancel {
+                    case_id: c.clone(),
+                    at_height: h,
+                    reason: reason.clone(),
+                },
+                false,
+            );
+            n.log(&format!("CANCEL sent before seating ({reason}) at height {h}"));
+            return n.summary();
         }
         let left = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
         let got = n.wait(left, |env, ev| match &env.msg {
