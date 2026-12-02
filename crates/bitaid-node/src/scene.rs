@@ -27,6 +27,11 @@ pub const VOICE_MAX_SECS: u16 = 15;
 pub const VOICE_MIN_INTERVAL_SECS: u64 = 20;
 /// Max delegated `UnitMember` devices a single seated unit may add per case.
 pub const MAX_UNIT_MEMBERS_PER_SEAT: usize = 8;
+/// Hard cap on client-reported GPS accuracy (metres) used in Q5 speed and on-scene radius checks.
+/// Fixes worse than this are rejected from on-scene status so a client cannot claim `accuracy_m = 1e6`.
+pub const MAX_POS_ACCURACY_M: f32 = 50.0;
+/// Maximum allowed clock skew (seconds) between a fix's self-reported `at_secs` and node receive time.
+pub const MAX_POS_CLOCK_SKEW_SECS: u64 = 30;
 
 /// Priority short tactical button calls on the scene channel (§5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,7 +461,9 @@ pub fn verify_position_track(
         let (a, b) = (win[0], win[1]);
         let dt = b.at_secs.saturating_sub(a.at_secs).max(1) as f64;
         let dist = haversine_m(a.lat, a.lon, b.lat, b.lon);
-        let tol = (a.accuracy_m.max(0.0) + b.accuracy_m.max(0.0)) as f64 + 25.0;
+        let acc_a = if a.accuracy_m.is_finite() { a.accuracy_m.clamp(0.0, MAX_POS_ACCURACY_M) } else { MAX_POS_ACCURACY_M };
+        let acc_b = if b.accuracy_m.is_finite() { b.accuracy_m.clamp(0.0, MAX_POS_ACCURACY_M) } else { MAX_POS_ACCURACY_M };
+        let tol = (acc_a + acc_b) as f64 + 25.0;
         let net_dist = (dist - tol).max(0.0);
         let speed = net_dist / dt;
         if speed > limit {
@@ -467,11 +474,13 @@ pub fn verify_position_track(
             };
         }
     }
-    // On scene if any plausible fix is within 150 m (+ accuracy) of the alert point.
-    if track
-        .iter()
-        .any(|p| haversine_m(p.lat, p.lon, alert_lat, alert_lon) <= 150.0 + p.accuracy_m.max(0.0) as f64)
-    {
+    // On scene if any plausible fix with acceptable accuracy (<= 50 m) is within 150 m (+ capped accuracy).
+    if track.iter().any(|p| {
+        p.accuracy_m.is_finite()
+            && p.accuracy_m >= 0.0
+            && p.accuracy_m <= MAX_POS_ACCURACY_M
+            && haversine_m(p.lat, p.lon, alert_lat, alert_lon) <= 150.0 + p.accuracy_m as f64
+    }) {
         return PosTrackVerdict::EnRouteOrPresent;
     }
     // En route if distance to alert point closed by at least 30 m between first and last fix.
@@ -499,6 +508,7 @@ pub fn verify_position_track(
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedTracker {
     total_seats: usize,
+    seat_modes: HashMap<String, crate::seat_rank::TravelMode>,
     tracks: HashMap<String, Vec<SignedPos>>,
     on_scene_seats: HashSet<String>,
     resolved_votes: HashSet<String>,
@@ -510,22 +520,60 @@ impl ResolvedTracker {
         self.total_seats = n;
     }
 
-    /// Feeds a signed `pos` update from `seat_key` and updates its Q5-verified on-scene status.
+    /// Seeds a seat's stated travel mode and initial position from its signed `Msg::Accept`,
+    /// anchoring the Q5 track so a first fix "already at the scene" must be reachable from where
+    /// the responder accepted, and per-fix `mode` claims are ignored.
+    pub fn seed_accept(
+        &mut self,
+        seat_key: &str,
+        mode: crate::seat_rank::TravelMode,
+        accept_pos: Option<SignedPos>,
+    ) {
+        self.seat_modes.entry(seat_key.to_string()).or_insert(mode);
+        if let Some(p) = accept_pos {
+            let track = self.tracks.entry(seat_key.to_string()).or_default();
+            if track.is_empty() {
+                track.push(p);
+            }
+        }
+    }
+
+    /// Feeds a signed `pos` update from `seat_key` received at `recv_ts` and updates its
+    /// Q5-verified on-scene status:
+    /// - rejects fixes with `accuracy_m > MAX_POS_ACCURACY_M` (50 m) or non-finite values;
+    /// - rejects fixes with `|at_secs - recv_ts| > MAX_POS_CLOCK_SKEW_SECS` (30 s);
+    /// - uses the travel mode from `seed_accept` (never per-fix mode).
     /// Returns `true` if the seat is verified on scene.
     pub fn record_position(
         &mut self,
         seat_key: &str,
-        mode: crate::seat_rank::TravelMode,
         pos: SignedPos,
+        recv_ts: u64,
         alert_lat: f64,
         alert_lon: f64,
     ) -> bool {
+        if !pos.lat.is_finite()
+            || !pos.lon.is_finite()
+            || !pos.accuracy_m.is_finite()
+            || pos.accuracy_m < 0.0
+            || pos.accuracy_m > MAX_POS_ACCURACY_M
+        {
+            return false;
+        }
+        if pos.at_secs.abs_diff(recv_ts) > MAX_POS_CLOCK_SKEW_SECS {
+            return false;
+        }
+        let mode = self
+            .seat_modes
+            .get(seat_key)
+            .copied()
+            .unwrap_or(crate::seat_rank::TravelMode::Walk);
         let track = self.tracks.entry(seat_key.to_string()).or_default();
         track.push(pos);
         match verify_position_track(mode, alert_lat, alert_lon, track) {
             PosTrackVerdict::EnRouteOrPresent => {
                 let d = haversine_m(pos.lat, pos.lon, alert_lat, alert_lon);
-                if d <= 150.0 + pos.accuracy_m.max(0.0) as f64 {
+                if d <= 150.0 + pos.accuracy_m as f64 {
                     self.on_scene_seats.insert(seat_key.to_string());
                     return true;
                 }
@@ -732,39 +780,62 @@ mod tests {
         // Seat with no verified GPS fix cannot vote resolved
         assert_eq!(rt.record_resolved("seat_no_gps", 100), None);
 
-        // seat1 arrives on scene (within 150 m) — but cannot unilaterally form a "majority of 1"
-        // while 2 other seats are still en route!
-        assert!(rt.record_position(
-            "seat1",
-            TravelMode::Walk,
-            SignedPos { lat: 13.6921, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+        // Uncapped accuracy_m (1e6) is rejected even at the alert point
+        rt.seed_accept("seat_bad_acc", TravelMode::Walk, None);
+        assert!(!rt.record_position(
+            "seat_bad_acc",
+            SignedPos { lat: alert.0, lon: alert.1, accuracy_m: 1_000_000.0, at_secs: 1000 },
+            1000,
             alert.0,
             alert.1,
         ));
-        assert_eq!(rt.record_resolved("seat1", 101), None);
 
-        // Spoofed walker teleporting 500 m in 5 s (Q5 FalseLocation) is rejected from on-scene
+        // Clock-skewed timestamp (>30 s off receive time) is rejected
+        rt.seed_accept("seat_skew", TravelMode::Walk, None);
         assert!(!rt.record_position(
-            "seat_spoof",
-            TravelMode::Walk,
-            SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            "seat_skew",
+            SignedPos { lat: alert.0, lon: alert.1, accuracy_m: 10.0, at_secs: 1500 },
+            1000,
             alert.0,
             alert.1,
         ));
-        assert!(!rt.record_position(
+
+        // Seeded Accept anchor prevents teleporting 500 m to the scene on the first fix
+        rt.seed_accept(
             "seat_spoof",
             TravelMode::Walk,
-            SignedPos { lat: 13.6920, lon: -89.2170, accuracy_m: 10.0, at_secs: 1005 },
+            Some(SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 }),
+        );
+        assert!(!rt.record_position(
+            "seat_spoof",
+            SignedPos { lat: alert.0, lon: alert.1, accuracy_m: 10.0, at_secs: 1005 },
+            1005,
             alert.0,
             alert.1,
         ));
         assert_eq!(rt.record_resolved("seat_spoof", 101), None);
 
-        // seat2 legitimately arrives on scene -> 2 on scene, both seat1 + seat2 agree -> starts clock
+        // seat1 arrives legitimately on scene — but cannot unilaterally form a "majority of 1"
+        rt.seed_accept("seat1", TravelMode::Walk, None);
         assert!(rt.record_position(
+            "seat1",
+            SignedPos { lat: 13.6921, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            1000,
+            alert.0,
+            alert.1,
+        ));
+        assert_eq!(rt.record_resolved("seat1", 101), None);
+
+        // seat2 arrives legitimately on scene (Car mode from Accept) -> 2 on scene, both agree
+        rt.seed_accept(
             "seat2",
             TravelMode::Car,
+            Some(SignedPos { lat: 13.6940, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 }),
+        );
+        assert!(rt.record_position(
+            "seat2",
             SignedPos { lat: 13.6922, lon: -89.2170, accuracy_m: 10.0, at_secs: 1020 },
+            1020,
             alert.0,
             alert.1,
         ));

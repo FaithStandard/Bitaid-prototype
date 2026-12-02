@@ -114,22 +114,35 @@ fi
 if [ -n "${RELEASE_PROMOTE:-}" ]; then
   R1X="$R1X --bond 4000000 --release-on-v0"
   R2X="--bond 4000000"
-  R3X="--accept-delay-ms 3000"   # after r1 and r2, so the caller seats {r1, r2} and r3 waits on standby
+  R3X=""   # ranked seating waits out the window; 4M bonds on r1/r2 deterministically seat {r1, r2} and put r3 on standby
   CX="$CX --max-signers 2 --hold-incident --preconf-wait-secs 6 --preconf-batch-secs 2"
 elif [ -n "${CANCEL_AFTER_SEAT:-}" ]; then
   # PR #50: caller cancels after seating; every accepted non-released seat (r1 and r2) shares the
   # arrival bounty equally (no movement exclusion), while reward & deposit return to caller (0 labor).
   R1X="$R1X --bond 4000000 --wait-cancel"
   R2X="--bond 4000000 --wait-cancel"
-  R3X="--accept-delay-ms 3000"
+  R3X=""
   CX="$CX --max-signers 2 --cancel-after-seat"
+elif [ -n "${RANKED_SEAT:-}" ]; then
+  # §5.2 ranked seating test: r1 (fresh, 4M bond) and r2 (fresh, 2M bond) accept immediately;
+  # r3 (established labor=5, 2M bond) accepts 2 s later inside the 6 s window.
+  # Pass = r3 (established) + r1 (better-bonded fresh) are seated and settle; r2 stands by cleanly.
+  rm -f m3logs/r3.pub
+  R1X="$R1X --bond 4000000"
+  R2X=""
+  R3_ENV="BITAID_PUBKEY_FILE=m3logs/r3.pub"
+  R3X="--accept-delay-ms 2000"
+  CX="$CX --max-signers 2 --test-labor-pubkey-file m3logs/r3.pub"
 else
   R2X=""
   R3X="--bad-partial --accept-delay-ms 300"
 fi
 env $R1_ENV BITAID_RPC_DELAY_MS=${R1_RPC_DELAY_MS:-0} BITAID_WALLET=r1 $R1 $R1X --role responder --name r1 $COMMON $R1_PEERS --ballot I,D --lat 13.6935 --lon -89.2190 --broadcast > m3logs/r1.out 2>m3logs/r1.log & RP="$!"
 BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON $R2X --ballot I,D --lat 13.6920 --lon -89.2170 > m3logs/r2.out 2>m3logs/r2.log & RP="$RP $!"
-BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --ballot I,D $R3X > m3logs/r3.out 2>m3logs/r3.log & RP="$RP $!"
+env ${R3_ENV:-} BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --ballot I,D $R3X > m3logs/r3.out 2>m3logs/r3.log & RP="$RP $!"
+if [ -n "${RANKED_SEAT:-}" ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s m3logs/r3.pub ] && break; sleep 0.5; done
+fi
 sleep 2
 env $CALLER_ENV BITAID_RPC_DELAY_MS=${CALLER_RPC_DELAY_MS:-0} BITAID_WALLET=caller $CALLER $CX --role caller --name caller $COMMON $CALLER_PEERS --alert-delay ${ALERT_DELAY:-3} --window ${WINDOW:-6} --dispute-blocks 3 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} > m3logs/caller.out 2>m3logs/caller.log
 for p in $RP; do wait $p; done

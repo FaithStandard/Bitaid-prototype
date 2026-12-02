@@ -3581,6 +3581,29 @@ fn pump_responder_channels(
     for i in *seen_hist..end {
         let env = n.history[i].clone();
         match &env.msg {
+            Msg::Accept {
+                case_id: cc,
+                mode,
+                lat,
+                lon,
+                accuracy_m,
+                ..
+            } if cc == case_id => {
+                let accept_pos = match (*lat, *lon) {
+                    (Some(la), Some(lo)) => Some(crate::scene::SignedPos {
+                        lat: la,
+                        lon: lo,
+                        accuracy_m: accuracy_m.unwrap_or(25.0),
+                        at_secs: now_ts,
+                    }),
+                    _ => None,
+                };
+                resolved.seed_accept(
+                    &env.sender,
+                    crate::seat_rank::TravelMode::parse(mode),
+                    accept_pos,
+                );
+            }
             Msg::Cancel {
                 case_id: cc,
                 at_height,
@@ -3686,18 +3709,17 @@ fn pump_responder_channels(
                                             {
                                                 let acc = v["accuracy_m"].as_f64().unwrap_or(25.0) as f32;
                                                 let at = v["at"].as_u64().unwrap_or(now_ts);
-                                                let mode = crate::seat_rank::TravelMode::parse(
-                                                    v["mode"].as_str().unwrap_or("walk"),
-                                                );
+                                                // Travel mode comes strictly from signed Msg::Accept (seeded above);
+                                                // accuracy capped at 50 m and `at` bounded within 30 s of now_ts.
                                                 resolved.record_position(
                                                     &env.sender,
-                                                    mode,
                                                     crate::scene::SignedPos {
                                                         lat: la,
                                                         lon: lo,
                                                         accuracy_m: acc,
                                                         at_secs: at,
                                                     },
+                                                    now_ts,
                                                     alat,
                                                     alon,
                                                 );
@@ -8344,7 +8366,40 @@ fn caller(mut n: Node) -> i32 {
     let mut end = alert_t + Duration::from_secs(crate::reply(600));
     let mut first_accept = None;
     let mut cancelled_early: Option<String> = None;
-    while Instant::now() < end && accepts.len() < max {
+    // Replay standings up front so the joining loop only closes early once `max` *established*
+    // (labor_score > 0, clean standing) responders have accepted (§5.2); otherwise wait out the
+    // window (20 s, capped 60 s stretch) and rank all accepts so fast fresh-key auto-accepters
+    // cannot lock out established responders.
+    let pre_standings = crate::seat_rank::replay_responder_standings(&n.history);
+    let pre_rank_h = light
+        .as_ref()
+        .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+        .unwrap_or_else(|| n.rpc.height());
+    let test_labor_pk: Option<String> = if !crate::production() {
+        arg("--test-labor-pubkey-file")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let established_count = |list: &[(String, Point, String)]| -> usize {
+        list.iter()
+            .filter(|(who, _, _)| {
+                let ls = pre_standings
+                    .get(who)
+                    .map(|(l, _)| *l)
+                    .unwrap_or(0)
+                    .max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                let clean = pre_standings
+                    .get(who)
+                    .map(|(_, st)| st.is_clean_at(pre_rank_h))
+                    .unwrap_or(true);
+                ls > 0 && clean
+            })
+            .count()
+    };
+    while Instant::now() < end && established_count(&accepts) < max {
         // Flush any live caller triage/text/audio/duress updates to confirmed responders.
         while let Some(crate::commands::Command::CallerUpdate { kind, body }) =
             crate::commands::take(Duration::ZERO, |x| {
@@ -8622,6 +8677,7 @@ fn caller(mut n: Node) -> i32 {
                 },
                 None => (0, true),
             };
+            let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
             let (eta, ah, bond_sats) = rank_meta
                 .get(who)
                 .cloned()
