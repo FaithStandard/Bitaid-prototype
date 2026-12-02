@@ -273,6 +273,14 @@ const NOMINAL_BLOCK_SECS: u32 = 600;
 /// Uses the responder's first `Accept` `(accept_h, claimed_eta_secs)` when present; if `Accept` is
 /// absent from local history, falls back to `roster_h` with the minimum 5-minute deadline margin so
 /// missing local history cannot turn a late release into a free one.
+/// Extra blocks of grace on the release deadline (`BITAID_SEAT_GRACE_BLOCKS`, default 0). A test knob
+/// like `BITAID_DRAW_BLOCKS`: every node of a network must use the same value. On regtest the nodes
+/// mine on demand (each responder confirms its bond with a block of its own), so several blocks can
+/// pass within seconds of an accept and a deadline sized for 10-minute blocks reads as long past.
+fn seat_grace_blocks() -> u32 {
+    crate::config::var("BITAID_SEAT_GRACE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 pub(crate) fn release_is_timely_at(
     accept: Option<(u32, u32)>,
     roster_h: Option<u32>,
@@ -280,12 +288,12 @@ pub(crate) fn release_is_timely_at(
 ) -> bool {
     match accept {
         Some((acc_h, eta)) => {
-            let blocks = seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 1;
+            let blocks = seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 1 + seat_grace_blocks();
             rel_h <= acc_h.saturating_add(blocks)
         }
         None => match roster_h {
             Some(rh) => {
-                let blocks = seat_deadline_secs(0).div_ceil(NOMINAL_BLOCK_SECS) + 1;
+                let blocks = seat_deadline_secs(0).div_ceil(NOMINAL_BLOCK_SECS) + 1 + seat_grace_blocks();
                 rel_h <= rh.saturating_add(blocks)
             }
             None => true,
@@ -608,6 +616,7 @@ mod tests {
             sealed_keys: vec![],
             archivists: vec![],
             caller_musig: String::new(),
+            dropped_releases: vec![],
         };
         let ballot_case1 = Ballot {
             acts: vec![
