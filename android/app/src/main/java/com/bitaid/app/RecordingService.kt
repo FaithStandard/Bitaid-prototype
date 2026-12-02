@@ -41,6 +41,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class RecordingFolderSummary(
     val name: String,
@@ -66,6 +67,8 @@ class RecordingService : LifecycleService() {
     private val hashExecutor = Executors.newSingleThreadExecutor()
     private val manifestLock = Any()
     private val stopping = AtomicBoolean(false)
+    /** Recordings started but not yet finalized; the session ends only once these reach 0. */
+    private val openRecordings = AtomicInteger(0)
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var cameraProvider: ProcessCameraProvider? = null
@@ -103,28 +106,13 @@ class RecordingService : LifecycleService() {
 
     private fun startSession(caseHint: String) {
         stopping.set(false)
+        openRecordings.set(0)
+        // start() only starts this service once the camera permission and free space checked out:
+        // a service started with startForegroundService() that ends before startForeground() is a
+        // crash, and this service shares the process with the node that carries the alert.
         val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (!hasCam) {
-            val msg = "Not recording — camera permission off"
-            logRec(msg)
-            BitaidState.update {
-                it.copy(recording = RecordingState(active = false, error = msg))
-            }
-            stopSelf()
-            return
-        }
-
         val root = recordingsRoot(this)
-        if (freeSpaceMb(root) < MIN_FREE_MB) {
-            val msg = "Not recording — low storage (<$MIN_FREE_MB MB)"
-            logRec(msg)
-            BitaidState.update {
-                it.copy(recording = RecordingState(active = false, error = msg))
-            }
-            stopSelf()
-            return
-        }
 
         ensureChannel()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -137,7 +125,7 @@ class RecordingService : LifecycleService() {
             0
         }
         try {
-            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification("Starting local recording…"), fgsType)
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), fgsType)
         } catch (e: Exception) {
             val msg = "Not recording — foreground service refused (${e.message})"
             logRec(msg)
@@ -145,6 +133,11 @@ class RecordingService : LifecycleService() {
                 it.copy(recording = RecordingState(active = false, error = msg))
             }
             stopSelf()
+            return
+        }
+
+        if (!hasCam || freeSpaceMb(root) < MIN_FREE_MB) {
+            stopSession(error = if (!hasCam) "Not recording — camera permission off" else "Not recording — low storage (<$MIN_FREE_MB MB)")
             return
         }
 
@@ -262,7 +255,6 @@ class RecordingService : LifecycleService() {
                 ),
             )
         }
-        updateNotification("Recording locally ($modeLabel)")
         startNextSegment()
     }
 
@@ -306,15 +298,16 @@ class RecordingService : LifecycleService() {
             val pending = vc.output
                 .prepareRecording(this, FileOutputOptions.Builder(outFile).build())
                 .let { if (withAudio) it.withAudioEnabled() else it }
-            pending.start(ContextCompat.getMainExecutor(this)) { event ->
+            val rec = pending.start(ContextCompat.getMainExecutor(this)) { event ->
                 if (event is VideoRecordEvent.Finalize) {
+                    openRecordings.decrementAndGet()
                     val finMs = System.currentTimeMillis()
                     if (event.hasError()) {
                         logRec("segment ${outFile.name} finalize error=${event.error}")
                     }
                     if (outFile.exists() && outFile.length() > 0L) {
                         val dir = sessionDir
-                        hashExecutor.execute {
+                        runCatching { hashExecutor.execute {
                             val digest = sha256Hex(outFile)
                             if (dir != null) {
                                 appendManifestEntry(
@@ -333,10 +326,12 @@ class RecordingService : LifecycleService() {
                                     recording = cur.recording.copy(segmentsCompleted = completedSegments),
                                 )
                             }
-                        }
+                        } }.onFailure { logRec("could not hash ${outFile.name}: ${it.message}") }
                     }
                 }
             }
+            openRecordings.incrementAndGet()
+            rec
         } catch (e: Exception) {
             logRec("startOneCapture($cameraTag) failed: ${e.message}")
             null
@@ -373,6 +368,16 @@ class RecordingService : LifecycleService() {
         backRecording = null
         runCatching { frontRecording?.stop() }
         frontRecording = null
+        finishWhenFinalized(error, System.currentTimeMillis())
+    }
+
+    /** Waits (max 5 s) for the stopped segments to finalize, so the last clip is closed and hashed
+     *  before the camera is released and the service ends. */
+    private fun finishWhenFinalized(error: String?, since: Long) {
+        if (openRecordings.get() > 0 && System.currentTimeMillis() - since < FINALIZE_WAIT_MS) {
+            mainHandler.postDelayed({ finishWhenFinalized(error, since) }, 100L)
+            return
+        }
         runCatching { cameraProvider?.unbindAll() }
         backCapture = null
         frontCapture = null
@@ -394,8 +399,16 @@ class RecordingService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        stopSession(error = null)
-        hashExecutor.shutdown()
+        if (!stopping.get()) {
+            // ended by the system: release what we can now, no waiting
+            stopping.set(true)
+            rotateRunnable?.let { mainHandler.removeCallbacks(it) }
+            runCatching { backRecording?.stop() }
+            runCatching { frontRecording?.stop() }
+            runCatching { cameraProvider?.unbindAll() }
+            releaseWakeLock()
+        }
+        hashExecutor.shutdown() // queued hashes still run to completion
         super.onDestroy()
     }
 
@@ -475,16 +488,16 @@ class RecordingService : LifecycleService() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "Bitaid local recording",
+                "Bitaid background",
                 NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "Active local video and audio capture during an emergency alert"
-            }
+            )
             nm.createNotificationChannel(ch)
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    // Neutral on purpose: the notification shows in the status bar, also while the duress decoy
+    // screen claims the alert was cancelled. The in-app indicator tells the caller it records.
+    private fun buildNotification(): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -493,16 +506,11 @@ class RecordingService : LifecycleService() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("Bitaid recording")
-            .setContentText(text)
+            .setContentTitle("Bitaid")
+            .setContentText("Running")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .build()
-    }
-
-    private fun updateNotification(text: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification(text))
     }
 
     private fun acquireWakeLock() {
@@ -538,8 +546,24 @@ class RecordingService : LifecycleService() {
         private const val SEGMENT_DURATION_MS = 60_000L
         private const val TARGET_BITRATE_BPS = 2_500_000
         private const val MIN_FREE_MB = 500L
+        private const val FINALIZE_WAIT_MS = 5_000L
 
         fun start(context: Context, caseHint: String = "") {
+            val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            val lowSpace = runCatching {
+                val st = StatFs(recordingsRoot(context).apply { mkdirs() }.absolutePath)
+                st.availableBlocksLong * st.blockSizeLong / (1024L * 1024L) < MIN_FREE_MB
+            }.getOrDefault(false)
+            if (!hasCam || lowSpace) {
+                val msg = if (!hasCam) "Not recording — camera permission off" else "Not recording — low storage (<$MIN_FREE_MB MB)"
+                BitaidState.update { cur ->
+                    cur.copy(
+                        recording = RecordingState(active = false, error = msg),
+                        logs = (cur.logs + "[rec] $msg").takeLast(200),
+                    )
+                }
+                return
+            }
             val intent = Intent(context, RecordingService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CASE_HINT, caseHint)
