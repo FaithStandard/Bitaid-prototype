@@ -203,9 +203,112 @@ private val PROTOCOL_SECTIONS = listOf(
     ),
 )
 
+// The caller's side (§10.1 outcome conditions, §11.2 evidence, §11.3 misuse C1.1, §10.2 review of
+// undisputed cases, §5.1 registration): what an alert buys, and what it can't be used for.
+private val CALLER_SECTIONS = listOf(
+    ProtocolRuleSection(
+        id = "buy",
+        badge = "CORE",
+        title = "What you are buying",
+        summary = "Help that comes and documents. Not a bounty, not vigilantes.",
+        highlight = true,
+        bullets = listOf(
+            "Help, not a hit" to
+                "Your alert brings nearby bonded responders to get you out, secure the place, give first aid, stop " +
+                "the threat and record everything. It names a place, an endpoint and a price, never a person to go " +
+                "after and never how far force may go. What counts as success is set by the protocol, not written " +
+                "by you: callers post stakes and bounties, they don't write verdicts.",
+            "Responders act on what they see, not on what they're told" to
+                "They use force only against a threat they can see for themselves: an act, a weapon, someone " +
+                "fleeing with what was taken. \"That's him\", a description or your dossier never makes anyone a " +
+                "target. Until the threat shows, they shield, extract, separate and record.",
+            "Every responder answers for their own force" to
+                "Each use of force is the responder's own act, judged on the footage and paid for from their bond " +
+                "and insurer, never from you. Force on someone who was clearly no threat costs them everything.",
+        ),
+    ),
+    ProtocolRuleSection(
+        id = "audit",
+        badge = "AUDIT",
+        title = "Everyone is on camera",
+        summary = "Responders record themselves and each other.",
+        bullets = listOf(
+            "Recording is mandatory" to
+                "Every unit records from arrival to the end of the case. What no camera caught can't be proven, so " +
+                "footage is both a responder's pay and their defence. The case is decided on video of what happened, " +
+                "not on stories told afterwards.",
+            "They check each other" to
+                "Those who attended vote blind on what each one did, and any bonded party can escalate to randomly " +
+                "drawn arbitrators who judge the footage.",
+            "Quiet cases are checked too" to
+                "Every closed case can be drawn for independent review, disputed or not: from 5% of small cases up " +
+                "to 40% of large ones, and at least 40% of cases decided by a split panel.",
+            "Outsiders are protected by the record" to
+                "Verdicts record findings about people outside Bitaid (for example, that someone restrained was not " +
+                "the aggressor), so they can use them in their own legal claims.",
+        ),
+    ),
+    ProtocolRuleSection(
+        id = "misuse",
+        badge = "MISUSE",
+        title = "Misusing it costs you",
+        summary = "Bounty hunting and pretexts lose your deposit and leave a record.",
+        bullets = listOf(
+            "Sending responders after someone" to
+                "An alert used as a pretext against someone you've labelled gets nothing done: no responder acts on " +
+                "the story, and the footage records the attempt in detail. If you started the aggression you called " +
+                "protection from, your deposit is seized and paid to the responders who came.",
+            "Staged incidents" to
+                "Faking an emergency with an accomplice costs everyone involved (you, the \"aggressor\", any responder " +
+                "in on it) their deposit and bonds at the top tier, and voids every credit earned from the case. The " +
+                "honest responders are paid from what is seized.",
+            "False alerts" to
+                "No real emergency and no good-faith reason to think there was one: you forfeit the whole offer. An " +
+                "honest mistake with a plausible reason is not misuse.",
+            "Who decides" to
+                "Responders can flag misuse but never decide it; only an arbitration panel does. The record is also " +
+                "evidence wherever local law looks at what happened: Bitaid protects no one from the law.",
+        ),
+    ),
+    ProtocolRuleSection(
+        id = "align",
+        badge = "PAY",
+        title = "Where the incentives point",
+        summary = "What you pay, what you get back.",
+        bullets = listOf(
+            "Responders are paid to help, never to hurt" to
+                "The arrival bounty pays the attempt (intervening or documenting); the outcome reward pays only an " +
+                "outcome actually achieved against a real threat. Nothing pays for force itself, and force that " +
+                "serves no aid costs the responder's bond.",
+            "Your deposit comes back" to
+                "It's your stake against misuse: returned on honest use, at risk only if a panel finds misuse.",
+            "Cancelling" to
+                "Free only before anyone accepts. After that, everyone who set out for you and kept their seat shares " +
+                "the arrival bounty; the reward and your deposit come back to you.",
+            "Duress PIN" to
+                "If someone forces you to cancel, enter your duress PIN: the screen looks cancelled while the alert " +
+                "goes on.",
+        ),
+    ),
+    ProtocolRuleSection(
+        id = "info",
+        badge = "INFO",
+        title = "What responders learn about you",
+        summary = "Only what they need, and only when they're close.",
+        bullets = listOf(
+            "Vulnerability tags" to
+                "Advanced age, epilepsy, pacemaker, hearing aid, pregnancy: sent only to accepted responders, so they " +
+                "choose their means with care.",
+            "Your dossier" to
+                "Layout at acceptance; faces and access instructions only once a responder is close. It informs them; " +
+                "it never designates a threat.",
+        ),
+    ),
+)
+
 @Composable
 internal fun ProtocolScreenBody(isCallerMode: Boolean) {
-    var expandedId by remember { mutableStateOf("nap") }
+    var expandedId by remember { mutableStateOf(if (isCallerMode) "buy" else "nap") }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -217,7 +320,7 @@ internal fun ProtocolScreenBody(isCallerMode: Boolean) {
             )
             Text(
                 text = if (isCallerMode) {
-                    "What responders may do, what they are paid for, and how cases are judged."
+                    "What your alert buys, what it can't be used for, and the rules responders follow."
                 } else {
                     "The non-aggression standard, your objectives, recording, the law, seats, pay and voting."
                 },
@@ -226,8 +329,26 @@ internal fun ProtocolScreenBody(isCallerMode: Boolean) {
             )
         }
 
-        PROTOCOL_SECTIONS.forEach { sec ->
-            val open = expandedId == sec.id
+        val shown = if (isCallerMode) CALLER_SECTIONS else PROTOCOL_SECTIONS
+        shown.forEach { sec -> ProtocolSectionCard(sec, expandedId == sec.id) { expandedId = if (expandedId == sec.id) "" else sec.id } }
+        if (isCallerMode) {
+            Text(
+                text = "The rules responders follow",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = BitaidDark,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+            PROTOCOL_SECTIONS.forEach { sec ->
+                ProtocolSectionCard(sec, expandedId == sec.id) { expandedId = if (expandedId == sec.id) "" else sec.id }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProtocolSectionCard(sec: ProtocolRuleSection, open: Boolean, onToggle: () -> Unit) {
+    run {
             val borderColor = when {
                 sec.highlight -> BitaidOrange
                 open -> BitaidDark
@@ -237,7 +358,7 @@ internal fun ProtocolScreenBody(isCallerMode: Boolean) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
-                    .clickable { expandedId = if (open) "" else sec.id },
+                    .clickable { onToggle() },
                 shape = RoundedCornerShape(16.dp),
                 color = BitaidCard,
                 border = BorderStroke(if (sec.highlight || open) 1.5.dp else 1.dp, borderColor),
@@ -321,4 +442,3 @@ internal fun ProtocolScreenBody(isCallerMode: Boolean) {
             }
         }
     }
-}
