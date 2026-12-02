@@ -10074,10 +10074,18 @@ fn responder(mut n: Node) -> i32 {
         );
         let paid = settle(&mut n, &a, &set, &view, flag("--broadcast"));
         let bounty_split = paid.as_ref().is_some_and(|p| {
-            p.iter().any(|(pot, label)| *pot == Pot::Bounty && label.starts_with("split"))
+            // "split (a, b, ...)": every seat a share, all shares equal (no movement exclusion)
+            p.iter().any(|(pot, label)| {
+                *pot == Pot::Bounty
+                    && label.strip_prefix("split (").and_then(|r| r.strip_suffix(')')).is_some_and(|inner| {
+                        let v: Vec<&str> = inner.split(',').map(str::trim).collect();
+                        v.len() >= 2 && v.iter().all(|x| *x != "0" && *x == v[0])
+                    })
+            })
         });
+        // a pot back to the caller is labelled "withheld" for the reward (bitaid-core endings.rs)
         let reward_caller = paid.as_ref().is_some_and(|p| {
-            p.iter().any(|(pot, label)| *pot == Pot::Reward && label == "to-caller")
+            p.iter().any(|(pot, label)| *pot == Pot::Reward && label == "withheld")
         });
         n.check(
             "cancel settlement: arrival bounty split equally, outcome reward returned to caller",
