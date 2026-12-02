@@ -137,13 +137,31 @@ start)
       -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -port=$P2P -listen=0 -fallbackfee=0.0001 -txindex=${TXINDEX:-1} -daemon
   for i in $(seq 1 60); do $CLI getblockcount >/dev/null 2>&1 && break; sleep 2; done
   $CLI createwallet w >/dev/null 2>&1 || $CLI loadwallet w >/dev/null 2>&1
+  # The custom signet retargets every 2,016 blocks like Bitcoin, and blocks every BLOCK seconds instead
+  # of ten minutes make each retarget four times harder: after a few, one block takes minutes of CPU and
+  # the clock stops (2 Dec: stuck at 12,699). Time one block; past the first retarget, if it took over
+  # 15 s, start a fresh chain (the old one is kept as $D.old). The phone then needs the new QR.
+  if [ "$CHAIN" = signet ] && [ "$($CLI getblockcount)" -ge 2016 ]; then
+    t0=$(date +%s); $CLI -rpcwallet=w generatetoaddress 1 $($CLI -rpcwallet=w getnewaddress) 1000000000 >/dev/null; dt=$(( $(date +%s) - t0 ))
+    echo "signet: one block took ${dt} s at height $($CLI getblockcount) (difficulty $($CLI getdifficulty))"
+    if [ "$dt" -gt "${MAX_BLOCK_SECS:-15}" ]; then
+      echo "SIGNET_RESET: the test signet got too hard to mine; starting a fresh one (old kept as $D.old)."
+      echo "SIGNET_RESET: scan the new app_light_qr.png on the phone (Settings, light client) after this start."
+      $CLI stop >/dev/null 2>&1; for i in $(seq 1 30); do $CLI getblockcount >/dev/null 2>&1 || break; sleep 2; done
+      rm -rf "$D.old"; mv "$D" "$D.old"; mkdir -p "$D"
+      $B/bitcoind $NET -datadir=$D -rpcuser=bitaid -rpcpassword=regtest -rpcport=18443 \
+        -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -port=$P2P -listen=0 -fallbackfee=0.0001 -txindex=${TXINDEX:-1} -daemon
+      for i in $(seq 1 60); do $CLI getblockcount >/dev/null 2>&1 && break; sleep 2; done
+      $CLI createwallet w >/dev/null 2>&1 || $CLI loadwallet w >/dev/null 2>&1
+    fi
+  fi
   # (on signet each block needs real proof of work, a few seconds each: hence the high maxtries)
   H=$($CLI getblockcount); [ "$H" -lt 110 ] && { echo "mining the first $((110-H)) blocks (signet: several minutes, once)"; $CLI -rpcwallet=w generatetoaddress $((110-H)) $($CLI -rpcwallet=w getnewaddress) 1000000000 >/dev/null; }
   # protocol deadlines are block heights, so blocks come on a clock: every BLOCK seconds (signet: 20,
   # with real proof of work; regtest: 15, besides the blocks nodes mine on demand)
   pkill -f block_producer.sh 2>/dev/null
   [ "$CHAIN" = signet ] || BLOCK=${BLOCK:-15}
-  CLI="$CLI" BLOCK=$BLOCK nohup sh scripts/block_producer.sh >/dev/null 2>&1 </dev/null &
+  CLI="$CLI" BLOCK=$BLOCK nohup sh scripts/block_producer.sh >"$L/block_producer.log" 2>&1 </dev/null &
   for w in caller r1 r3 r4; do
     $CLI createwallet $w >/dev/null 2>&1 || $CLI loadwallet $w >/dev/null 2>&1
     if [ "$SMALL" = 1 ]; then SRC=w; fund_small $w 0.002 12
