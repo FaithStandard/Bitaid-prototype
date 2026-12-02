@@ -3,6 +3,7 @@ package com.bitaid.app.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +40,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.FiatDisplay
 import com.bitaid.app.NativeBridge
@@ -68,6 +71,7 @@ internal fun EnRouteTakeoverScreen(
 ) {
     var showPrivacyDialog by remember { mutableStateOf(false) }
     var showReleaseDialog by remember { mutableStateOf(false) }
+    var mapExpanded by remember { mutableStateOf(false) }
     var coordDraft by remember { mutableStateOf("") }
 
     val distM = remember(responderPos, location.lat, location.lon) {
@@ -236,6 +240,91 @@ internal fun EnRouteTakeoverScreen(
                         .background(BitaidCard.copy(alpha = 0.90f))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
+
+                // Expand map to full-screen button (top-right)
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { mapExpanded = true },
+                    shape = RoundedCornerShape(10.dp),
+                    color = BitaidCard.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, BitaidBorder),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MapExpandIcon(color = BitaidDark)
+                    }
+                }
+            }
+        }
+
+        if (mapExpanded) {
+            Dialog(
+                onDismissRequest = { mapExpanded = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(BitaidBg),
+                ) {
+                    val installedPath = snap.offlineMap.installedMapPath
+                    val inBounds = installedPath != null && mapFileContains(installedPath, location.lat, location.lon)
+                    if (installedPath != null && inBounds) {
+                        OfflineMapsforgeEnRouteView(
+                            mapFilePath = installedPath,
+                            callerLat = location.lat,
+                            callerLon = location.lon,
+                            responderPos = responderPos,
+                            distanceM = distM,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        EnRouteFallbackCanvas(
+                            hasResponder = responderPos != null,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(16.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .clickable { mapExpanded = false },
+                        shape = RoundedCornerShape(99.dp),
+                        color = BitaidCard.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Text(
+                            text = "✕ Close",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(20.dp),
+                        shape = RoundedCornerShape(99.dp),
+                        color = BitaidCard.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Text(
+                            text = "%.5f, %.5f".format(location.lat, location.lon),
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BitaidDark,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                }
             }
         }
 

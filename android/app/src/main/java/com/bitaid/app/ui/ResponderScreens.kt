@@ -33,7 +33,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,11 +44,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.bitaid.app.AlertPrompt
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.NativeBridge
@@ -110,6 +115,8 @@ fun ResponderHomeBody(
 
     val reachM = (form.reachM.trim().toLongOrNull() ?: 1500L).coerceIn(MIN_REACH_M, MAX_REACH_M)
     val autoMaxM = (form.maxDistanceM.trim().toLongOrNull() ?: 1000L).coerceIn(100L, reachM)
+    var reachExpanded by remember { mutableStateOf(true) }
+    var mapExpanded by remember { mutableStateOf(false) }
 
     val infiniteTransition = rememberInfiniteTransition(label = "connectingPulse")
     val pulseAlpha by infiniteTransition.animateFloat(
@@ -122,55 +129,11 @@ fun ResponderHomeBody(
         label = "pulseAlpha",
     )
 
-    // Area header + auto-accept pill (design/ResponderHome.dc.html)
-    val areaTitle = when (snap.status) {
-        ServiceStatus.ON_DUTY -> "On duty"
-        ServiceStatus.ACTIVE_CASE -> "Responding"
-        ServiceStatus.CONNECTING, ServiceStatus.BOOTSTRAPPING_TOR -> "Connecting…"
-        ServiceStatus.FAULT -> "Needs attention"
-        else -> "Off duty"
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column {
-            Text("Your area", fontSize = 13.sp, color = BitaidMuted)
-            Text(areaTitle, fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-        }
-        Surface(
-            modifier = Modifier
-                .clip(RoundedCornerShape(99.dp))
-                .clickable { onOpenAutoSettings() },
-            shape = RoundedCornerShape(99.dp),
-            color = BitaidDark,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(if (form.autoAccept) BitaidOrange else BitaidMuted),
-                )
-                Text(
-                    text = if (form.autoAccept) "Auto within ${formatDistanceLabel(autoMaxM)}" else "Auto: off",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = BitaidBg,
-                )
-            }
-        }
-    }
-
-    // Duty toggle card: desaturated pulsing orange while connecting; full orange ONLY on Event::Listening
+    // Single compact duty control (replaces triple-repeated Go on duty text) + auto-accept pill
     val dutyBorderColor = when {
         isListening -> BitaidOrange
         isConnecting -> BitaidOrange.copy(alpha = pulseAlpha)
+        isFault -> BitaidRed
         else -> BitaidBorder
     }
     val dutyCardBg = when {
@@ -182,53 +145,86 @@ fun ResponderHomeBody(
         isConnecting -> BitaidOrange.copy(alpha = pulseAlpha)
         else -> BitaidMuted
     }
-    val dutyTitle = when {
+    val dutyLabel = when {
         isListening -> if (snap.status == ServiceStatus.ACTIVE_CASE) "Responding" else "On duty"
         isConnecting -> "Connecting…"
-        isFault -> "Stopped: needs attention"
-        else -> "Go on duty"
-    }
-    val dutySubtitle = when {
-        isFault -> snap.statusDetail.ifBlank { "Check Settings and try again." }
-        isConnecting -> snap.statusDetail.ifBlank { "Starting Tor and connecting to your home node…" }
-        isListening -> "Listening within ${formatDistanceLabel(reachM)} even with the screen off."
-        else -> "While on duty, alerts within ${formatDistanceLabel(reachM)} reach this phone even with the screen off."
+        isFault -> "Needs attention"
+        else -> "Off duty"
     }
 
-    Surface(
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = dutyCardBg,
-        border = BorderStroke(if (isListening || isConnecting) 2.dp else 1.dp, dutyBorderColor),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
+        Surface(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .weight(1f)
+                .clip(RoundedCornerShape(16.dp))
+                .clickable { onToggleDuty(!switchChecked) },
+            shape = RoundedCornerShape(16.dp),
+            color = dutyCardBg,
+            border = BorderStroke(if (isListening || isConnecting) 2.dp else 1.dp, dutyBorderColor),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(dutyTitle, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                Text(dutySubtitle, fontSize = 13.sp, color = BitaidMuted)
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    DutyPowerIcon(
+                        active = isListening,
+                        connecting = isConnecting,
+                        fault = isFault,
+                    )
+                    Text(
+                        text = dutyLabel,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                }
+                Switch(
+                    checked = switchChecked,
+                    onCheckedChange = onToggleDuty,
+                    colors = SwitchDefaults.colors(checkedTrackColor = switchTrackColor),
+                )
             }
-            Switch(
-                checked = switchChecked,
-                onCheckedChange = onToggleDuty,
-                colors = SwitchDefaults.colors(checkedTrackColor = switchTrackColor),
-            )
+        }
+
+        Surface(
+            modifier = Modifier
+                .clip(RoundedCornerShape(16.dp))
+                .clickable { onOpenAutoSettings() },
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidDark,
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (form.autoAccept) BitaidOrange else BitaidMuted),
+                )
+                Text(
+                    text = if (form.autoAccept) "Auto ${formatDistanceLabel(autoMaxM)}" else "Auto: off",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BitaidBg,
+                )
+            }
         }
     }
 
-    if (needsBatteryExemption) {
-        OutlinedButton(
-            onClick = onRequestBatteryExemption,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.5.dp, BitaidOrange),
-        ) {
-            Text("Keep running with the screen off", color = BitaidDark, fontWeight = FontWeight.Medium)
-        }
+    if (isFault && snap.statusDetail.isNotBlank()) {
+        Text(snap.statusDetail, fontSize = 12.sp, color = BitaidRed)
     }
 
     if (snap.seatStatus == "pending" || snap.seatStatus == "standby") {
@@ -371,6 +367,25 @@ fun ResponderHomeBody(
                     )
                 }
 
+                // Expand map to full-screen button (top-left)
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { mapExpanded = true },
+                    shape = RoundedCornerShape(10.dp),
+                    color = BitaidCard.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, BitaidBorder),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MapExpandIcon(color = BitaidDark)
+                    }
+                }
+
                 // Single-shot "Locate" pill (no continuous tracking)
                 Surface(
                     modifier = Modifier
@@ -389,6 +404,111 @@ fun ResponderHomeBody(
                         color = BitaidDark,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     )
+                }
+            }
+
+            if (mapExpanded) {
+                Dialog(
+                    onDismissRequest = { mapExpanded = false },
+                    properties = DialogProperties(usePlatformDefaultWidth = false),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(BitaidBg),
+                    ) {
+                        val installedPath = snap.offlineMap.installedMapPath
+                        val inMapBounds = installedPath != null && mapCenter != null &&
+                            mapFileContains(installedPath, mapCenter.first, mapCenter.second)
+                        if (installedPath != null && inMapBounds && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
+                            OfflineMapsforgeReachView(
+                                mapFilePath = installedPath,
+                                centerLat = mapCenter.first,
+                                centerLon = mapCenter.second,
+                                reachM = reachM,
+                                cells = overlayData.cells,
+                                onDuty = isListening,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else if (mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
+                            ReachMapCanvas(
+                                centerLat = mapCenter.first,
+                                centerLon = mapCenter.second,
+                                reachM = reachM,
+                                cells = overlayData.cells,
+                                onDuty = isListening,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            ResponderReachHexFallbackCanvas(
+                                onDuty = isListening,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        // Top-left Close button
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(16.dp)
+                                .clip(RoundedCornerShape(99.dp))
+                                .clickable { mapExpanded = false },
+                            shape = RoundedCornerShape(99.dp),
+                            color = BitaidCard.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, BitaidBorder),
+                        ) {
+                            Text(
+                                text = "✕ Close",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BitaidDark,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            )
+                        }
+
+                        // Top-right Locate button
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(16.dp)
+                                .clip(RoundedCornerShape(99.dp))
+                                .clickable(onClick = onLocate),
+                            shape = RoundedCornerShape(99.dp),
+                            color = BitaidCard.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, BitaidBorder),
+                        ) {
+                            Text(
+                                text = "◎ Locate",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BitaidDark,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            )
+                        }
+
+                        // Bottom reach info pill
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(20.dp),
+                            shape = RoundedCornerShape(99.dp),
+                            color = BitaidCard.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, BitaidBorder),
+                        ) {
+                            val cellCount = if (snap.listeningCells > 0) snap.listeningCells else (overlayData?.subscribedCount ?: 0)
+                            Text(
+                                text = if (cellCount > 0) {
+                                    "Reach: ${formatDistanceLabel(reachM)} · $cellCount cells"
+                                } else {
+                                    "Reach: ${formatDistanceLabel(reachM)}"
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BitaidDark,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -465,118 +585,183 @@ fun ResponderHomeBody(
                 }
             }
 
-            // Plain-language orientation label for orange subscribed cells vs faint grey grid
-            Text(
-                text = "Alerts reach you from the orange cells.",
-                fontSize = 12.sp,
-                color = BitaidMuted,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-            )
-
-            // Live reach slider (300 m to 30 km, logarithmic scale for smooth control at both ends)
+            // Expandable Reach menu (expanded by default; retracts automatically after a choice)
             val sliderPos = reachToSlider(reachM)
+            val cellCount = if (snap.listeningCells > 0) snap.listeningCells else (overlayData?.subscribedCount ?: 0)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { reachExpanded = !reachExpanded }
+                        .padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Your reach: ${formatDistanceLabel(reachM)}",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = BitaidDark,
-                    )
-                    val cellCount = if (snap.listeningCells > 0) snap.listeningCells else (overlayData?.subscribedCount ?: 0)
-                    if (cellCount > 0) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text(
-                            text = "$cellCount cells",
+                            text = "Reach: ${formatDistanceLabel(reachM)}",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BitaidDark,
+                        )
+                        if (cellCount > 0) {
+                            Text(
+                                text = "· $cellCount cells",
+                                fontSize = 12.sp,
+                                color = BitaidMuted,
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (reachExpanded) "▴" else "▾",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidOrange,
+                    )
+                }
+
+                if (reachExpanded) {
+                    Text(
+                        text = "Alerts reach you from the orange cells.",
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                    )
+                    // Quick preset chips: tapping a preset applies it and retracts the menu
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(500L to "500 m", 1500L to "1.5 km", 5000L to "5 km", 15000L to "15 km").forEach { (presetM, label) ->
+                            val sel = reachM == presetM
+                            OutlinedButton(
+                                onClick = {
+                                    onChangeReachM(presetM)
+                                    reachExpanded = false
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.2.dp, if (sel) BitaidOrange else BitaidBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                                ),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                    color = BitaidDark,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    Slider(
+                        value = sliderPos,
+                        onValueChange = { pos -> onChangeReachM(sliderToReach(pos)) },
+                        onValueChangeFinished = { reachExpanded = false },
+                        valueRange = 0f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = BitaidOrange,
+                            activeTrackColor = BitaidOrange,
+                            inactiveTrackColor = BitaidBorder,
+                        ),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("300 m", fontSize = 11.sp, color = BitaidMuted)
+                        Text("1.5 km", fontSize = 11.sp, color = BitaidMuted)
+                        Text("10 km", fontSize = 11.sp, color = BitaidMuted)
+                        Text("30 km", fontSize = 11.sp, color = BitaidMuted)
+                    }
+                    if (reachM > LARGE_REACH_WARN_M) {
+                        Text(
+                            text = "Large reach: you may get alerts far from where you are.",
                             fontSize = 12.sp,
-                            color = BitaidMuted,
+                            color = BitaidOrange,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(top = 2.dp),
                         )
                     }
-                }
-                Slider(
-                    value = sliderPos,
-                    onValueChange = { pos -> onChangeReachM(sliderToReach(pos)) },
-                    valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = BitaidOrange,
-                        activeTrackColor = BitaidOrange,
-                        inactiveTrackColor = BitaidBorder,
-                    ),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("300 m", fontSize = 11.sp, color = BitaidMuted)
-                    Text("1.5 km", fontSize = 11.sp, color = BitaidMuted)
-                    Text("10 km", fontSize = 11.sp, color = BitaidMuted)
-                    Text("30 km", fontSize = 11.sp, color = BitaidMuted)
-                }
-                if (reachM > LARGE_REACH_WARN_M) {
-                    Text(
-                        text = "Large reach: you may get alerts far from where you are.",
-                        fontSize = 12.sp,
-                        color = BitaidOrange,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
                 }
             }
         }
     }
-
-    // Historical weekly stats within reach (design/ResponderHome.dc.html)
-    Text(
-        text = "This week within your reach",
-        fontSize = 16.sp,
-        fontWeight = FontWeight.SemiBold,
-        color = BitaidDark,
-        modifier = Modifier.padding(top = 4.dp),
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        WeeklyStatCard(value = "–", label = "alerts", modifier = Modifier.weight(1f))
-        WeeklyStatCard(value = "–", label = "sats, median offer", modifier = Modifier.weight(1f))
-        WeeklyStatCard(value = "–", label = "first arrival", modifier = Modifier.weight(1f))
-    }
-    Text(
-        text = "Historical stats from settled cases appear here once available.",
-        fontSize = 11.sp,
-        color = BitaidMuted,
-    )
 }
 
 @Composable
-private fun WeeklyStatCard(
-    value: String,
-    label: String,
-    modifier: Modifier = Modifier,
+private fun DutyPowerIcon(
+    active: Boolean,
+    connecting: Boolean,
+    fault: Boolean,
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = BitaidCard,
-        border = BorderStroke(1.dp, BitaidBorder),
+    val bg = when {
+        active -> BitaidStatusGreen
+        connecting -> BitaidOrange
+        fault -> BitaidRed
+        else -> BitaidSubtleFill
+    }
+    val fg = if (active || connecting || fault) Color.White else BitaidMuted
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(bg),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(value, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-            Text(label, fontSize = 12.sp, lineHeight = 16.sp, color = BitaidMuted)
+        Canvas(modifier = Modifier.size(18.dp)) {
+            val sw = 2.3.dp.toPx()
+            val arcInset = 2.dp.toPx()
+            drawArc(
+                color = fg,
+                startAngle = -55f,
+                sweepAngle = 290f,
+                useCenter = false,
+                topLeft = Offset(arcInset, arcInset),
+                size = androidx.compose.ui.geometry.Size(size.width - arcInset * 2f, size.height - arcInset * 2f),
+                style = Stroke(width = sw, cap = StrokeCap.Round),
+            )
+            drawLine(
+                color = fg,
+                start = Offset(size.width * 0.5f, 1.dp.toPx()),
+                end = Offset(size.width * 0.5f, size.height * 0.48f),
+                strokeWidth = sw,
+                cap = StrokeCap.Round,
+            )
         }
+    }
+}
+
+@Composable
+internal fun MapExpandIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(16.dp)) {
+        val sw = 1.9.dp.toPx()
+        val w = size.width
+        val h = size.height
+        val leg = w * 0.32f
+        // Top-left corner
+        drawLine(color, Offset(0f, 0f), Offset(leg, 0f), strokeWidth = sw, cap = StrokeCap.Round)
+        drawLine(color, Offset(0f, 0f), Offset(0f, leg), strokeWidth = sw, cap = StrokeCap.Round)
+        // Top-right corner
+        drawLine(color, Offset(w, 0f), Offset(w - leg, 0f), strokeWidth = sw, cap = StrokeCap.Round)
+        drawLine(color, Offset(w, 0f), Offset(w, leg), strokeWidth = sw, cap = StrokeCap.Round)
+        // Bottom-left corner
+        drawLine(color, Offset(0f, h), Offset(leg, h), strokeWidth = sw, cap = StrokeCap.Round)
+        drawLine(color, Offset(0f, h), Offset(0f, h - leg), strokeWidth = sw, cap = StrokeCap.Round)
+        // Bottom-right corner
+        drawLine(color, Offset(w, h), Offset(w - leg, h), strokeWidth = sw, cap = StrokeCap.Round)
+        drawLine(color, Offset(w, h), Offset(w, h - leg), strokeWidth = sw, cap = StrokeCap.Round)
     }
 }
 

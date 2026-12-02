@@ -48,13 +48,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bitaid.app.AppSnapshot
@@ -938,21 +941,39 @@ fun CallerSendingOverlay(
     }
 }
 
-private data class TriageQuestion(val short: String, val text: String, val options: List<String>)
+private data class TriageTile(
+    val id: String,
+    val label: String,
+    val payload: String,
+    val urgent: Boolean,
+    val page: Int, // 0 = Situation, 1 = Context
+)
 
-private val TRIAGE_QUESTIONS = listOf(
-    TriageQuestion("Attacker", "Is the attacker still there?", listOf("Yes, here", "Left", "Hiding nearby", "Not sure")),
-    TriageQuestion("Weapon", "Any weapon?", listOf("None seen", "Knife", "Gun", "Something else")),
-    TriageQuestion("Hurt", "Is anyone hurt?", listOf("No", "Yes, can move", "Can't move", "Not breathing")),
-    TriageQuestion("Attackers", "How many attackers?", listOf("One", "Two or three", "More", "Not sure")),
-    TriageQuestion("Where", "Where are you exactly?", listOf("Inside", "Outside", "In a vehicle", "Moving")),
+private val TRIAGE_TILES = listOf(
+    // Page 0: Situation (2x4 grid)
+    TriageTile("armed", "Armed threat", "Threat: Armed threat / weapon seen", urgent = true, page = 0),
+    TriageTile("here", "Attacker here", "Attacker: Still here", urgent = true, page = 0),
+    TriageTile("multiple", "Multiple attackers", "Attackers: Multiple", urgent = true, page = 0),
+    TriageTile("medical", "Medical / Injured", "Medical: Someone is injured", urgent = true, page = 0),
+    TriageTile("fire", "Fire / Smoke", "Hazard: Fire or smoke", urgent = true, page = 0),
+    TriageTile("intruder", "Break-in / Intruder", "Threat: Intruder / break-in", urgent = false, page = 0),
+    TriageTile("following", "Following / Suspicious", "Threat: Suspicious person / following", urgent = false, page = 0),
+    TriageTile("assist", "Need assistance", "General: Need urgent assistance", urgent = false, page = 0),
+    // Page 1: Context (2x3 grid)
+    TriageTile("indoors", "Indoors", "Location: Indoors", urgent = false, page = 1),
+    TriageTile("outdoors", "Outdoors", "Location: Outdoors", urgent = false, page = 1),
+    TriageTile("vehicle", "In a vehicle", "Location: In a vehicle", urgent = false, page = 1),
+    TriageTile("moving", "Moving", "Location: Moving", urgent = false, page = 1),
+    TriageTile("silent", "Can't speak", "Comms: Caller cannot speak", urgent = true, page = 1),
+    TriageTile("left", "Attacker left", "Attacker: Left the scene", urgent = false, page = 1),
 )
 
 /**
- * Caller Active screen (CallerActive.dc.html):
+ * Caller Active screen:
  * - "Alert sent M:SS ago" pill + "I'm safe now" (normal PIN vs. duress PIN).
- * - "Help is coming" + confirmed responder count + Recording indicator.
- * - One-question-at-a-time triage poll sending sealed Msg::CallerUpdate to confirmed responders.
+ * - "Help is coming" + confirmed responder count + Recording indicator + optional state emergency dial button.
+ * - 2-page visual icon-tile triage grid with double-tap confirmation (misstap-proof):
+ *   tap once to arm ("Tap again to send"), tap again to send immediately to confirmed responders.
  * - "Hold to talk" and "Type" quick-update buttons.
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -961,6 +982,9 @@ fun CallerActiveBody(
     snap: AppSnapshot,
     normalPin: String,
     duressPin: String,
+    stateEmergencyNumber: String = "",
+    stateEmergencyLabel: String = "",
+    onCallStateEmergency: () -> Unit = {},
     onSendUpdate: (kind: String, body: String) -> Unit,
     onRealCancel: () -> Unit,
 ) {
@@ -978,13 +1002,23 @@ fun CallerActiveBody(
     }
     val clock = "%d:%02d".format(elapsed / 60L, elapsed % 60L)
 
-    var step by remember { mutableIntStateOf(0) }
+    var triagePage by remember { mutableIntStateOf(0) }
+    var armedTileId by remember { mutableStateOf<String?>(null) }
+    var sentTileIds by remember { mutableStateOf(emptySet<String>()) }
     val answered = remember { mutableStateListOf<Pair<String, String>>() }
     var showTypeDialog by remember { mutableStateOf(false) }
     var noteText by remember { mutableStateOf("") }
     var showPinDialog by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var duressDecoyActive by remember { mutableStateOf(false) }
+
+    // Auto-disarm an unconfirmed first tap after 4 seconds so stray touches never linger.
+    LaunchedEffect(armedTileId) {
+        if (armedTileId != null) {
+            delay(4000L)
+            armedTileId = null
+        }
+    }
 
     if (duressDecoyActive) {
         // Duress decoy screen: looks cancelled to an aggressor while alert continues silently.
@@ -1180,63 +1214,173 @@ fun CallerActiveBody(
             }
         }
 
-        // One-tap triage poll card
+        // Optional one-tap state emergency dial button (if user opted in via Settings)
+        if (stateEmergencyNumber.isNotBlank() && !snap.callerCancelling) {
+            val callLabel = stateEmergencyLabel.ifBlank { stateEmergencyNumber }
+            Button(
+                onClick = onCallStateEmergency,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidRed, contentColor = Color.White),
+            ) {
+                Text(
+                    text = "Call $callLabel ($stateEmergencyNumber) — Bitaid stays recording",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        // 2-page visual icon-tile triage grid (double-tap confirmation: misstap-proof)
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
             color = BitaidCard,
             border = BorderStroke(1.dp, BitaidBorder),
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Tell your responders, one tap each", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFA85A00))
-                val cur = TRIAGE_QUESTIONS.getOrNull(step)
-                if (cur != null) {
-                    Text(cur.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                    cur.options.forEach { opt ->
-                        val urgent = opt == "Yes, here" || opt == "Gun" || opt == "Not breathing"
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    answered.add(cur.short to opt)
-                                    onSendUpdate("poll", "${cur.short}: $opt")
-                                    step++
-                                },
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (urgent) BitaidOrange else BitaidBg,
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Tap twice to flag what applies",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BitaidOrange,
+                        )
+                        Text(
+                            text = "Ignore the rest — responders see flagged items live.",
+                            fontSize = 11.sp,
+                            color = BitaidMuted,
+                        )
+                    }
+                }
+
+                // 2-page switcher: Situation / Context
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(0 to "1 · Situation", 1 to "2 · Context").forEach { (pg, label) ->
+                        val sel = triagePage == pg
+                        OutlinedButton(
+                            onClick = { triagePage = pg },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                            ),
                         ) {
                             Text(
-                                text = opt,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                                 color = BitaidDark,
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
                             )
                         }
                     }
-                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        TextButton(onClick = { step++ }) {
-                            Text("Skip", color = BitaidMuted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+
+                // 2-column grid of large icon tiles
+                val pageTiles = TRIAGE_TILES.filter { it.page == triagePage }
+                val rows = pageTiles.chunked(2)
+                rows.forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        pair.forEach { tile ->
+                            val isSent = sentTileIds.contains(tile.id)
+                            val isArmed = armedTileId == tile.id && !isSent
+                            val accent = if (tile.urgent) BitaidRed else BitaidOrange
+                            val tileBg = when {
+                                isSent -> accent
+                                isArmed -> accent.copy(alpha = 0.18f)
+                                else -> BitaidBg
+                            }
+                            val tileBorder = when {
+                                isSent -> accent
+                                isArmed -> accent
+                                else -> BitaidBorder
+                            }
+                            val contentTint = if (isSent) Color.White else if (tile.urgent) BitaidRed else BitaidOrange
+                            val textColor = if (isSent) Color.White else BitaidDark
+
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(98.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        if (isSent) {
+                                            // Already sent — ignore accidental extra taps
+                                        } else if (isArmed) {
+                                            armedTileId = null
+                                            sentTileIds = sentTileIds + tile.id
+                                            answered.add(tile.label to "sent")
+                                            onSendUpdate("poll", tile.payload)
+                                        } else {
+                                            armedTileId = tile.id
+                                        }
+                                    },
+                                shape = RoundedCornerShape(16.dp),
+                                color = tileBg,
+                                border = BorderStroke(if (isArmed || isSent) 2.dp else 1.dp, tileBorder),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    TriageTileIcon(
+                                        tileId = tile.id,
+                                        color = contentTint,
+                                        size = 30.dp,
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = when {
+                                            isSent -> "✓ ${tile.label}"
+                                            isArmed -> "Tap again"
+                                            else -> tile.label
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isArmed || isSent) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = textColor,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                    )
+                                }
+                            }
+                        }
+                        if (pair.size == 1) {
+                            Spacer(Modifier.weight(1f))
                         }
                     }
-                } else {
-                    Text("Sent to your responders", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                    Text("Add a voice note or a line of text if anything changes.", fontSize = 14.sp, color = BitaidMuted)
                 }
 
                 if (answered.isNotEmpty()) {
+                    HorizontalDivider(color = BitaidBorder)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         answered.forEach { (k, v) ->
-                            Surface(shape = RoundedCornerShape(99.dp), color = BitaidBg) {
+                            Surface(shape = RoundedCornerShape(99.dp), color = BitaidSubtleFill) {
                                 Text(
-                                    "$k: $v",
-                                    fontSize = 12.sp,
+                                    text = if (v == "sent") "✓ $k" else "$k: $v",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
                                     color = BitaidDark,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 )
                             }
                         }
@@ -1280,4 +1424,216 @@ private fun formatCompactSats(v: Long): String = when {
     v >= 1_000_000L -> "%.1fM".format(v / 1_000_000.0)
     v >= 1_000L -> "${v / 1_000L}k"
     else -> "$v"
+}
+
+@Composable
+private fun TriageTileIcon(
+    tileId: String,
+    color: Color,
+    size: Dp,
+) {
+    Canvas(modifier = Modifier.size(size)) {
+        val s = this.size.minDimension / 24f
+        val st = Stroke(width = 2.1f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (tileId) {
+            "armed" -> {
+                // Warning triangle with exclamation
+                val p = Path().apply {
+                    moveTo(12f * s, 3f * s)
+                    lineTo(21f * s, 20f * s)
+                    lineTo(3f * s, 20f * s)
+                    close()
+                }
+                drawPath(p, color = color, style = st)
+                drawLine(color, Offset(12f * s, 9f * s), Offset(12f * s, 14f * s), strokeWidth = 2.2f * s, cap = StrokeCap.Round)
+                drawCircle(color, radius = 1.2f * s, center = Offset(12f * s, 17f * s))
+            }
+            "here" -> {
+                // Person silhouette + alert dot
+                drawCircle(color, radius = 3.5f * s, center = Offset(10f * s, 7f * s), style = st)
+                val body = Path().apply {
+                    moveTo(4f * s, 20f * s)
+                    cubicTo(4f * s, 14.5f * s, 16f * s, 14.5f * s, 16f * s, 20f * s)
+                }
+                drawPath(body, color = color, style = st)
+                drawLine(color, Offset(19.5f * s, 5f * s), Offset(19.5f * s, 11f * s), strokeWidth = 2.2f * s, cap = StrokeCap.Round)
+                drawCircle(color, radius = 1.2f * s, center = Offset(19.5f * s, 14.5f * s))
+            }
+            "multiple" -> {
+                // Two persons side by side
+                drawCircle(color, radius = 3f * s, center = Offset(8.5f * s, 7.5f * s), style = st)
+                drawCircle(color, radius = 2.8f * s, center = Offset(16f * s, 8.5f * s), style = st)
+                val b1 = Path().apply {
+                    moveTo(3f * s, 20f * s)
+                    cubicTo(3f * s, 14.5f * s, 14f * s, 14.5f * s, 14f * s, 20f * s)
+                }
+                val b2 = Path().apply {
+                    moveTo(13.5f * s, 20f * s)
+                    cubicTo(14.5f * s, 15.5f * s, 21f * s, 15.5f * s, 21f * s, 20f * s)
+                }
+                drawPath(b1, color = color, style = st)
+                drawPath(b2, color = color, style = st)
+            }
+            "medical" -> {
+                // Medical cross inside rounded box
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(3f * s, 3f * s),
+                    size = Size(18f * s, 18f * s),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(4f * s, 4f * s),
+                    style = st,
+                )
+                drawLine(color, Offset(12f * s, 7.5f * s), Offset(12f * s, 16.5f * s), strokeWidth = 2.8f * s, cap = StrokeCap.Round)
+                drawLine(color, Offset(7.5f * s, 12f * s), Offset(16.5f * s, 12f * s), strokeWidth = 2.8f * s, cap = StrokeCap.Round)
+            }
+            "fire" -> {
+                // Flame
+                val flame = Path().apply {
+                    moveTo(12f * s, 2.5f * s)
+                    cubicTo(17f * s, 7.5f * s, 19.5f * s, 11.5f * s, 18f * s, 16.5f * s)
+                    cubicTo(16.8f * s, 20f * s, 14f * s, 21.5f * s, 12f * s, 21.5f * s)
+                    cubicTo(9.5f * s, 21.5f * s, 6.5f * s, 19.5f * s, 6f * s, 15.5f * s)
+                    cubicTo(5.5f * s, 12f * s, 7.8f * s, 9.5f * s, 9f * s, 8.5f * s)
+                    cubicTo(9f * s, 11f * s, 10.5f * s, 11.5f * s, 11.5f * s, 9.5f * s)
+                    cubicTo(12.2f * s, 7.5f * s, 12f * s, 4.5f * s, 12f * s, 2.5f * s)
+                    close()
+                }
+                drawPath(flame, color = color, style = st)
+            }
+            "intruder" -> {
+                // Shield + padlock
+                val shield = Path().apply {
+                    moveTo(12f * s, 2.5f * s)
+                    lineTo(19.5f * s, 5.5f * s)
+                    lineTo(19.5f * s, 12f * s)
+                    cubicTo(19.5f * s, 16.8f * s, 16f * s, 20f * s, 12f * s, 21.5f * s)
+                    cubicTo(8f * s, 20f * s, 4.5f * s, 16.8f * s, 4.5f * s, 12f * s)
+                    lineTo(4.5f * s, 5.5f * s)
+                    close()
+                }
+                drawPath(shield, color = color, style = st)
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(9f * s, 11f * s),
+                    size = Size(6f * s, 5f * s),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.2f * s, 1.2f * s),
+                    style = st,
+                )
+                val arc = Path().apply {
+                    moveTo(10f * s, 11f * s)
+                    lineTo(10f * s, 9.2f * s)
+                    cubicTo(10f * s, 7.5f * s, 14f * s, 7.5f * s, 14f * s, 9.2f * s)
+                    lineTo(14f * s, 11f * s)
+                }
+                drawPath(arc, color = color, style = st)
+            }
+            "following" -> {
+                // Eye watching
+                val eye = Path().apply {
+                    moveTo(2.5f * s, 12f * s)
+                    cubicTo(6f * s, 6.5f * s, 18f * s, 6.5f * s, 21.5f * s, 12f * s)
+                    cubicTo(18f * s, 17.5f * s, 6f * s, 17.5f * s, 2.5f * s, 12f * s)
+                    close()
+                }
+                drawPath(eye, color = color, style = st)
+                drawCircle(color, radius = 3f * s, center = Offset(12f * s, 12f * s), style = st)
+            }
+            "assist" -> {
+                // Beacon / siren
+                val dome = Path().apply {
+                    moveTo(6.5f * s, 17f * s)
+                    lineTo(7.5f * s, 11f * s)
+                    cubicTo(8f * s, 7.5f * s, 16f * s, 7.5f * s, 16.5f * s, 11f * s)
+                    lineTo(17.5f * s, 17f * s)
+                    close()
+                }
+                drawPath(dome, color = color, style = st)
+                drawLine(color, Offset(4.5f * s, 20f * s), Offset(19.5f * s, 20f * s), strokeWidth = 2.2f * s, cap = StrokeCap.Round)
+                drawLine(color, Offset(12f * s, 3f * s), Offset(12f * s, 5.5f * s), strokeWidth = 2f * s, cap = StrokeCap.Round)
+                drawLine(color, Offset(4.5f * s, 6.5f * s), Offset(6.5f * s, 8f * s), strokeWidth = 2f * s, cap = StrokeCap.Round)
+                drawLine(color, Offset(19.5f * s, 6.5f * s), Offset(17.5f * s, 8f * s), strokeWidth = 2f * s, cap = StrokeCap.Round)
+            }
+            "indoors" -> {
+                // House
+                val roof = Path().apply {
+                    moveTo(3f * s, 11.5f * s)
+                    lineTo(12f * s, 4f * s)
+                    lineTo(21f * s, 11.5f * s)
+                }
+                drawPath(roof, color = color, style = st)
+                val walls = Path().apply {
+                    moveTo(6f * s, 10f * s)
+                    lineTo(6f * s, 20f * s)
+                    lineTo(18f * s, 20f * s)
+                    lineTo(18f * s, 10f * s)
+                }
+                drawPath(walls, color = color, style = st)
+            }
+            "outdoors" -> {
+                // Map pin
+                val pin = Path().apply {
+                    moveTo(12f * s, 21f * s)
+                    cubicTo(12f * s, 21f * s, 18.5f * s, 14.5f * s, 18.5f * s, 9.8f * s)
+                    cubicTo(18.5f * s, 6f * s, 15.6f * s, 3.2f * s, 12f * s, 3.2f * s)
+                    cubicTo(8.4f * s, 3.2f * s, 5.5f * s, 6f * s, 5.5f * s, 9.8f * s)
+                    cubicTo(5.5f * s, 14.5f * s, 12f * s, 21f * s, 12f * s, 21f * s)
+                    close()
+                }
+                drawPath(pin, color = color, style = st)
+                drawCircle(color, radius = 2.3f * s, center = Offset(12f * s, 9.8f * s), style = st)
+            }
+            "vehicle" -> {
+                // Car front/side
+                val body = Path().apply {
+                    moveTo(4f * s, 13f * s)
+                    lineTo(6.5f * s, 7.5f * s)
+                    lineTo(17.5f * s, 7.5f * s)
+                    lineTo(20f * s, 13f * s)
+                    lineTo(20f * s, 18f * s)
+                    lineTo(4f * s, 18f * s)
+                    close()
+                }
+                drawPath(body, color = color, style = st)
+                drawCircle(color, radius = 1.6f * s, center = Offset(7.5f * s, 15.5f * s))
+                drawCircle(color, radius = 1.6f * s, center = Offset(16.5f * s, 15.5f * s))
+            }
+            "moving" -> {
+                // Forward chevrons
+                val c1 = Path().apply {
+                    moveTo(5f * s, 6f * s)
+                    lineTo(11f * s, 12f * s)
+                    lineTo(5f * s, 18f * s)
+                }
+                val c2 = Path().apply {
+                    moveTo(13f * s, 6f * s)
+                    lineTo(19f * s, 12f * s)
+                    lineTo(13f * s, 18f * s)
+                }
+                drawPath(c1, color = color, style = st)
+                drawPath(c2, color = color, style = st)
+            }
+            "silent" -> {
+                // Muted microphone
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(9f * s, 4f * s),
+                    size = Size(6f * s, 10f * s),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(3f * s, 3f * s),
+                    style = st,
+                )
+                drawLine(color, Offset(12f * s, 17f * s), Offset(12f * s, 20.5f * s), strokeWidth = 2.1f * s, cap = StrokeCap.Round)
+                drawLine(color, Offset(4f * s, 4f * s), Offset(20f * s, 20f * s), strokeWidth = 2.2f * s, cap = StrokeCap.Round)
+            }
+            else -> {
+                // Left / exit arrow
+                drawLine(color, Offset(5f * s, 12f * s), Offset(19f * s, 12f * s), strokeWidth = 2.2f * s, cap = StrokeCap.Round)
+                val head = Path().apply {
+                    moveTo(13.5f * s, 6.5f * s)
+                    lineTo(19f * s, 12f * s)
+                    lineTo(13.5f * s, 17.5f * s)
+                }
+                drawPath(head, color = color, style = st)
+            }
+        }
+    }
 }

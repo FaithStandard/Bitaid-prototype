@@ -19,9 +19,11 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
+import android.provider.ContactsContract
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -82,6 +84,33 @@ class MainActivity : AppCompatActivity() {
         val raw = result.contents?.trim().orEmpty()
         if (raw.isNotEmpty()) {
             applyLightConfigText(raw)
+        }
+    }
+
+    private val contactPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val uri = result.data?.data ?: return@registerForActivityResult
+        runCatching {
+            val proj = arrayOf(
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+            )
+            contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val label = c.getString(0).orEmpty().trim()
+                    val num = c.getString(1).orEmpty().trim()
+                    if (num.isNotEmpty()) {
+                        formState = formState.copy(
+                            stateEmergencyEnabled = true,
+                            stateEmergencyNumber = num,
+                            stateEmergencyLabel = label,
+                        )
+                        savePrefs()
+                        Toast.makeText(this, "Emergency number set: $num", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
         }
     }
 
@@ -246,12 +275,22 @@ class MainActivity : AppCompatActivity() {
                             onContinue = { showPermissionsSheet = false },
                         )
                     } else MainAppScaffold(
+                        selectedRole = selectedRole,
+                        onSwitchRole = { role ->
+                            selectedRole = role
+                            activeTab = role
+                            if (role == MODE_CALLER) {
+                                FiatPriceStore.maybeRefreshForeground(
+                                    context = this,
+                                    currency = formState.fiatCurrency,
+                                    inEmergency = inEmergencyNow(),
+                                )
+                            }
+                            savePrefs()
+                        },
                         activeTab = activeTab,
                         onSelectTab = { tab ->
                             activeTab = tab
-                            if (tab == MODE_CALLER || tab == MODE_RESPONDER) {
-                                selectedRole = tab
-                            }
                             if (tab == MODE_CALLER) {
                                 FiatPriceStore.maybeRefreshForeground(
                                     context = this,
@@ -332,6 +371,8 @@ class MainActivity : AppCompatActivity() {
                         onSendCallerUpdate = { kind, body ->
                             NativeBridge.sendCallerUpdate(kind, body)
                         },
+                        onPickEmergencyContact = { pickEmergencyContact() },
+                        onCallStateEmergency = { dialStateEmergencyNumber() },
                         onStopRole = { sendServiceAction(BitaidService.ACTION_STOP) },
                         onToggleDuty = { on ->
                             savePrefs()
@@ -507,7 +548,24 @@ class MainActivity : AppCompatActivity() {
                     NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
                 }
             }
+            if (formState.stateEmergencyEnabled && formState.stateEmergencyNumber.isNotBlank()) {
+                dialStateEmergencyNumber()
+            }
         }
+    }
+
+    private fun pickEmergencyContact() {
+        val intent = Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI)
+        runCatching { contactPickerLauncher.launch(intent) }
+            .onFailure { Toast.makeText(this, "No contacts app available — type the number below", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun dialStateEmergencyNumber() {
+        val num = formState.stateEmergencyNumber.trim()
+        if (num.isEmpty()) return
+        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(num)}"))
+        runCatching { startActivity(intent) }
+            .onFailure { Toast.makeText(this, "Could not open phone dialer", Toast.LENGTH_SHORT).show() }
     }
 
     private fun completeOnboarding(goToTab: String) {
@@ -1038,6 +1096,9 @@ class MainActivity : AppCompatActivity() {
             sosFallback = p.getString("sos_fallback", "hold").orEmpty(),
             normalPin = p.getString("normal_pin", "").orEmpty(),
             duressPin = p.getString("duress_pin", "").orEmpty(),
+            stateEmergencyEnabled = p.getBoolean("state_emergency_enabled", false),
+            stateEmergencyNumber = p.getString("state_emergency_number", "").orEmpty(),
+            stateEmergencyLabel = p.getString("state_emergency_label", "").orEmpty(),
             fiatCurrency = p.getString("fiat_currency", "USD").orEmpty().ifBlank { "USD" },
             appearance = p.getString("appearance", "system").orEmpty().ifBlank { "system" },
         )
@@ -1106,6 +1167,9 @@ class MainActivity : AppCompatActivity() {
             .putString("sos_fallback", f.sosFallback)
             .putString("normal_pin", f.normalPin)
             .putString("duress_pin", f.duressPin)
+            .putBoolean("state_emergency_enabled", f.stateEmergencyEnabled)
+            .putString("state_emergency_number", f.stateEmergencyNumber.trim())
+            .putString("state_emergency_label", f.stateEmergencyLabel.trim())
             .putString("fiat_currency", f.fiatCurrency)
             .putString("appearance", f.appearance)
             .remove("rpc")
