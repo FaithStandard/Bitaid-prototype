@@ -8174,6 +8174,39 @@ fn caller(mut n: Node) -> i32 {
         true,
         &fop.to_string(),
     );
+    // The alert's own checks, and every responder's, look the funding output up on chain. Offer
+    // the SOS button only once it is visible there: failing after the alert went out (as a light
+    // client does while the funding is still unconfirmed) loses the alert and restarts the caller.
+    {
+        let waited = Instant::now();
+        let limit = secs(num("--fund-wait", 3_600u64));
+        let mut said = false;
+        loop {
+            let seen = match light.as_deref() {
+                Some(cl) => light_chain_view(cl)(&fop).is_some(),
+                None => chain_view(&n.rpc)(&fop).is_some(),
+            };
+            if seen {
+                if said {
+                    n.log(&format!("funding output visible after {} s", waited.elapsed().as_secs()));
+                }
+                break;
+            }
+            if !said {
+                n.log("waiting for the funding output to show on chain before the alert can go out");
+                crate::events::emit(crate::events::Event::Warning {
+                    node: n.name.clone(),
+                    text: "Waiting for your escrow to confirm on chain (up to one block) before SOS is ready".into(),
+                });
+                said = true;
+            }
+            if waited.elapsed() > limit {
+                n.check("funding output on chain", false, &fop.to_string());
+                return n.summary();
+            }
+            n.pull(Duration::from_secs(5));
+        }
+    }
 
     // ------------------------------------------------ alert
     let (mut lat, mut lon) = (num("--lat", 13.6929f64), num("--lon", -89.2182f64));
@@ -8238,11 +8271,28 @@ fn caller(mut n: Node) -> i32 {
         case: case_hex.clone(),
         responders: 0,
     });
-    let a = match light.as_deref() {
-        Some(cl) => Alerted::check(&n.me(), &alert, light_chain_view(cl), &opid),
-        None => Alerted::check(&n.me(), &alert, chain_view(&n.rpc), &opid),
-    }
-    .expect("own alert checks");
+    // The funding output was visible before the SOS button was offered; a lookup can still time out
+    // on a slow link, so retry for a while instead of ending the case the alert just opened.
+    let a = {
+        let tried = Instant::now();
+        loop {
+            let r = match light.as_deref() {
+                Some(cl) => Alerted::check(&n.me(), &alert, light_chain_view(cl), &opid),
+                None => Alerted::check(&n.me(), &alert, chain_view(&n.rpc), &opid),
+            };
+            match r {
+                Ok(a) => break a,
+                Err(e) if tried.elapsed() < Duration::from_secs(120) => {
+                    n.log(&format!("own alert check: {e}; retrying"));
+                    n.pull(Duration::from_secs(5));
+                }
+                Err(e) => {
+                    n.check("own alert checks", false, &e.to_string());
+                    return n.summary();
+                }
+            }
+        }
+    };
 
     // ------------------------------------------------ joining window
     let max = template.max_signers as usize;
