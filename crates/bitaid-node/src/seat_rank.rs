@@ -260,6 +260,8 @@ struct CaseReplayAcc {
     ballot_reveals: HashMap<String, (crate::wire::Ballot, u32)>,
     /// Arbitration verdict reveals (non-review tiers < 100): tier -> sender -> (verdict, height)
     verdict_reveals: HashMap<u32, HashMap<String, (crate::wire::Ballot, u32)>>,
+    /// Caller's normal-PIN cancellation height (§11.5, PR #50): cancellation payouts earn 0 Labor Score
+    cancelled_at: Option<u32>,
 }
 
 /// Blocks per seat deadline when replaying: heights are all a replay has, so the deadline in seconds
@@ -288,12 +290,13 @@ pub(crate) fn release_is_timely_at(
 ) -> bool {
     match accept {
         Some((acc_h, eta)) => {
-            let blocks = seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 1 + seat_grace_blocks();
+            // +2 nominal blocks of grace cuts Poisson false-late tail for short ETAs from 4.7% to <1% (§5.2)
+            let blocks = seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 2 + seat_grace_blocks();
             rel_h <= acc_h.saturating_add(blocks)
         }
         None => match roster_h {
             Some(rh) => {
-                let blocks = seat_deadline_secs(0).div_ceil(NOMINAL_BLOCK_SECS) + 1 + seat_grace_blocks();
+                let blocks = seat_deadline_secs(0).div_ceil(NOMINAL_BLOCK_SECS) + 2 + seat_grace_blocks();
                 rel_h <= rh.saturating_add(blocks)
             }
             None => true,
@@ -361,6 +364,11 @@ pub fn replay_responder_standings(
             Msg::Release { at_height, .. } => {
                 let h = (*at_height).max(env.height);
                 acc.releases.entry(env.sender.clone()).or_insert(h);
+            }
+            Msg::Cancel { at_height, .. } => {
+                if acc.caller.as_ref().is_none_or(|c| c == &env.sender) {
+                    acc.cancelled_at.get_or_insert((*at_height).max(env.height));
+                }
             }
             Msg::BallotReveal { ballot, .. } => {
                 acc.ballot_reveals
@@ -491,7 +499,10 @@ pub fn replay_responder_standings(
             };
             let entry = out.entry(pk.clone()).or_default();
             if attended {
-                entry.0 = entry.0.saturating_add(1);
+                // Cancellation payouts earn 0 Labor Score (§11.5, PR #50)
+                if acc.cancelled_at.is_none() || is_panel {
+                    entry.0 = entry.0.saturating_add(1);
+                }
                 entry
                     .1
                     .record(settled_h, SettledSeatOutcome::AttendedOrExcused);

@@ -93,6 +93,10 @@ pub enum Event {
     /// a closer standby unit is waiting: pre-confirmation (`confirmed == false`) offers one-tap
     /// timely release; post-confirmation (`confirmed == true`) offers `UnitMember` sub-hire (§5.2, PR #49)
     CloserStandby { node: String, case: String, standby_pubkey: String, eta_band: u8, confirmed: bool },
+    /// caller cancelled the alert with their normal PIN (§11.5, PR #50)
+    CaseCancelled { node: String, case: String, at_height: u32, reason: String },
+    /// a majority of on-scene seated units called "resolved", starting the endpoint clock (§11.5, PR #50)
+    SceneResolved { node: String, case: String, at_height: u32 },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

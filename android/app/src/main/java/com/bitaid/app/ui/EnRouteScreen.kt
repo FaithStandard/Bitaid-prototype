@@ -388,7 +388,7 @@ internal fun EnRouteTakeoverScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        listOf("hold", "clear", "contact", "challenge", "bang", "taser", "shots").forEach { call ->
+                        listOf("hold", "clear", "contact", "challenge", "bang", "taser", "shots", "resolved").forEach { call ->
                             val isDanger = call == "hold" || call == "challenge" || call == "shots"
                             OutlinedButton(
                                 onClick = { NativeBridge.sendSceneCall(location.caseId, call, "") },

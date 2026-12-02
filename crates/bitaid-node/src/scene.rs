@@ -39,6 +39,7 @@ pub enum SceneCall {
     Shots,
     Challenge,
     Assign,
+    Resolved,
 }
 
 impl SceneCall {
@@ -52,6 +53,7 @@ impl SceneCall {
             "shots" => Some(Self::Shots),
             "challenge" => Some(Self::Challenge),
             "assign" => Some(Self::Assign),
+            "resolved" => Some(Self::Resolved),
             _ => None,
         }
     }
@@ -66,6 +68,7 @@ impl SceneCall {
             Self::Shots => "shots",
             Self::Challenge => "challenge",
             Self::Assign => "assign",
+            Self::Resolved => "resolved",
         }
     }
 
@@ -393,6 +396,139 @@ impl ChannelRateLimiter {
     }
 }
 
+/// A signed coarse position update on the tactical scene channel (§5.2, §11.5, PR #50).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignedPos {
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: f32,
+    pub at_secs: u64,
+}
+
+/// Deterministic Q5 maximum plausible travel speed per stated mode (m/s; §11.5, PR #50).
+/// Tracks exceeding this speed between consecutive signed positions (beyond GPS accuracy margin)
+/// are flagged as a false location under Q5.
+pub fn max_speed_mps(mode: crate::seat_rank::TravelMode) -> f64 {
+    match mode {
+        crate::seat_rank::TravelMode::Walk => 2.5,
+        crate::seat_rank::TravelMode::Bike => 8.0,
+        crate::seat_rank::TravelMode::Car => 40.0,
+    }
+}
+
+/// Great-circle distance in metres between two WGS-84 coordinates.
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const R: f64 = 6_371_000.0;
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
+    2.0 * R * a.sqrt().atan2((1.0 - a).max(0.0).sqrt())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PosTrackVerdict {
+    /// Physically plausible track closing on the alert point or already on scene: eligible for
+    /// arrival-bounty cancellation split (§11.5, PR #50).
+    EnRouteOrPresent,
+    /// No closing movement toward the alert point (stationary or empty track).
+    NotMoving,
+    /// Consecutive signed positions exceeded the mode's max speed: false location claim under Q5.
+    FalseLocation {
+        segment_idx: usize,
+        observed_mps: f64,
+        limit_mps: f64,
+    },
+}
+
+/// Deterministic verifier for a seated responder's signed en-route position track (§11.5, PR #50).
+pub fn verify_position_track(
+    mode: crate::seat_rank::TravelMode,
+    alert_lat: f64,
+    alert_lon: f64,
+    track: &[SignedPos],
+) -> PosTrackVerdict {
+    if track.is_empty() {
+        return PosTrackVerdict::NotMoving;
+    }
+    let limit = max_speed_mps(mode);
+    for (idx, win) in track.windows(2).enumerate() {
+        let (a, b) = (win[0], win[1]);
+        let dt = b.at_secs.saturating_sub(a.at_secs).max(1) as f64;
+        let dist = haversine_m(a.lat, a.lon, b.lat, b.lon);
+        let tol = (a.accuracy_m.max(0.0) + b.accuracy_m.max(0.0)) as f64 + 25.0;
+        let net_dist = (dist - tol).max(0.0);
+        let speed = net_dist / dt;
+        if speed > limit {
+            return PosTrackVerdict::FalseLocation {
+                segment_idx: idx,
+                observed_mps: speed,
+                limit_mps: limit,
+            };
+        }
+    }
+    // On scene if any plausible fix is within 150 m (+ accuracy) of the alert point.
+    if track
+        .iter()
+        .any(|p| haversine_m(p.lat, p.lon, alert_lat, alert_lon) <= 150.0 + p.accuracy_m.max(0.0) as f64)
+    {
+        return PosTrackVerdict::EnRouteOrPresent;
+    }
+    // En route if distance to alert point closed by at least 30 m between first and last fix.
+    if track.len() >= 2 {
+        let d0 = haversine_m(track[0].lat, track[0].lon, alert_lat, alert_lon);
+        let d1 = haversine_m(
+            track[track.len() - 1].lat,
+            track[track.len() - 1].lon,
+            alert_lat,
+            alert_lon,
+        );
+        if d0 - d1 >= 30.0 {
+            return PosTrackVerdict::EnRouteOrPresent;
+        }
+    }
+    PosTrackVerdict::NotMoving
+}
+
+/// Tracks `"resolved"` calls on the scene channel (§11.5, PR #50).
+/// Only seated units **on the scene** may vote `resolved`; once a strict majority of on-scene
+/// seated units have posted `resolved`, the template's endpoint clock starts.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedTracker {
+    on_scene_seats: HashSet<String>,
+    resolved_votes: HashSet<String>,
+    resolved_at: Option<u32>,
+}
+
+impl ResolvedTracker {
+    pub fn mark_on_scene(&mut self, seat_key: &str) {
+        self.on_scene_seats.insert(seat_key.to_string());
+    }
+
+    /// Records a `"resolved"` call from `seat_key` at `height`. Ignores calls from units not yet
+    /// on scene. Returns `Some(start_height)` once a majority of on-scene seated units agree.
+    pub fn record_resolved(&mut self, seat_key: &str, height: u32) -> Option<u32> {
+        if let Some(h) = self.resolved_at {
+            return Some(h);
+        }
+        if !self.on_scene_seats.contains(seat_key) {
+            return None;
+        }
+        self.resolved_votes.insert(seat_key.to_string());
+        if !self.on_scene_seats.is_empty()
+            && 2 * self.resolved_votes.len() > self.on_scene_seats.len()
+        {
+            self.resolved_at = Some(height);
+            return Some(height);
+        }
+        None
+    }
+
+    pub fn resolved_at(&self) -> Option<u32> {
+        self.resolved_at
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +641,61 @@ mod tests {
         assert_eq!(open_channel(&k_coord, "case42", "scene", &ct), None);
         // Wrong key fails
         assert_eq!(open_channel(&k_scene, "case42", "coord", &ct), None);
+    }
+
+    #[test]
+    fn q5_position_track_enforces_mode_speed_and_closing_motion() {
+        use crate::seat_rank::TravelMode;
+        let alert = (13.6920, -89.2170);
+        // Walking responder moving ~40 m closer in 25 s (~1.6 m/s <= 2.5 m/s) -> EnRouteOrPresent
+        let walk_ok = vec![
+            SignedPos { lat: 13.6960, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            SignedPos { lat: 13.6956, lon: -89.2170, accuracy_m: 10.0, at_secs: 1025 },
+        ];
+        assert_eq!(
+            verify_position_track(TravelMode::Walk, alert.0, alert.1, &walk_ok),
+            PosTrackVerdict::EnRouteOrPresent
+        );
+
+        // Spoofed walker teleporting 300 m in 10 s (~25 m/s > 2.5 m/s) -> FalseLocation (Q5)
+        let walk_spoof = vec![
+            SignedPos { lat: 13.6960, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            SignedPos { lat: 13.6933, lon: -89.2170, accuracy_m: 10.0, at_secs: 1010 },
+        ];
+        assert!(matches!(
+            verify_position_track(TravelMode::Walk, alert.0, alert.1, &walk_spoof),
+            PosTrackVerdict::FalseLocation { .. }
+        ));
+
+        // Same jump in a car (300 m / 10 s = 30 m/s <= 40 m/s) -> EnRouteOrPresent
+        assert_eq!(
+            verify_position_track(TravelMode::Car, alert.0, alert.1, &walk_spoof),
+            PosTrackVerdict::EnRouteOrPresent
+        );
+
+        // Stationary couch-sitter 500 m away -> NotMoving
+        let couch = vec![
+            SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1040 },
+        ];
+        assert_eq!(
+            verify_position_track(TravelMode::Walk, alert.0, alert.1, &couch),
+            PosTrackVerdict::NotMoving
+        );
+    }
+
+    #[test]
+    fn resolved_tracker_requires_majority_of_on_scene_seats_only() {
+        let mut rt = ResolvedTracker::default();
+        rt.mark_on_scene("seat1");
+        rt.mark_on_scene("seat2");
+        rt.mark_on_scene("seat3");
+        // En-route seat not on scene is ignored
+        assert_eq!(rt.record_resolved("seat_enroute", 100), None);
+        // 1 of 3 on-scene seats is not a majority
+        assert_eq!(rt.record_resolved("seat1", 101), None);
+        // 2 of 3 on-scene seats starts the endpoint clock at 102
+        assert_eq!(rt.record_resolved("seat2", 102), Some(102));
+        assert_eq!(rt.resolved_at(), Some(102));
     }
 }

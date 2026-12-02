@@ -60,6 +60,7 @@ object NativeBridge {
     external fun sendCoordPost(caseId: String, text: String)
     external fun sendSceneCall(caseId: String, call: String, detail: String)
     external fun sendAddUnitMember(caseId: String, memberDeviceKey: String, role: String)
+    external fun sendCancelAlert(caseId: String, reason: String)
     external fun sendVote(
         caseId: String,
         classesJson: String,
