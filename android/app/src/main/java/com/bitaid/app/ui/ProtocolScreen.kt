@@ -82,10 +82,13 @@ private val PROTOCOL_SECTIONS = listOf(
                 "Get the covered person out, secure the place, give first aid, and deal with the threat: from scaring " +
                 "it off, to holding the aggressor for handover, to neutralising it when it is lethal. Recovering what " +
                 "was taken counts too.",
-            "Citizen's arrest is allowed" to
-                "Holding someone the footage shows committing the crime is within the protocol. Hold only as long as " +
-                "needed, or until handover to the authorities, and never past the case's endpoint. Releasing at the " +
-                "endpoint is never a failure.",
+            "The ground you act on" to
+                "The same ground private security already works on: legitimate defence of yourself and of third " +
+                "parties, reasonable force to stop an aggression in progress, and citizen's arrest of someone the " +
+                "footage shows committing the crime. Bitaid adds no powers beyond these, and forbids none of them.",
+            "Holding someone" to
+                "Hold only as long as needed, or until handover to the authorities, and never past the case's " +
+                "endpoint. Releasing at the endpoint is never a failure.",
             "Bounty for the attempt, reward for the result" to
                 "The arrival bounty pays whoever intervened or documented, whether or not it worked. The outcome reward " +
                 "pays only for an outcome actually achieved against a real threat by the endpoint (or a good-faith " +
@@ -121,8 +124,8 @@ private val PROTOCOL_SECTIONS = listOf(
                 "accordingly.",
             "No immunity" to
                 "What local law makes of the same act is outside the protocol. You can meet every Bitaid rule and still " +
-                "face a local charge, and the same footage that proves the threat can be used against you. Citizen " +
-                "detention and self-defence rules differ by place: that exposure is yours (and your insurer's), so " +
+                "face a local charge, and the same footage that proves the threat can be used against you. How far " +
+                "defence of others, reasonable force and citizen detention reach differs by place: that exposure is yours (and your insurer's), so " +
                 "price it into the cases you accept.",
             "The caller sets no limits on force" to
                 "An alert names an endpoint and a price, never how far force may go. Every use of force is your own act, " +
