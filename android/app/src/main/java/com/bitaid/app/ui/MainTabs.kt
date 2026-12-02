@@ -113,12 +113,17 @@ data class AppFormState(
     val sosFallback: String = "hold",
     val normalPin: String = "",
     val duressPin: String = "",
+    val stateEmergencyEnabled: Boolean = false,
+    val stateEmergencyNumber: String = "",
+    val stateEmergencyLabel: String = "",
     val fiatCurrency: String = "USD",
     val appearance: String = "system",
 )
 
 @Composable
 fun MainAppScaffold(
+    selectedRole: String,
+    onSwitchRole: (String) -> Unit,
     activeTab: String,
     onSelectTab: (String) -> Unit,
     snap: AppSnapshot,
@@ -146,6 +151,8 @@ fun MainAppScaffold(
     onRaiseAlert: (triggerKind: String, touchToFireMs: Long) -> Unit,
     onGestureAbandoned: (triggerKind: String) -> Unit,
     onSendCallerUpdate: (kind: String, body: String) -> Unit,
+    onPickEmergencyContact: () -> Unit,
+    onCallStateEmergency: () -> Unit,
     onStopRole: () -> Unit,
     onToggleDuty: (Boolean) -> Unit,
     onAcceptAlert: (AlertPrompt) -> Unit,
@@ -172,22 +179,12 @@ fun MainAppScaffold(
         return
     }
 
-    var enRouteMinimizedCase by remember { mutableStateOf<String?>(null) }
     val activeLoc = snap.location
-    if (activeTab == "responder" && activeLoc != null && enRouteMinimizedCase != activeLoc.caseId) {
-        EnRouteTakeoverScreen(
-            snap = snap,
-            location = activeLoc,
-            responderPos = mapCenter,
-            navAppLabel = navAppLabel,
-            navPrivacyAck = navPrivacyAck,
-            onConfirmNavPrivacy = onConfirmNavPrivacy,
-            onNavigate = onOpenMaps,
-            onReleaseSeat = onReleaseSeat,
-            onSubmitVote = onSubmitVote,
-            onMinimizeToStatus = { enRouteMinimizedCase = activeLoc.caseId },
-        )
-        return
+    // Auto-jump to the Emergency tab when a new case's verified location arrives in Responder mode.
+    LaunchedEffect(activeLoc?.caseId) {
+        if (activeLoc != null && selectedRole == "responder") {
+            onSelectTab("emergency")
+        }
     }
 
     var alarmPulseActive by remember(snap.alert?.caseId) { mutableStateOf(snap.alert != null) }
@@ -208,6 +205,9 @@ fun MainAppScaffold(
         }
     }
 
+    val hasActiveEmergency = activeLoc != null || snap.alert != null || snap.ballotDue != null
+    val hasConnectActivity = snap.sceneMessages.isNotEmpty() || snap.coordMessages.isNotEmpty() || snap.callerUpdates.isNotEmpty()
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -223,39 +223,70 @@ fun MainAppScaffold(
     Scaffold(
         containerColor = BitaidBg,
         bottomBar = {
-            BitaidBottomBar(activeTab = activeTab, onSelectTab = onSelectTab)
+            BitaidBottomBar(
+                selectedRole = selectedRole,
+                activeTab = activeTab,
+                hasActiveEmergency = hasActiveEmergency,
+                hasConnectActivity = hasConnectActivity,
+                onSelectTab = onSelectTab,
+            )
         },
     ) { innerPadding ->
+        if (activeTab == "emergency" && activeLoc != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                EnRouteTakeoverScreen(
+                    snap = snap,
+                    location = activeLoc,
+                    responderPos = mapCenter,
+                    navAppLabel = navAppLabel,
+                    navPrivacyAck = navPrivacyAck,
+                    onConfirmNavPrivacy = onConfirmNavPrivacy,
+                    onNavigate = onOpenMaps,
+                    onReleaseSeat = onReleaseSeat,
+                    onSubmitVote = onSubmitVote,
+                    onMinimizeToStatus = { onSelectTab("responder") },
+                )
+            }
+        } else {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             StatusHeaderBar(
                 snap = snap,
-                isCallerTab = activeTab == "caller",
+                isCallerMode = selectedRole == "caller",
                 isDarkTheme = isDarkTheme,
+                isSettingsOpen = activeTab == "settings",
                 onToggleQuickTheme = onToggleQuickTheme,
+                onOpenSettings = {
+                    if (activeTab == "settings") {
+                        onSelectTab(selectedRole)
+                    } else {
+                        onSelectTab("settings")
+                    }
+                },
             )
 
-            // a case screen that was put aside stays one tap away, from any tab, until the case ends
-            if (activeLoc != null && enRouteMinimizedCase == activeLoc.caseId) {
+            // Quick return banner if responder is on another tab while a case is active
+            if (activeLoc != null && selectedRole == "responder") {
                 Button(
-                    onClick = {
-                        enRouteMinimizedCase = null
-                        if (activeTab != "responder") onSelectTab("responder")
-                    },
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                    shape = RoundedCornerShape(16.dp),
+                    onClick = { onSelectTab("emergency") },
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
                 ) {
                     Text(
-                        text = if (snap.ballotDue != null) "Back to your case: your vote is due" else "Back to your case",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        text = if (snap.ballotDue != null) "Active case: your vote is due" else "Return to active case",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }
@@ -311,6 +342,7 @@ fun MainAppScaffold(
                     onGestureTriggered = onBeginSos,
                     onGestureAbandoned = onGestureAbandoned,
                     onSendUpdate = onSendCallerUpdate,
+                    onCallStateEmergency = onCallStateEmergency,
                     onCancel = onStopRole,
                 )
                 "responder" -> ResponderHomeBody(
@@ -333,7 +365,21 @@ fun MainAppScaffold(
                     onOpenMaps = onOpenMaps,
                     onSubmitVote = onSubmitVote,
                 )
+                "protocol" -> ProtocolScreenBody(isCallerMode = selectedRole == "caller")
+                "connect" -> ConnectScreenBody(
+                    snap = snap,
+                    onGoToEmergency = { onSelectTab("emergency") },
+                )
+                "emergency" -> EmergencyEmptyOrAlertBody(
+                    snap = snap,
+                    onAcceptAlert = onAcceptAlert,
+                    onDeclineAlert = onDeclineAlert,
+                    onSubmitVote = onSubmitVote,
+                    onGoHome = { onSelectTab("responder") },
+                )
                 else -> SettingsTabBody(
+                    selectedRole = selectedRole,
+                    onSwitchRole = onSwitchRole,
                     snap = snap,
                     form = form,
                     onFormChange = onFormChange,
@@ -343,6 +389,7 @@ fun MainAppScaffold(
                     onCopyPhonePubkey = onCopyPhonePubkey,
                     onDownloadRegionMap = onDownloadRegionMap,
                     onDeleteOfflineMap = onDeleteOfflineMap,
+                    onPickEmergencyContact = onPickEmergencyContact,
                     onOpenPermissions = onOpenPermissions,
                     onScanQr = onScanQr,
                     onPasteConfig = onPasteConfig,
@@ -350,6 +397,7 @@ fun MainAppScaffold(
                     onRunOnboardingAgain = onRunOnboardingAgain,
                 )
             }
+        }
         }
     }
     if (alarmPulseActive && snap.alert != null) {
@@ -409,7 +457,13 @@ private fun EmergencyAlarmPulseTopOverlay(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun BitaidBottomBar(activeTab: String, onSelectTab: (String) -> Unit) {
+private fun BitaidBottomBar(
+    selectedRole: String,
+    activeTab: String,
+    hasActiveEmergency: Boolean,
+    hasConnectActivity: Boolean,
+    onSelectTab: (String) -> Unit,
+) {
     Surface(
         color = BitaidCard,
         tonalElevation = 0.dp,
@@ -420,45 +474,100 @@ private fun BitaidBottomBar(activeTab: String, onSelectTab: (String) -> Unit) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 10.dp),
+                    .padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                BottomTabItem(
-                    label = "Ask for help",
-                    selected = activeTab == "caller",
-                    icon = { selected ->
-                        BitaidCallerIcon(
-                            size = 24.dp,
-                            handsetColor = if (selected) BitaidDark else BitaidMuted,
-                            accentColor = if (selected) BitaidOrange else BitaidMuted,
-                        )
-                    },
-                    onClick = { onSelectTab("caller") },
-                )
-                BottomTabItem(
-                    label = "Help others",
-                    selected = activeTab == "responder",
-                    icon = { selected ->
-                        BitaidShieldIcon(
-                            size = 24.dp,
-                            shieldColor = if (selected) BitaidOrange else BitaidMuted,
-                        )
-                    },
-                    onClick = { onSelectTab("responder") },
-                )
-                BottomTabItem(
-                    label = "Settings",
-                    selected = activeTab == "settings",
-                    icon = { selected ->
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = "Settings",
-                            tint = if (selected) BitaidDark else BitaidMuted,
-                            modifier = Modifier.size(24.dp),
-                        )
-                    },
-                    onClick = { onSelectTab("settings") },
-                )
+                if (selectedRole == "caller") {
+                    BottomTabItem(
+                        label = "Ask for help",
+                        selected = activeTab == "caller",
+                        icon = { selected ->
+                            BitaidCallerIcon(
+                                size = 24.dp,
+                                handsetColor = if (selected) BitaidDark else BitaidMuted,
+                                accentColor = if (selected) BitaidOrange else BitaidMuted,
+                            )
+                        },
+                        onClick = { onSelectTab("caller") },
+                    )
+                    BottomTabItem(
+                        label = "Protocol",
+                        selected = activeTab == "protocol",
+                        icon = { selected ->
+                            ProtocolTabIcon(
+                                size = 24.dp,
+                                color = if (selected) BitaidOrange else BitaidMuted,
+                            )
+                        },
+                        onClick = { onSelectTab("protocol") },
+                    )
+                    BottomTabItem(
+                        label = "Settings",
+                        selected = activeTab == "settings",
+                        icon = { selected ->
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "Settings",
+                                tint = if (selected) BitaidDark else BitaidMuted,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        },
+                        onClick = { onSelectTab("settings") },
+                    )
+                } else {
+                    // Responder bottom bar: Home · Protocol · Connect · Emergency
+                    BottomTabItem(
+                        label = "Home",
+                        selected = activeTab == "responder",
+                        icon = { selected ->
+                            BitaidShieldIcon(
+                                size = 24.dp,
+                                shieldColor = if (selected) BitaidOrange else BitaidMuted,
+                            )
+                        },
+                        onClick = { onSelectTab("responder") },
+                    )
+                    BottomTabItem(
+                        label = "Protocol",
+                        selected = activeTab == "protocol",
+                        icon = { selected ->
+                            ProtocolTabIcon(
+                                size = 24.dp,
+                                color = if (selected) BitaidOrange else BitaidMuted,
+                            )
+                        },
+                        onClick = { onSelectTab("protocol") },
+                    )
+                    BottomTabItem(
+                        label = "Connect",
+                        selected = activeTab == "connect",
+                        badge = hasConnectActivity,
+                        icon = { selected ->
+                            ConnectTabIcon(
+                                size = 24.dp,
+                                color = if (selected) BitaidOrange else BitaidMuted,
+                            )
+                        },
+                        onClick = { onSelectTab("connect") },
+                    )
+                    BottomTabItem(
+                        label = "Emergency",
+                        selected = activeTab == "emergency",
+                        badge = hasActiveEmergency,
+                        badgeColor = BitaidRed,
+                        icon = { selected ->
+                            EmergencyTabIcon(
+                                size = 24.dp,
+                                color = when {
+                                    hasActiveEmergency -> BitaidRed
+                                    selected -> BitaidOrange
+                                    else -> BitaidMuted
+                                },
+                            )
+                        },
+                        onClick = { onSelectTab("emergency") },
+                    )
+                }
             }
         }
     }
@@ -468,6 +577,8 @@ private fun BitaidBottomBar(activeTab: String, onSelectTab: (String) -> Unit) {
 private fun BottomTabItem(
     label: String,
     selected: Boolean,
+    badge: Boolean = false,
+    badgeColor: Color = BitaidOrange,
     icon: @Composable (Boolean) -> Unit,
     onClick: () -> Unit,
 ) {
@@ -475,15 +586,26 @@ private fun BottomTabItem(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 4.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        icon(selected)
+        Box {
+            icon(selected)
+            if (badge) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .align(Alignment.TopEnd)
+                        .clip(CircleShape)
+                        .background(badgeColor),
+                )
+            }
+        }
         Text(
             text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             color = if (selected) BitaidDark else BitaidMuted,
         )
     }
@@ -492,35 +614,91 @@ private fun BottomTabItem(
 @Composable
 private fun StatusHeaderBar(
     snap: AppSnapshot,
-    isCallerTab: Boolean,
+    isCallerMode: Boolean,
     isDarkTheme: Boolean,
+    isSettingsOpen: Boolean,
     onToggleQuickTheme: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
+    val isLive = snap.status == ServiceStatus.ON_DUTY ||
+        snap.status == ServiceStatus.ACTIVE_CASE ||
+        snap.status == ServiceStatus.CALLER_READY
+    val isConnecting = snap.status == ServiceStatus.CONNECTING ||
+        snap.status == ServiceStatus.BOOTSTRAPPING_TOR
+    val isFault = snap.status == ServiceStatus.FAULT
+
     val label = when (snap.status) {
-        ServiceStatus.OFF_DUTY -> if (isCallerTab) "Not connected" else "Off duty"
-        ServiceStatus.BOOTSTRAPPING_TOR -> "Connecting privately"
-        ServiceStatus.CONNECTING -> "Connecting"
-        ServiceStatus.ON_DUTY -> "On duty"
-        ServiceStatus.CALLER_READY -> "Ready to ask for help"
-        ServiceStatus.ACTIVE_CASE -> if (isCallerTab) "Help requested" else "Responding"
-        ServiceStatus.FAULT -> "Stopped: needs attention"
+        ServiceStatus.OFF_DUTY -> if (isCallerMode) "Offline" else "Off duty"
+        ServiceStatus.BOOTSTRAPPING_TOR -> "Tor…"
+        ServiceStatus.CONNECTING -> "Connecting…"
+        ServiceStatus.ON_DUTY -> "Connected"
+        ServiceStatus.CALLER_READY -> "Connected"
+        ServiceStatus.ACTIVE_CASE -> if (isCallerMode) "Alert live" else "In case"
+        ServiceStatus.FAULT -> "Attention"
     }
-    val dotColor = when (snap.status) {
-        ServiceStatus.ON_DUTY, ServiceStatus.ACTIVE_CASE, ServiceStatus.CALLER_READY -> BitaidGreen
-        ServiceStatus.CONNECTING, ServiceStatus.BOOTSTRAPPING_TOR -> BitaidOrange
-        ServiceStatus.FAULT -> BitaidRed
+    val dotColor = when {
+        isLive -> BitaidStatusGreen
+        isConnecting -> BitaidOrange
+        isFault -> BitaidRed
         else -> BitaidMuted
     }
+    val pillBg = when {
+        isLive -> BitaidStatusGreen.copy(alpha = if (isDarkTheme) 0.22f else 0.16f)
+        isConnecting -> BitaidOrange.copy(alpha = 0.16f)
+        isFault -> BitaidRed.copy(alpha = 0.16f)
+        else -> BitaidCard
+    }
+    val pillBorder = when {
+        isLive -> BitaidStatusGreen
+        isConnecting -> BitaidOrange
+        isFault -> BitaidRed
+        else -> BitaidBorder
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        BitaidLogoLockup(markSize = 26.dp, fontSizeSp = 22f)
+        BitaidLogoLockup(markSize = 24.dp, fontSizeSp = 21f)
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            // High-visibility status pill with glowing green light when connected
+            Surface(
+                shape = RoundedCornerShape(99.dp),
+                color = pillBg,
+                border = BorderStroke(if (isLive || isFault) 1.5.dp else 1.dp, pillBorder),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(dotColor.copy(alpha = if (isLive) 0.35f else 0.18f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
+                    }
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                }
+            }
+            // Quick light/dark toggle
             Surface(
                 modifier = Modifier
                     .clip(CircleShape)
@@ -530,7 +708,7 @@ private fun StatusHeaderBar(
                 border = BorderStroke(1.dp, BitaidBorder),
             ) {
                 Box(
-                    modifier = Modifier.size(32.dp),
+                    modifier = Modifier.size(34.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -540,34 +718,84 @@ private fun StatusHeaderBar(
                     )
                 }
             }
+            // Top-right Settings button (keeps role switch & config 1 tap away without crowding bottom bar)
             Surface(
-                shape = RoundedCornerShape(99.dp),
-                color = BitaidCard,
-                border = BorderStroke(1.dp, BitaidBorder),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenSettings),
+                shape = CircleShape,
+                color = if (isSettingsOpen) BitaidOrange.copy(alpha = 0.18f) else BitaidCard,
+                border = BorderStroke(if (isSettingsOpen) 1.5.dp else 1.dp, if (isSettingsOpen) BitaidOrange else BitaidBorder),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Box(
+                    modifier = Modifier.size(34.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
+                    Icon(
+                        imageVector = Icons.Outlined.Settings,
+                        contentDescription = "Settings",
+                        tint = if (isSettingsOpen) BitaidOrange else BitaidDark,
+                        modifier = Modifier.size(19.dp),
                     )
-                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
                 }
             }
         }
-    }
-    if (snap.statusDetail.isNotBlank() && !snap.statusDetail.equals(label, ignoreCase = true)) {
-        Text(snap.statusDetail, fontSize = 13.sp, color = BitaidMuted)
     }
     if ((snap.status == ServiceStatus.CONNECTING || snap.status == ServiceStatus.BOOTSTRAPPING_TOR) &&
         snap.lastProgress.isNotBlank()
     ) {
         Text(snap.lastProgress, fontSize = 12.sp, color = BitaidMuted, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun EmergencyEmptyOrAlertBody(
+    snap: AppSnapshot,
+    onAcceptAlert: (AlertPrompt) -> Unit,
+    onDeclineAlert: (AlertPrompt) -> Unit,
+    onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
+    onGoHome: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        snap.alert?.let { a ->
+            IncomingAlertCard(
+                alert = a,
+                fiatQuote = snap.fiatQuote,
+                onGo = { onAcceptAlert(a) },
+                onPass = { onDeclineAlert(a) },
+            )
+        }
+        snap.ballotDue?.let { bp ->
+            BallotDueCard(prompt = bp, onSubmitVote = onSubmitVote)
+        }
+        if (snap.alert == null && snap.ballotDue == null) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("No active emergency", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                    Text(
+                        "When you accept an alert, this tab opens your live map, turn-by-turn navigation, caller triage updates, and voting screen.",
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = BitaidMuted,
+                    )
+                    OutlinedButton(
+                        onClick = onGoHome,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.5.dp, BitaidOrange),
+                    ) {
+                        Text("Back to Responder Home", color = BitaidDark, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -582,6 +810,7 @@ private fun CallerTabBody(
     onGestureTriggered: (String, Long) -> Unit,
     onGestureAbandoned: (String) -> Unit,
     onSendUpdate: (String, String) -> Unit,
+    onCallStateEmergency: () -> Unit,
     onCancel: () -> Unit,
 ) {
     when {
@@ -590,6 +819,9 @@ private fun CallerTabBody(
                 snap = snap,
                 normalPin = form.normalPin,
                 duressPin = form.duressPin,
+                stateEmergencyNumber = if (form.stateEmergencyEnabled) form.stateEmergencyNumber else "",
+                stateEmergencyLabel = form.stateEmergencyLabel,
+                onCallStateEmergency = onCallStateEmergency,
                 onSendUpdate = onSendUpdate,
                 onRealCancel = onCancel,
             )
@@ -975,6 +1207,8 @@ internal fun BallotDueCard(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsTabBody(
+    selectedRole: String,
+    onSwitchRole: (String) -> Unit,
     snap: AppSnapshot,
     form: AppFormState,
     onFormChange: (AppFormState) -> Unit,
@@ -984,19 +1218,18 @@ private fun SettingsTabBody(
     onCopyPhonePubkey: () -> Unit,
     onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
     onDeleteOfflineMap: () -> Unit,
+    onPickEmergencyContact: () -> Unit,
     onOpenPermissions: () -> Unit,
     onScanQr: () -> Unit,
     onPasteConfig: () -> Unit,
     onCopyReport: () -> Unit,
     onRunOnboardingAgain: () -> Unit,
 ) {
+    var openCategory by remember { mutableStateOf("") }
     var showRpcEditor by remember { mutableStateOf(false) }
     var rpcInput by remember { mutableStateOf("") }
     var showRpcPlain by remember { mutableStateOf(false) }
-    var showPro by remember { mutableStateOf(false) }
     var showAutoAcceptDialog by remember { mutableStateOf(false) }
-    var showAdvanced by remember { mutableStateOf(false) }
-    var showDetails by remember { mutableStateOf(false) }
     var customMapUrl by remember { mutableStateOf("") }
     var customMapSha by remember { mutableStateOf("") }
 
@@ -1032,8 +1265,46 @@ private fun SettingsTabBody(
         )
     }
 
-    // Connection card
-    SettingsCard("Connection", "How this phone reaches your own Bitaid node at home.") {
+    Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+
+    // 1. Mode & Role (separated from bottom bar)
+    SettingsCategoryCard(
+        title = "App mode",
+        summary = if (selectedRole == "caller") "Caller (Ask for help)" else "Responder (Help others)",
+        expanded = openCategory == "role",
+        onToggle = { openCategory = if (openCategory == "role") "" else "role" },
+    ) {
+        Text(
+            "Switch between Responder and Caller modes. Keeps the bottom menu focused on your current role.",
+            fontSize = 12.sp,
+            color = BitaidMuted,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("responder" to "Responder", "caller" to "Caller").forEach { (role, label) ->
+                val sel = selectedRole == role
+                OutlinedButton(
+                    onClick = { onSwitchRole(role) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(label, fontSize = 14.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+    }
+
+    // 2. Connection & Home Node
+    val connSummary = if (form.peer.isNotBlank() && form.coreKey.isNotBlank()) "Paired · ${form.name}" else "Not paired"
+    SettingsCategoryCard(
+        title = "Connection & home node",
+        summary = connSummary,
+        expanded = openCategory == "connection",
+        onToggle = { openCategory = if (openCategory == "connection") "" else "connection" },
+    ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = onScanQr,
@@ -1067,10 +1338,43 @@ private fun SettingsTabBody(
         PlainField("Starting block (optional)", "Recent block trusted as starting point (height:hash).", form.anchor) {
             onFormChange(form.copy(anchor = it))
         }
+        if (phonePubkeyHex.length == 64) {
+            HorizontalDivider(color = BitaidBorder)
+            Text("This phone's key (for Core BITAID_OWN_KEYS_FILE)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            val qrBmp = remember(phonePubkeyHex) { encodeQrBitmap(phonePubkeyHex, 240) }
+            if (qrBmp != null) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.White,
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Image(
+                            bitmap = qrBmp.asImageBitmap(),
+                            contentDescription = "Phone identity public key QR",
+                            modifier = Modifier.padding(10.dp).size(140.dp),
+                        )
+                    }
+                }
+            }
+            Text(phonePubkeyHex, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = BitaidMuted)
+            OutlinedButton(
+                onClick = onCopyPhonePubkey,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, BitaidBorder),
+            ) {
+                Text("Copy phone key", color = BitaidDark)
+            }
+        }
     }
 
-    // Wallet card
-    SettingsCard("Wallet", "Where your bond and payouts come from. Stored encrypted on this phone.") {
+    // 3. Wallet
+    SettingsCategoryCard(
+        title = "Wallet",
+        summary = if (rpcStored) "Encrypted · ${form.wallet}" else "Not set",
+        expanded = openCategory == "wallet",
+        onToggle = { openCategory = if (openCategory == "wallet") "" else "wallet" },
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1117,179 +1421,19 @@ private fun SettingsTabBody(
         }
     }
 
-    // This phone's identity key card (register in Core's BITAID_OWN_KEYS_FILE for owner ask budget)
-    if (phonePubkeyHex.length == 64) {
-        SettingsCard(
-            "This phone's key",
-            "Register this public key on your home Core (BITAID_OWN_KEYS_FILE) so this phone gets priority owner rate limits instead of stranger limits.",
-        ) {
-            val qrBmp = remember(phonePubkeyHex) { encodeQrBitmap(phonePubkeyHex, 280) }
-            if (qrBmp != null) {
-                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color.White,
-                        border = BorderStroke(1.dp, BitaidBorder),
-                    ) {
-                        Image(
-                            bitmap = qrBmp.asImageBitmap(),
-                            contentDescription = "Phone identity public key QR",
-                            modifier = Modifier
-                                .padding(10.dp)
-                                .size(150.dp),
-                        )
-                    }
-                }
-            }
-            Text(
-                text = phonePubkeyHex,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                color = BitaidMuted,
-            )
-            OutlinedButton(
-                onClick = onCopyPhonePubkey,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.5.dp, BitaidBorder),
-            ) {
-                Text("Copy phone key", color = BitaidDark)
-            }
-        }
+    // 4. Caller safety & optional state emergency call
+    val stateCallSummary = if (form.stateEmergencyEnabled && form.stateEmergencyNumber.isNotBlank()) {
+        "Auto-dial ${form.stateEmergencyNumber}"
+    } else {
+        "State call off"
     }
-
-    // Offline regional OpenStreetMap card (downloaded once over Tor, Mapsforge header checked + optional SHA-256)
-    SettingsCard(
-        "Offline street map",
-        "Downloaded once over Tor and rendered 100% offline with zero network calls. Built-in regions check the Mapsforge file header; supply a dated SHA-256 below for full digest verification. Map data © OpenStreetMap contributors (ODbL).",
+    SettingsCategoryCard(
+        title = "Caller safety & SOS",
+        summary = "${if (form.sosFallback == "pattern") "Pattern" else "Hold"} · $stateCallSummary",
+        expanded = openCategory == "caller",
+        onToggle = { openCategory = if (openCategory == "caller") "" else "caller" },
     ) {
-        val ms = snap.offlineMap
-        if (ms.installedMapPath != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "Installed: ${ms.installedRegionName ?: "Regional map"}",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = BitaidDark,
-                )
-                OutlinedButton(onClick = onDeleteOfflineMap, shape = RoundedCornerShape(10.dp)) {
-                    Text("Delete", color = BitaidRed)
-                }
-            }
-        } else {
-            OfflineMapStore.REGIONS.forEach { reg ->
-                OutlinedButton(
-                    onClick = {
-                        onDownloadRegionMap(reg.id, reg.name, reg.defaultUrl, reg.sha256)
-                    },
-                    enabled = ms.downloadingRegionId == null,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, BitaidBorder),
-                ) {
-                    Text(
-                        "Download ${reg.name} (~${reg.approxMb} MB over Tor)",
-                        color = BitaidDark,
-                        fontSize = 13.sp,
-                    )
-                }
-            }
-        }
-        PlainField("Custom archivist / .onion .map URL (optional)", "Use a local or archivist mirror over Tor.", customMapUrl) {
-            customMapUrl = it
-        }
-        PlainField("Expected SHA-256 (optional)", "64-hex digest; download is deleted if it does not match.", customMapSha) {
-            customMapSha = it
-        }
-        if (customMapUrl.isNotBlank()) {
-            Button(
-                onClick = {
-                    onDownloadRegionMap("custom", "Custom region", customMapUrl.trim(), customMapSha.trim())
-                },
-                enabled = ms.downloadingRegionId == null,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
-            ) {
-                Text("Download custom .map over Tor")
-            }
-        }
-        if (!ms.error.isNullOrBlank()) {
-            Text(ms.error, fontSize = 12.sp, color = BitaidRed)
-        }
-    }
-
-    // Appearance card (System / Light / Dark)
-    SettingsCard(
-        "Appearance",
-        "Choose Light, Dark, or follow your phone's system setting.",
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (code, label) ->
-                val sel = form.appearance.equals(code, ignoreCase = true)
-                OutlinedButton(
-                    onClick = { onFormChange(form.copy(appearance = code)) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
-                    ),
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = 13.sp,
-                        color = BitaidDark,
-                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                    )
-                }
-            }
-        }
-    }
-
-    // Display currency card (display-only fiat; protocol always stays in sats)
-    SettingsCard(
-        "Display currency",
-        "Approximate fiat shown next to sats (display only). All escrows, signing, and auto-accept minimums stay strictly in sats. Fetched over Tor.",
-    ) {
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            FiatQuote.SUPPORTED_CURRENCIES.forEach { cur ->
-                val sel = form.fiatCurrency.equals(cur, ignoreCase = true)
-                OutlinedButton(
-                    onClick = { onFormChange(form.copy(fiatCurrency = cur)) },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
-                    ),
-                ) {
-                    Text(
-                        text = cur,
-                        fontSize = 13.sp,
-                        color = BitaidDark,
-                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                    )
-                }
-            }
-        }
-        val quote = snap.fiatQuote
-        val rateLine = if (quote != null) {
-            val staleNote = if (quote.isStale()) " (${quote.ageLabel()})" else " (updated ${quote.timeLabel()})"
-            val unsureNote = if (quote.unsure) " — sources differ >2%" else ""
-            "1 BTC ≈ ${FiatQuote.formatMoney(quote.pricePerBtc, quote.currency)}$staleNote$unsureNote"
-        } else {
-            "No cached rate yet — fetched automatically over Tor while in foreground."
-        }
-        Text(rateLine, fontSize = 12.sp, color = BitaidMuted)
-    }
-
-    // Caller SOS & PIN settings card
-    SettingsCard("Caller safety & SOS trigger", "Fingerprint is always the primary trigger. Choose your backup gesture and optional cancel/duress PINs.") {
+        Text("Backup SOS trigger (fingerprint is primary)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             listOf("hold" to "Press-and-hold", "pattern" to "! lock pattern").forEach { (code, label) ->
                 val sel = form.sosFallback == code
@@ -1309,123 +1453,247 @@ private fun SettingsTabBody(
         PlainField("Cancel PIN (optional)", "Required when tapping 'I'm safe now'.", form.normalPin, KeyboardType.NumberPassword) {
             onFormChange(form.copy(normalPin = it))
         }
-        PlainField("Duress PIN (optional)", "If forced to cancel, looks cancelled on screen while silently keeping the alert active.", form.duressPin, KeyboardType.NumberPassword) {
+        PlainField("Duress PIN (optional)", "Looks cancelled on screen while silently keeping the alert active.", form.duressPin, KeyboardType.NumberPassword) {
             onFormChange(form.copy(duressPin = it))
+        }
+        HorizontalDivider(color = BitaidBorder)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Also dial emergency number", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                Text(
+                    "Optional. Opens your dialer with a chosen number (e.g. 112, 911, or a contact) when you send a Bitaid alert. Bitaid keeps recording. Uses cellular network outside Tor.",
+                    fontSize = 11.sp,
+                    color = BitaidMuted,
+                )
+            }
+            Switch(
+                checked = form.stateEmergencyEnabled,
+                onCheckedChange = { onFormChange(form.copy(stateEmergencyEnabled = it)) },
+                colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
+            )
+        }
+        if (form.stateEmergencyEnabled) {
+            OutlinedButton(
+                onClick = onPickEmergencyContact,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, BitaidOrange),
+            ) {
+                val lbl = if (form.stateEmergencyLabel.isNotBlank()) {
+                    "Picked: ${form.stateEmergencyLabel} — Change contact"
+                } else {
+                    "Pick from contacts"
+                }
+                Text(lbl, color = BitaidDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+            PlainField(
+                label = "Emergency phone number",
+                help = "Enter 112, 911, local security, or pick a contact above.",
+                value = form.stateEmergencyNumber,
+                keyboardType = KeyboardType.Phone,
+            ) {
+                onFormChange(form.copy(stateEmergencyNumber = it))
+            }
         }
     }
 
-    // Collapsible: For professional responders
-    OutlinedButton(
-        onClick = { showPro = !showPro },
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+    // 5. Responder & Auto-Accept
+    SettingsCategoryCard(
+        title = "Responder & auto-accept",
+        summary = "${if (form.autoAccept) "Auto ON" else "Auto off"} · ${form.travelMode} · ${form.reachM} m",
+        expanded = openCategory == "responder",
+        onToggle = { openCategory = if (openCategory == "responder") "" else "responder" },
     ) {
-        Text(
-            if (showPro) "Hide professional responder settings" else "For professional responders (auto-accept)",
-            color = BitaidDark,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Accept automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            Switch(
+                checked = form.autoAccept,
+                onCheckedChange = { wantOn ->
+                    if (wantOn && !form.autoAcceptAck) {
+                        showAutoAcceptDialog = true
+                    } else {
+                        onFormChange(form.copy(autoAccept = wantOn))
+                    }
+                },
+                colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
+            )
+        }
+        PlainField("Listening reach (metres)", "How far around you this phone listens for alerts (default 1500 m).", form.reachM, KeyboardType.Number) {
+            onFormChange(form.copy(reachM = it))
+        }
+        Text("Travel mode (for ETA ranking)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("walk" to "Walk", "bike" to "Bike", "car" to "Car").forEach { (code, label) ->
+                val sel = form.travelMode.equals(code, ignoreCase = true)
+                OutlinedButton(
+                    onClick = { onFormChange(form.copy(travelMode = code)) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(label, fontSize = 13.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+        PlainField("Maximum distance (metres)", "For automatic acceptance (true distance + GPS accuracy).", form.maxDistanceM, KeyboardType.Number) {
+            onFormChange(form.copy(maxDistanceM = it))
+        }
+        PlainField("Minimum deposit (sats)", "For automatic acceptance. Cheaper alerts still reach you by hand.", form.minDeposit, KeyboardType.Number) {
+            onFormChange(form.copy(minDeposit = it))
+        }
+        PlainField("Minimum reward (sats)", "For automatic acceptance. Cheaper alerts still reach you by hand.", form.minReward, KeyboardType.Number) {
+            onFormChange(form.copy(minReward = it))
+        }
+        PlainField("Minimum bounty (sats)", "Applies to all alerts.", form.minBounty, KeyboardType.Number) {
+            onFormChange(form.copy(minBounty = it))
+        }
     }
-    if (showPro) {
-        SettingsCard("Automatic acceptance", "Off by default. Ballots are never cast automatically.") {
+
+    // 6. Maps & Display
+    val mapSummary = snap.offlineMap.installedRegionName ?: "No offline map"
+    SettingsCategoryCard(
+        title = "Maps & display",
+        summary = "${form.appearance} · ${form.fiatCurrency} · $mapSummary",
+        expanded = openCategory == "display",
+        onToggle = { openCategory = if (openCategory == "display") "" else "display" },
+    ) {
+        Text("Appearance", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (code, label) ->
+                val sel = form.appearance.equals(code, ignoreCase = true)
+                OutlinedButton(
+                    onClick = { onFormChange(form.copy(appearance = code)) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(label, fontSize = 13.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+        HorizontalDivider(color = BitaidBorder)
+        Text("Display currency (approximate, protocol stays in sats)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FiatQuote.SUPPORTED_CURRENCIES.forEach { cur ->
+                val sel = form.fiatCurrency.equals(cur, ignoreCase = true)
+                OutlinedButton(
+                    onClick = { onFormChange(form.copy(fiatCurrency = cur)) },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(cur, fontSize = 13.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+        val quote = snap.fiatQuote
+        val rateLine = if (quote != null) {
+            val staleNote = if (quote.isStale()) " (${quote.ageLabel()})" else " (updated ${quote.timeLabel()})"
+            val unsureNote = if (quote.unsure) " — sources differ >2%" else ""
+            "1 BTC ≈ ${FiatQuote.formatMoney(quote.pricePerBtc, quote.currency)}$staleNote$unsureNote"
+        } else {
+            "No cached rate yet — fetched automatically over Tor while in foreground."
+        }
+        Text(rateLine, fontSize = 12.sp, color = BitaidMuted)
+        HorizontalDivider(color = BitaidBorder)
+        Text("Offline street map (downloaded once over Tor)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        val ms = snap.offlineMap
+        if (ms.installedMapPath != null) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("Accept automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                Switch(
-                    checked = form.autoAccept,
-                    onCheckedChange = { wantOn ->
-                        if (wantOn && !form.autoAcceptAck) {
-                            showAutoAcceptDialog = true
-                        } else {
-                            onFormChange(form.copy(autoAccept = wantOn))
-                        }
-                    },
-                    colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
-                )
-            }
-            PlainField("Listening reach (metres)", "How far around you this phone listens for alerts (default 1500 m).", form.reachM, KeyboardType.Number) {
-                onFormChange(form.copy(reachM = it))
-            }
-            Text("Travel mode (for ETA ranking)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                listOf("walk" to "Walk", "bike" to "Bike", "car" to "Car").forEach { (code, label) ->
-                    val sel = form.travelMode.equals(code, ignoreCase = true)
-                    OutlinedButton(
-                        onClick = { onFormChange(form.copy(travelMode = code)) },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
-                        ),
-                    ) {
-                        Text(label, fontSize = 13.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
-                    }
+                Text("Installed: ${ms.installedRegionName ?: "Regional map"}", fontSize = 13.sp, color = BitaidDark)
+                OutlinedButton(onClick = onDeleteOfflineMap, shape = RoundedCornerShape(10.dp)) {
+                    Text("Delete", color = BitaidRed)
                 }
             }
-            PlainField("Maximum distance (metres)", "For automatic acceptance (true distance + GPS accuracy).", form.maxDistanceM, KeyboardType.Number) {
-                onFormChange(form.copy(maxDistanceM = it))
-            }
-            PlainField("Minimum deposit (sats)", "For automatic acceptance. Cheaper alerts still reach you by hand.", form.minDeposit, KeyboardType.Number) {
-                onFormChange(form.copy(minDeposit = it))
-            }
-            PlainField("Minimum reward (sats)", "For automatic acceptance. Cheaper alerts still reach you by hand.", form.minReward, KeyboardType.Number) {
-                onFormChange(form.copy(minReward = it))
-            }
-            PlainField("Minimum bounty (sats)", "Applies to all alerts.", form.minBounty, KeyboardType.Number) {
-                onFormChange(form.copy(minBounty = it))
+        } else {
+            OfflineMapStore.REGIONS.forEach { reg ->
+                OutlinedButton(
+                    onClick = { onDownloadRegionMap(reg.id, reg.name, reg.defaultUrl, reg.sha256) },
+                    enabled = ms.downloadingRegionId == null,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, BitaidBorder),
+                ) {
+                    Text("Download ${reg.name} (~${reg.approxMb} MB over Tor)", color = BitaidDark, fontSize = 13.sp)
+                }
             }
         }
-    }
-
-    // Collapsible: Test network & manual coords
-    OutlinedButton(
-        onClick = { showAdvanced = !showAdvanced },
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-    ) {
-        Text(if (showAdvanced) "Hide test network & overrides" else "Show test network & location overrides", color = BitaidMuted)
-    }
-    if (showAdvanced) {
-        SettingsCard("Test network & overrides", "Leave coordinates blank to use GPS.") {
-            PlainField("Pool name", "bitaid or tor1", form.pool) { onFormChange(form.copy(pool = it)) }
-            PlainField("Amount scale (BITAID_SAT_SCALE)", "1 for local/custom signet, 100 for anchored.", form.satScale, KeyboardType.Number) {
-                onFormChange(form.copy(satScale = it))
-            }
-            PlainField("Time scale (BITAID_TIME_SCALE)", "1 for 20 s signet, 30 for 10 min blocks.", form.timeScale, KeyboardType.Number) {
-                onFormChange(form.copy(timeScale = it))
-            }
-            PlainField("Manual latitude", "Optional override", form.lat) { onFormChange(form.copy(lat = it)) }
-            PlainField("Manual longitude", "Optional override", form.lon) { onFormChange(form.copy(lon = it)) }
-            Text(
-                text = "Manual coordinates have no GPS fix age, so automatic acceptance stays off (manual accept still works).",
-                fontSize = 11.sp,
-                color = BitaidMuted,
-            )
+        PlainField("Custom .onion .map URL (optional)", "Use a local or archivist mirror over Tor.", customMapUrl) {
+            customMapUrl = it
         }
-    }
-
-    // Collapsible: Technical Details (Checks & Logs)
-    OutlinedButton(
-        onClick = { showDetails = !showDetails },
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-    ) {
-        Text(if (showDetails) "Hide details (checks & logs)" else "Show details (checks & logs)", color = BitaidMuted)
-    }
-    if (showDetails) {
-        SettingsCard("What this phone has verified", "${snap.passed} passed, ${snap.failed} failed") {
+        PlainField("Expected SHA-256 (optional)", "64-hex digest.", customMapSha) {
+            customMapSha = it
+        }
+        if (customMapUrl.isNotBlank()) {
             Button(
-                onClick = onCopyReport,
+                onClick = { onDownloadRegionMap("custom", "Custom region", customMapUrl.trim(), customMapSha.trim()) },
+                enabled = ms.downloadingRegionId == null,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
             ) {
-                Text("Copy report")
+                Text("Download custom .map over Tor")
             }
+        }
+        if (!ms.error.isNullOrBlank()) {
+            Text(ms.error, fontSize = 12.sp, color = BitaidRed)
+        }
+    }
+
+    // 7. Advanced, Testnet & Diagnostics
+    SettingsCategoryCard(
+        title = "Advanced & diagnostics",
+        summary = "Pool ${form.pool} · ${snap.passed} passed, ${snap.failed} failed",
+        expanded = openCategory == "advanced",
+        onToggle = { openCategory = if (openCategory == "advanced") "" else "advanced" },
+    ) {
+        PlainField("Pool name", "bitaid or tor1", form.pool) { onFormChange(form.copy(pool = it)) }
+        PlainField("Amount scale (BITAID_SAT_SCALE)", "1 for local/custom signet, 100 for anchored.", form.satScale, KeyboardType.Number) {
+            onFormChange(form.copy(satScale = it))
+        }
+        PlainField("Time scale (BITAID_TIME_SCALE)", "1 for 20 s signet, 30 for 10 min blocks.", form.timeScale, KeyboardType.Number) {
+            onFormChange(form.copy(timeScale = it))
+        }
+        PlainField("Manual latitude", "Optional override", form.lat) { onFormChange(form.copy(lat = it)) }
+        PlainField("Manual longitude", "Optional override", form.lon) { onFormChange(form.copy(lon = it)) }
+        Text(
+            text = "Manual coordinates disable automatic acceptance (manual accept still works).",
+            fontSize = 11.sp,
+            color = BitaidMuted,
+        )
+        HorizontalDivider(color = BitaidBorder)
+        Button(
+            onClick = onCopyReport,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+        ) {
+            Text("Copy diagnostic report")
+        }
+        if (snap.checks.isNotEmpty()) {
             Text(
-                text = snap.checks.takeLast(40).joinToString("\n") { c ->
+                text = snap.checks.takeLast(30).joinToString("\n") { c ->
                     val tag = if (c.ok) "PASS" else "FAIL"
                     val tail = if (c.detail.isNotBlank()) " (${c.detail})" else ""
                     "[$tag] ${c.what}$tail"
@@ -1434,9 +1702,11 @@ private fun SettingsTabBody(
                 fontSize = 11.sp,
                 color = BitaidDark,
             )
+        }
+        if (snap.logs.isNotEmpty()) {
             HorizontalDivider(color = BitaidBorder)
             Text(
-                text = snap.logs.takeLast(40).joinToString("\n"),
+                text = snap.logs.takeLast(30).joinToString("\n"),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.sp,
                 color = BitaidMuted,
@@ -1452,27 +1722,49 @@ private fun SettingsTabBody(
             Text("Permissions checklist", color = BitaidOrange, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         }
         TextButton(onClick = onRunOnboardingAgain) {
-            Text("Run first-time setup again", color = BitaidMuted, fontSize = 13.sp)
+            Text("Run setup again", color = BitaidMuted, fontSize = 13.sp)
         }
     }
 }
 
 @Composable
-private fun SettingsCard(
+private fun SettingsCategoryCard(
     title: String,
-    subtitle: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     content: @Composable () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         color = BitaidCard,
-        border = BorderStroke(1.dp, BitaidBorder),
+        border = BorderStroke(if (expanded) 1.5.dp else 1.dp, if (expanded) BitaidOrange else BitaidBorder),
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
-            Text(subtitle, fontSize = 13.sp, color = BitaidMuted)
-            content()
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggle),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                    Text(summary, fontSize = 12.sp, color = BitaidMuted)
+                }
+                Text(
+                    text = if (expanded) "▴" else "▾",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (expanded) BitaidOrange else BitaidMuted,
+                )
+            }
+            if (expanded) {
+                HorizontalDivider(color = BitaidBorder)
+                content()
+            }
         }
     }
 }

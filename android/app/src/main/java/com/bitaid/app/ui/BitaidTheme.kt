@@ -32,6 +32,7 @@ val BitaidAlwaysDark = Color(0xFF19191C)
 val BitaidAlwaysLight = Color(0xFFF5F4F1)
 val BitaidRed = Color(0xFFC62828)
 val BitaidGreen = Color(0xFF2E7D32)
+val BitaidStatusGreen = Color(0xFF18D65A)
 
 data class BitaidPalette(
     val isDark: Boolean,
@@ -279,5 +280,82 @@ fun BitaidShieldIcon(
         quad(-1f, 48f, 1f, 0f)
         quad(1f, 0f, -1f, 48f)
         quad(-1f, 48f, -1f, 48f)
+    }
+}
+
+/** Clipboard / rules icon for the Protocol bottom tab. */
+@Composable
+fun ProtocolTabIcon(
+    color: Color,
+    size: Dp = 24.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension / 24f
+        val st = Stroke(width = 1.9f * s, cap = StrokeCap.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(5f * s, 4f * s),
+            size = androidx.compose.ui.geometry.Size(14f * s, 17f * s),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.5f * s, 2.5f * s),
+            style = st,
+        )
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(9f * s, 2.5f * s),
+            size = androidx.compose.ui.geometry.Size(6f * s, 3f * s),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.2f * s, 1.2f * s),
+            style = st,
+        )
+        drawLine(color, Offset(8.5f * s, 10f * s), Offset(15.5f * s, 10f * s), strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+        drawLine(color, Offset(8.5f * s, 13.5f * s), Offset(15.5f * s, 13.5f * s), strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+        drawLine(color, Offset(8.5f * s, 17f * s), Offset(13f * s, 17f * s), strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+    }
+}
+
+/** Three connected nodes icon for the Connect (chat rooms) bottom tab. */
+@Composable
+fun ConnectTabIcon(
+    color: Color,
+    size: Dp = 24.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension / 24f
+        val st = Stroke(width = 1.9f * s, cap = StrokeCap.Round)
+        val top = Offset(12f * s, 6f * s)
+        val left = Offset(6f * s, 17.5f * s)
+        val right = Offset(18f * s, 17.5f * s)
+        drawLine(color, top, left, strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+        drawLine(color, top, right, strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+        drawLine(color, left, right, strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+        drawCircle(color, radius = 2.6f * s, center = top, style = st)
+        drawCircle(color, radius = 2.6f * s, center = left, style = st)
+        drawCircle(color, radius = 2.6f * s, center = right, style = st)
+    }
+}
+
+/** Beacon / siren icon for the Emergency (active case) bottom tab. */
+@Composable
+fun EmergencyTabIcon(
+    color: Color,
+    size: Dp = 24.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val s = this.size.minDimension / 24f
+        val st = Stroke(width = 1.9f * s, cap = StrokeCap.Round)
+        val dome = Path().apply {
+            moveTo(6.5f * s, 17.5f * s)
+            lineTo(7.5f * s, 11.5f * s)
+            cubicTo(8f * s, 8f * s, 16f * s, 8f * s, 16.5f * s, 11.5f * s)
+            lineTo(17.5f * s, 17.5f * s)
+            close()
+        }
+        drawPath(dome, color = color, style = st)
+        drawLine(color, Offset(4.5f * s, 20.5f * s), Offset(19.5f * s, 20.5f * s), strokeWidth = 2f * s, cap = StrokeCap.Round)
+        drawLine(color, Offset(12f * s, 3f * s), Offset(12f * s, 5.5f * s), strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+        drawLine(color, Offset(4.5f * s, 6.5f * s), Offset(6.5f * s, 8f * s), strokeWidth = 1.8f * s, cap = StrokeCap.Round)
+        drawLine(color, Offset(19.5f * s, 6.5f * s), Offset(17.5f * s, 8f * s), strokeWidth = 1.8f * s, cap = StrokeCap.Round)
     }
 }
