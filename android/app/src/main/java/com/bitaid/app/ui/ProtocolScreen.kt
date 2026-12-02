@@ -37,82 +37,165 @@ private data class ProtocolRuleSection(
     val bullets: List<Pair<String, String>>,
 )
 
+// Content follows the v6 specification: §5.2 (seats), §10 (arbitration), §11.2 (evidence),
+// §11.4 (intervention), §11.5 (cancel), §11.6 (use of force), §14.4 (law). Keep it in step with
+// the paper; it is the paper's rules in short, not a separate policy.
 private val PROTOCOL_SECTIONS = listOf(
     ProtocolRuleSection(
         id = "nap",
         badge = "CORE",
-        title = "Non-Aggression Principle (NAP)",
-        summary = "The standard every responder must follow on scene.",
+        title = "The standard: non-aggression",
+        summary = "Who started the force, and what yours was for.",
         highlight = true,
         bullets = listOf(
-            "Defense of the innocent only" to
-                "Intervene strictly to stop ongoing or imminent aggression against a caller, or to render urgent medical/safety aid.",
-            "Necessary & proportionate force" to
-                "Use only the minimum force needed to stop the threat. Never retaliate, pursue after the threat ends, or initiate force against non-aggressors.",
-            "No intervention in misuse" to
-                "If the caller started the fight, staged the alert, or called to harass someone, do not intervene — document safely and mark misuse in your ballot.",
-            "Accountability" to
-                "Excess force forfeits your payout and exposes your responder bond to arbitration.",
+            "The principle" to
+                "No one may initiate force against a person or their property. Force used in answer to it is not aggression: " +
+                "protecting the victim, stopping the threat, recovering what was taken. Every case is judged on that: " +
+                "who initiated the force and who answered it, as the footage shows.",
+            "The threat must be real, and you must see it" to
+                "Go all out only once the threat is observable from where you stand: an act, a weapon, someone fleeing with " +
+                "what they took. The caller saying \"that's him\" is not enough, nor is another responder's fire (take cover " +
+                "and look). Until then act with caution: shield, extract, separate, record.",
+            "Mis-targeting is the line" to
+                "Force on someone who was clearly no threat costs everything: expulsion for good, your bond and your " +
+                "insurer's first layer. Being the client never defines the threat; the caller can be the aggressor.",
+            "Force is judged by its purpose, not its size" to
+                "No cap on escalation beyond chivalry and the law where you are. Lethal force against a lethal threat, " +
+                "while it lasts, is aid. Out of bounds whatever the size: punishment, revenge, humiliation, torture, " +
+                "forcing a confession or information, hurting or killing someone already subdued.",
+            "Stop when the threat stops" to
+                "Force continues only until the threat is actually suppressed, not just assumed to be: a restrained " +
+                "person can still run or bite. A blow that overruns the threat in the heat of a fight costs a margin; " +
+                "hurting someone for anything but the aid costs the bond.",
+            "The doubt goes to you" to
+                "When the footage leaves a question open, the answer is the one that clears the responder. Penalties " +
+                "need footage that shows the departure plainly.",
+        ),
+    ),
+    ProtocolRuleSection(
+        id = "goal",
+        badge = "GOAL",
+        title = "What you are there to achieve",
+        summary = "The objectives the caller pays for.",
+        bullets = listOf(
+            "Objectives" to
+                "Get the covered person out, secure the place, give first aid, and deal with the threat: from scaring " +
+                "it off, to holding the aggressor for handover, to neutralising it when it is lethal. Recovering what " +
+                "was taken counts too.",
+            "Citizen's arrest is allowed" to
+                "Holding someone the footage shows committing the crime is within the protocol. Hold only as long as " +
+                "needed, or until handover to the authorities, and never past the case's endpoint. Releasing at the " +
+                "endpoint is never a failure.",
+            "Bounty for the attempt, reward for the result" to
+                "The arrival bounty pays whoever intervened or documented, whether or not it worked. The outcome reward " +
+                "pays only for an outcome actually achieved against a real threat by the endpoint (or a good-faith " +
+                "share if you tried and it failed through no fault of yours).",
+        ),
+    ),
+    ProtocolRuleSection(
+        id = "rec",
+        badge = "REC",
+        title = "Recording is mandatory",
+        summary = "Every unit documents. The footage audits every act.",
+        bullets = listOf(
+            "Record from arrival to the endpoint" to
+                "What no source captured cannot be found true. No footage of your presence and your act means no pay, " +
+                "and no defence if your force is questioned.",
+            "Proof, not stories" to
+                "The case is decided on video of what happened, not on who says what. Statements made afterwards weigh " +
+                "least and never decide anything alone. Catch the crime in progress on camera before going all out.",
+            "Documentation pays" to
+                "Being present and recording is documentation, even when your presence alone deters, and it earns " +
+                "documenter credit. Outside footage (shop CCTV, a bystander's phone) counts when uploaded with its " +
+                "origin, but never decides alone.",
+        ),
+    ),
+    ProtocolRuleSection(
+        id = "law",
+        badge = "LAW",
+        title = "Bitaid and local law",
+        summary = "It enforces no law, and protects you from none.",
+        bullets = listOf(
+            "Its own canon, not statutes" to
+                "Verdicts judge conduct by the non-aggression standard above, never by a penal code, and pay or forfeit " +
+                "accordingly.",
+            "No immunity" to
+                "What local law makes of the same act is outside the protocol. You can meet every Bitaid rule and still " +
+                "face a local charge, and the same footage that proves the threat can be used against you. Citizen " +
+                "detention and self-defence rules differ by place: that exposure is yours (and your insurer's), so " +
+                "price it into the cases you accept.",
+            "The caller sets no limits on force" to
+                "An alert names an endpoint and a price, never how far force may go. Every use of force is your own act, " +
+                "judged on its own and paid for from your bond and insurer.",
         ),
     ),
     ProtocolRuleSection(
         id = "accept",
         badge = "CASE",
-        title = "Accepting a case & boundaries",
-        summary = "Seats, ranking, releasing early, and no-show rules.",
+        title = "Accepting a case",
+        summary = "Seats, ranking, releasing and no-shows.",
         bullets = listOf(
             "Only accept if you can go now" to
-                "Accepting commits your exposure bond if you are seated. Never accept just to see the location.",
-            "20-second seating window" to
-                "Seats are ranked by track record (labor score), ETA, and bond. Unseated responders stay on standby with zero bond locked.",
-            "Can't make it? Release early" to
-                "Tap 'Release seat' before your ETA grace window to free the seat for standby with zero bond penalty (2 free timely releases per 20 cases).",
-            "Silent no-show forfeits bond" to
-                "Holding a seat without arriving or releasing forfeits your exposure bond at settlement.",
+                "Accepting commits your bond if you are seated. Never accept just to see the location.",
+            "Seats go by rank" to
+                "For about 20 seconds after the first accept, seats are ranked: established track record first, then " +
+                "arrival time (for responders with a record), then bond. It closes early only once enough established " +
+                "responders nearby have accepted. Everyone else stands by, with no bond locked.",
+            "Can't make it? Release" to
+                "Release your seat before your deadline (your stated arrival time plus the margin) and it goes to the " +
+                "best-ranked responder standing by, at no cost. Free up to two releases in twenty cases; past that, a cooldown.",
+            "Silent no-show forfeits the bond" to
+                "Holding a seat without arriving or releasing forfeits your whole exposure bond for the case.",
         ),
     ),
     ProtocolRuleSection(
         id = "pay",
         badge = "PAY",
-        title = "Pots, roles & caller cancel",
-        summary = "How the caller's locked escrows pay out.",
+        title = "Pots and cancellations",
+        summary = "How the caller's locked money pays out.",
         bullets = listOf(
-            "1 · Deposit stake" to
-                "Caller's anti-misuse bond. Returned to the caller on honest use; forfeited only on proven misuse. Never a responder payout.",
-            "2.A · Documentation / 2.B · Intervention" to
-                "Arrival bounty split by the caller's ratio among verified documenters and interveners on scene.",
-            "3 · Success reward" to
-                "Paid when the emergency is resolved, or at a good-faith share if responders tried honestly but could not resolve it.",
-            "Caller cancel after accept" to
-                "If the caller cancels after responders accept, all accepted non-released seats split the arrival bounty equally; deposit and reward return to the caller.",
+            "Deposit" to
+                "The caller's stake against misuse. Back to the caller on honest use; forfeited only on proven misuse. " +
+                "Never a responder payout.",
+            "Arrival bounty" to
+                "Split between documentation and intervention by the caller's ratio, among the units credited for each.",
+            "Outcome reward" to
+                "Paid only for an outcome achieved against a real threat; withheld otherwise.",
+            "Caller cancels" to
+                "Free only before anyone accepts. After that, every seat that hasn't released shares the arrival bounty " +
+                "equally, moving or not; the reward and deposit go back to the caller.",
         ),
     ),
     ProtocolRuleSection(
         id = "comms",
         badge = "COMMS",
-        title = "Scene channel, coordination & evidence",
-        summary = "Two separate rooms and why recording protects you.",
+        title = "Scene channel and coordination",
+        summary = "Two rooms with different members.",
         bullets = listOf(
             "Tactical scene channel" to
-                "Seated units, their UnitMembers, and the caller only. Use short safety calls (HOLD, CLEAR, CONTACT, RESOLVED).",
-            "Coordination room (all accepted)" to
-                "Seated + standby responders. Use it for handoffs or adding a closer standby as a UnitMember under your seat after confirmation.",
-            "Record on arrival" to
-                "Video/audio and your GPS track are your proof in arbitration. Transcripts are hashed onto BCAEN so nobody can rewrite what happened.",
+                "Seated units, their devices and the caller. Short safety calls: HOLD, CLEAR, CONTACT, RESOLVED.",
+            "Coordination room" to
+                "Everyone who accepted, seated or standing by: handoffs, or adding a nearer responder to your unit.",
+            "Resolved" to
+                "A majority of the seated units actually on scene (by their position tracks) calls it; that starts the " +
+                "endpoint clock.",
         ),
     ),
     ProtocolRuleSection(
         id = "vote",
         badge = "VOTE",
-        title = "Voting & arbitration",
-        summary = "How cases settle on-chain.",
+        title = "Voting and arbitration",
+        summary = "How cases settle.",
         bullets = listOf(
-            "Blind seat ballot" to
-                "When the case ends, every seated responder votes on each seat's role (Intervened, Documented, There, Absent), whether resolved, and any misuse.",
-            "Fast consensus, gated escalation" to
-                "Unanimous ballots settle directly. Disputes escalate to randomly drawn bonded arbitrators (3 → 7 → 15 → 30 → 60 → 90 gated review).",
+            "Blind attending vote" to
+                "Those who attended vote blind on each seat's role (Intervened, Documented, Present, Absent) and on " +
+                "whether the outcome was achieved. It settles the case unless a bonded party escalates within 48 hours.",
+            "Arbitration" to
+                "An escalation sends the whole case to randomly drawn bonded arbitrators, who answer the paper's checklists " +
+                "from the footage: 3 at first, then 7, 15, 31, 63… for as long as a party appeals and pays.",
             "Duress PIN" to
-                "If a caller enters a duress PIN, their screen looks cancelled while responders receive a silent DURESS alert. Never stand down on a duress alert.",
+                "A caller under duress can enter a PIN that makes the alert look cancelled while it goes on. Never " +
+                "stand down on a duress alert.",
         ),
     ),
 )
@@ -131,9 +214,9 @@ internal fun ProtocolScreenBody(isCallerMode: Boolean) {
             )
             Text(
                 text = if (isCallerMode) {
-                    "How protection, escrows, and responder boundaries work."
+                    "What responders may do, what they are paid for, and how cases are judged."
                 } else {
-                    "The rules of the game: NAP standard, seat boundaries, pay, and voting."
+                    "The non-aggression standard, your objectives, recording, the law, seats, pay and voting."
                 },
                 fontSize = 13.sp,
                 color = BitaidMuted,
