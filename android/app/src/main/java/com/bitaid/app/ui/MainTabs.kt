@@ -830,6 +830,25 @@ private fun CallerTabBody(
                 onRealCancel = onCancel,
             )
         }
+        snap.status == ServiceStatus.CALLER_READY && snap.callerSending -> {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.5.dp, BitaidRed),
+            ) {
+                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Sending your alert…", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = BitaidRed)
+                    Text(
+                        "Your SOS was received. Getting your location and sending it to responders nearby; " +
+                            "you don't need to press again.",
+                        fontSize = 14.sp,
+                        color = BitaidMuted,
+                    )
+                    Text(snap.statusDetail, fontSize = 12.sp, color = BitaidMuted)
+                }
+            }
+        }
         snap.status == ServiceStatus.CALLER_READY -> {
             CallerHomeReadyBody(
                 totalOfferSats = form.callerDeposit + form.callerBounty + form.callerReward,

@@ -99,6 +99,8 @@ data class AppSnapshot(
     val callerSentAtMs: Long = 0L,
     val callerResponders: Int = 0,
     val callerCancelling: Boolean = false,
+    /** SOS pressed, alert not out yet (GPS wait, sending). Blocks a second press and the auto re-arm. */
+    val callerSending: Boolean = false,
     val callerUpdates: List<String> = emptyList(),
     val listeningHome: String = "",
     val listeningCells: Int = 0,
@@ -211,6 +213,7 @@ object BitaidState {
                     cur.copy(
                         status = ServiceStatus.FAULT,
                         statusDetail = "FATAL: $text",
+                        callerSending = false,
                         alert = null,
                         location = null,
                         ballotDue = null,
@@ -390,6 +393,7 @@ object BitaidState {
                     cur.copy(
                         status = ServiceStatus.CALLER_READY,
                         statusDetail = "Caller ready — trigger SOS to alert",
+                        callerSending = false,
                         callerActiveCase = null,
                         callerResponders = 0,
                     )
@@ -415,6 +419,7 @@ object BitaidState {
                             "Alert sent — waiting for responders"
                         },
                         callerActiveCase = cid,
+                        callerSending = false,
                         callerSentAtMs = sentAt,
                         callerResponders = count,
                     )
@@ -478,6 +483,7 @@ object BitaidState {
                         callerActiveCase = null,
                         callerResponders = 0,
                         callerCancelling = false,
+                        callerSending = false,
                         callerUpdates = emptyList(),
                         coordMessages = emptyList(),
                         sceneMessages = emptyList(),
