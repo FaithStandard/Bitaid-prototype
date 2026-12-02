@@ -90,6 +90,7 @@ data class AppSnapshot(
     val callerActiveCase: String? = null,
     val callerSentAtMs: Long = 0L,
     val callerResponders: Int = 0,
+    val callerCancelling: Boolean = false,
     val callerUpdates: List<String> = emptyList(),
     val listeningHome: String = "",
     val listeningCells: Int = 0,
@@ -387,6 +388,9 @@ object BitaidState {
                 "CallerActive" -> {
                     val cid = obj.optString("case")
                     val count = obj.optInt("responders", 0)
+                    // Protect the caller's active case with the same inCase guard as responders
+                    // so ACTION_STOP cannot tear down the role mid-settlement (PR #50 follow-up 1).
+                    inCase = true
                     val sentAt = if (cur.callerActiveCase == cid && cur.callerSentAtMs > 0L) {
                         cur.callerSentAtMs
                     } else {
@@ -394,7 +398,13 @@ object BitaidState {
                     }
                     cur.copy(
                         status = ServiceStatus.ACTIVE_CASE,
-                        statusDetail = if (count > 0) "Help is coming ($count responder(s))" else "Alert sent — waiting for responders",
+                        statusDetail = if (cur.callerCancelling) {
+                            if (count > 0) "Cancelled — paying arrival bounty to $count responder(s)" else "Cancelling alert..."
+                        } else if (count > 0) {
+                            "Help is coming ($count responder(s))"
+                        } else {
+                            "Alert sent — waiting for responders"
+                        },
                         callerActiveCase = cid,
                         callerSentAtMs = sentAt,
                         callerResponders = count,
@@ -458,6 +468,7 @@ object BitaidState {
                         ballotDue = null,
                         callerActiveCase = null,
                         callerResponders = 0,
+                        callerCancelling = false,
                         callerUpdates = emptyList(),
                         coordMessages = emptyList(),
                         sceneMessages = emptyList(),

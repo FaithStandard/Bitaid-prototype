@@ -3568,8 +3568,10 @@ fn pump_responder_channels(
     rl: &mut crate::scene::ChannelRateLimiter,
     reg: &mut crate::scene::UnitMemberRegistry,
     resolved: &mut crate::scene::ResolvedTracker,
+    alert_point: Option<(f64, f64)>,
     seen_hist: &mut usize,
 ) {
+    resolved.set_total_seats(seats.len());
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -3671,10 +3673,36 @@ fn pump_responder_channels(
                             crate::scene::open_channel(sk, case_id, "scene", sealed)
                         {
                             if let Ok(body) = String::from_utf8(pt) {
-                                // Track on-scene presence and on-scene-only majority "resolved" (§11.5, PR #50)
+                                // Derive on-scene status strictly from Q5-verified signed position
+                                // updates (never from self-declared clear/contact calls; §11.5, PR #50).
                                 if seats.contains(&env.sender) {
-                                    if kind == "on_scene" || kind == "clear" || kind == "contact" {
-                                        resolved.mark_on_scene(&env.sender);
+                                    if kind == "pos" {
+                                        if let (Some((alat, alon)), Ok(v)) = (
+                                            alert_point,
+                                            serde_json::from_str::<serde_json::Value>(&body),
+                                        ) {
+                                            if let (Some(la), Some(lo)) =
+                                                (v["lat"].as_f64(), v["lon"].as_f64())
+                                            {
+                                                let acc = v["accuracy_m"].as_f64().unwrap_or(25.0) as f32;
+                                                let at = v["at"].as_u64().unwrap_or(now_ts);
+                                                let mode = crate::seat_rank::TravelMode::parse(
+                                                    v["mode"].as_str().unwrap_or("walk"),
+                                                );
+                                                resolved.record_position(
+                                                    &env.sender,
+                                                    mode,
+                                                    crate::scene::SignedPos {
+                                                        lat: la,
+                                                        lon: lo,
+                                                        accuracy_m: acc,
+                                                        at_secs: at,
+                                                    },
+                                                    alat,
+                                                    alon,
+                                                );
+                                            }
+                                        }
                                     } else if kind == "resolved" {
                                         if let Some(at_h) = resolved.record_resolved(&env.sender, env.height) {
                                             crate::events::emit(crate::events::Event::SceneResolved {
@@ -10157,6 +10185,7 @@ fn responder(mut n: Node) -> i32 {
                 &mut chan_rl,
                 &mut member_reg,
                 &mut resolved_tracker,
+                sealed_point,
                 &mut seen_hist,
             );
             if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =

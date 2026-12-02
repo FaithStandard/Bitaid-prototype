@@ -1070,10 +1070,22 @@ fun CallerActiveBody(
                         duressDecoyActive = true
                         onSendUpdate("duress", "Caller entered duress PIN (coerced cancel)")
                     } else if (normalPin.isEmpty() || entered == normalPin) {
+                        // Do NOT call ACTION_STOP (onRealCancel): keep the caller role running
+                        // until it closes the roster, co-signs, broadcasts Msg::Cancel, and settles
+                        // the arrival bounty (or exits immediately if 0 responders accepted).
                         snap.callerActiveCase?.let { cid ->
                             com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
                         }
-                        onRealCancel()
+                        com.bitaid.app.BitaidState.update { cur ->
+                            cur.copy(
+                                callerCancelling = true,
+                                statusDetail = if (cur.callerResponders > 0) {
+                                    "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
+                                } else {
+                                    "Cancelling alert..."
+                                },
+                            )
+                        }
                     }
                 }) {
                     Text("Confirm", color = BitaidDark, fontWeight = FontWeight.Bold)
@@ -1101,27 +1113,38 @@ fun CallerActiveBody(
                     Text("Alert sent $clock ago", color = BitaidBg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            Text(
-                text = "I'm safe now",
-                color = Color(0xFFA85A00),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clickable {
-                        if (normalPin.isEmpty() && duressPin.isEmpty()) {
-                            snap.callerActiveCase?.let { cid ->
-                                com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
+            if (!snap.callerCancelling) {
+                Text(
+                    text = "I'm safe now",
+                    color = Color(0xFFA85A00),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable {
+                            if (normalPin.isEmpty() && duressPin.isEmpty()) {
+                                snap.callerActiveCase?.let { cid ->
+                                    com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
+                                }
+                                com.bitaid.app.BitaidState.update { cur ->
+                                    cur.copy(
+                                        callerCancelling = true,
+                                        statusDetail = if (cur.callerResponders > 0) {
+                                            "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
+                                        } else {
+                                            "Cancelling alert..."
+                                        },
+                                    )
+                                }
+                            } else {
+                                showPinDialog = true
                             }
-                            onRealCancel()
-                        } else {
-                            showPinDialog = true
                         }
-                    }
-                    .padding(6.dp),
-            )
+                        .padding(6.dp),
+                )
+            }
         }
 
-        // Help is coming header
+        // Help is coming header (or cancelling settlement banner)
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -1129,9 +1152,20 @@ fun CallerActiveBody(
             border = BorderStroke(1.dp, BitaidBorder),
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Help is coming", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
                 Text(
-                    if (snap.callerResponders > 0) {
+                    if (snap.callerCancelling) "Cancelled — settling" else "Help is coming",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BitaidDark,
+                )
+                Text(
+                    if (snap.callerCancelling) {
+                        if (snap.callerResponders > 0) {
+                            "Paying the arrival bounty to ${snap.callerResponders} responder(s); keeping the app open until settlement completes."
+                        } else {
+                            "Cancelling alert before any responder accepted..."
+                        }
+                    } else if (snap.callerResponders > 0) {
                         "${snap.callerResponders} responder(s) confirmed and on the way"
                     } else {
                         "Alert broadcast — waiting for responders to confirm"
