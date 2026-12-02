@@ -327,8 +327,8 @@ class BitaidService : Service() {
                 put("--deposit"); put(cfg.callerDeposit.toString())
                 put("--bounty"); put(cfg.callerBounty.toString())
                 put("--intervener-pct"); put(cfg.callerIntervenerPct.toString())
-                // 20 s ranking window (PR #48 §5.2): collects accepts, ranks Labor-Score-first,
-                // seats top N, and places remaining responders on standby.
+                // 20 s joining window (capped stretch 60 s): speed-first seating closes as soon as
+                // max_signers accept; ranking (labor -> ETA band -> bond -> hash) orders the standby queue.
                 put("--window"); put("20")
                 put("--reward"); put(cfg.callerReward.toString())
             }

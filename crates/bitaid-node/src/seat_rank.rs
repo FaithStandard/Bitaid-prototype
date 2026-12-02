@@ -366,7 +366,8 @@ pub fn replay_responder_standings(
                 acc.releases.entry(env.sender.clone()).or_insert(h);
             }
             Msg::Cancel { at_height, .. } => {
-                if acc.caller.as_ref().is_none_or(|c| c == &env.sender) {
+                // Require known caller (never accept Cancel when acc.caller is None)
+                if acc.caller.as_ref().is_some_and(|c| c == &env.sender) {
                     acc.cancelled_at.get_or_insert((*at_height).max(env.height));
                 }
             }
@@ -461,6 +462,21 @@ pub fn replay_responder_standings(
         };
 
         if ballots.is_empty() {
+            // Cancelled case settled via decide_cancel (no ballots): 0 Labor Score, no no-show
+            // for non-released seats; explicit releases still count in the 20-case window.
+            if let Some(cancel_h) = acc.cancelled_at {
+                for pk in &final_seats {
+                    let entry = out.entry(pk.clone()).or_default();
+                    if let Some(&rel_h) = acc.releases.get(pk) {
+                        entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
+                    } else {
+                        entry
+                            .1
+                            .record(cancel_h, SettledSeatOutcome::AttendedOrExcused);
+                    }
+                }
+                continue;
+            }
             // Unsettled / open case: still record explicit timely releases by seated responders.
             for pk in &final_seats {
                 if let Some(&rel_h) = acc.releases.get(pk) {
@@ -499,10 +515,8 @@ pub fn replay_responder_standings(
             };
             let entry = out.entry(pk.clone()).or_default();
             if attended {
-                // Cancellation payouts earn 0 Labor Score (§11.5, PR #50)
-                if acc.cancelled_at.is_none() || is_panel {
-                    entry.0 = entry.0.saturating_add(1);
-                }
+                // Ballots settled a real threat: earn +1 Labor Score
+                entry.0 = entry.0.saturating_add(1);
                 entry
                     .1
                     .record(settled_h, SettledSeatOutcome::AttendedOrExcused);

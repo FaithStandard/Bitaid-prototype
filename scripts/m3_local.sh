@@ -116,6 +116,13 @@ if [ -n "${RELEASE_PROMOTE:-}" ]; then
   R2X="--bond 4000000"
   R3X="--accept-delay-ms 3000"   # after r1 and r2, so the caller seats {r1, r2} and r3 waits on standby
   CX="$CX --max-signers 2 --hold-incident --preconf-wait-secs 6 --preconf-batch-secs 2"
+elif [ -n "${CANCEL_AFTER_SEAT:-}" ]; then
+  # PR #50: caller cancels after seating; every accepted non-released seat (r1 and r2) shares the
+  # arrival bounty equally (no movement exclusion), while reward & deposit return to caller (0 labor).
+  R1X="$R1X --bond 4000000 --wait-cancel"
+  R2X="--bond 4000000 --wait-cancel"
+  R3X="--accept-delay-ms 3000"
+  CX="$CX --max-signers 2 --cancel-after-seat"
 else
   R2X=""
   R3X="--bad-partial --accept-delay-ms 300"

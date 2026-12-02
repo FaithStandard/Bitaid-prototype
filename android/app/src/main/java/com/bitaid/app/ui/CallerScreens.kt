@@ -1066,9 +1066,13 @@ fun CallerActiveBody(
                     showPinDialog = false
                     if (duressPin.isNotEmpty() && entered == duressPin) {
                         // Duress PIN: show decoy cancelled screen, silently alert responders!
+                        // NEVER emits sendCancelAlert (Msg::Cancel) on duress PIN (§5.1, PR #50).
                         duressDecoyActive = true
                         onSendUpdate("duress", "Caller entered duress PIN (coerced cancel)")
                     } else if (normalPin.isEmpty() || entered == normalPin) {
+                        snap.callerActiveCase?.let { cid ->
+                            com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
+                        }
                         onRealCancel()
                     }
                 }) {
@@ -1105,6 +1109,9 @@ fun CallerActiveBody(
                 modifier = Modifier
                     .clickable {
                         if (normalPin.isEmpty() && duressPin.isEmpty()) {
+                            snap.callerActiveCase?.let { cid ->
+                                com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
+                            }
                             onRealCancel()
                         } else {
                             showPinDialog = true
