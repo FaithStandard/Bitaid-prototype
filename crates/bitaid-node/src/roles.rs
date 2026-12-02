@@ -1935,6 +1935,14 @@ fn pool_member(mut n: Node) -> i32 {
                     // the template's incident transaction for this roster, whose roster this member
                     // checked; from now on the roster cannot be replaced
                     cosigned.insert(case_id.clone());
+                    // If caller cancelled before co-signing completed (PR #50), schedule cancel attestation now
+                    if let Some(&ch) = cancelled.get(case_id) {
+                        if !done.contains(case_id) && !esc.contains_key(case_id) {
+                            ready_at
+                                .entry(case_id.clone())
+                                .or_insert(ch + a.template.dispute_blocks);
+                        }
+                    }
                     let tree = a.funding_tree();
                     txbuild::scriptspend_digest(
                         &t,
@@ -3559,6 +3567,7 @@ fn pump_responder_channels(
     scene_key: Option<&[u8; 32]>,
     rl: &mut crate::scene::ChannelRateLimiter,
     reg: &mut crate::scene::UnitMemberRegistry,
+    resolved: &mut crate::scene::ResolvedTracker,
     seen_hist: &mut usize,
 ) {
     let now_ts = std::time::SystemTime::now()
@@ -3662,6 +3671,20 @@ fn pump_responder_channels(
                             crate::scene::open_channel(sk, case_id, "scene", sealed)
                         {
                             if let Ok(body) = String::from_utf8(pt) {
+                                // Track on-scene presence and on-scene-only majority "resolved" (§11.5, PR #50)
+                                if seats.contains(&env.sender) {
+                                    if kind == "on_scene" || kind == "clear" || kind == "contact" {
+                                        resolved.mark_on_scene(&env.sender);
+                                    } else if kind == "resolved" {
+                                        if let Some(at_h) = resolved.record_resolved(&env.sender, env.height) {
+                                            crate::events::emit(crate::events::Event::SceneResolved {
+                                                node: n.name.clone(),
+                                                case: case_id.to_string(),
+                                                at_height: at_h,
+                                            });
+                                        }
+                                    }
+                                }
                                 crate::events::emit(crate::events::Event::SceneMessage {
                                     node: n.name.clone(),
                                     case: case_id.to_string(),
@@ -8292,6 +8315,7 @@ fn caller(mut n: Node) -> i32 {
     let window = Duration::from_secs(template.joining_window as u64);
     let mut end = alert_t + Duration::from_secs(crate::reply(600));
     let mut first_accept = None;
+    let mut cancelled_early: Option<String> = None;
     while Instant::now() < end && accepts.len() < max {
         // Flush any live caller triage/text/audio/duress updates to confirmed responders.
         while let Some(crate::commands::Command::CallerUpdate { kind, body }) =
@@ -8304,28 +8328,39 @@ fn caller(mut n: Node) -> i32 {
                 send_update_to(&mut n, r_hex, &kind, &body);
             }
         }
-        // Normal-PIN cancellation before seats close (§11.5, PR #50): owes no one anything
+        // Normal-PIN cancellation (§11.5, PR #50):
+        // - With 0 accepts: free cancel, nothing owed.
+        // - With >=1 accept: close roster immediately, co-sign incident, and settle via decide_cancel
+        //   (arrival bounty split equally among accepted seats; reward & deposit back to caller).
         if let Some(crate::commands::Command::CancelAlert { reason, .. }) =
             crate::commands::take(Duration::ZERO, |x| {
                 matches!(x, crate::commands::Command::CancelAlert { .. })
             })
         {
-            let h = light
-                .as_ref()
-                .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
-                .unwrap_or_else(|| n.rpc.height());
-            n.send_case(
-                &c,
-                &[],
-                Msg::Cancel {
-                    case_id: c.clone(),
-                    at_height: h,
-                    reason: reason.clone(),
-                },
-                false,
-            );
-            n.log(&format!("CANCEL sent before seating ({reason}) at height {h}"));
-            return n.summary();
+            if accepts.is_empty() {
+                let h = light
+                    .as_ref()
+                    .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                    .unwrap_or_else(|| n.rpc.height());
+                n.send_case(
+                    &c,
+                    &[],
+                    Msg::Cancel {
+                        case_id: c.clone(),
+                        at_height: h,
+                        reason: reason.clone(),
+                    },
+                    false,
+                );
+                n.log(&format!("CANCEL sent before any accept ({reason}) at height {h}"));
+                return n.summary();
+            }
+            n.log(&format!(
+                "CANCEL requested with {} accept(s) ({reason}): closing roster to settle arrival bounty",
+                accepts.len()
+            ));
+            cancelled_early = Some(reason);
+            break;
         }
         let left = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
         let got = n.wait(left, |env, ev| match &env.msg {
@@ -8436,7 +8471,8 @@ fn caller(mut n: Node) -> i32 {
                 }
                 if first_accept.is_none() {
                     first_accept = Some(alert_t.elapsed());
-                    end = Instant::now() + window.max(alert_t.elapsed() * 3);
+                    // Cap stretch at 60 s so slow first accepts never stall roster closure for minutes
+                    end = Instant::now() + window.max((alert_t.elapsed() * 3).min(Duration::from_secs(60)));
                 }
                 n.log(&format!(
                     "accepted by {} (bond {}, eta {} s)",
@@ -9005,12 +9041,33 @@ fn caller(mut n: Node) -> i32 {
     };
 
     // ------------------------------------------------ evidence, then wait for settlement
-    upload_evidence(
-        &mut n,
-        &a,
-        &archivists,
-        num("--footage-kib", 512usize) * 1024,
-    );
+    let cancel_reason = cancelled_early.or_else(|| {
+        flag("--cancel-after-seat").then(|| "test cancel after seat".to_string())
+    });
+    if let Some(reason) = cancel_reason {
+        let h = light
+            .as_ref()
+            .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+            .unwrap_or_else(|| n.rpc.height());
+        n.send_case(
+            &c,
+            &[],
+            Msg::Cancel {
+                case_id: c.clone(),
+                at_height: h,
+                reason: reason.clone(),
+            },
+            false,
+        );
+        n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
+    } else {
+        upload_evidence(
+            &mut n,
+            &a,
+            &archivists,
+            num("--footage-kib", 512usize) * 1024,
+        );
+    }
     let Some(paid) = settle(&mut n, &a, &set, &view, true) else {
         return n.summary();
     };
@@ -9630,6 +9687,7 @@ fn responder(mut n: Node) -> i32 {
     let mut scene_key: Option<[u8; 32]>;
     let mut chan_rl = crate::scene::ChannelRateLimiter::default();
     let mut member_reg = crate::scene::UnitMemberRegistry::default();
+    let mut resolved_tracker = crate::scene::ResolvedTracker::default();
     let mut seen_hist: usize = 0;
     let mut saw_standby = false;
     let mut pending_roster: Option<Rostered> = None;
@@ -10002,6 +10060,32 @@ fn responder(mut n: Node) -> i32 {
         inc.is_some() && live,
         &inc.unwrap_or_default(),
     );
+    if flag("--wait-cancel") {
+        let got_cancel = n.wait(secs(120), |env, _| match &env.msg {
+            Msg::Cancel { case_id, reason, .. } if *case_id == c && env.sender == caller_id => {
+                Some(reason.clone())
+            }
+            _ => None,
+        });
+        n.check(
+            "caller cancelled after seating; settling arrival bounty without a vote",
+            got_cancel.is_some(),
+            &got_cancel.unwrap_or_default(),
+        );
+        let paid = settle(&mut n, &a, &set, &view, flag("--broadcast"));
+        let bounty_split = paid.as_ref().is_some_and(|p| {
+            p.iter().any(|(pot, label)| *pot == Pot::Bounty && label.starts_with("split"))
+        });
+        let reward_caller = paid.as_ref().is_some_and(|p| {
+            p.iter().any(|(pot, label)| *pot == Pot::Reward && label == "to-caller")
+        });
+        n.check(
+            "cancel settlement: arrival bounty split equally, outcome reward returned to caller",
+            bounty_split && reward_caller,
+            &format!("{paid:?}"),
+        );
+        return n.summary();
+    }
     upload_evidence(
         &mut n,
         &a,
@@ -10064,6 +10148,7 @@ fn responder(mut n: Node) -> i32 {
                 scene_key.as_ref(),
                 &mut chan_rl,
                 &mut member_reg,
+                &mut resolved_tracker,
                 &mut seen_hist,
             );
             if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =

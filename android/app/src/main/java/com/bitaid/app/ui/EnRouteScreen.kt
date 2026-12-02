@@ -314,10 +314,11 @@ internal fun EnRouteTakeoverScreen(
             }
         }
 
-        // Confirmation-aware closer-standby prompt (§5.2, PR #49):
-        // Pre-confirmation -> one-tap timely release to seat the closer standby unit;
-        // Post-confirmation -> seats are fixed, offer UnitMember sub-hire instead.
-        snap.closerStandby?.let { offer ->
+        // Post-confirmation UnitMember sub-hire offer (§5.2, PR #49):
+        // Never prompt a seated/en-route responder to release because someone closer accepted —
+        // Release exists strictly for "Can't make it?". Only offer adding a closer standby unit
+        // under this seat's bond once the incident is confirmed.
+        snap.closerStandby?.takeIf { it.confirmed }?.let { offer ->
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -329,38 +330,26 @@ internal fun EnRouteTakeoverScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = if (offer.confirmed) {
-                            "Closer standby unit available — add to your seat?"
-                        } else {
-                            "Closer unit on standby — release your seat to it?"
-                        },
+                        text = "Closer standby unit available — add to your seat?",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = BitaidDark,
                     )
                     Text(
-                        text = if (offer.confirmed) {
-                            "Incident is confirmed (seats fixed). You can add ${offer.standbyPubkey.take(8)} as a UnitMember under your bond."
-                        } else {
-                            "Unit ${offer.standbyPubkey.take(8)} (ETA band ${offer.etaBand}) is waiting. Releasing now is free and lets the caller seat it."
-                        },
+                        text = "Incident is confirmed (seats fixed). You can add ${offer.standbyPubkey.take(8)} (ETA band ${offer.etaBand}) as a UnitMember under your bond.",
                         fontSize = 12.sp,
                         color = BitaidMuted,
                     )
                     Button(
                         onClick = {
-                            if (offer.confirmed) {
-                                NativeBridge.sendAddUnitMember(location.caseId, offer.standbyPubkey, "standby")
-                            } else {
-                                onReleaseSeat("released to closer standby unit")
-                            }
+                            NativeBridge.sendAddUnitMember(location.caseId, offer.standbyPubkey, "standby")
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
                     ) {
                         Text(
-                            text = if (offer.confirmed) "Add to my seat (UnitMember)" else "Release seat to closer unit",
+                            text = "Add to my seat (UnitMember)",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                         )

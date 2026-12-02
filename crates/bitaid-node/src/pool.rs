@@ -1007,7 +1007,29 @@ pub fn attestations(
     // once every pot has combined, keep listening (20 s: over Tor a member can lag) for the remaining members' shares: a valid
     // share for another outcome is evidence against its member and is recorded, not ignored
     let mut linger: Option<Instant> = None;
+    let mut sent_cancel = false;
     loop {
+        if !sent_cancel {
+            if let Some(crate::commands::Command::CancelAlert { reason, .. }) =
+                crate::commands::take(Duration::ZERO, |x| {
+                    matches!(x, crate::commands::Command::CancelAlert { case: cc, .. } if cc == case)
+                })
+            {
+                let h = n.tip();
+                n.send_case(
+                    case,
+                    &[],
+                    Msg::Cancel {
+                        case_id: case.to_string(),
+                        at_height: h,
+                        reason: reason.clone(),
+                    },
+                    false,
+                );
+                n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
+                sent_cancel = true;
+            }
+        }
         let all_in =
             by_pot.values().map(|v| v.len()).sum::<usize>() >= pots.len() * view.members.len();
         if done.len() == pots.len() {

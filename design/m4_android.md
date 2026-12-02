@@ -183,6 +183,10 @@ blob; the key-file path does not exist there.
 on its phone is the responder's own full node, at home and reached over Tor. The light path of §7.2 is
 for callers only.
 
+## Post-M4 / UI To-Do
+
+- **Post-alert icon-tile triage grid (caller → responder context):** Replace sequential text poll questions after an alert with a 1–2 page 2-column grid of large icon toggle tiles (e.g., *Armed Threat*, *Fire*, *Medical*, *Suspicious / Following*, *Multiple Aggressors*, *Indoors / Trapped*, *Vehicle*). The caller highlights only what applies and ignores the rest — zero sequential reading under stress — and each toggle immediately sends a compact `CallerUpdate` tag rendered as scannable icon chips at the top of the responder's `EnRouteTakeoverScreen`.
+
 ## Sources
 
 - Arti 2.6.0 (September 2026): https://blog.torproject.org/arti_2_6_0_released/
