@@ -328,7 +328,7 @@ class MainActivity : AppCompatActivity() {
                                 next.minBounty != formState.minBounty
                             formState = next
                             savePrefs()
-                            if (autoChanged && (snap.status == ServiceStatus.ON_DUTY || snap.status == ServiceStatus.STARTING)) {
+                            if (autoChanged && (snap.status == ServiceStatus.ON_DUTY || snap.status == ServiceStatus.CONNECTING || snap.status == ServiceStatus.BOOTSTRAPPING_TOR)) {
                                 NativeBridge.setAutoAccept(
                                     enabled = next.autoAccept,
                                     maxDistanceM = next.maxDistanceM.trim().toLongOrNull() ?: 0L,

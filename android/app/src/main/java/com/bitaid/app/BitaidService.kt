@@ -423,7 +423,7 @@ class BitaidService : Service() {
                             updateNotification("Seated — Incident report draft available")
                         }
                         "SceneResolved" -> {
-                            val bp = BitaidState.current.ballotDue
+                            val bp = BitaidState.snapshot.ballotDue
                             if (bp != null) {
                                 postBallotNotification(bp.remainingSecs, reminder = false)
                                 updateNotification("Case resolved — submit your Incident report")
@@ -440,7 +440,7 @@ class BitaidService : Service() {
                             } catch (_: Exception) {
                                 0L
                             }
-                            val bp = BitaidState.current.ballotDue
+                            val bp = BitaidState.snapshot.ballotDue
                             if (bp != null && bp.resolved && bp.caseId == tickCase &&
                                 remSecs in 1L..(3L * 3600L) &&
                                 ballotReminderSentForCase != tickCase
