@@ -91,7 +91,7 @@ internal fun ConnectScreenBody(
             RoomSelectorPill(
                 title = "Seats & Caller",
                 subtitle = "Tactical scene",
-                count = snap.sceneMessages.size + snap.callerUpdates.size,
+                count = snap.sceneMessages.size + snap.sceneStills.size + snap.callerUpdates.size,
                 selected = selectedRoom == "scene",
                 modifier = Modifier.weight(1f),
                 onClick = { selectedRoom = "scene" },
@@ -223,6 +223,10 @@ internal fun ConnectScreenBody(
                                 fontSize = 12.sp,
                                 color = BitaidMuted,
                             )
+                        }
+                        if (snap.sceneStills.isNotEmpty()) {
+                            HorizontalDivider(color = BitaidBorder)
+                            SceneStillStrip(stills = snap.sceneStills)
                         }
                         HorizontalDivider(color = BitaidBorder)
                         if (snap.sceneMessages.isEmpty()) {

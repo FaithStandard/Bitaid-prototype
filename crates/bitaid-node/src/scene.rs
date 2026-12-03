@@ -25,6 +25,12 @@ pub const COORD_MAX_PER_CASE: u32 = 60;
 pub const VOICE_MAX_SECS: u16 = 15;
 /// Minimum interval between voice clips per seated unit / caller (seconds).
 pub const VOICE_MIN_INTERVAL_SECS: u64 = 20;
+/// Max plaintext JSON+base64 byte length for a downscaled JPEG still on the tactical scene channel.
+pub const STILL_MAX_BYTES: usize = 60_000;
+/// Minimum interval between stills per sender/seat bucket (seconds).
+pub const STILL_MIN_INTERVAL_SECS: u64 = 15;
+/// Hard cap on stills per sender/seat per case.
+pub const STILL_MAX_PER_CASE: u32 = 20;
 /// Max delegated `UnitMember` devices a single seated unit may add per case.
 pub const MAX_UNIT_MEMBERS_PER_SEAT: usize = 8;
 /// Hard cap on client-reported GPS accuracy (metres) used in Q5 speed and on-scene radius checks.
@@ -291,6 +297,8 @@ struct SenderBucket {
     last_ts: u64,
     total_posts: u32,
     last_voice_ts: Option<u64>,
+    last_still_ts: Option<u64>,
+    total_stills: u32,
 }
 
 impl SenderBucket {
@@ -300,6 +308,8 @@ impl SenderBucket {
             last_ts: now_ts,
             total_posts: 0,
             last_voice_ts: None,
+            last_still_ts: None,
+            total_stills: 0,
         }
     }
 
@@ -326,6 +336,20 @@ impl SenderBucket {
             }
         }
         self.last_voice_ts = Some(now_ts);
+        true
+    }
+
+    fn take_still(&mut self, now_ts: u64) -> bool {
+        if self.total_stills >= STILL_MAX_PER_CASE {
+            return false;
+        }
+        if let Some(prev) = self.last_still_ts {
+            if now_ts.saturating_sub(prev) < STILL_MIN_INTERVAL_SECS {
+                return false;
+            }
+        }
+        self.last_still_ts = Some(now_ts);
+        self.total_stills += 1;
         true
     }
 }
@@ -384,6 +408,16 @@ impl ChannelRateLimiter {
                 .entry(bucket_key.to_string())
                 .or_insert_with(|| SenderBucket::new(now_ts));
             return bucket.take_voice(now_ts);
+        }
+        if kind == "still" {
+            if byte_len == 0 || byte_len > STILL_MAX_BYTES {
+                return false;
+            }
+            let bucket = self
+                .buckets
+                .entry(bucket_key.to_string())
+                .or_insert_with(|| SenderBucket::new(now_ts));
+            return bucket.take_still(now_ts);
         }
         // Priority tactical button calls (hold/challenge/shots/bang/taser) are small and bypass
         // text burst exhaustion, still capped at COORD_TEXT_MAX_BYTES.
@@ -841,5 +875,41 @@ mod tests {
         ));
         assert_eq!(rt.record_resolved("seat2", 102), Some(102));
         assert_eq!(rt.resolved_at(), Some(102));
+    }
+
+    #[test]
+    fn scene_still_enforces_size_interval_cap_and_role() {
+        let mut rl = ChannelRateLimiter::default();
+        // Standby cannot send stills on the tactical scene channel
+        assert!(!rl.allow_scene_event("standby1", false, "still", 12_000, 0, 1000));
+        // Empty or oversized stills are rejected
+        assert!(!rl.allow_scene_event("caller1", true, "still", 0, 0, 1000));
+        assert!(!rl.allow_scene_event("caller1", true, "still", STILL_MAX_BYTES + 1, 0, 1000));
+        // Valid still succeeds; second within STILL_MIN_INTERVAL_SECS is rejected
+        assert!(rl.allow_scene_event("caller1", true, "still", 24_000, 0, 1000));
+        assert!(!rl.allow_scene_event(
+            "caller1",
+            true,
+            "still",
+            24_000,
+            0,
+            1000 + STILL_MIN_INTERVAL_SECS - 1
+        ));
+        assert!(rl.allow_scene_event(
+            "caller1",
+            true,
+            "still",
+            24_000,
+            0,
+            1000 + STILL_MIN_INTERVAL_SECS
+        ));
+        // Exhaust remaining cap up to STILL_MAX_PER_CASE
+        let mut t = 1000 + STILL_MIN_INTERVAL_SECS;
+        for _ in 2..STILL_MAX_PER_CASE {
+            t += STILL_MIN_INTERVAL_SECS;
+            assert!(rl.allow_scene_event("caller1", true, "still", 10_000, 0, t));
+        }
+        // Past STILL_MAX_PER_CASE is rejected even after waiting
+        assert!(!rl.allow_scene_event("caller1", true, "still", 10_000, 0, t + 600));
     }
 }

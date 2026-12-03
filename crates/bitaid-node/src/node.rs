@@ -132,6 +132,9 @@ pub struct Node {
     last_pull: Instant,
     /// every verified message this node has read, in arrival order: replayed by `arb::Replay`
     pub history: Vec<Envelope>,
+    /// Per-case outgoing still rate limiter and pre-roster buffer (up to 2 newest stills).
+    still_rl: crate::scene::ChannelRateLimiter,
+    pending_stills: HashMap<String, VecDeque<(String, String, u64, String)>>,
     /// subscriptions whose messages only go to the history (read by replays), never to the mailbox
     history_only: std::collections::HashSet<String>,
     /// encrypted case messages whose key has not arrived yet
@@ -498,6 +501,8 @@ impl Node {
             places_read: HashMap::new(),
             last_pull: Instant::now(),
             history: vec![],
+            still_rl: crate::scene::ChannelRateLimiter::default(),
+            pending_stills: HashMap::new(),
             observer: None,
             history_only: Default::default(),
             locked: VecDeque::new(),
@@ -1242,8 +1247,103 @@ impl Node {
             crate::say!("[{}] no message read for {:.1} s: the role was busy elsewhere", self.name, gap.as_secs_f64());
         }
         let r = self.pull_inner(timeout);
+        self.drain_scene_stills();
         self.last_pull = Instant::now();
         r
+    }
+
+    /// Drains any queued `Command::SceneStill` commands from the Android app, buffering up to 2
+    /// newest stills while the case is still in the joining window (before `case_key` exists) and
+    /// publishing them encrypted on `scene_key` (`case_key`) once the roster is formed.
+    fn drain_scene_stills(&mut self) {
+        while let Some(crate::commands::Command::SceneStill {
+            case,
+            camera,
+            sha256,
+            at_secs,
+            jpeg_b64,
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::SceneStill { .. })
+        }) {
+            if let Some(&sk) = self.case_keys.get(&case) {
+                self.publish_scene_still(&case, &sk, &camera, &sha256, at_secs, &jpeg_b64);
+            } else {
+                let q = self.pending_stills.entry(case).or_default();
+                if q.len() >= 2 {
+                    q.pop_front();
+                }
+                q.push_back((camera, sha256, at_secs, jpeg_b64));
+            }
+        }
+        // Flush any buffered stills for cases whose `case_key` is now available.
+        let ready_cases: Vec<String> = self
+            .pending_stills
+            .keys()
+            .filter(|cid| self.case_keys.contains_key(*cid))
+            .cloned()
+            .collect();
+        for cid in ready_cases {
+            if let (Some(sk), Some(mut q)) = (
+                self.case_keys.get(&cid).copied(),
+                self.pending_stills.remove(&cid),
+            ) {
+                while let Some((camera, sha256, at_secs, jpeg_b64)) = q.pop_front() {
+                    self.publish_scene_still(&cid, &sk, &camera, &sha256, at_secs, &jpeg_b64);
+                }
+            }
+        }
+    }
+
+    fn publish_scene_still(
+        &mut self,
+        case_id: &str,
+        scene_key: &[u8; 32],
+        camera: &str,
+        sha256: &str,
+        at_secs: u64,
+        jpeg_b64: &str,
+    ) {
+        let payload = serde_json::json!({
+            "camera": camera,
+            "at": at_secs,
+            "sha256": sha256,
+            "jpeg_b64": jpeg_b64,
+        })
+        .to_string();
+        if payload.is_empty() || payload.len() > crate::scene::STILL_MAX_BYTES {
+            self.log(&format!(
+                "scene still dropped: size {} exceeds {} B cap",
+                payload.len(),
+                crate::scene::STILL_MAX_BYTES
+            ));
+            return;
+        }
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let me = self.me();
+        if !self.still_rl.allow_scene_event(&me, true, "still", payload.len(), 0, now_ts) {
+            return;
+        }
+        let sealed = crate::scene::seal_channel(scene_key, case_id, "scene", payload.as_bytes());
+        self.send_case(
+            case_id,
+            &[],
+            Msg::SceneEvent {
+                case_id: case_id.to_string(),
+                kind: "still".into(),
+                sealed,
+                byte_len: payload.len().min(u16::MAX as usize) as u16,
+                voice_secs: 0,
+            },
+            false,
+        );
+        self.log(&format!(
+            "scene still sent ({camera}, {} B, sha256={})",
+            payload.len(),
+            crate::pre(sha256, 16)
+        ));
     }
 
     fn pull_inner(&mut self, timeout: Duration) -> bool {

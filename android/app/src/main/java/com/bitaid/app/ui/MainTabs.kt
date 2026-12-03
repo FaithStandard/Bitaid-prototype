@@ -207,7 +207,7 @@ fun MainAppScaffold(
     }
 
     val hasActiveEmergency = activeLoc != null || snap.alert != null || snap.ballotDue != null
-    val hasConnectActivity = snap.sceneMessages.isNotEmpty() || snap.coordMessages.isNotEmpty() || snap.callerUpdates.isNotEmpty()
+    val hasConnectActivity = snap.sceneMessages.isNotEmpty() || snap.sceneStills.isNotEmpty() || snap.coordMessages.isNotEmpty() || snap.callerUpdates.isNotEmpty()
 
     Box(
         modifier = Modifier

@@ -830,6 +830,34 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneCall(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneStill(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    camera: JString,
+    sha256: JString,
+    at_secs: jni::sys::jlong,
+    jpeg_b64: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(case), Some(cam), Some(sha), Some(b64)) = (
+            get_string(&mut env, &case_id),
+            get_string(&mut env, &camera),
+            get_string(&mut env, &sha256),
+            get_string(&mut env, &jpeg_b64),
+        ) {
+            commands::send(Command::SceneStill {
+                case,
+                camera: cam,
+                sha256: sha,
+                at_secs: at_secs.max(0) as u64,
+                jpeg_b64: b64,
+            });
+        }
+    }));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendAddUnitMember(
     mut env: JNIEnv,
     _class: JClass,

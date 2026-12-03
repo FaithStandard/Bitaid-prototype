@@ -1458,30 +1458,46 @@ fun CallerActiveBody(
             }
         }
 
-        // Bottom quick actions: Hold to talk + Type
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Bottom quick actions: Hold to talk + Send photo + Type
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
                     onSendUpdate("audio", "Voice clip requested (live audio stream active)")
                     answered.add("Audio" to "sent")
                 },
                 modifier = Modifier
-                    .weight(2f)
-                    .height(58.dp),
+                    .weight(1.4f)
+                    .height(56.dp),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
             ) {
-                Text("🎙 Hold to talk", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("🎙 Talk", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+            if (snap.recording.active && !snap.callerCancelling) {
+                OutlinedButton(
+                    onClick = {
+                        com.bitaid.app.RecordingService.snapStill(ctx)
+                        answered.add("Photo" to "sent")
+                    },
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .height(56.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(2.dp, BitaidOrange),
+                ) {
+                    Text("📷 Photo", color = BitaidOrange, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
             }
             OutlinedButton(
                 onClick = { showTypeDialog = true },
                 modifier = Modifier
                     .weight(1f)
-                    .height(58.dp),
+                    .height(56.dp),
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(2.dp, BitaidDark),
             ) {
-                Text("Type", color = BitaidDark, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("Type", color = BitaidDark, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
     }

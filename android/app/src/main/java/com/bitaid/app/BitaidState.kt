@@ -71,6 +71,14 @@ data class SceneCallMsg(
     val body: String,
 )
 
+data class SceneStillMsg(
+    val sender: String,
+    val camera: String,
+    val atSecs: Long,
+    val sha256: String,
+    val jpegB64: String,
+)
+
 data class CloserStandbyOffer(
     val caseId: String,
     val standbyPubkey: String,
@@ -108,6 +116,7 @@ data class AppSnapshot(
     val seatStatusDetail: String = "",
     val coordMessages: List<CoordChatMsg> = emptyList(),
     val sceneMessages: List<SceneCallMsg> = emptyList(),
+    val sceneStills: List<SceneStillMsg> = emptyList(),
     val unitMembers: List<String> = emptyList(),
     val closerStandby: CloserStandbyOffer? = null,
     val fiatQuote: FiatQuote? = null,
@@ -447,11 +456,29 @@ object BitaidState {
                     val sender = obj.optString("sender")
                     val kind = obj.optString("kind")
                     val body = obj.optString("body")
-                    val line = "[scene:${sender.take(8)}] ($kind) $body"
-                    cur.copy(
-                        sceneMessages = (cur.sceneMessages + SceneCallMsg(sender, kind, body)).takeLast(60),
-                        logs = (cur.logs + line).takeLast(MAX_LOGS),
-                    )
+                    if (kind == "still") {
+                        val parsed = runCatching { JSONObject(body) }.getOrNull()
+                        val cam = parsed?.optString("camera", "back").orEmpty().ifBlank { "back" }
+                        val at = parsed?.optLong("at", System.currentTimeMillis() / 1000L) ?: (System.currentTimeMillis() / 1000L)
+                        val sha = parsed?.optString("sha256", "").orEmpty()
+                        val b64 = parsed?.optString("jpeg_b64", "").orEmpty()
+                        if (b64.isNotEmpty()) {
+                            val still = SceneStillMsg(sender, cam, at, sha, b64)
+                            val line = "[scene:${sender.take(8)}] still ($cam, sha=${sha.take(12)})"
+                            cur.copy(
+                                sceneStills = (cur.sceneStills + still).takeLast(20),
+                                logs = (cur.logs + line).takeLast(MAX_LOGS),
+                            )
+                        } else {
+                            cur
+                        }
+                    } else {
+                        val line = "[scene:${sender.take(8)}] ($kind) $body"
+                        cur.copy(
+                            sceneMessages = (cur.sceneMessages + SceneCallMsg(sender, kind, body)).takeLast(60),
+                            logs = (cur.logs + line).takeLast(MAX_LOGS),
+                        )
+                    }
                 }
                 "UnitMemberAdded" -> {
                     val mk = obj.optString("member_device_key")
@@ -487,6 +514,7 @@ object BitaidState {
                         callerUpdates = emptyList(),
                         coordMessages = emptyList(),
                         sceneMessages = emptyList(),
+                        sceneStills = emptyList(),
                         unitMembers = emptyList(),
                         closerStandby = null,
                         listeningHome = "",

@@ -10,14 +10,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.media.MediaMetadataRetriever
+import android.util.Size
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
+import android.util.Base64
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ConcurrentCamera
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -33,6 +43,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
@@ -74,6 +85,7 @@ class RecordingService : LifecycleService() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var backCapture: VideoCapture<Recorder>? = null
     private var frontCapture: VideoCapture<Recorder>? = null
+    private var imageCapture: ImageCapture? = null
     private var backRecording: Recording? = null
     private var frontRecording: Recording? = null
 
@@ -83,13 +95,23 @@ class RecordingService : LifecycleService() {
     private var hasMicPerm: Boolean = false
     private var segmentIndex: Int = 0
     private var completedSegments: Int = 0
+    private var stillIndex: Int = 0
+    private var autoStillsSent: Int = 0
+    private var lastStillMs: Long = 0L
     private var rotateRunnable: Runnable? = null
+    private var stillRunnable: Runnable? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_STOP -> {
                 stopSession(error = null)
+                return START_NOT_STICKY
+            }
+            ACTION_SNAP_STILL -> {
+                if (BitaidState.snapshot.recording.active && !stopping.get()) {
+                    captureAndSendStill(manual = true)
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -199,42 +221,80 @@ class RecordingService : LifecycleService() {
         }
 
         var dualBound = false
+        imageCapture = null
+        // ~1 MP is plenty for a 640 px still; full sensor resolution (12+ MP) decodes to a 48+ MB bitmap,
+        // doubled by the rotation copy: an OutOfMemoryError here would end the node's process too.
+        fun makeImageCapture(): ImageCapture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(Size(1280, 960), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
+                    )
+                    .build(),
+            )
+            .build()
+
         if (backSelector != null && frontSelector != null) {
-            try {
-                val bc = makeCapture()
-                val fc = makeCapture()
-                val backCfg = ConcurrentCamera.SingleCameraConfig(
-                    backSelector,
-                    UseCaseGroup.Builder().addUseCase(bc).build(),
-                    this,
-                )
-                val frontCfg = ConcurrentCamera.SingleCameraConfig(
-                    frontSelector,
-                    UseCaseGroup.Builder().addUseCase(fc).build(),
-                    this,
-                )
-                provider.bindToLifecycle(listOf(backCfg, frontCfg))
-                backCapture = bc
-                frontCapture = fc
-                dualBound = true
-            } catch (e: Exception) {
-                logRec("Concurrent 2-camera bind failed (${e.message}); falling back to back camera")
-                provider.unbindAll()
+            // Try concurrent back (video + still) + front (video); fall back to video-only concurrent if HAL limits surfaces.
+            for (withStill in listOf(true, false)) {
+                try {
+                    val bc = makeCapture()
+                    val fc = makeCapture()
+                    val ic = if (withStill) makeImageCapture() else null
+                    val backGroup = UseCaseGroup.Builder().addUseCase(bc).apply {
+                        if (ic != null) addUseCase(ic)
+                    }.build()
+                    val backCfg = ConcurrentCamera.SingleCameraConfig(backSelector, backGroup, this)
+                    val frontCfg = ConcurrentCamera.SingleCameraConfig(
+                        frontSelector,
+                        UseCaseGroup.Builder().addUseCase(fc).build(),
+                        this,
+                    )
+                    provider.bindToLifecycle(listOf(backCfg, frontCfg))
+                    backCapture = bc
+                    frontCapture = fc
+                    imageCapture = ic
+                    dualBound = true
+                    break
+                } catch (e: Exception) {
+                    if (withStill) {
+                        logRec("Concurrent bind with ImageCapture failed (${e.message}); retrying video-only")
+                    } else {
+                        logRec("Concurrent 2-camera bind failed (${e.message}); falling back to back camera")
+                    }
+                    provider.unbindAll()
+                }
             }
         }
 
         if (!dualBound) {
-            try {
-                val bc = makeCapture()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, bc)
-                backCapture = bc
-                frontCapture = null
-            } catch (e: Exception) {
-                val msg = "Not recording — failed to open back camera (${e.message})"
-                logRec(msg)
-                stopSession(error = msg)
-                return
+            var singleBound = false
+            for (withStill in listOf(true, false)) {
+                try {
+                    val bc = makeCapture()
+                    val ic = if (withStill) makeImageCapture() else null
+                    if (ic != null) {
+                        provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, bc, ic)
+                    } else {
+                        provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, bc)
+                    }
+                    backCapture = bc
+                    frontCapture = null
+                    imageCapture = ic
+                    singleBound = true
+                    break
+                } catch (e: Exception) {
+                    if (!withStill) {
+                        val msg = "Not recording — failed to open back camera (${e.message})"
+                        logRec(msg)
+                        stopSession(error = msg)
+                        return
+                    }
+                    provider.unbindAll()
+                }
             }
+            if (!singleBound) return
         }
 
         modeLabel = when {
@@ -243,7 +303,10 @@ class RecordingService : LifecycleService() {
             hasMicPerm -> "back camera"
             else -> "back camera (no audio)"
         }
-        logRec("started mode=$modeLabel folder=$folderName")
+        stillIndex = 0
+        autoStillsSent = 0
+        lastStillMs = 0L
+        logRec("started mode=$modeLabel folder=$folderName stillCapture=${imageCapture != null}")
         BitaidState.update {
             it.copy(
                 recording = RecordingState(
@@ -256,6 +319,7 @@ class RecordingService : LifecycleService() {
             )
         }
         startNextSegment()
+        scheduleAutoStills()
     }
 
     private fun startNextSegment() {
@@ -360,10 +424,142 @@ class RecordingService : LifecycleService() {
         mainHandler.postDelayed(r, SEGMENT_DURATION_MS)
     }
 
+    /** Automatic scene-channel stills every 30 s for the first 5 minutes (10 max), starting at +5 s.
+     *  Continues silently even behind a duress PIN decoy screen. */
+    private fun scheduleAutoStills() {
+        stillRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                if (stopping.get() || autoStillsSent >= AUTO_STILL_MAX_COUNT) return
+                captureAndSendStill(manual = false)
+                autoStillsSent += 1
+                if (autoStillsSent < AUTO_STILL_MAX_COUNT && !stopping.get()) {
+                    mainHandler.postDelayed(this, AUTO_STILL_INTERVAL_MS)
+                }
+            }
+        }
+        stillRunnable = r
+        mainHandler.postDelayed(r, AUTO_STILL_INITIAL_DELAY_MS)
+    }
+
+    private fun captureAndSendStill(manual: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastStillMs < STILL_MIN_INTERVAL_MS) {
+            if (manual) logRec("still skipped (rate limit: wait 15 s)")
+            return
+        }
+        val dir = sessionDir ?: return
+        val ic = imageCapture
+        if (ic != null) {
+            lastStillMs = nowMs
+            ic.takePicture(
+                hashExecutor,
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        try {
+                            val rot = image.imageInfo.rotationDegrees
+                            val rawBmp = image.toBitmap()
+                            val bmp = if (rot != 0) {
+                                val m = Matrix().apply { postRotate(rot.toFloat()) }
+                                Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true).also {
+                                    if (it !== rawBmp) rawBmp.recycle()
+                                }
+                            } else {
+                                rawBmp
+                            }
+                            processAndDispatchStill(dir, bmp, "back", nowMs)
+                        } catch (e: Throwable) {
+                            // Throwable, not Exception: an OutOfMemoryError must cost one still, not the alert
+                            logRec("still process failed: ${e.javaClass.simpleName} ${e.message}")
+                        } finally {
+                            image.close()
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        logRec("still capture failed: ${exception.message}")
+                    }
+                },
+            )
+        } else {
+            // Fallback for HALs that refused ImageCapture alongside VideoCapture: grab frame from newest .mp4
+            val newestMp4 = dir.listFiles()
+                ?.filter { it.name.startsWith("back_") && it.name.endsWith(".mp4") && it.length() > 0L }
+                ?.maxByOrNull { it.lastModified() }
+                ?: return
+            lastStillMs = nowMs
+            runCatching {
+                hashExecutor.execute {
+                    val mmr = MediaMetadataRetriever()
+                    try {
+                        mmr.setDataSource(newestMp4.absolutePath)
+                        val bmp = mmr.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        if (bmp != null) {
+                            processAndDispatchStill(dir, bmp, "back", nowMs)
+                        }
+                    } catch (e: Throwable) {
+                        logRec("still frame fallback failed: ${e.message}")
+                    } finally {
+                        runCatching { mmr.release() }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun processAndDispatchStill(dir: File, src: Bitmap, cameraTag: String, atMs: Long) {
+        try {
+            val maxSide = 640
+            val w = src.width
+            val h = src.height
+            val scaled = if (w > maxSide || h > maxSide) {
+                val scale = maxSide.toFloat() / maxOf(w, h).toFloat()
+                Bitmap.createScaledBitmap(
+                    src,
+                    (w * scale).toInt().coerceAtLeast(1),
+                    (h * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else {
+                src
+            }
+            var jpegBytes = ByteArray(0)
+            for (q in listOf(70, 55, 40)) {
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, q, baos)
+                jpegBytes = baos.toByteArray()
+                if (jpegBytes.size <= STILL_MAX_RAW_BYTES) break
+            }
+            if (scaled !== src) scaled.recycle()
+            src.recycle()
+            if (jpegBytes.isEmpty() || jpegBytes.size > STILL_MAX_RAW_BYTES) {
+                logRec("still dropped: compressed size ${jpegBytes.size} B exceeds cap")
+                return
+            }
+
+            stillIndex += 1
+            val stillFile = File(dir, "still_%04d.jpg".format(Locale.US, stillIndex))
+            runCatching { stillFile.writeBytes(jpegBytes) }
+            val sha = sha256BytesHex(jpegBytes)
+            appendManifestStillEntry(dir, stillFile.name, cameraTag, atMs, jpegBytes.size.toLong(), sha)
+
+            val caseId = BitaidState.snapshot.callerActiveCase
+            if (!caseId.isNullOrBlank()) {
+                val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                NativeBridge.sendSceneStill(caseId, cameraTag, sha, atMs / 1000L, b64)
+                logRec("still sent to scene (${jpegBytes.size} B, sha=${sha.take(12)})")
+            }
+        } catch (e: Throwable) {
+            logRec("processAndDispatchStill failed: ${e.message}")
+        }
+    }
+
     private fun stopSession(error: String?) {
         if (!stopping.compareAndSet(false, true)) return
         rotateRunnable?.let { mainHandler.removeCallbacks(it) }
         rotateRunnable = null
+        stillRunnable?.let { mainHandler.removeCallbacks(it) }
+        stillRunnable = null
         runCatching { backRecording?.stop() }
         backRecording = null
         runCatching { frontRecording?.stop() }
@@ -403,6 +599,7 @@ class RecordingService : LifecycleService() {
             // ended by the system: release what we can now, no waiting
             stopping.set(true)
             rotateRunnable?.let { mainHandler.removeCallbacks(it) }
+            stillRunnable?.let { mainHandler.removeCallbacks(it) }
             runCatching { backRecording?.stop() }
             runCatching { frontRecording?.stop() }
             runCatching { cameraProvider?.unbindAll() }
@@ -453,6 +650,43 @@ class RecordingService : LifecycleService() {
                     .put("sha256", sha256),
             )
             runCatching { f.writeText(root.toString(2)) }
+        }
+    }
+
+    private fun appendManifestStillEntry(
+        dir: File,
+        fileName: String,
+        camera: String,
+        atMs: Long,
+        bytes: Long,
+        sha256: String,
+    ) {
+        synchronized(manifestLock) {
+            val f = File(dir, "manifest.json")
+            val root = runCatching { JSONObject(f.readText()) }.getOrElse {
+                JSONObject()
+                    .put("folder", dir.name)
+                    .put("created_at_ms", atMs)
+                    .put("segments", JSONArray())
+            }
+            val arr = root.optJSONArray("stills") ?: JSONArray().also { root.put("stills", it) }
+            arr.put(
+                JSONObject()
+                    .put("file", fileName)
+                    .put("camera", camera)
+                    .put("at_ms", atMs)
+                    .put("bytes", bytes)
+                    .put("sha256", sha256),
+            )
+            runCatching { f.writeText(root.toString(2)) }
+        }
+    }
+
+    private fun sha256BytesHex(data: ByteArray): String {
+        return try {
+            MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            ""
         }
     }
 
@@ -539,6 +773,7 @@ class RecordingService : LifecycleService() {
     companion object {
         const val ACTION_START = "com.bitaid.app.REC_START"
         const val ACTION_STOP = "com.bitaid.app.REC_STOP"
+        const val ACTION_SNAP_STILL = "com.bitaid.app.REC_SNAP_STILL"
         const val EXTRA_CASE_HINT = "case_hint"
 
         private const val CHANNEL_ID = "bitaid_recording"
@@ -547,6 +782,11 @@ class RecordingService : LifecycleService() {
         private const val TARGET_BITRATE_BPS = 2_500_000
         private const val MIN_FREE_MB = 500L
         private const val FINALIZE_WAIT_MS = 5_000L
+        private const val STILL_MAX_RAW_BYTES = 42_000
+        private const val STILL_MIN_INTERVAL_MS = 15_000L
+        private const val AUTO_STILL_INITIAL_DELAY_MS = 5_000L
+        private const val AUTO_STILL_INTERVAL_MS = 30_000L
+        private const val AUTO_STILL_MAX_COUNT = 10
 
         fun start(context: Context, caseHint: String = "") {
             val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -574,6 +814,13 @@ class RecordingService : LifecycleService() {
         fun stop(context: Context) {
             val intent = Intent(context, RecordingService::class.java).apply {
                 action = ACTION_STOP
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun snapStill(context: Context) {
+            val intent = Intent(context, RecordingService::class.java).apply {
+                action = ACTION_SNAP_STILL
             }
             runCatching { context.startService(intent) }
         }
