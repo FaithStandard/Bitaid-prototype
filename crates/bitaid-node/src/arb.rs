@@ -3799,14 +3799,102 @@ pub struct Vote {
     pub close: Option<u32>,
 }
 
+/// Computes the chain-anchored resolution height for a case (§9, PR #52): whichever comes first of
+/// - an on-scene majority of seated units anchoring `Msg::Resolve` (for 1 seat, that seat alone;
+///   for >=2 seats, at least `max(2, on_scene_count / 2 + 1)` on-scene seats);
+/// - the caller anchoring `Msg::Resolve` (or sending `Msg::Cancel` at or after a seat's anchored
+///   `Msg::OnScene`, §11.5);
+/// - the template endpoint (`inc_h + a.template.endpoint_blocks`, which is `inc_h` when 0).
+///
+/// Returns `(resolution_height, explicitly_resolved)` where `explicitly_resolved` is `true` if
+/// either the on-scene majority or the caller resolved the case before the template endpoint.
+pub fn resolution_height(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_h: u32) -> (u32, bool) {
+    let endpoint_h = inc_h.saturating_add(a.template.endpoint_blocks);
+    let mut on_scene: HashMap<&str, u32> = HashMap::new();
+    let mut seat_resolves: HashMap<&str, u32> = HashMap::new();
+    let mut caller_resolve: Option<u32> = None;
+    let mut caller_cancels: Vec<u32> = Vec::new();
+
+    for e in mine {
+        match &e.msg {
+            Msg::OnScene {
+                case_id,
+                accuracy_m,
+                ..
+            } if *case_id == a.case_hex
+                && seats.contains(&e.sender)
+                && accuracy_m.is_finite()
+                && *accuracy_m >= 0.0
+                && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M =>
+            {
+                on_scene
+                    .entry(e.sender.as_str())
+                    .and_modify(|h| *h = (*h).min(e.height))
+                    .or_insert(e.height);
+            }
+            Msg::Resolve { case_id, .. } if *case_id == a.case_hex => {
+                if e.sender == a.caller {
+                    caller_resolve = Some(caller_resolve.map_or(e.height, |h| h.min(e.height)));
+                } else if seats.contains(&e.sender) {
+                    seat_resolves
+                        .entry(e.sender.as_str())
+                        .and_modify(|h| *h = (*h).min(e.height))
+                        .or_insert(e.height);
+                }
+            }
+            Msg::Cancel {
+                case_id,
+                at_height,
+                ..
+            } if *case_id == a.case_hex && e.sender == a.caller => {
+                caller_cancels.push((*at_height).max(e.height));
+            }
+            _ => {}
+        }
+    }
+
+    // A caller's Msg::Cancel at or after any seated unit's anchored OnScene is treated as caller
+    // resolution (§11.5), never a cancel.
+    for ch in caller_cancels {
+        if on_scene.values().any(|&oh| oh <= ch) {
+            caller_resolve = Some(caller_resolve.map_or(ch, |h| h.min(ch)));
+        }
+    }
+
+    let on_scene_majority: Option<u32> = if seats.len() <= 1 {
+        seats
+            .first()
+            .and_then(|s| seat_resolves.get(s.as_str()).copied())
+    } else {
+        let mut heights: Vec<u32> = seat_resolves
+            .iter()
+            .filter(|(seat, _)| on_scene.contains_key(*seat))
+            .map(|(_, h)| *h)
+            .collect();
+        heights.sort_unstable();
+        let need = (on_scene.len() / 2 + 1).max(2);
+        if heights.len() >= need {
+            Some(heights[need - 1])
+        } else {
+            None
+        }
+    };
+
+    let explicit = [on_scene_majority, caller_resolve].into_iter().flatten().min();
+    match explicit {
+        Some(h) if h <= endpoint_h => (h, true),
+        _ => (endpoint_h, false),
+    }
+}
+
 pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) -> Option<Vote> {
     let i = rpc.tx_height(&r.incident_txid.to_string())?;
-    let commit_by = i + a.template.commit_blocks;
-    let reveal_by = commit_by + a.template.reveal_blocks;
+    let (res_h, _) = resolution_height(mine, a, &r.seats, i);
+    let max_commit_by = res_h.saturating_add(a.template.commit_blocks);
     let mut commits: HashMap<&str, (u32, &str)> = HashMap::new();
     for e in mine {
         if let Msg::BallotCommit { case_id, commitment } = &e.msg {
-            if *case_id != a.case_hex || !r.seats.contains(&e.sender) || e.height > commit_by {
+            if *case_id != a.case_hex || !r.seats.contains(&e.sender) || e.height > max_commit_by {
                 continue;
             }
             let c = (e.height, commitment.as_str());
@@ -3819,6 +3907,14 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
             }
         }
     }
+    // Early close: once every seated attendee has committed, the commit window closes at the
+    // last commitment's block; pre-resolution commits wait and count from resolution (§9, PR #52).
+    let commit_by = if !r.seats.is_empty() && commits.len() == r.seats.len() {
+        commits.values().map(|(h, _)| *h).max().unwrap_or(max_commit_by)
+    } else {
+        max_commit_by
+    };
+    let reveal_by = commit_by.saturating_add(a.template.reveal_blocks);
     let mut v = Vote { commit_by, reveal_by, ..Default::default() };
     let mut last = 0;
     for e in mine {
@@ -4024,5 +4120,76 @@ mod record_tests {
         let ds = attendee_forfeit_digests_with_noshow(&bond, &oracle, 10_000, &caller_spk, &seizure_spk);
         assert_eq!(ds.len(), 4);
         assert_eq!(ds[3], d_ns);
+    }
+
+    #[test]
+    fn resolution_height_handles_on_scene_majority_and_post_arrival_cancel() {
+        let case_hex = "aa".repeat(32);
+        let caller = "cc".repeat(32);
+        let s1 = "11".repeat(32);
+        let s2 = "22".repeat(32);
+        let a = Alerted {
+            case_hex: case_hex.clone(),
+            case_id: [0xaa; 32],
+            caller: caller.clone(),
+            cell: "872830828ffffff".into(),
+            place: String::new(),
+            template: crate::wire::Template {
+                pots: [100_000, 600_000, 300_000],
+                intervener_pct: 70,
+                good_faith_pct: 50,
+                max_signers: 2,
+                joining_window: 20,
+                dispute_blocks: 3,
+                arb_fee: 20_000,
+                refund_delay: 12_960,
+                refund_xpub: String::new(),
+                commit_blocks: 144,
+                reveal_blocks: 3,
+                review_delay: 2,
+                review_pct: None,
+                min_labor_score: 0,
+                stepdown_if_unfilled: true,
+                endpoint_blocks: 60,
+            },
+            funding: op(1),
+            funding_value: 1_000_000,
+            wallet_key: String::new(),
+            scoped_key: String::new(),
+            oracle_key: String::new(),
+            attest_key: String::new(),
+            fallback_height: 500,
+        };
+        let r_one = vec![s1.clone()];
+        let r_two = vec![s1.clone(), s2.clone()];
+        let env = |sender: &str, height: u32, msg: Msg| Envelope {
+            v: 1,
+            sender: sender.to_string(),
+            height,
+            msg,
+        };
+
+        // 1. No resolution yet -> falls back to template endpoint (100 + 60 = 160)
+        assert_eq!(resolution_height(&[], &a, &r_one, 100), (160, false));
+
+        // 2. Caller Cancel BEFORE any seat OnScene does NOT resolve
+        let e_cancel_early = env(&caller, 110, Msg::Cancel { case_id: case_hex.clone(), at_height: 110, reason: "safe".into() });
+        assert_eq!(resolution_height(&[&e_cancel_early], &a, &r_one, 100), (160, false));
+
+        // 3. Seat OnScene at 105 + Caller Cancel at 110 -> treated as caller resolution at 110 (§11.5)
+        let e_on1 = env(&s1, 105, Msg::OnScene { case_id: case_hex.clone(), lat: 40.0, lon: -3.0, accuracy_m: 15.0, at_secs: 1000 });
+        assert_eq!(resolution_height(&[&e_on1, &e_cancel_early], &a, &r_one, 100), (110, true));
+
+        // 4. 1-seat responder Resolve at 115 resolves immediately
+        let e_res1 = env(&s1, 115, Msg::Resolve { case_id: case_hex.clone(), reason: "resolved".into() });
+        assert_eq!(resolution_height(&[&e_res1], &a, &r_one, 100), (115, true));
+
+        // 5. 2-seat case: 1 seat on scene + Resolve is NOT a majority (needs >= 2 seats)
+        assert_eq!(resolution_height(&[&e_on1, &e_res1], &a, &r_two, 100), (160, false));
+
+        // 6. 2-seat case: both seats on scene + both Resolve -> resolves at second seat's height (120)
+        let e_on2 = env(&s2, 108, Msg::OnScene { case_id: case_hex.clone(), lat: 40.0, lon: -3.0, accuracy_m: 12.0, at_secs: 1010 });
+        let e_res2 = env(&s2, 120, Msg::Resolve { case_id: case_hex.clone(), reason: "resolved".into() });
+        assert_eq!(resolution_height(&[&e_on1, &e_on2, &e_res1, &e_res2], &a, &r_two, 100), (120, true));
     }
 }

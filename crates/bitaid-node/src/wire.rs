@@ -65,6 +65,11 @@ pub struct Template {
     /// if true (default), unfilled seats step down gracefully after the ranking window (§5.2)
     #[serde(default = "default_true")]
     pub stepdown_if_unfilled: bool,
+    /// blocks after the incident transaction confirms before the case auto-resolves if neither
+    /// an on-scene majority nor the caller (after arrival) resolves earlier (§9, PR #52).
+    /// Zero means the commit window opens immediately at the incident block (legacy / regtest).
+    #[serde(default)]
+    pub endpoint_blocks: u32,
 }
 
 impl Template {
@@ -96,6 +101,7 @@ impl Template {
         }
         if (self.refund_delay as u64)
             <= 4 * (self.dispute_blocks as u64 + self.commit_blocks as u64 + self.reveal_blocks as u64)
+                + self.endpoint_blocks as u64
         {
             return Err("refund delay too short for a dispute to finish before it".into());
         }
@@ -276,12 +282,30 @@ pub enum Msg {
         seq: u32,
     },
     /// Caller's normal-PIN cancellation ("I'm safe", §5.1 / §11.5, PR #50).
-    /// Pays the arrival bounty (`pot[2]`) equally to seated units en route or on scene, returns
-    /// outcome reward (`pot[1]`) and deposit (`pot[0]`) to the caller, and earns 0 Labor Score.
+    /// Pays the arrival bounty (`pot[2]`) equally to seated units en route (if no seated unit has
+    /// arrived yet), returns outcome reward (`pot[1]`) and deposit (`pot[0]`) to the caller, and
+    /// earns 0 Labor Score. If >=1 seated unit is already on scene, treated as a resolution (§11.5).
     /// Duress-PIN cancels NEVER emit `Msg::Cancel`.
     Cancel {
         case_id: Hex32,
         at_height: u32,
+        reason: String,
+    },
+    /// Seated responder's chain-anchored Q5 on-scene arrival attestation (§11.5).
+    /// Once anchored by any seated unit, a caller's "I'm safe" / `Msg::Cancel` cannot strip the
+    /// outcome reward and is instead treated as case resolution opening the incident-report window.
+    OnScene {
+        case_id: Hex32,
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        at_secs: u64,
+    },
+    /// Chain-anchored case resolution (§9, PR #52): sent by a seated unit on scene calling
+    /// RESOLVED, or by the caller tapping "I'm safe" after >=1 seated unit is on scene.
+    /// Opens the 24 h incident-report (ballot) commit window at the anchoring block.
+    Resolve {
+        case_id: Hex32,
         reason: String,
     },
     /// Caller, sealing the coordination room key (`coord_key`, strictly separate from the tactical
@@ -868,8 +892,12 @@ impl Msg {
         match self {
             Msg::SeatOffer { .. } | Msg::VerdictCommit { .. } | Msg::ReviewAnswer { .. } | Msg::Flag { .. } => true,
             // the attending vote (§9): a ballot's commitment and its reveal each count within a
-            // window the chain measures from the incident's block
-            Msg::BallotCommit { .. } | Msg::BallotReveal { .. } => true,
+            // window the chain measures from resolution (on-scene majority, post-arrival caller
+            // safe, or template endpoint); on-scene arrival and resolution are anchored too (§11.5)
+            Msg::BallotCommit { .. }
+            | Msg::BallotReveal { .. }
+            | Msg::OnScene { .. }
+            | Msg::Resolve { .. } => true,
             // (an appeal; a review stage's opening is only an announcement: the chain fixes its
             // draw block, and review tiers are numbered from 100)
             Msg::Escalate { tier, .. } => *tier >= 2 && *tier < 100,
@@ -898,6 +926,8 @@ impl Msg {
             Msg::Accept { .. } => "accept",
             Msg::Release { .. } => "release",
             Msg::Cancel { .. } => "cancel",
+            Msg::OnScene { .. } => "on-scene",
+            Msg::Resolve { .. } => "resolve",
             Msg::CoordKey { .. } => "coord-key",
             Msg::CoordPost { .. } => "coord-post",
             Msg::UnitMember { .. } => "unit-member",
@@ -966,6 +996,8 @@ impl Msg {
             | Msg::Accept { case_id, .. }
             | Msg::Release { case_id, .. }
             | Msg::Cancel { case_id, .. }
+            | Msg::OnScene { case_id, .. }
+            | Msg::Resolve { case_id, .. }
             | Msg::CoordKey { case_id, .. }
             | Msg::CoordPost { case_id, .. }
             | Msg::UnitMember { case_id, .. }

@@ -1016,17 +1016,37 @@ pub fn attestations(
                 })
             {
                 let h = n.tip();
-                n.send_case(
-                    case,
-                    &[],
-                    Msg::Cancel {
-                        case_id: case.to_string(),
+                if n.has_on_scene_seat(case) {
+                    n.send_case(
+                        case,
+                        &[],
+                        Msg::Resolve {
+                            case_id: case.to_string(),
+                            reason: reason.clone(),
+                        },
+                        false,
+                    );
+                    crate::events::emit(crate::events::Event::SceneResolved {
+                        node: n.name.clone(),
+                        case: case.to_string(),
                         at_height: h,
-                        reason: reason.clone(),
-                    },
-                    false,
-                );
-                n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
+                    });
+                    n.log(&format!(
+                        "RESOLVE sent after seat on scene ({reason}) at height {h} (§11.5)"
+                    ));
+                } else {
+                    n.send_case(
+                        case,
+                        &[],
+                        Msg::Cancel {
+                            case_id: case.to_string(),
+                            at_height: h,
+                            reason: reason.clone(),
+                        },
+                        false,
+                    );
+                    n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
+                }
                 sent_cancel = true;
             }
         }

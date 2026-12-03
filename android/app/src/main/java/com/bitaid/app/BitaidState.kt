@@ -44,6 +44,7 @@ data class BallotPrompt(
     val remainingBlocks: Int = 0,
     val remainingSecs: Long = 0L,
     val receivedAtMs: Long = System.currentTimeMillis(),
+    val resolved: Boolean = false,
 )
 
 data class CheckLine(
@@ -117,6 +118,8 @@ data class AppSnapshot(
     val callerActiveCase: String? = null,
     val callerSentAtMs: Long = 0L,
     val callerResponders: Int = 0,
+    val callerOnSceneCount: Int = 0,
+    val callerResolved: Boolean = false,
     val callerCancelling: Boolean = false,
     /** SOS pressed, alert not out yet (GPS wait, sending). Blocks a second press and the auto re-arm. */
     val callerSending: Boolean = false,
@@ -490,6 +493,8 @@ object BitaidState {
                         callerWaitingNote = "",
                         callerActiveCase = null,
                         callerResponders = 0,
+                        callerOnSceneCount = 0,
+                        callerResolved = false,
                     )
                 }
                 "CallerActive" -> {
@@ -605,6 +610,28 @@ object BitaidState {
                         closerStandby = CloserStandbyOffer(cid, pk, band, confirmed),
                     )
                 }
+                "SeatOnScene" -> {
+                    val seat = obj.optString("seat")
+                    val cnt = obj.optInt("on_scene_count", cur.callerOnSceneCount + 1)
+                    val line = "[scene] seat ${seat.take(8)} verified on scene ($cnt unit(s) on scene)"
+                    cur.copy(
+                        callerOnSceneCount = cnt,
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
+                "SceneResolved" -> {
+                    val resCase = obj.optString("case")
+                    val atH = obj.optInt("at_height", 0)
+                    val line = "[app] Case ${resCase.take(8)} resolved at block $atH — incident report window open"
+                    val updatedBp = cur.ballotDue?.let { bp ->
+                        if (bp.caseId == resCase) bp.copy(resolved = true) else bp
+                    }
+                    cur.copy(
+                        ballotDue = updatedBp,
+                        callerResolved = if (cur.callerActiveCase == resCase) true else cur.callerResolved,
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
                 "EvidenceUploadStatus" -> {
                     val up = obj.optInt("chunks_uploaded", 0)
                     val pend = obj.optInt("chunks_pending", 0)
@@ -628,6 +655,8 @@ object BitaidState {
                         ballotDue = null,
                         callerActiveCase = null,
                         callerResponders = 0,
+                        callerOnSceneCount = 0,
+                        callerResolved = false,
                         callerCancelling = false,
                         callerSending = false,
                         callerWaitingNote = "",

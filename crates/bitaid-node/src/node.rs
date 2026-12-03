@@ -98,6 +98,26 @@ fn trim<T>(v: &mut VecDeque<T>, cap: usize, kept: impl Fn(&T) -> bool) {
         v.pop_front();
     }
 }
+/// Live coordination + tactical scene channel state attached to `Node` while a caller or
+/// responder is in a seated case, so `Node::pull` keeps pumping stills, voice clips, positions,
+/// on-scene attestations, and resolution signals through ballot, arbitration, and settlement.
+pub struct ActiveChannelPump {
+    pub case_id: String,
+    pub me: String,
+    pub caller_id: String,
+    pub seats: Vec<String>,
+    pub coord_key: Option<[u8; 32]>,
+    pub scene_key: Option<[u8; 32]>,
+    pub rl: crate::scene::ChannelRateLimiter,
+    pub reg: crate::scene::UnitMemberRegistry,
+    pub resolved: crate::scene::ResolvedTracker,
+    pub alert_point: Option<(f64, f64)>,
+    pub seen_hist: usize,
+    pub sent_on_scene: bool,
+    pub sent_resolve: bool,
+    pub cancelled: bool,
+}
+
 /// Blocks a sender's claimed height may run ahead of this node's chain.
 pub const MAX_AHEAD: u32 = 6;
 
@@ -139,6 +159,8 @@ pub struct Node {
     pub(crate) evidence_archivists: HashMap<String, Vec<String>>,
     pub(crate) evidence_streamers: HashMap<String, crate::blossom::EvidenceStreamer>,
     pending_segments: HashMap<String, VecDeque<(String, String)>>,
+    /// Active seated-case coord + scene channel pump (runs on every `Node::pull`).
+    pub(crate) active_channel: Option<ActiveChannelPump>,
     /// subscriptions whose messages only go to the history (read by replays), never to the mailbox
     history_only: std::collections::HashSet<String>,
     /// encrypted case messages whose key has not arrived yet
@@ -510,6 +532,7 @@ impl Node {
             evidence_archivists: HashMap::new(),
             evidence_streamers: HashMap::new(),
             pending_segments: HashMap::new(),
+            active_channel: None,
             observer: None,
             history_only: Default::default(),
             locked: VecDeque::new(),
@@ -1257,8 +1280,485 @@ impl Node {
         self.drain_scene_stills();
         self.drain_scene_voice();
         self.drain_evidence_segments();
+        self.pump_active_channel();
         self.last_pull = Instant::now();
         r
+    }
+
+    /// Returns `true` if at least one seated unit for `case_id` is Q5-verified on scene
+    /// (from the live scene channel tracker or an anchored `Msg::OnScene` in `self.history`).
+    pub fn has_on_scene_seat(&self, case_id: &str) -> bool {
+        if let Some(ch) = &self.active_channel {
+            if ch.case_id == case_id && ch.resolved.on_scene_count() > 0 {
+                return true;
+            }
+        }
+        self.history.iter().any(|env| match &env.msg {
+            Msg::OnScene {
+                case_id: cc,
+                accuracy_m,
+                ..
+            } if cc == case_id
+                && accuracy_m.is_finite()
+                && *accuracy_m >= 0.0
+                && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M =>
+            {
+                self.active_channel
+                    .as_ref()
+                    .map(|ch| ch.seats.contains(&env.sender))
+                    .unwrap_or(true)
+            }
+            _ => false,
+        })
+    }
+
+    /// Returns `true` if the active case was genuinely cancelled before any seat arrived.
+    pub fn is_case_cancelled(&self, case_id: &str) -> bool {
+        self.active_channel
+            .as_ref()
+            .is_some_and(|ch| ch.case_id == case_id && ch.cancelled)
+    }
+
+    /// Pumps PR #49 coordination room (`coord_key`) and tactical scene channel (`scene_key`)
+    /// messages and commands continuously on every `Node::pull` until the case ends.
+    pub fn pump_active_channel(&mut self) {
+        let Some(mut ch) = self.active_channel.take() else {
+            return;
+        };
+        ch.resolved.set_total_seats(ch.seats.len());
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let end = self.history.len();
+        for i in ch.seen_hist..end {
+            let env = self.history[i].clone();
+            match &env.msg {
+                Msg::Accept {
+                    case_id: cc,
+                    mode,
+                    lat,
+                    lon,
+                    accuracy_m,
+                    ..
+                } if cc == &ch.case_id => {
+                    let accept_pos = match (*lat, *lon) {
+                        (Some(la), Some(lo)) => Some(crate::scene::SignedPos {
+                            lat: la,
+                            lon: lo,
+                            accuracy_m: accuracy_m.unwrap_or(25.0),
+                            at_secs: now_ts,
+                        }),
+                        _ => None,
+                    };
+                    ch.resolved.seed_accept(
+                        &env.sender,
+                        crate::seat_rank::TravelMode::parse(mode),
+                        accept_pos,
+                    );
+                }
+                Msg::OnScene {
+                    case_id: cc,
+                    accuracy_m,
+                    ..
+                } if cc == &ch.case_id
+                    && ch.seats.contains(&env.sender)
+                    && accuracy_m.is_finite()
+                    && *accuracy_m >= 0.0
+                    && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M =>
+                {
+                    if ch.resolved.mark_on_scene(&env.sender) {
+                        let cnt = ch.resolved.on_scene_count();
+                        self.log(&format!(
+                            "seat {} verified on scene (Q5, {} unit(s) on scene)",
+                            crate::pre(&env.sender, 8),
+                            cnt
+                        ));
+                        crate::events::emit(crate::events::Event::SeatOnScene {
+                            node: self.name.clone(),
+                            case: ch.case_id.clone(),
+                            seat: env.sender.clone(),
+                            on_scene_count: cnt,
+                        });
+                    }
+                }
+                Msg::Resolve { case_id: cc, .. } if cc == &ch.case_id => {
+                    let is_caller = env.sender == ch.caller_id;
+                    let is_seat = ch.seats.contains(&env.sender);
+                    let newly_resolved = if is_caller {
+                        let was = ch.resolved.resolved_at().is_some();
+                        let h = ch.resolved.mark_resolved(env.height);
+                        (!was).then_some(h)
+                    } else if is_seat {
+                        if ch.seats.len() <= 1 {
+                            let was = ch.resolved.resolved_at().is_some();
+                            let h = ch.resolved.mark_resolved(env.height);
+                            (!was).then_some(h)
+                        } else {
+                            let was = ch.resolved.resolved_at().is_some();
+                            let h = ch.resolved.record_resolved(&env.sender, env.height);
+                            if !was { h } else { None }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(at_h) = newly_resolved {
+                        self.log(&format!(
+                            "case {} resolved at block {at_h} (incident-report commit window open)",
+                            crate::pre(&ch.case_id, 8)
+                        ));
+                        crate::events::emit(crate::events::Event::SceneResolved {
+                            node: self.name.clone(),
+                            case: ch.case_id.clone(),
+                            at_height: at_h,
+                        });
+                    }
+                }
+                Msg::Cancel {
+                    case_id: cc,
+                    at_height,
+                    reason,
+                } if cc == &ch.case_id && env.sender == ch.caller_id => {
+                    let ch_h = (*at_height).max(env.height);
+                    if ch.resolved.on_scene_count() > 0 {
+                        let was = ch.resolved.resolved_at().is_some();
+                        let at_h = ch.resolved.mark_resolved(ch_h);
+                        if !was {
+                            self.log(&format!(
+                                "caller safe after seat on scene at height {at_h}: treated as resolution (§11.5)"
+                            ));
+                            crate::events::emit(crate::events::Event::SceneResolved {
+                                node: self.name.clone(),
+                                case: ch.case_id.clone(),
+                                at_height: at_h,
+                            });
+                        }
+                    } else {
+                        ch.cancelled = true;
+                        crate::events::emit(crate::events::Event::CaseCancelled {
+                            node: self.name.clone(),
+                            case: ch.case_id.clone(),
+                            at_height: ch_h,
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                Msg::CoordKey { case_id: cc, sealed }
+                    if cc == &ch.case_id && env.sender == ch.caller_id && ch.coord_key.is_none() =>
+                {
+                    if let (Some(from), Ok(raw)) = (wire::xonly(&ch.caller_id), hex::decode(sealed)) {
+                        if let Some(k) = wire::unseal(
+                            &self.keys,
+                            &from,
+                            format!("{}/coord", ch.case_id).as_bytes(),
+                            &raw,
+                        )
+                        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                        {
+                            ch.coord_key = Some(k);
+                        }
+                    }
+                }
+                Msg::UnitMember {
+                    case_id: cc,
+                    seat_key,
+                    member_device_key,
+                    role,
+                    ..
+                } if cc == &ch.case_id && env.sender == *seat_key && ch.seats.contains(seat_key) => {
+                    let note_hash = format!("{}:{seat_key}:{member_device_key}:{i}", ch.case_id);
+                    if ch
+                        .reg
+                        .register(seat_key, member_device_key, &note_hash, role, i as u64)
+                        == crate::scene::RegisterMemberResult::Registered
+                    {
+                        crate::events::emit(crate::events::Event::UnitMemberAdded {
+                            node: self.name.clone(),
+                            case: ch.case_id.clone(),
+                            seat: seat_key.clone(),
+                            member_device_key: member_device_key.clone(),
+                            role: role.clone(),
+                        });
+                    }
+                }
+                Msg::CoordPost {
+                    case_id: cc,
+                    sealed,
+                    byte_len,
+                } if cc == &ch.case_id => {
+                    if let Some(ck) = ch.coord_key.as_ref() {
+                        if ch.rl.allow_coord_post(&env.sender, true, *byte_len as usize, now_ts) {
+                            if let Some(pt) =
+                                crate::scene::open_channel(ck, &ch.case_id, "coord", sealed)
+                            {
+                                if let Ok(text) = String::from_utf8(pt) {
+                                    crate::events::emit(crate::events::Event::CoordMessage {
+                                        node: self.name.clone(),
+                                        case: ch.case_id.clone(),
+                                        sender: env.sender.clone(),
+                                        text,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::SceneEvent {
+                    case_id: cc,
+                    kind,
+                    sealed,
+                    byte_len,
+                    voice_secs,
+                } if cc == &ch.case_id => {
+                    if let Some(sk) = ch.scene_key.as_ref() {
+                        let is_seated_or_caller = env.sender == ch.caller_id
+                            || ch.seats.contains(&env.sender)
+                            || ch.reg.parent_seat(&env.sender).is_some();
+                        let bucket = ch
+                            .reg
+                            .parent_seat(&env.sender)
+                            .unwrap_or(env.sender.as_str());
+                        if ch.rl.allow_scene_event(
+                            bucket,
+                            is_seated_or_caller,
+                            kind,
+                            *byte_len as usize,
+                            *voice_secs,
+                            now_ts,
+                        ) {
+                            if let Some(pt) =
+                                crate::scene::open_channel(sk, &ch.case_id, "scene", sealed)
+                            {
+                                let max_pt = if kind == "still" {
+                                    crate::scene::STILL_MAX_BYTES
+                                } else if kind == "voice" {
+                                    crate::scene::VOICE_MAX_BYTES
+                                } else {
+                                    crate::scene::COORD_TEXT_MAX_BYTES
+                                };
+                                if pt.len() <= max_pt {
+                                    if let Ok(body) = String::from_utf8(pt) {
+                                        if kind == "still" {
+                                            if let Ok(v) =
+                                                serde_json::from_str::<serde_json::Value>(&body)
+                                            {
+                                                let cam = v["camera"].as_str().unwrap_or("back");
+                                                let sha = v["sha256"].as_str().unwrap_or("");
+                                                self.log(&format!(
+                                                    "scene still received ({cam}, {} B, sha256={})",
+                                                    body.len(),
+                                                    crate::pre(sha, 16)
+                                                ));
+                                            }
+                                        }
+                                        // Derive on-scene status strictly from Q5-verified signed position
+                                        // updates (never from self-declared clear/contact calls; §11.5, PR #50).
+                                        if ch.seats.contains(&env.sender) {
+                                            if kind == "pos" {
+                                                if let (Some((alat, alon)), Ok(v)) = (
+                                                    ch.alert_point,
+                                                    serde_json::from_str::<serde_json::Value>(&body),
+                                                ) {
+                                                    if let (Some(la), Some(lo)) =
+                                                        (v["lat"].as_f64(), v["lon"].as_f64())
+                                                    {
+                                                        let acc = v["accuracy_m"]
+                                                            .as_f64()
+                                                            .unwrap_or(25.0)
+                                                            as f32;
+                                                        let at =
+                                                            v["at"].as_u64().unwrap_or(now_ts);
+                                                        let was_on =
+                                                            ch.resolved.is_on_scene(&env.sender);
+                                                        let now_on = ch.resolved.record_position(
+                                                            &env.sender,
+                                                            crate::scene::SignedPos {
+                                                                lat: la,
+                                                                lon: lo,
+                                                                accuracy_m: acc,
+                                                                at_secs: at,
+                                                            },
+                                                            now_ts,
+                                                            alat,
+                                                            alon,
+                                                        );
+                                                        if now_on && !was_on {
+                                                            let cnt = ch.resolved.on_scene_count();
+                                                            crate::events::emit(
+                                                                crate::events::Event::SeatOnScene {
+                                                                    node: self.name.clone(),
+                                                                    case: ch.case_id.clone(),
+                                                                    seat: env.sender.clone(),
+                                                                    on_scene_count: cnt,
+                                                                },
+                                                            );
+                                                        }
+                                                        if now_on
+                                                            && env.sender == ch.me
+                                                            && !ch.sent_on_scene
+                                                        {
+                                                            ch.sent_on_scene = true;
+                                                            self.send_case(
+                                                                &ch.case_id,
+                                                                &[],
+                                                                Msg::OnScene {
+                                                                    case_id: ch.case_id.clone(),
+                                                                    lat: la,
+                                                                    lon: lo,
+                                                                    accuracy_m: acc,
+                                                                    at_secs: at,
+                                                                },
+                                                                false,
+                                                            );
+                                                            self.log(&format!(
+                                                                "sent anchored OnScene attestation (Q5 within 150 m, ±{acc:.0} m)"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            } else if kind == "resolved" {
+                                                let was = ch.resolved.resolved_at().is_some();
+                                                if let Some(at_h) = ch
+                                                    .resolved
+                                                    .record_resolved(&env.sender, env.height)
+                                                {
+                                                    if !was {
+                                                        crate::events::emit(
+                                                            crate::events::Event::SceneResolved {
+                                                                node: self.name.clone(),
+                                                                case: ch.case_id.clone(),
+                                                                at_height: at_h,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        crate::events::emit(crate::events::Event::SceneMessage {
+                                            node: self.name.clone(),
+                                            case: ch.case_id.clone(),
+                                            sender: env.sender.clone(),
+                                            kind: kind.clone(),
+                                            body,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ch.seen_hist = end;
+
+        // 2. Drain outgoing CoordPost commands (seated + standby with coord_key)
+        while let Some(crate::commands::Command::CoordPost { text, .. }) =
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::CoordPost { case, .. } if case == &ch.case_id)
+            })
+        {
+            let trimmed: String = text.chars().take(crate::scene::COORD_TEXT_MAX_BYTES).collect();
+            if trimmed.is_empty() || trimmed.len() > crate::scene::COORD_TEXT_MAX_BYTES {
+                continue;
+            }
+            if let Some(ck) = ch.coord_key.as_ref() {
+                let sealed =
+                    crate::scene::seal_channel(ck, &ch.case_id, "coord", trimmed.as_bytes());
+                self.send_case(
+                    &ch.case_id,
+                    &[],
+                    Msg::CoordPost {
+                        case_id: ch.case_id.clone(),
+                        sealed,
+                        byte_len: trimmed.len() as u16,
+                    },
+                    false,
+                );
+            }
+        }
+
+        // 3. Drain outgoing SceneCall commands (other than "callback", handled by drain_scene_voice)
+        while let Some(crate::commands::Command::SceneCall { call, detail, .. }) =
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::SceneCall { case, call, .. } if case == &ch.case_id && call != "callback")
+            })
+        {
+            if let Some(sk) = ch.scene_key.as_ref() {
+                let body = if detail.is_empty() {
+                    call.clone()
+                } else {
+                    format!("{call}: {detail}")
+                };
+                let body_bytes = body.as_bytes();
+                if body_bytes.len() <= crate::scene::COORD_TEXT_MAX_BYTES {
+                    let sealed = crate::scene::seal_channel(sk, &ch.case_id, "scene", body_bytes);
+                    self.send_case(
+                        &ch.case_id,
+                        &[],
+                        Msg::SceneEvent {
+                            case_id: ch.case_id.clone(),
+                            kind: call.clone(),
+                            sealed,
+                            byte_len: body_bytes.len() as u16,
+                            voice_secs: 0,
+                        },
+                        false,
+                    );
+                }
+            }
+            // If a seated responder calls RESOLVED, anchor Msg::Resolve on chain so the
+            // 24 h incident-report window opens deterministically across all nodes (§9, PR #52).
+            if call == "resolved"
+                && ch.seats.contains(&ch.me)
+                && !ch.sent_resolve
+                && (ch.seats.len() <= 1 || ch.resolved.is_on_scene(&ch.me))
+            {
+                ch.sent_resolve = true;
+                self.send_case(
+                    &ch.case_id,
+                    &[],
+                    Msg::Resolve {
+                        case_id: ch.case_id.clone(),
+                        reason: "responder resolved".into(),
+                    },
+                    false,
+                );
+                self.log("sent anchored Resolve (responder called RESOLVED)");
+            }
+        }
+
+        // 4. Drain outgoing AddUnitMember commands (seated units only, max 8/seat)
+        while let Some(crate::commands::Command::AddUnitMember {
+            member_device_key,
+            role,
+            ..
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::AddUnitMember { case, .. } if case == &ch.case_id)
+        }) {
+            if let (Some(sk), Some(to)) = (ch.scene_key.as_ref(), wire::xonly(&member_device_key)) {
+                let sealed_scene_key = hex::encode(wire::seal(
+                    &self.keys,
+                    &to,
+                    format!("{}/scene", ch.case_id).as_bytes(),
+                    sk,
+                ));
+                self.send_case(
+                    &ch.case_id,
+                    &[],
+                    Msg::UnitMember {
+                        case_id: ch.case_id.clone(),
+                        seat_key: ch.me.clone(),
+                        member_device_key,
+                        role,
+                        sealed_scene_key,
+                    },
+                    false,
+                );
+            }
+        }
+
+        self.active_channel = Some(ch);
     }
 
     /// Drains short PTT voice clips (<= 15 s) queued by the caller or seated responder and

@@ -295,6 +295,12 @@ enum WireEvent {
         at_height: u32,
         reason: String,
     },
+    SeatOnScene {
+        node: String,
+        case: String,
+        seat: String,
+        on_scene_count: usize,
+    },
     SceneResolved {
         node: String,
         case: String,
@@ -462,6 +468,9 @@ impl From<Event> for WireEvent {
             }
             Event::CaseCancelled { node, case, at_height, reason } => {
                 WireEvent::CaseCancelled { node, case, at_height, reason }
+            }
+            Event::SeatOnScene { node, case, seat, on_scene_count } => {
+                WireEvent::SeatOnScene { node, case, seat, on_scene_count }
             }
             Event::SceneResolved { node, case, at_height } => {
                 WireEvent::SceneResolved { node, case, at_height }

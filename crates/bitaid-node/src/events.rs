@@ -95,7 +95,9 @@ pub enum Event {
     CloserStandby { node: String, case: String, standby_pubkey: String, eta_band: u8, confirmed: bool },
     /// caller cancelled the alert with their normal PIN (§11.5, PR #50)
     CaseCancelled { node: String, case: String, at_height: u32, reason: String },
-    /// a majority of on-scene seated units called "resolved", starting the endpoint clock (§11.5, PR #50)
+    /// a seated unit is Q5-verified on scene (<= 150 m + accuracy; §11.5)
+    SeatOnScene { node: String, case: String, seat: String, on_scene_count: usize },
+    /// a majority of on-scene seated units called "resolved", or caller resolved after arrival (§9, §11.5)
     SceneResolved { node: String, case: String, at_height: u32 },
     /// live BCAEN chunked upload progress for caller's recorded segments (§8)
     EvidenceUploadStatus {

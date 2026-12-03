@@ -75,6 +75,8 @@ class BitaidService : Service() {
     @Volatile
     private var dutyBatteryStartUah: Int = Int.MIN_VALUE
     private var batteryCheckpointTask: ScheduledFuture<*>? = null
+    @Volatile
+    private var ballotReminderSentForCase: String? = null
 
     data class RoleLaunchConfig(
         val role: String,
@@ -415,17 +417,41 @@ class BitaidService : Service() {
                         }
                         "Location" -> updateNotification("Responding — location verified")
                         "BallotDue" -> {
+                            // Incident report is available to draft any time after seating; do not
+                            // alarm while the responder is still en route — notify on resolution
+                            // and again a few hours before the 24 h cutoff (§9, PR #52).
+                            updateNotification("Seated — Incident report draft available")
+                        }
+                        "SceneResolved" -> {
+                            val bp = BitaidState.current.ballotDue
+                            if (bp != null) {
+                                postBallotNotification(bp.remainingSecs, reminder = false)
+                                updateNotification("Case resolved — submit your Incident report")
+                            }
+                        }
+                        "BallotTick" -> {
+                            val tickCase = try {
+                                JSONObject(json).optString("case")
+                            } catch (_: Exception) {
+                                ""
+                            }
                             val remSecs = try {
                                 JSONObject(json).optLong("remaining_secs", 0L)
                             } catch (_: Exception) {
                                 0L
                             }
-                            postBallotNotification(remSecs)
-                            updateNotification("Ballot due — tap to vote")
+                            val bp = BitaidState.current.ballotDue
+                            if (bp != null && bp.resolved && bp.caseId == tickCase &&
+                                remSecs in 1L..(3L * 3600L) &&
+                                ballotReminderSentForCase != tickCase
+                            ) {
+                                ballotReminderSentForCase = tickCase
+                                postBallotNotification(remSecs, reminder = true)
+                            }
                         }
                         "BallotClosed" -> {
                             cancelBallotNotification()
-                            updateNotification("Ballot window closed")
+                            updateNotification("Incident report window closed")
                         }
                         "Warning" -> updateNotification("WARNING: Core proof failed — signing off")
                         "Fatal" -> {
@@ -614,7 +640,7 @@ class BitaidService : Service() {
         nm.notify(ALERT_NOTIF_ID, notif)
     }
 
-    private fun postBallotNotification(remainingSecs: Long) {
+    private fun postBallotNotification(remainingSecs: Long, reminder: Boolean = false) {
         val pi = PendingIntent.getActivity(
             this,
             2,
@@ -623,19 +649,24 @@ class BitaidService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val timeHint = if (remainingSecs > 0L) {
+        val timeHint = if (remainingSecs >= 3600L) {
+            val hrs = remainingSecs / 3600L
+            val mins = (remainingSecs % 3600L) / 60L
+            "About ${hrs}h ${mins}m left to submit your Incident report"
+        } else if (remainingSecs > 0L) {
             val mins = remainingSecs / 60L
             val secs = remainingSecs % 60L
-            if (mins > 0L) "About ${mins}m ${secs}s left to vote" else "About ${secs}s left to vote"
+            if (mins > 0L) "About ${mins}m ${secs}s left to submit your Incident report" else "About ${secs}s left to submit"
         } else {
-            "Tap now to submit your ballot"
+            "Tap to open and submit your Incident report"
         }
+        val title = if (reminder) "Reminder: Incident report due soon" else "Case resolved — Incident report"
         val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
-            .setContentTitle("Bitaid Ballot Due")
+            .setContentTitle(title)
             .setContentText(timeHint)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
