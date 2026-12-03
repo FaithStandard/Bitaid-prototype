@@ -65,12 +65,14 @@ data class ActiveCaseOffer(
 data class CoordChatMsg(
     val sender: String,
     val text: String,
+    val atMs: Long = System.currentTimeMillis(),
 )
 
 data class SceneCallMsg(
     val sender: String,
     val kind: String,
     val body: String,
+    val atMs: Long = System.currentTimeMillis(),
 )
 
 data class SceneStillMsg(
@@ -86,6 +88,7 @@ data class SceneVoiceMsg(
     val secs: Int,
     val sha256: String,
     val audioB64: String,
+    val atMs: Long = System.currentTimeMillis(),
 )
 
 data class CloserStandbyOffer(

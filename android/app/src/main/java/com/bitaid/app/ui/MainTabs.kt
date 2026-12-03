@@ -373,6 +373,7 @@ fun MainAppScaffold(
                 "protocol" -> ProtocolScreenBody(isCallerMode = selectedRole == "caller")
                 "connect" -> ConnectScreenBody(
                     snap = snap,
+                    myPubkeyHex = phonePubkeyHex,
                     onGoToEmergency = { onSelectTab("emergency") },
                 )
                 "emergency" -> EmergencyEmptyOrAlertBody(
