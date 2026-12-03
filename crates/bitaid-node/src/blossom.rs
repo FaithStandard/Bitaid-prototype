@@ -16,25 +16,34 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub const SLICE: usize = 4096;
+/// Standard encrypted evidence chunk size for BCAEN streaming uploads (256 KiB; §8.1).
+pub const EVIDENCE_CHUNK: usize = 256 * 1024;
 
-/// Merkle root over the SHA-256 of each 4 KiB slice (§8.1): lets a prober check one slice against
-/// the anchored root without fetching the blob.
-pub fn slice_root(blob: &[u8]) -> [u8; 32] {
-    let mut level: Vec<[u8; 32]> = blob.chunks(SLICE).map(sha256).collect();
-    if level.is_empty() {
+/// Binary Merkle root over an ordered list of 32-byte SHA-256 hashes (odd nodes duplicated).
+pub fn merkle_root_hashes(hashes: &[[u8; 32]]) -> [u8; 32] {
+    if hashes.is_empty() {
         return sha256(b"");
     }
+    let mut level: Vec<[u8; 32]> = hashes.to_vec();
     while level.len() > 1 {
         level = level
             .chunks(2)
             .map(|p| {
-                let mut b = p[0].to_vec();
+                let mut b = Vec::with_capacity(64);
+                b.extend_from_slice(&p[0]);
                 b.extend_from_slice(p.get(1).unwrap_or(&p[0]));
                 sha256(&b)
             })
             .collect();
     }
     level[0]
+}
+
+/// Merkle root over the SHA-256 of each 4 KiB slice (§8.1): lets a prober check one slice against
+/// the anchored root without fetching the blob.
+pub fn slice_root(blob: &[u8]) -> [u8; 32] {
+    let leaves: Vec<[u8; 32]> = blob.chunks(SLICE).map(sha256).collect();
+    merkle_root_hashes(&leaves)
 }
 
 /// Which uploaders may store evidence for which case. The archivist fills it from the alerts and
@@ -297,6 +306,16 @@ pub fn fetch_slice(server: &str, hash: &str, i: usize) -> Result<Vec<u8>, String
     Ok(b)
 }
 
+/// Encrypts one evidence chunk with `evidence_key` and AAD `"{case_id}/{chunk_idx}"`.
+pub fn seal_chunk(
+    evidence_key: &[u8; 32],
+    case_id: &str,
+    chunk_idx: usize,
+    chunk: &[u8],
+) -> Vec<u8> {
+    crate::wire::encrypt(evidence_key, format!("{case_id}/{chunk_idx}").as_bytes(), chunk)
+}
+
 /// Encrypts footage with the case's evidence key and cuts it into blobs of `chunk` bytes.
 pub fn seal_footage(
     evidence_key: &[u8; 32],
@@ -307,8 +326,216 @@ pub fn seal_footage(
     footage
         .chunks(chunk)
         .enumerate()
-        .map(|(i, c)| crate::wire::encrypt(evidence_key, format!("{case_id}/{i}").as_bytes(), c))
+        .map(|(i, c)| seal_chunk(evidence_key, case_id, i, c))
         .collect()
+}
+
+/// Result returned when finalizing a live streaming BCAEN upload for a case.
+#[derive(Clone, Debug, Default)]
+pub struct StreamedEvidenceSummary {
+    pub blobs: Vec<(String, u64)>,
+    pub slice_roots: Vec<String>,
+    pub archivists: Vec<String>,
+    pub merkle_root: String,
+    pub segments_uploaded: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PendingChunk {
+    blob: Vec<u8>,
+    hash: [u8; 32],
+    hash_hex: String,
+    slice_root_hex: String,
+}
+
+enum StreamerMsg {
+    Segment { path: String, camera: String },
+    FlushAndStop(std::sync::mpsc::Sender<StreamedEvidenceSummary>),
+}
+
+/// Background streaming BCAEN uploader (§8): accepts finalized local `.mp4` segments while the case
+/// is running, encrypts them into 256 KiB chunks under `evidence_key`, uploads each chunk to the
+/// case's Blossom archivist(s) with backoff retry/resume, and anchors a Merkle root over all chunk
+/// hashes at close. Local files remain untouched on disk as fallback when the link is weak.
+pub struct EvidenceStreamer {
+    tx: std::sync::mpsc::Sender<StreamerMsg>,
+    queued_segments: usize,
+}
+
+impl EvidenceStreamer {
+    pub fn spawn(
+        node_name: String,
+        case_id: String,
+        evidence_key: [u8; 32],
+        keys: Keypair,
+        archivists: Vec<String>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<StreamerMsg>();
+        std::thread::spawn(move || {
+            let mut next_chunk_idx = 0usize;
+            let mut pending: std::collections::VecDeque<PendingChunk> = std::collections::VecDeque::new();
+            let mut uploaded_hashes: Vec<[u8; 32]> = Vec::new();
+            let mut blobs: Vec<(String, u64)> = Vec::new();
+            let mut slice_roots: Vec<String> = Vec::new();
+            let mut ok_archivists: HashSet<String> = HashSet::new();
+            let mut segments_uploaded = 0usize;
+            let mut backoff_secs = 1u64;
+            let mut next_retry_at = std::time::Instant::now();
+            let mut flush_reply: Option<std::sync::mpsc::Sender<StreamedEvidenceSummary>> = None;
+            let mut flush_deadline: Option<std::time::Instant> = None;
+
+            let emit_status = |up: usize, pend: usize, segs: usize, hashes: &[[u8; 32]]| {
+                let root = if hashes.is_empty() {
+                    String::new()
+                } else {
+                    hex::encode(merkle_root_hashes(hashes))
+                };
+                crate::events::emit(crate::events::Event::EvidenceUploadStatus {
+                    node: node_name.clone(),
+                    case: case_id.clone(),
+                    chunks_uploaded: up,
+                    chunks_pending: pend,
+                    segments_uploaded: segs,
+                    merkle_root: root,
+                });
+            };
+
+            loop {
+                // Drain any newly queued segments without blocking if work is pending.
+                let wait = if !pending.is_empty() {
+                    std::time::Duration::from_millis(200)
+                } else {
+                    std::time::Duration::from_millis(500)
+                };
+                match rx.recv_timeout(wait) {
+                    Ok(StreamerMsg::Segment { path, camera }) => {
+                        match std::fs::read(&path) {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                for raw in bytes.chunks(EVIDENCE_CHUNK) {
+                                    let blob = seal_chunk(&evidence_key, &case_id, next_chunk_idx, raw);
+                                    next_chunk_idx += 1;
+                                    let h = sha256(&blob);
+                                    let sr = hex::encode(slice_root(&blob));
+                                    pending.push_back(PendingChunk {
+                                        blob,
+                                        hash: h,
+                                        hash_hex: hex::encode(h),
+                                        slice_root_hex: sr,
+                                    });
+                                }
+                                segments_uploaded += 1;
+                                crate::say!(
+                                    "[{node_name}] BCAEN queued {camera} segment ({} KiB, {} pending chunks)",
+                                    bytes.len() / 1024,
+                                    pending.len()
+                                );
+                                emit_status(uploaded_hashes.len(), pending.len(), segments_uploaded, &uploaded_hashes);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                crate::say!("[{node_name}] BCAEN could not read {path}: {e}");
+                            }
+                        }
+                    }
+                    Ok(StreamerMsg::FlushAndStop(reply)) => {
+                        flush_reply = Some(reply);
+                        flush_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+
+                // Upload next pending chunk if retry timer allows.
+                if let Some(front) = pending.front() {
+                    if std::time::Instant::now() >= next_retry_at && !archivists.is_empty() {
+                        let mut any_ok = false;
+                        for url in &archivists {
+                            match upload(url, &keys, &case_id, &front.blob) {
+                                Ok(_) => {
+                                    any_ok = true;
+                                    ok_archivists.insert(url.clone());
+                                }
+                                Err(e) => {
+                                    crate::say!(
+                                        "[{node_name}] BCAEN chunk {} to {url} failed ({e}); will retry",
+                                        &front.hash_hex[..12.min(front.hash_hex.len())]
+                                    );
+                                }
+                            }
+                        }
+                        if any_ok {
+                            let done = pending.pop_front().unwrap();
+                            uploaded_hashes.push(done.hash);
+                            blobs.push((done.hash_hex, done.blob.len() as u64));
+                            slice_roots.push(done.slice_root_hex);
+                            backoff_secs = 1;
+                            emit_status(uploaded_hashes.len(), pending.len(), segments_uploaded, &uploaded_hashes);
+                        } else {
+                            next_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs);
+                            backoff_secs = (backoff_secs * 2).min(15);
+                        }
+                    }
+                }
+
+                if let Some(deadline) = flush_deadline {
+                    if pending.is_empty() || std::time::Instant::now() >= deadline {
+                        let root = if uploaded_hashes.is_empty() {
+                            String::new()
+                        } else {
+                            hex::encode(merkle_root_hashes(&uploaded_hashes))
+                        };
+                        let summary = StreamedEvidenceSummary {
+                            blobs,
+                            slice_roots,
+                            archivists: ok_archivists.into_iter().collect(),
+                            merkle_root: root,
+                            segments_uploaded,
+                        };
+                        if let Some(reply) = flush_reply.take() {
+                            let _ = reply.send(summary);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        Self { tx, queued_segments: 0 }
+    }
+
+    pub fn queue_segment(&mut self, path: String, camera: String) {
+        self.queued_segments += 1;
+        let _ = self.tx.send(StreamerMsg::Segment { path, camera });
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queued_segments
+    }
+
+    pub fn finish(self) -> StreamedEvidenceSummary {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let _ = self.tx.send(StreamerMsg::FlushAndStop(reply_tx));
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(35))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merkle_root_hashes_is_deterministic_and_sensitive() {
+        let h1 = sha256(b"chunk-1");
+        let h2 = sha256(b"chunk-2");
+        let h3 = sha256(b"chunk-3");
+        let r_a = merkle_root_hashes(&[h1, h2, h3]);
+        let r_b = merkle_root_hashes(&[h1, h2, h3]);
+        let r_diff = merkle_root_hashes(&[h1, h3, h2]);
+        assert_eq!(r_a, r_b);
+        assert_ne!(r_a, r_diff);
+        assert_eq!(merkle_root_hashes(&[h1]), h1);
+    }
 }
 
 pub fn open_footage(evidence_key: &[u8; 32], case_id: &str, blobs: &[Vec<u8>]) -> Option<Vec<u8>> {

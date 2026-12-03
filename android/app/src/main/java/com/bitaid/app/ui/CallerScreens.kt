@@ -1279,6 +1279,18 @@ fun CallerActiveBody(
                         )
                     }
                 }
+                val totalChunks = rec.chunksUploaded + rec.chunksPending
+                if (totalChunks > 0) {
+                    Text(
+                        text = if (rec.chunksPending == 0) {
+                            "BCAEN: ${rec.chunksUploaded}/$totalChunks chunks synced"
+                        } else {
+                            "BCAEN: ${rec.chunksUploaded}/$totalChunks chunks (retrying weak link…)"
+                        },
+                        fontSize = 11.sp,
+                        color = BitaidMuted,
+                    )
+                }
             }
         }
 

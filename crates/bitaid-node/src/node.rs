@@ -135,6 +135,10 @@ pub struct Node {
     /// Per-case outgoing still rate limiter and pre-roster buffer (up to 2 newest stills).
     still_rl: crate::scene::ChannelRateLimiter,
     pending_stills: HashMap<String, VecDeque<(String, String, u64, String)>>,
+    /// Per-case streaming BCAEN uploaders (§8) and pre-roster segment buffers.
+    pub(crate) evidence_archivists: HashMap<String, Vec<String>>,
+    pub(crate) evidence_streamers: HashMap<String, crate::blossom::EvidenceStreamer>,
+    pending_segments: HashMap<String, VecDeque<(String, String)>>,
     /// subscriptions whose messages only go to the history (read by replays), never to the mailbox
     history_only: std::collections::HashSet<String>,
     /// encrypted case messages whose key has not arrived yet
@@ -503,6 +507,9 @@ impl Node {
             history: vec![],
             still_rl: crate::scene::ChannelRateLimiter::default(),
             pending_stills: HashMap::new(),
+            evidence_archivists: HashMap::new(),
+            evidence_streamers: HashMap::new(),
+            pending_segments: HashMap::new(),
             observer: None,
             history_only: Default::default(),
             locked: VecDeque::new(),
@@ -1248,8 +1255,67 @@ impl Node {
         }
         let r = self.pull_inner(timeout);
         self.drain_scene_stills();
+        self.drain_evidence_segments();
         self.last_pull = Instant::now();
         r
+    }
+
+    /// Drains finalized 60 s local recording segments queued by Android's `RecordingService` and
+    /// feeds them to the case's background `EvidenceStreamer` once `case_key` and archivists are known.
+    fn drain_evidence_segments(&mut self) {
+        while let Some(crate::commands::Command::QueueEvidenceSegment {
+            case,
+            path,
+            camera,
+            ..
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::QueueEvidenceSegment { .. })
+        }) {
+            self.pending_segments
+                .entry(case)
+                .or_default()
+                .push_back((path, camera));
+        }
+
+        let ready_cases: Vec<String> = self
+            .pending_segments
+            .keys()
+            .filter(|cid| {
+                self.case_keys.contains_key(*cid)
+                    && self
+                        .evidence_archivists
+                        .get(*cid)
+                        .is_some_and(|a| !a.is_empty())
+            })
+            .cloned()
+            .collect();
+
+        for cid in ready_cases {
+            if !self.evidence_streamers.contains_key(&cid) {
+                if let (Some(&ck), Some(arch)) = (
+                    self.case_keys.get(&cid),
+                    self.evidence_archivists.get(&cid).cloned(),
+                ) {
+                    let ek = bitaid_core::hashes::tagged("Bitaid/evidence-key", &ck);
+                    let streamer = crate::blossom::EvidenceStreamer::spawn(
+                        self.name.clone(),
+                        cid.clone(),
+                        ek,
+                        self.keys,
+                        arch,
+                    );
+                    self.evidence_streamers.insert(cid.clone(), streamer);
+                }
+            }
+            if let (Some(streamer), Some(mut q)) = (
+                self.evidence_streamers.get_mut(&cid),
+                self.pending_segments.remove(&cid),
+            ) {
+                while let Some((path, camera)) = q.pop_front() {
+                    streamer.queue_segment(path, camera);
+                }
+            }
+        }
     }
 
     /// Drains any queued `Command::SceneStill` commands from the Android app, buffering up to 2

@@ -300,6 +300,14 @@ enum WireEvent {
         case: String,
         at_height: u32,
     },
+    EvidenceUploadStatus {
+        node: String,
+        case: String,
+        chunks_uploaded: usize,
+        chunks_pending: usize,
+        segments_uploaded: usize,
+        merkle_root: String,
+    },
     RoleExited {
         code: i32,
     },
@@ -458,6 +466,21 @@ impl From<Event> for WireEvent {
             Event::SceneResolved { node, case, at_height } => {
                 WireEvent::SceneResolved { node, case, at_height }
             }
+            Event::EvidenceUploadStatus {
+                node,
+                case,
+                chunks_uploaded,
+                chunks_pending,
+                segments_uploaded,
+                merkle_root,
+            } => WireEvent::EvidenceUploadStatus {
+                node,
+                case,
+                chunks_uploaded,
+                chunks_pending,
+                segments_uploaded,
+                merkle_root,
+            },
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
         }
@@ -852,6 +875,32 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneStill(
                 sha256: sha,
                 at_secs: at_secs.max(0) as u64,
                 jpeg_b64: b64,
+            });
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_queueEvidenceSegment(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    path: JString,
+    camera: JString,
+    sha256: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(case), Some(p), Some(cam), Some(sha)) = (
+            get_string(&mut env, &case_id),
+            get_string(&mut env, &path),
+            get_string(&mut env, &camera),
+            get_string(&mut env, &sha256),
+        ) {
+            commands::send(Command::QueueEvidenceSegment {
+                case,
+                path: p,
+                camera: cam,
+                sha256: sha,
             });
         }
     }));

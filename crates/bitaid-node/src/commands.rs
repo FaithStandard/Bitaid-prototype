@@ -32,6 +32,8 @@ pub enum Command {
     SceneCall { case: String, call: String, detail: String },
     /// downscaled camera still sent by caller on the tactical scene channel (`scene_key` only)
     SceneStill { case: String, camera: String, sha256: String, at_secs: u64, jpeg_b64: String },
+    /// finalized local 60 s recording segment queued for encrypted chunked BCAEN upload (§8)
+    QueueEvidenceSegment { case: String, path: String, camera: String, sha256: String },
     /// seated unit adding a standby/recruit/drone device to its seat mid-case (§5.2, PR #49)
     AddUnitMember { case: String, member_device_key: String, role: String },
     /// caller normal-PIN cancellation ("I'm safe", §5.1 / §11.5, PR #50; never emitted on duress PIN)

@@ -66,6 +66,12 @@ object NativeBridge {
         atSecs: Long,
         jpegB64: String,
     )
+    external fun queueEvidenceSegment(
+        caseId: String,
+        path: String,
+        camera: String,
+        sha256: String,
+    )
     external fun sendAddUnitMember(caseId: String, memberDeviceKey: String, role: String)
     external fun sendCancelAlert(caseId: String, reason: String)
     external fun sendVote(

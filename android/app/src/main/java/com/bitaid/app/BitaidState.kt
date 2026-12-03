@@ -92,6 +92,9 @@ data class RecordingState(
     val error: String? = null,
     val folderName: String = "",
     val segmentsCompleted: Int = 0,
+    val chunksUploaded: Int = 0,
+    val chunksPending: Int = 0,
+    val merkleRoot: String = "",
 )
 
 data class AppSnapshot(
@@ -496,6 +499,18 @@ object BitaidState {
                     val confirmed = obj.optBoolean("confirmed", false)
                     cur.copy(
                         closerStandby = CloserStandbyOffer(cid, pk, band, confirmed),
+                    )
+                }
+                "EvidenceUploadStatus" -> {
+                    val up = obj.optInt("chunks_uploaded", 0)
+                    val pend = obj.optInt("chunks_pending", 0)
+                    val root = obj.optString("merkle_root", "")
+                    cur.copy(
+                        recording = cur.recording.copy(
+                            chunksUploaded = up,
+                            chunksPending = pend,
+                            merkleRoot = root,
+                        ),
                     )
                 }
                 "RoleExited" -> {

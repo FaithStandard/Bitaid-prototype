@@ -8715,6 +8715,10 @@ fn caller(mut n: Node) -> i32 {
     // ------------------------------------------------ roster and signing, re-rolled if a signer fails
     let case_key: [u8; 32] = rand::random();
     n.add_case_key(&c, case_key);
+    let arch_urls: Vec<String> = archivists.iter().map(|(_, _, u)| u.clone()).collect();
+    if !arch_urls.is_empty() {
+        n.evidence_archivists.insert(c.clone(), arch_urls);
+    }
     // Deterministically rank all accepts received during the window (§5.2, PR #48)
     // using settled-case Labor Score and standing replayed from signed history.
     let standings = crate::seat_rank::replay_responder_standings(&n.history);
@@ -9213,6 +9217,40 @@ fn caller(mut n: Node) -> i32 {
             false,
         );
         n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
+    } else if let Some(streamer) = n.evidence_streamers.remove(&c) {
+        let sum = streamer.finish();
+        if !sum.blobs.is_empty() {
+            n.check(
+                &format!(
+                    "BCAEN live footage: {} chunks from {} segment(s), merkle_root={}",
+                    sum.blobs.len(),
+                    sum.segments_uploaded,
+                    crate::pre(&sum.merkle_root, 16)
+                ),
+                !sum.archivists.is_empty(),
+                &sum.merkle_root,
+            );
+            n.send_case(
+                &c,
+                &[],
+                Msg::Evidence {
+                    case_id: c.clone(),
+                    blobs: sum.blobs,
+                    slice_roots: sum.slice_roots,
+                    archivists: sum.archivists,
+                    source_declaration: Some(format!("caller_merkle:{}", sum.merkle_root)),
+                    unit_member_note_hash: None,
+                },
+                true,
+            );
+        } else {
+            upload_evidence(
+                &mut n,
+                &a,
+                &archivists,
+                num("--footage-kib", 512usize) * 1024,
+            );
+        }
     } else {
         upload_evidence(
             &mut n,
