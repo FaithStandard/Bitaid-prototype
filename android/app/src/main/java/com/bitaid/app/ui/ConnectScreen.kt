@@ -194,28 +194,9 @@ internal fun ConnectScreenBody(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Tactical scene calls", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            listOf("hold", "clear", "contact", "challenge", "bang", "taser", "shots", "resolved").forEach { call ->
-                                val isDanger = call == "hold" || call == "challenge" || call == "shots"
-                                OutlinedButton(
-                                    onClick = { NativeBridge.sendSceneCall(activeCaseId, call, "") },
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, if (isDanger) BitaidRed else BitaidBorder),
-                                ) {
-                                    Text(
-                                        text = call.uppercase(),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isDanger) BitaidRed else BitaidDark,
-                                    )
-                                }
-                            }
+                        if (snap.callerActiveCase == null) {
+                            Text("Tactical scene calls", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                            TacticalCallStrip(caseId = activeCaseId)
                         }
                         if (snap.unitMembers.isNotEmpty()) {
                             Text(

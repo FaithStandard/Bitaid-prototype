@@ -9419,7 +9419,7 @@ fn responder(mut n: Node) -> i32 {
             .as_secs()
     };
     let mut pos_at_secs = num("--pos-at", 0u64);
-    let max_distance_m = num("--max-distance-m", 0u64);
+    let mut max_distance_m = num("--max-distance-m", 0u64);
     let reach_m = num(
         "--reach-m",
         if max_distance_m > 0 { max_distance_m } else { 1_500u64 },
@@ -9437,15 +9437,59 @@ fn responder(mut n: Node) -> i32 {
         u8::from(home.resolution()),
     ));
     crate::events::emit(crate::events::Event::Listening { node: n.name.clone(), home: home.to_string(), cells: cells.len() });
-    let min_deposit = num("--min-deposit", 0u64);
-    let min_reward = num("--min-reward", 0u64);
-    let min_bounty = num("--min-bounty", 1u64);
-    let auto_accept = flag("--auto-accept");
+    let mut min_deposit = num("--min-deposit", 0u64);
+    let mut min_reward = num("--min-reward", 0u64);
+    let mut min_bounty = num("--min-bounty", 1u64);
+    let mut auto_accept = flag("--auto-accept");
+    let effective_auto = auto_accept && max_distance_m > 0;
+    if effective_auto {
+        n.log(&format!(
+            "auto-accept: on, max {max_distance_m} m (min deposit {min_deposit}, reward {min_reward}, bounty {min_bounty} sats)"
+        ));
+    } else if auto_accept {
+        n.log("auto-accept: off (max distance is 0 m)");
+    } else {
+        n.log("auto-accept: off");
+    }
+    crate::events::emit(crate::events::Event::AutoAcceptPolicy {
+        node: n.name.clone(),
+        enabled: effective_auto,
+        max_distance_m,
+    });
     let delay = num("--accept-delay-ms", 0u64);
     let me = n.me();
     let listen_until = Instant::now() + secs(num("--exit-after", 600u64));
     let mut passed_alerts: u32 = 0;
     let (a, sealed_point, loc_detail, confirm_after_ask) = loop {
+        // Apply any live auto-accept policy updates from Settings while on duty.
+        while let Some(crate::commands::Command::SetAutoAccept {
+            enabled,
+            max_distance_m: md,
+            min_deposit: dep,
+            min_reward: rew,
+            min_bounty: bnt,
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::SetAutoAccept { .. })
+        }) {
+            auto_accept = enabled;
+            max_distance_m = md;
+            min_deposit = dep;
+            min_reward = rew;
+            min_bounty = bnt;
+            let eff = auto_accept && max_distance_m > 0;
+            if eff {
+                n.log(&format!(
+                    "auto-accept updated live: on, max {max_distance_m} m (min deposit {min_deposit}, reward {min_reward}, bounty {min_bounty} sats)"
+                ));
+            } else {
+                n.log("auto-accept updated live: off");
+            }
+            crate::events::emit(crate::events::Event::AutoAcceptPolicy {
+                node: n.name.clone(),
+                enabled: eff,
+                max_distance_m,
+            });
+        }
         // Drain any live position updates from the app and re-centre cells if we moved a cell+.
         while let Some(crate::commands::Command::Position {
             lat: nlat,

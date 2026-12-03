@@ -128,6 +128,8 @@ data class AppSnapshot(
     val callerUpdates: List<String> = emptyList(),
     val listeningHome: String = "",
     val listeningCells: Int = 0,
+    val nodeAutoAcceptEnabled: Boolean? = null,
+    val nodeAutoAcceptMaxM: Long = 0L,
     val seatStatus: String = "",
     val seatStatusDetail: String = "",
     val coordMessages: List<CoordChatMsg> = emptyList(),
@@ -632,6 +634,14 @@ object BitaidState {
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
+                "AutoAcceptPolicy" -> {
+                    val enabled = obj.optBoolean("enabled", false)
+                    val maxM = obj.optLong("max_distance_m", 0L)
+                    cur.copy(
+                        nodeAutoAcceptEnabled = enabled,
+                        nodeAutoAcceptMaxM = maxM,
+                    )
+                }
                 "EvidenceUploadStatus" -> {
                     val up = obj.optInt("chunks_uploaded", 0)
                     val pend = obj.optInt("chunks_pending", 0)
@@ -670,6 +680,8 @@ object BitaidState {
                         closerStandby = null,
                         listeningHome = "",
                         listeningCells = 0,
+                        nodeAutoAcceptEnabled = null,
+                        nodeAutoAcceptMaxM = 0L,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }

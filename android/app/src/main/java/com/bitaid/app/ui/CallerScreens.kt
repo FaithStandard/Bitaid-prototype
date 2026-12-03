@@ -1508,6 +1508,12 @@ fun CallerActiveBody(
                     color = if (callbackShared) BitaidGreen else BitaidDark,
                 )
             }
+        } else if (callerCallbackNumber.isBlank() && !snap.callerCancelling && snap.callerActiveCase != null) {
+            Text(
+                text = "Add a callback number in Settings to let responders call you.",
+                fontSize = 12.sp,
+                color = BitaidMuted,
+            )
         }
 
         // Playable responder voice replies received on the tactical scene channel

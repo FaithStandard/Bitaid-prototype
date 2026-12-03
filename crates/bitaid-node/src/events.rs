@@ -99,6 +99,8 @@ pub enum Event {
     SeatOnScene { node: String, case: String, seat: String, on_scene_count: usize },
     /// a majority of on-scene seated units called "resolved", or caller resolved after arrival (§9, §11.5)
     SceneResolved { node: String, case: String, at_height: u32 },
+    /// effective auto-accept policy actually active on the running responder node
+    AutoAcceptPolicy { node: String, enabled: bool, max_distance_m: u64 },
     /// live BCAEN chunked upload progress for caller's recorded segments (§8)
     EvidenceUploadStatus {
         node: String,

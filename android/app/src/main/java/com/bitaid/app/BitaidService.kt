@@ -723,13 +723,15 @@ class BitaidService : Service() {
             }
         }
         try {
+            // minDistance = 0f so a stationary responder on duty keeps receiving fresh fixes
+            // (<= 30-45 s old) instead of letting the fix age past the 120 s auto-accept limit.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
             ) {
                 lm.requestLocationUpdates(
                     LocationManager.FUSED_PROVIDER,
                     30_000L,
-                    100f,
+                    0f,
                     listener,
                     Looper.getMainLooper(),
                 )
@@ -738,7 +740,7 @@ class BitaidService : Service() {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     30_000L,
-                    100f,
+                    0f,
                     listener,
                     Looper.getMainLooper(),
                 )
@@ -746,8 +748,8 @@ class BitaidService : Service() {
             if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 lm.requestLocationUpdates(
                     LocationManager.NETWORK_PROVIDER,
-                    60_000L,
-                    100f,
+                    45_000L,
+                    0f,
                     listener,
                     Looper.getMainLooper(),
                 )
