@@ -991,6 +991,12 @@ fn pool_member(mut n: Node) -> i32 {
     // per case, what each responder's signed Accept committed to; and the cases whose incident this
     // member has co-signed (their roster can no longer be replaced)
     let mut accepted: HashMap<String, HashMap<String, case::AcceptInfo>> = HashMap::new();
+    // When this member first saw each case's alert and each accept, by its own clock: the §5.2
+    // skipped-veteran check counts only accepts that reached it well inside the joining window, so a
+    // late accept (standby by right) can never block a roster, by accident or on purpose.
+    let mut alert_seen_at: HashMap<String, Instant> = HashMap::new();
+    let mut accept_seen_at: HashMap<String, HashMap<String, Instant>> = HashMap::new();
+    let join_window = secs(num("--window", 20u64));
     let mut accepted_meta: HashMap<String, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut cancelled: HashMap<String, u32> = HashMap::new();
@@ -1446,6 +1452,7 @@ fn pool_member(mut n: Node) -> i32 {
         match &env.msg {
             Msg::Alert { .. } => match Alerted::check(&s, &env.msg, chain_view(&n.rpc), &opid) {
                 Ok(a) => {
+                    alert_seen_at.entry(a.case_hex.clone()).or_insert_with(Instant::now);
                     n.log(&format!(
                         "alert {} in cell {} checked",
                         crate::pre(&a.case_hex, 8),
@@ -1605,6 +1612,11 @@ fn pool_member(mut n: Node) -> i32 {
                     .or_default()
                     .entry(s.clone())
                     .or_insert((env.height, *claimed_eta_secs));
+                accept_seen_at
+                    .entry(case_id.clone())
+                    .or_default()
+                    .entry(s.clone())
+                    .or_insert_with(Instant::now);
             }
             Msg::Release { case_id, at_height, .. } => {
                 let rel_h = (*at_height).max(env.height);
@@ -1798,9 +1810,24 @@ fn pool_member(mut n: Node) -> i32 {
                     if r.set_version == 0 {
                         let rel = seat_releases.get(case_id);
                         let has_unestablished_seat = r.seats.iter().any(|seat| labor_of(seat) == 0);
-                        if has_unestablished_seat {
+                        // The joining window as this member saw it: from the first accept, the window or
+                        // three times the wait for that first accept, capped at a minute (§5.2). Only an
+                        // accept that reached it 5 s before that window closed was surely in the caller's
+                        // window too; anything later is standby by right and must not block the roster.
+                        let seen = accept_seen_at.get(case_id);
+                        let in_window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first| {
+                            let waited = alert_seen_at
+                                .get(case_id)
+                                .map(|t| first.saturating_duration_since(*t))
+                                .unwrap_or_default();
+                            let stretch = join_window.max((waited * 3).min(Duration::from_secs(60)));
+                            (first + stretch).checked_sub(Duration::from_secs(5)).unwrap_or(first)
+                        });
+                        if has_unestablished_seat && in_window_cutoff.is_some() {
+                            let cutoff = in_window_cutoff.unwrap();
                             let skipped_established = acc.keys().find(|cand| {
-                                !r.seats.contains(*cand)
+                                seen.and_then(|m| m.get(cand.as_str())).is_some_and(|t| *t <= cutoff)
+                                    && !r.seats.contains(*cand)
                                     && !rel.is_some_and(|rs| rs.contains(*cand))
                                     && labor_of(cand) > 0
                                     && pool_standings

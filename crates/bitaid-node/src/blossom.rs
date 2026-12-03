@@ -482,6 +482,9 @@ impl EvidenceStreamer {
                         if pending.is_empty() || post_close_deadline.is_none() {
                             break;
                         }
+                        // recv_timeout returns at once on a closed channel: wait here instead, or the
+                        // post-close drain spins a core while it backs off on a weak link
+                        std::thread::sleep(wait);
                     }
                 }
 
