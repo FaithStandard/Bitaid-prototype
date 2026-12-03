@@ -3695,7 +3695,26 @@ fn pump_responder_channels(
                         if let Some(pt) =
                             crate::scene::open_channel(sk, case_id, "scene", sealed)
                         {
+                            let max_pt = if kind == "still" {
+                                crate::scene::STILL_MAX_BYTES
+                            } else if kind == "voice" {
+                                usize::MAX
+                            } else {
+                                crate::scene::COORD_TEXT_MAX_BYTES
+                            };
+                            if pt.len() <= max_pt {
                             if let Ok(body) = String::from_utf8(pt) {
+                                if kind == "still" {
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                        let cam = v["camera"].as_str().unwrap_or("back");
+                                        let sha = v["sha256"].as_str().unwrap_or("");
+                                        n.log(&format!(
+                                            "scene still received ({cam}, {} B, sha256={})",
+                                            body.len(),
+                                            crate::pre(sha, 16)
+                                        ));
+                                    }
+                                }
                                 // Derive on-scene status strictly from Q5-verified signed position
                                 // updates (never from self-declared clear/contact calls; §11.5, PR #50).
                                 if seats.contains(&env.sender) {
@@ -3742,6 +3761,7 @@ fn pump_responder_channels(
                                     kind: kind.clone(),
                                     body,
                                 });
+                            }
                             }
                         }
                     }

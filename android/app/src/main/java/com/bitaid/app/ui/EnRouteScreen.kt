@@ -1,7 +1,10 @@
 package com.bitaid.app.ui
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,6 +40,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -45,6 +51,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.FiatDisplay
 import com.bitaid.app.NativeBridge
+import com.bitaid.app.SceneStillMsg
 import com.bitaid.app.VerifiedLocation
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -489,6 +496,10 @@ internal fun EnRouteTakeoverScreen(
                             color = BitaidMuted,
                         )
                     }
+                    if (snap.sceneStills.isNotEmpty()) {
+                        HorizontalDivider(color = BitaidBorder)
+                        SceneStillStrip(stills = snap.sceneStills)
+                    }
                     if (snap.sceneMessages.isNotEmpty()) {
                         HorizontalDivider(color = BitaidBorder)
                         snap.sceneMessages.takeLast(8).forEach { msg ->
@@ -632,4 +643,114 @@ private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Doub
 private fun satsWithApprox(sats: Long, q: com.bitaid.app.FiatQuote?): String {
     val fiat = q?.formatApprox(sats)?.text
     return if (fiat != null) "${formatSats(sats)} sats ($fiat)" else "${formatSats(sats)} sats"
+}
+
+/**
+ * Horizontal thumbnail strip for tactical scene-channel stills (seated units + caller only).
+ * Tapping any thumbnail opens a full-screen viewer with camera tag and SHA-256 prefix.
+ */
+@Composable
+internal fun SceneStillStrip(stills: List<SceneStillMsg>) {
+    var zoomedStill by remember { mutableStateOf<SceneStillMsg?>(null) }
+
+    zoomedStill?.let { still ->
+        val bmp = remember(still.sha256, still.jpegB64) {
+            runCatching {
+                val bytes = Base64.decode(still.jpegB64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+        }
+        Dialog(
+            onDismissRequest = { zoomedStill = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+            ) {
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Scene still (${still.camera})",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(16.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .clickable { zoomedStill = null },
+                    shape = RoundedCornerShape(99.dp),
+                    color = BitaidAlwaysDark.copy(alpha = 0.85f),
+                ) {
+                    Text(
+                        text = "✕ Close",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(20.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = BitaidAlwaysDark.copy(alpha = 0.85f),
+                ) {
+                    Text(
+                        text = "Scene still (${still.camera}) · sha256=${still.sha256.take(16)}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "Scene photos (${stills.size}) — tap to zoom",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BitaidMuted,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            stills.asReversed().forEach { still ->
+                val thumb = remember(still.sha256, still.jpegB64) {
+                    runCatching {
+                        val bytes = Base64.decode(still.jpegB64, Base64.DEFAULT)
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    }.getOrNull()
+                }
+                if (thumb != null) {
+                    Surface(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { zoomedStill = still },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Image(
+                            bitmap = thumb.asImageBitmap(),
+                            contentDescription = "Scene photo thumbnail",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
