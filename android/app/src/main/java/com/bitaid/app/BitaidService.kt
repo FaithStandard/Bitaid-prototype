@@ -75,6 +75,7 @@ class BitaidService : Service() {
     @Volatile
     private var dutyBatteryStartUah: Int = Int.MIN_VALUE
     private var batteryCheckpointTask: ScheduledFuture<*>? = null
+    private var livenessTask: ScheduledFuture<*>? = null
     @Volatile
     private var ballotReminderSentForCase: String? = null
 
@@ -181,6 +182,13 @@ class BitaidService : Service() {
                 } else {
                     stopDutyLocationUpdates()
                 }
+                livenessTask?.cancel(false)
+                livenessTask = worker.scheduleAtFixedRate(
+                    { BitaidState.checkHomeNodeStaleness() },
+                    20L,
+                    20L,
+                    TimeUnit.SECONDS,
+                )
                 worker.execute { startTorAndRole(cfg) }
             }
             ACTION_STOP -> {
@@ -856,6 +864,8 @@ class BitaidService : Service() {
         }
         batteryCheckpointTask?.cancel(false)
         batteryCheckpointTask = null
+        livenessTask?.cancel(false)
+        livenessTask = null
     }
 
     override fun onDestroy() {

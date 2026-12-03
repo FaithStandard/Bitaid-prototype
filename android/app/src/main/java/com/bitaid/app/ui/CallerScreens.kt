@@ -1604,27 +1604,37 @@ fun CallerActiveBody(
                 )
             }
             if (snap.recording.active && !snap.callerCancelling) {
+                var photoLens by remember { mutableStateOf("back") }
                 val ready = photoCooldownSecs == 0L
                 OutlinedButton(
                     onClick = {
                         lastPhotoTapMs = System.currentTimeMillis()
-                        com.bitaid.app.RecordingService.snapStill(ctx)
-                        answered.add("Photo" to "sent")
+                        com.bitaid.app.RecordingService.snapStill(ctx, photoLens)
+                        answered.add("Photo ($photoLens)" to "sent")
                     },
                     enabled = ready,
                     modifier = Modifier
-                        .weight(1.2f)
+                        .weight(1.1f)
                         .height(56.dp),
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(2.dp, if (ready) BitaidOrange else BitaidBorder),
                 ) {
                     Text(
-                        text = if (ready) "📷 Photo" else "📷 ${photoCooldownSecs}s",
+                        text = if (ready) "📷 ${if (photoLens == "front") "Front" else "Photo"}" else "📷 ${photoCooldownSecs}s",
                         color = if (ready) BitaidOrange else BitaidMuted,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                     )
+                }
+                OutlinedButton(
+                    onClick = { photoLens = if (photoLens == "back") "front" else "back" },
+                    modifier = Modifier.height(56.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.5.dp, BitaidBorder),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp),
+                ) {
+                    Text("🔄", fontSize = 16.sp)
                 }
             }
             OutlinedButton(

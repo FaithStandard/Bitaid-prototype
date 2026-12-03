@@ -521,13 +521,14 @@ private fun BitaidBottomBar(
                         onClick = { onSelectTab("settings") },
                     )
                 } else {
-                    // Responder bottom bar: Home · Protocol · Connect · Emergency
+                    // Responder bottom bar: Home · Protocol · Connect · Emergency · Settings
+                    val connectAvailable = hasActiveEmergency || hasConnectActivity
                     BottomTabItem(
                         label = "Home",
                         selected = activeTab == "responder",
                         icon = { selected ->
                             BitaidShieldIcon(
-                                size = 24.dp,
+                                size = 22.dp,
                                 shieldColor = if (selected) BitaidOrange else BitaidMuted,
                             )
                         },
@@ -538,7 +539,7 @@ private fun BitaidBottomBar(
                         selected = activeTab == "protocol",
                         icon = { selected ->
                             ProtocolTabIcon(
-                                size = 24.dp,
+                                size = 22.dp,
                                 color = if (selected) BitaidOrange else BitaidMuted,
                             )
                         },
@@ -547,11 +548,16 @@ private fun BitaidBottomBar(
                     BottomTabItem(
                         label = "Connect",
                         selected = activeTab == "connect",
+                        available = connectAvailable,
                         badge = hasConnectActivity,
                         icon = { selected ->
                             ConnectTabIcon(
-                                size = 24.dp,
-                                color = if (selected) BitaidOrange else BitaidMuted,
+                                size = 22.dp,
+                                color = when {
+                                    !connectAvailable -> BitaidMuted.copy(alpha = 0.45f)
+                                    selected || hasConnectActivity -> BitaidOrange
+                                    else -> BitaidMuted
+                                },
                             )
                         },
                         onClick = { onSelectTab("connect") },
@@ -559,19 +565,34 @@ private fun BitaidBottomBar(
                     BottomTabItem(
                         label = "Emergency",
                         selected = activeTab == "emergency",
+                        available = hasActiveEmergency,
                         badge = hasActiveEmergency,
                         badgeColor = BitaidRed,
                         icon = { selected ->
                             EmergencyTabIcon(
-                                size = 24.dp,
+                                size = 22.dp,
                                 color = when {
                                     hasActiveEmergency -> BitaidRed
+                                    !hasActiveEmergency -> BitaidMuted.copy(alpha = 0.45f)
                                     selected -> BitaidOrange
                                     else -> BitaidMuted
                                 },
                             )
                         },
                         onClick = { onSelectTab("emergency") },
+                    )
+                    BottomTabItem(
+                        label = "Settings",
+                        selected = activeTab == "settings",
+                        icon = { selected ->
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "Settings",
+                                tint = if (selected) BitaidOrange else BitaidMuted,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        },
+                        onClick = { onSelectTab("settings") },
                     )
                 }
             }
@@ -583,6 +604,7 @@ private fun BitaidBottomBar(
 private fun BottomTabItem(
     label: String,
     selected: Boolean,
+    available: Boolean = true,
     badge: Boolean = false,
     badgeColor: Color = BitaidOrange,
     icon: @Composable (Boolean) -> Unit,
@@ -592,7 +614,7 @@ private fun BottomTabItem(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 6.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
@@ -610,9 +632,14 @@ private fun BottomTabItem(
         }
         Text(
             text = label,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = if (selected) BitaidDark else BitaidMuted,
+            fontSize = 10.sp,
+            fontWeight = if (selected && available) FontWeight.Bold else FontWeight.Medium,
+            color = when {
+                !available -> BitaidMuted.copy(alpha = 0.50f)
+                selected -> BitaidDark
+                else -> BitaidMuted
+            },
+            maxLines = 1,
         )
     }
 }
@@ -626,21 +653,24 @@ private fun StatusHeaderBar(
     onToggleQuickTheme: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val isLive = snap.status == ServiceStatus.ON_DUTY ||
+    val isLiveStatus = snap.status == ServiceStatus.ON_DUTY ||
         snap.status == ServiceStatus.ACTIVE_CASE ||
         snap.status == ServiceStatus.CALLER_READY
+    val isLive = isLiveStatus && snap.homeNodeLive
     val isConnecting = snap.status == ServiceStatus.CONNECTING ||
-        snap.status == ServiceStatus.BOOTSTRAPPING_TOR
+        snap.status == ServiceStatus.BOOTSTRAPPING_TOR ||
+        (isLiveStatus && !snap.homeNodeLive)
     val isFault = snap.status == ServiceStatus.FAULT
 
-    val label = when (snap.status) {
-        ServiceStatus.OFF_DUTY -> if (isCallerMode) "Offline" else "Off duty"
-        ServiceStatus.BOOTSTRAPPING_TOR -> "Tor…"
-        ServiceStatus.CONNECTING -> "Connecting…"
-        ServiceStatus.ON_DUTY -> "Connected"
-        ServiceStatus.CALLER_READY -> "Connected"
-        ServiceStatus.ACTIVE_CASE -> if (isCallerMode) "Alert live" else "In case"
-        ServiceStatus.FAULT -> "Attention"
+    val label = when {
+        isLiveStatus && !snap.homeNodeLive -> "Reconnecting…"
+        snap.status == ServiceStatus.OFF_DUTY -> if (isCallerMode) "Offline" else "Off duty"
+        snap.status == ServiceStatus.BOOTSTRAPPING_TOR -> "Tor…"
+        snap.status == ServiceStatus.CONNECTING -> "Connecting…"
+        snap.status == ServiceStatus.ON_DUTY -> "Connected"
+        snap.status == ServiceStatus.CALLER_READY -> "Connected"
+        snap.status == ServiceStatus.ACTIVE_CASE -> if (isCallerMode) "Alert live" else "In case"
+        else -> "Attention"
     }
     val dotColor = when {
         isLive -> BitaidStatusGreen
@@ -851,6 +881,26 @@ private fun CallerTabBody(
                         color = BitaidMuted,
                     )
                     Text(snap.statusDetail, fontSize = 12.sp, color = BitaidMuted)
+                }
+            }
+        }
+        snap.status == ServiceStatus.CALLER_READY && !snap.homeNodeLive -> {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = BitaidOrange.copy(alpha = 0.14f),
+                border = BorderStroke(1.5.dp, BitaidOrange),
+            ) {
+                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Home node unreachable — reconnecting…", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                    Text(
+                        "Your phone lost contact with your home node over Tor. SOS will be ready again as soon as the link returns.",
+                        fontSize = 13.sp,
+                        color = BitaidMuted,
+                    )
+                    OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(12.dp)) {
+                        Text("Stop session", color = BitaidDark)
+                    }
                 }
             }
         }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -115,7 +116,7 @@ fun ResponderHomeBody(
 
     val reachM = (form.reachM.trim().toLongOrNull() ?: 1500L).coerceIn(MIN_REACH_M, MAX_REACH_M)
     val autoMaxM = (form.maxDistanceM.trim().toLongOrNull() ?: 1000L).coerceIn(100L, reachM)
-    var reachExpanded by remember { mutableStateOf(true) }
+    var reachExpanded by remember { mutableStateOf(false) }
     var mapExpanded by remember { mutableStateOf(false) }
 
     val infiniteTransition = rememberInfiniteTransition(label = "connectingPulse")
@@ -322,8 +323,8 @@ fun ResponderHomeBody(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(276.dp)
-                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+                    .height(440.dp)
+                    .clip(RoundedCornerShape(20.dp)),
             ) {
                 val installedPath = snap.offlineMap.installedMapPath
                 val inMapBounds = installedPath != null && mapCenter != null &&
@@ -406,6 +407,135 @@ fun ResponderHomeBody(
                         color = BitaidDark,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     )
+                }
+
+                // In-map Reach bottom sheet (collapsed by default; slides up over at most half the map)
+                val sliderPos = reachToSlider(reachM)
+                val cellCount = if (snap.listeningCells > 0) snap.listeningCells else (overlayData?.subscribedCount ?: 0)
+                if (!reachExpanded) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .clickable { reachExpanded = true },
+                        shape = RoundedCornerShape(99.dp),
+                        color = BitaidCard.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = if (cellCount > 0) {
+                                    "Reach: ${formatDistanceLabel(reachM)} · $cellCount cells"
+                                } else {
+                                    "Reach: ${formatDistanceLabel(reachM)}"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BitaidDark,
+                            )
+                            Text("▴", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = BitaidOrange)
+                        }
+                    }
+                } else {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .heightIn(max = 216.dp),
+                        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 20.dp, bottomEnd = 20.dp),
+                        color = BitaidCard.copy(alpha = 0.96f),
+                        border = BorderStroke(1.dp, BitaidBorder),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { reachExpanded = false },
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (cellCount > 0) {
+                                        "Reach: ${formatDistanceLabel(reachM)} · $cellCount cells"
+                                    } else {
+                                        "Reach: ${formatDistanceLabel(reachM)}"
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BitaidDark,
+                                )
+                                Text("▾", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BitaidOrange)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf(500L to "500 m", 1500L to "1.5 km", 5000L to "5 km", 15000L to "15 km").forEach { (presetM, label) ->
+                                    val sel = reachM == presetM
+                                    OutlinedButton(
+                                        onClick = {
+                                            onChangeReachM(presetM)
+                                            reachExpanded = false
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.2.dp, if (sel) BitaidOrange else BitaidBorder),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                                        ),
+                                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                            color = BitaidDark,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                            Slider(
+                                value = sliderPos,
+                                onValueChange = { pos -> onChangeReachM(sliderToReach(pos)) },
+                                onValueChangeFinished = { reachExpanded = false },
+                                valueRange = 0f..1f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = BitaidOrange,
+                                    activeTrackColor = BitaidOrange,
+                                    inactiveTrackColor = BitaidBorder,
+                                ),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("300 m", fontSize = 10.sp, color = BitaidMuted)
+                                Text("1.5 km", fontSize = 10.sp, color = BitaidMuted)
+                                Text("10 km", fontSize = 10.sp, color = BitaidMuted)
+                                Text("30 km", fontSize = 10.sp, color = BitaidMuted)
+                            }
+                            if (reachM > LARGE_REACH_WARN_M) {
+                                Text(
+                                    text = "Large reach: you may get alerts far from where you are.",
+                                    fontSize = 11.sp,
+                                    color = BitaidOrange,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -583,118 +713,6 @@ fun ResponderHomeBody(
                     }
                     if (!mapState.error.isNullOrBlank()) {
                         Text(mapState.error, fontSize = 11.sp, color = BitaidRed)
-                    }
-                }
-            }
-
-            // Expandable Reach menu (expanded by default; retracts automatically after a choice)
-            val sliderPos = reachToSlider(reachM)
-            val cellCount = if (snap.listeningCells > 0) snap.listeningCells else (overlayData?.subscribedCount ?: 0)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { reachExpanded = !reachExpanded }
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "Reach: ${formatDistanceLabel(reachM)}",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = BitaidDark,
-                        )
-                        if (cellCount > 0) {
-                            Text(
-                                text = "· $cellCount cells",
-                                fontSize = 12.sp,
-                                color = BitaidMuted,
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (reachExpanded) "▴" else "▾",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = BitaidOrange,
-                    )
-                }
-
-                if (reachExpanded) {
-                    Text(
-                        text = "Alerts reach you from the orange cells.",
-                        fontSize = 12.sp,
-                        color = BitaidMuted,
-                    )
-                    // Quick preset chips: tapping a preset applies it and retracts the menu
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        listOf(500L to "500 m", 1500L to "1.5 km", 5000L to "5 km", 15000L to "15 km").forEach { (presetM, label) ->
-                            val sel = reachM == presetM
-                            OutlinedButton(
-                                onClick = {
-                                    onChangeReachM(presetM)
-                                    reachExpanded = false
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.2.dp, if (sel) BitaidOrange else BitaidBorder),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
-                                ),
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = label,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                                    color = BitaidDark,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                    Slider(
-                        value = sliderPos,
-                        onValueChange = { pos -> onChangeReachM(sliderToReach(pos)) },
-                        onValueChangeFinished = { reachExpanded = false },
-                        valueRange = 0f..1f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = BitaidOrange,
-                            activeTrackColor = BitaidOrange,
-                            inactiveTrackColor = BitaidBorder,
-                        ),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text("300 m", fontSize = 11.sp, color = BitaidMuted)
-                        Text("1.5 km", fontSize = 11.sp, color = BitaidMuted)
-                        Text("10 km", fontSize = 11.sp, color = BitaidMuted)
-                        Text("30 km", fontSize = 11.sp, color = BitaidMuted)
-                    }
-                    if (reachM > LARGE_REACH_WARN_M) {
-                        Text(
-                            text = "Large reach: you may get alerts far from where you are.",
-                            fontSize = 12.sp,
-                            color = BitaidOrange,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
                     }
                 }
             }
