@@ -67,7 +67,8 @@ data class RecordingFolderSummary(
  *
  * - Attempts CameraX ConcurrentCamera (back + audio, front without audio); falls back cleanly
  *   to back camera + audio on devices without concurrent dual-camera support.
- * - 720p HD, ~2.5 Mbps, 60-second segments (`back_0001.mp4`, `front_0001.mp4`, ...).
+ * - 480p SD, ~500 kbps (Tor-safe live BCAEN streaming: ~3.75 MB / 15 chunks per 60 s segment),
+ *   60-second segments (`back_0001.mp4`, `front_0001.mp4`, ...).
  * - Writes per-segment SHA-256 + start/end timestamps to `manifest.json` in the same folder.
  * - Saves strictly locally under `getExternalFilesDir("recordings")/<case_id_or_ts>/` (zero upload).
  * - Stops cleanly if free storage falls below 500 MB.
@@ -196,8 +197,8 @@ class RecordingService : LifecycleService() {
         provider.unbindAll()
 
         val qualitySelector = QualitySelector.from(
-            Quality.HD,
-            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
+            Quality.SD,
+            FallbackStrategy.lowerQualityOrHigherThan(Quality.LOWEST),
         )
         fun makeCapture(): VideoCapture<Recorder> {
             val rec = Recorder.Builder()
@@ -798,7 +799,8 @@ class RecordingService : LifecycleService() {
         private const val CHANNEL_ID = "bitaid_recording"
         private const val NOTIF_ID = 4202
         private const val SEGMENT_DURATION_MS = 60_000L
-        private const val TARGET_BITRATE_BPS = 2_500_000
+        // 500 kbps (~3.75 MB / 15 chunks per 60 s segment): keeps pace with Tor upload bandwidth.
+        private const val TARGET_BITRATE_BPS = 500_000
         private const val MIN_FREE_MB = 500L
         private const val FINALIZE_WAIT_MS = 5_000L
         private const val STILL_MAX_RAW_BYTES = 42_000

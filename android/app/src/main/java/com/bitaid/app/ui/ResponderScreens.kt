@@ -207,14 +207,16 @@ fun ResponderHomeBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                val effectiveAutoOn = snap.nodeAutoAcceptEnabled ?: (form.autoAccept && autoMaxM > 0L)
+                val effectiveAutoM = if (snap.nodeAutoAcceptEnabled != null) snap.nodeAutoAcceptMaxM else autoMaxM
                 Box(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (form.autoAccept) BitaidOrange else BitaidMuted),
+                        .background(if (effectiveAutoOn) BitaidOrange else BitaidMuted),
                 )
                 Text(
-                    text = if (form.autoAccept) "Auto ${formatDistanceLabel(autoMaxM)}" else "Auto: off",
+                    text = if (effectiveAutoOn) "Auto ${formatDistanceLabel(effectiveAutoM)}" else "Auto: off",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = BitaidBg,

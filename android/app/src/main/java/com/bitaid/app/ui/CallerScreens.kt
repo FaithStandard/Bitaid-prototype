@@ -1130,12 +1130,14 @@ fun CallerActiveBody(
                             com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
                         }
                         com.bitaid.app.BitaidState.update { cur ->
+                            val onScene = cur.callerOnSceneCount > 0
                             cur.copy(
                                 callerCancelling = true,
-                                statusDetail = if (cur.callerResponders > 0) {
-                                    "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
-                                } else {
-                                    "Cancelling alert..."
+                                callerResolved = onScene || cur.callerResolved,
+                                statusDetail = when {
+                                    onScene -> "Responders are on scene: they'll record what happened."
+                                    cur.callerResponders > 0 -> "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
+                                    else -> "Cancelling alert..."
                                 },
                             )
                         }
@@ -1180,12 +1182,14 @@ fun CallerActiveBody(
                                     com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
                                 }
                                 com.bitaid.app.BitaidState.update { cur ->
+                                    val onScene = cur.callerOnSceneCount > 0
                                     cur.copy(
                                         callerCancelling = true,
-                                        statusDetail = if (cur.callerResponders > 0) {
-                                            "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
-                                        } else {
-                                            "Cancelling alert..."
+                                        callerResolved = onScene || cur.callerResolved,
+                                        statusDetail = when {
+                                            onScene -> "Responders are on scene: they'll record what happened."
+                                            cur.callerResponders > 0 -> "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
+                                            else -> "Cancelling alert..."
                                         },
                                     )
                                 }
@@ -1208,7 +1212,11 @@ fun CallerActiveBody(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    if (snap.callerCancelling) "Cancelled — settling" else "Help is coming",
+                    when {
+                        snap.callerResolved -> "Responders are on scene: they'll record what happened."
+                        snap.callerCancelling -> "Cancelled — settling"
+                        else -> "Help is coming"
+                    },
                     fontSize = 22.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = BitaidDark,
@@ -1500,6 +1508,12 @@ fun CallerActiveBody(
                     color = if (callbackShared) BitaidGreen else BitaidDark,
                 )
             }
+        } else if (callerCallbackNumber.isBlank() && !snap.callerCancelling && snap.callerActiveCase != null) {
+            Text(
+                text = "Add a callback number in Settings to let responders call you.",
+                fontSize = 12.sp,
+                color = BitaidMuted,
+            )
         }
 
         // Playable responder voice replies received on the tactical scene channel

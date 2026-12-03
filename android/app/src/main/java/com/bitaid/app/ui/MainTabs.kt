@@ -373,6 +373,7 @@ fun MainAppScaffold(
                 "protocol" -> ProtocolScreenBody(isCallerMode = selectedRole == "caller")
                 "connect" -> ConnectScreenBody(
                     snap = snap,
+                    myPubkeyHex = phonePubkeyHex,
                     onGoToEmergency = { onSelectTab("emergency") },
                 )
                 "emergency" -> EmergencyEmptyOrAlertBody(
@@ -1148,6 +1149,15 @@ internal fun BallotDueCard(
     prompt: BallotPrompt,
     onSubmitVote: (String, List<String>, Boolean, Boolean) -> Unit,
 ) {
+    val ctx = LocalContext.current
+    val prefs = remember(ctx) {
+        ctx.getSharedPreferences("bitaid_incident_drafts", android.content.Context.MODE_PRIVATE)
+    }
+    var expanded by remember(prompt.caseId) { mutableStateOf(prompt.resolved) }
+    LaunchedEffect(prompt.resolved) {
+        if (prompt.resolved) expanded = true
+    }
+
     var tick by remember(prompt.caseId) { mutableIntStateOf(0) }
     LaunchedEffect(prompt.caseId, prompt.receivedAtMs) {
         while (true) {
@@ -1161,76 +1171,167 @@ internal fun BallotDueCard(
         0L
     }
     val left = (prompt.remainingSecs - elapsed).coerceAtLeast(0L)
-    val clock = if (left >= 60L) "${left / 60L}m ${left % 60L}s" else "${left}s"
+    val clock = when {
+        left >= 3600L -> "${left / 3600L}h ${(left % 3600L) / 60L}m"
+        left >= 60L -> "${left / 60L}m ${left % 60L}s"
+        else -> "${left}s"
+    }
 
-    val choices = remember(prompt.caseId, prompt.seats) {
-        mutableStateListOf<String>().apply {
-            for (i in 0 until prompt.seats) {
-                add(if (i == prompt.mySeat) "I" else "D")
-            }
+    val savedClasses = remember(prompt.caseId, prompt.seats) {
+        val raw = prefs.getString("classes_${prompt.caseId}", null).orEmpty()
+        val parts = raw.split(",").filter { it.isNotBlank() }
+        List(prompt.seats) { i ->
+            parts.getOrNull(i)?.takeIf { it in listOf("I", "D", "P", "N") }
+                ?: if (i == prompt.mySeat) "I" else "D"
         }
     }
-    var achieved by remember(prompt.caseId) { mutableStateOf(true) }
-    var misuse by remember(prompt.caseId) { mutableStateOf(false) }
+    val choices = remember(prompt.caseId, prompt.seats) {
+        mutableStateListOf<String>().apply { addAll(savedClasses) }
+    }
+    var actsNotes by remember(prompt.caseId) {
+        mutableStateOf(prefs.getString("notes_${prompt.caseId}", "").orEmpty())
+    }
+    var achieved by remember(prompt.caseId) {
+        mutableStateOf(prefs.getBoolean("achieved_${prompt.caseId}", true))
+    }
+    var misuse by remember(prompt.caseId) {
+        mutableStateOf(prefs.getBoolean("misuse_${prompt.caseId}", false))
+    }
+
+    fun saveDraft() {
+        prefs.edit()
+            .putString("classes_${prompt.caseId}", choices.joinToString(","))
+            .putString("notes_${prompt.caseId}", actsNotes)
+            .putBoolean("achieved_${prompt.caseId}", achieved)
+            .putBoolean("misuse_${prompt.caseId}", misuse)
+            .apply()
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
         color = BitaidCard,
-        border = BorderStroke(2.dp, BitaidOrange),
+        border = BorderStroke(if (prompt.resolved) 2.dp else 1.5.dp, if (prompt.resolved) BitaidOrange else BitaidBorder),
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("How did each responder act?", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
-            Text(
-                text = if (left > 0L) "Time left to vote: ~$clock (${prompt.remainingBlocks} block(s))" else "Waiting for chain cutoff block",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = BitaidRed,
-            )
-
-            for (i in 0 until prompt.seats) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (prompt.resolved) "Incident report — ready to submit" else "Incident report (draft)",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = if (prompt.resolved) {
+                            if (left > 0L) "Case resolved — ~$clock left (${prompt.remainingBlocks} block(s))"
+                            else "Waiting for chain cutoff block"
+                        } else {
+                            "Editable local draft — submit whenever ready (24 h window opens at resolution)"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = if (prompt.resolved) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (prompt.resolved) BitaidRed else BitaidMuted,
+                    )
+                }
                 Text(
-                    if (i == prompt.mySeat) "Responder ${i + 1} (you)" else "Responder ${i + 1}",
+                    text = if (expanded) "Hide" else "Open",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = BitaidDark,
+                    color = BitaidOrange,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    // "There": on the scene but no credited act (no pay, never a no-show); "Absent": not on the scene
-                    listOf("I" to "Intervened", "D" to "Documented", "P" to "There", "N" to "Absent").forEach { (code, label) ->
-                        val sel = choices.getOrNull(i) == code
-                        OutlinedButton(
-                            onClick = { if (i < choices.size) choices[i] = code },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
-                            ),
-                        ) {
-                            Text(label, fontSize = 11.sp, color = BitaidDark, maxLines = 1)
+            }
+
+            if (expanded) {
+                for (i in 0 until prompt.seats) {
+                    Text(
+                        if (i == prompt.mySeat) "Responder ${i + 1} (you)" else "Responder ${i + 1}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidDark,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        // "There": on the scene but no credited act (no pay, never a no-show); "Absent": not on the scene
+                        listOf("I" to "Intervened", "D" to "Documented", "P" to "There", "N" to "Absent").forEach { (code, label) ->
+                            val sel = choices.getOrNull(i) == code
+                            OutlinedButton(
+                                onClick = {
+                                    if (i < choices.size) {
+                                        choices[i] = code
+                                        saveDraft()
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                                ),
+                            ) {
+                                Text(label, fontSize = 11.sp, color = BitaidDark, maxLines = 1)
+                            }
                         }
                     }
                 }
-            }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = achieved, onCheckedChange = { achieved = it })
-                Text("The emergency was resolved", fontSize = 14.sp, color = BitaidDark)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = misuse, onCheckedChange = { misuse = it })
-                Text("Someone used more force than needed", fontSize = 14.sp, color = BitaidDark)
-            }
-            Button(
-                onClick = { onSubmitVote(prompt.caseId, choices.toList(), achieved, misuse) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
-            ) {
-                Text("Submit my vote", fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = actsNotes,
+                    onValueChange = {
+                        actsNotes = it
+                        saveDraft()
+                    },
+                    label = { Text("Acts seen, time & footage pointer (local draft)") },
+                    placeholder = { Text("e.g. 18:14 stabilized caller, back_0002.mp4 0:40") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    maxLines = 4,
+                    shape = RoundedCornerShape(12.dp),
+                )
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = achieved,
+                        onCheckedChange = {
+                            achieved = it
+                            saveDraft()
+                        },
+                    )
+                    Text("The emergency was resolved", fontSize = 14.sp, color = BitaidDark)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = misuse,
+                        onCheckedChange = {
+                            misuse = it
+                            saveDraft()
+                        },
+                    )
+                    Text("Someone used more force than needed", fontSize = 14.sp, color = BitaidDark)
+                }
+                Button(
+                    onClick = {
+                        prefs.edit()
+                            .remove("classes_${prompt.caseId}")
+                            .remove("notes_${prompt.caseId}")
+                            .remove("achieved_${prompt.caseId}")
+                            .remove("misuse_${prompt.caseId}")
+                            .apply()
+                        onSubmitVote(prompt.caseId, choices.toList(), achieved, misuse)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+                ) {
+                    Text("Submit report", fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }

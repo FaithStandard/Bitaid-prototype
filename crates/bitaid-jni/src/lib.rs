@@ -295,10 +295,21 @@ enum WireEvent {
         at_height: u32,
         reason: String,
     },
+    SeatOnScene {
+        node: String,
+        case: String,
+        seat: String,
+        on_scene_count: usize,
+    },
     SceneResolved {
         node: String,
         case: String,
         at_height: u32,
+    },
+    AutoAcceptPolicy {
+        node: String,
+        enabled: bool,
+        max_distance_m: u64,
     },
     EvidenceUploadStatus {
         node: String,
@@ -463,8 +474,14 @@ impl From<Event> for WireEvent {
             Event::CaseCancelled { node, case, at_height, reason } => {
                 WireEvent::CaseCancelled { node, case, at_height, reason }
             }
+            Event::SeatOnScene { node, case, seat, on_scene_count } => {
+                WireEvent::SeatOnScene { node, case, seat, on_scene_count }
+            }
             Event::SceneResolved { node, case, at_height } => {
                 WireEvent::SceneResolved { node, case, at_height }
+            }
+            Event::AutoAcceptPolicy { node, enabled, max_distance_m } => {
+                WireEvent::AutoAcceptPolicy { node, enabled, max_distance_m }
             }
             Event::EvidenceUploadStatus {
                 node,
@@ -966,6 +983,27 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendCancelAlert(
             let r = get_string(&mut env, &reason).unwrap_or_else(|| "caller safe".into());
             commands::send(Command::CancelAlert { case, reason: r });
         }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_setAutoAccept(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+    max_distance_m: jni::sys::jlong,
+    min_deposit: jni::sys::jlong,
+    min_reward: jni::sys::jlong,
+    min_bounty: jni::sys::jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        commands::send(Command::SetAutoAccept {
+            enabled: enabled != 0,
+            max_distance_m: max_distance_m.max(0) as u64,
+            min_deposit: min_deposit.max(0) as u64,
+            min_reward: min_reward.max(0) as u64,
+            min_bounty: min_bounty.max(0) as u64,
+        });
     }));
 }
 

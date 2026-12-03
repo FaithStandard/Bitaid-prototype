@@ -653,6 +653,35 @@ impl ResolvedTracker {
     pub fn resolved_at(&self) -> Option<u32> {
         self.resolved_at
     }
+
+    pub fn on_scene_count(&self) -> usize {
+        self.on_scene_seats.len()
+    }
+
+    pub fn is_on_scene(&self, seat_key: &str) -> bool {
+        self.on_scene_seats.contains(seat_key)
+    }
+
+    /// Marks `seat_key` as on scene from a verified `Msg::OnScene` attestation.
+    /// Returns `true` if this seat was newly added.
+    pub fn mark_on_scene(&mut self, seat_key: &str) -> bool {
+        self.on_scene_seats.insert(seat_key.to_string())
+    }
+
+    /// Marks the case resolved at `height` (e.g. from an anchored `Msg::Resolve`).
+    pub fn mark_resolved(&mut self, height: u32) -> u32 {
+        match self.resolved_at {
+            Some(h) => {
+                let m = h.min(height);
+                self.resolved_at = Some(m);
+                m
+            }
+            None => {
+                self.resolved_at = Some(height);
+                height
+            }
+        }
+    }
 }
 
 #[cfg(test)]

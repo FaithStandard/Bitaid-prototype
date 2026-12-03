@@ -80,6 +80,13 @@ object NativeBridge {
     )
     external fun sendAddUnitMember(caseId: String, memberDeviceKey: String, role: String)
     external fun sendCancelAlert(caseId: String, reason: String)
+    external fun setAutoAccept(
+        enabled: Boolean,
+        maxDistanceM: Long,
+        minDeposit: Long,
+        minReward: Long,
+        minBounty: Long,
+    )
     external fun sendVote(
         caseId: String,
         classesJson: String,

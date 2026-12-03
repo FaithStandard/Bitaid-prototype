@@ -4,9 +4,11 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -469,28 +471,7 @@ internal fun EnRouteTakeoverScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text("Tactical scene channel", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        listOf("hold", "clear", "contact", "challenge", "bang", "taser", "shots", "resolved").forEach { call ->
-                            val isDanger = call == "hold" || call == "challenge" || call == "shots"
-                            OutlinedButton(
-                                onClick = { NativeBridge.sendSceneCall(location.caseId, call, "") },
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, if (isDanger) BitaidRed else BitaidBorder),
-                            ) {
-                                Text(
-                                    text = call.uppercase(),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isDanger) BitaidRed else BitaidDark,
-                                )
-                            }
-                        }
-                    }
+                    TacticalCallStrip(caseId = location.caseId)
                     if (snap.unitMembers.isNotEmpty()) {
                         Text(
                             text = "Unit members: ${snap.unitMembers.joinToString(", ")}",
@@ -778,23 +759,49 @@ internal fun SceneVoiceBar(
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!callbackNumber.isNullOrBlank()) {
-            Button(
-                onClick = {
-                    val intent = android.content.Intent(
-                        android.content.Intent.ACTION_DIAL,
-                        android.net.Uri.parse("tel:${android.net.Uri.encode(callbackNumber.trim())}"),
-                    )
-                    runCatching { ctx.startActivity(intent) }
-                },
+            Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BitaidGreen, contentColor = Color.White),
+                shape = RoundedCornerShape(14.dp),
+                color = BitaidGreen.copy(alpha = 0.08f),
+                border = BorderStroke(1.5.dp, BitaidGreen),
             ) {
-                Text(
-                    text = "📞 Call caller ($callbackNumber) · off-Tor",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Caller callback number (off-Tor, opted in)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = callbackNumber.trim(),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                    Button(
+                        onClick = {
+                            val intent = android.content.Intent(
+                                android.content.Intent.ACTION_DIAL,
+                                android.net.Uri.parse("tel:${android.net.Uri.encode(callbackNumber.trim())}"),
+                            )
+                            runCatching { ctx.startActivity(intent) }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidGreen, contentColor = Color.White),
+                    ) {
+                        Text(
+                            text = "📞 Call caller",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
             }
         }
 
@@ -854,5 +861,63 @@ internal fun SceneVoiceBar(
                 }
             }
         }
+    }
+}
+
+private fun tacticalCallMeaning(call: String): String = when (call) {
+    "hold" -> "HOLD = hold position, do not advance"
+    "clear" -> "CLEAR = area visually clear"
+    "contact" -> "CONTACT = engaging the threat"
+    "challenge" -> "CHALLENGE = verbal warning issued"
+    "bang" -> "BANG = flashbang or loud blast"
+    "taser" -> "TASER = less-lethal deployed"
+    "shots" -> "SHOTS = gunfire heard or fired"
+    "resolved" -> "RESOLVED = emergency over, open incident report"
+    else -> call.uppercase()
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun TacticalCallStrip(caseId: String) {
+    var hint by remember { mutableStateOf<String?>(null) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf("hold", "clear", "contact", "challenge", "bang", "taser", "shots", "resolved").forEach { call ->
+                val isDanger = call == "hold" || call == "challenge" || call == "shots"
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color.Transparent,
+                    border = BorderStroke(1.dp, if (isDanger) BitaidRed else BitaidBorder),
+                    modifier = Modifier.combinedClickable(
+                        onClick = {
+                            hint = null
+                            NativeBridge.sendSceneCall(caseId, call, "")
+                        },
+                        onLongClick = {
+                            hint = tacticalCallMeaning(call)
+                        },
+                    ),
+                ) {
+                    Text(
+                        text = call.uppercase(),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDanger) BitaidRed else BitaidDark,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+        Text(
+            text = hint ?: "Long-press any call for its meaning.",
+            fontSize = 11.sp,
+            color = if (hint != null) BitaidDark else BitaidMuted,
+            fontWeight = if (hint != null) FontWeight.SemiBold else FontWeight.Normal,
+        )
     }
 }

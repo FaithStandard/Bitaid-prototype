@@ -995,10 +995,12 @@ fn pool_member(mut n: Node) -> i32 {
     // skipped-veteran check counts only accepts that reached it well inside the joining window, so a
     // late accept (standby by right) can never block a roster, by accident or on purpose.
     let mut alert_seen_at: HashMap<String, Instant> = HashMap::new();
+    let mut loc_req_seen_at: HashMap<String, Instant> = HashMap::new();
     let mut accept_seen_at: HashMap<String, HashMap<String, Instant>> = HashMap::new();
     let join_window = secs(num("--window", 20u64));
     let mut accepted_meta: HashMap<String, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut on_scene: HashMap<String, HashMap<String, u32>> = HashMap::new();
     let mut cancelled: HashMap<String, u32> = HashMap::new();
     let mut cosigned: std::collections::HashSet<String> = Default::default();
     let mut commit_best: HashMap<(String, u32), usize> = HashMap::new();
@@ -1585,6 +1587,11 @@ fn pool_member(mut n: Node) -> i32 {
                     crate::pre(&case_id, 8)
                 ));
             }
+            Msg::LocationRequest { case_id, .. } => {
+                loc_req_seen_at
+                    .entry(case_id.clone())
+                    .or_insert_with(Instant::now);
+            }
             Msg::Accept {
                 case_id,
                 musig_key,
@@ -1628,21 +1635,77 @@ fn pool_member(mut n: Node) -> i32 {
                         .insert(s.clone());
                 }
             }
+            Msg::OnScene {
+                case_id,
+                lat,
+                lon,
+                accuracy_m,
+                ..
+            } => {
+                if rosters.get(case_id).is_some_and(|r| r.seats.contains(&s))
+                    && lat.is_finite()
+                    && lon.is_finite()
+                    && accuracy_m.is_finite()
+                    && *accuracy_m >= 0.0
+                    && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M
+                {
+                    on_scene
+                        .entry(case_id.clone())
+                        .or_default()
+                        .entry(s.clone())
+                        .and_modify(|h| *h = (*h).min(env.height))
+                        .or_insert(env.height);
+                    // Anti-gaming (§11.5): if a caller Cancel arrived before this anchored
+                    // OnScene propagated, and the seat was already on scene at or before the
+                    // cancel height, revoke the cancel and open the ballot window instead.
+                    if let Some(&cancel_h) = cancelled.get(case_id) {
+                        if env.height <= cancel_h && !done.contains(case_id) && !esc.contains_key(case_id) {
+                            cancelled.remove(case_id);
+                            ready_at.remove(case_id);
+                            first_reveal.entry(case_id.clone()).or_insert(n.tip());
+                            n.log(&format!(
+                                "case {}: seat {} anchored OnScene at block {} <= cancel {cancel_h}; converting cancel to resolution (§11.5)",
+                                crate::pre(case_id, 8),
+                                crate::pre(&s, 8),
+                                env.height
+                            ));
+                        }
+                    }
+                }
+            }
+            Msg::Resolve { case_id, .. } => {
+                let valid = alerts.get(case_id).is_some_and(|a| a.caller == s)
+                    || rosters.get(case_id).is_some_and(|r| r.seats.contains(&s));
+                if valid && !done.contains(case_id) {
+                    first_reveal.entry(case_id.clone()).or_insert(n.tip());
+                }
+            }
             Msg::Cancel { case_id, at_height, .. } => {
                 if let Some(a) = alerts.get(case_id) {
                     if a.caller == s && !done.contains(case_id) && !esc.contains_key(case_id) {
                         let ch = (*at_height).max(env.height).max(n.tip());
-                        cancelled.entry(case_id.clone()).or_insert(ch);
-                        if cosigned.contains(case_id) {
-                            ready_at
-                                .entry(case_id.clone())
-                                .or_insert(ch + a.template.dispute_blocks);
+                        let seat_arrived = on_scene
+                            .get(case_id)
+                            .is_some_and(|m| m.values().any(|&oh| oh <= ch));
+                        if seat_arrived {
+                            first_reveal.entry(case_id.clone()).or_insert(n.tip());
+                            n.log(&format!(
+                                "case {}: caller Cancel at height {ch} after seat on scene treated as resolution (§11.5)",
+                                crate::pre(case_id, 8)
+                            ));
+                        } else {
+                            cancelled.entry(case_id.clone()).or_insert(ch);
+                            if cosigned.contains(case_id) {
+                                ready_at
+                                    .entry(case_id.clone())
+                                    .or_insert(ch + a.template.dispute_blocks);
+                            }
+                            n.log(&format!(
+                                "case {}: caller cancelled at height {ch}; attestation at block {} unless escalated",
+                                crate::pre(case_id, 8),
+                                ch + a.template.dispute_blocks
+                            ));
                         }
-                        n.log(&format!(
-                            "case {}: caller cancelled at height {ch}; attestation at block {} unless escalated",
-                            crate::pre(case_id, 8),
-                            ch + a.template.dispute_blocks
-                        ));
                     }
                 }
             }
@@ -1811,17 +1874,23 @@ fn pool_member(mut n: Node) -> i32 {
                         let rel = seat_releases.get(case_id);
                         let has_unestablished_seat = r.seats.iter().any(|seat| labor_of(seat) == 0);
                         // The joining window as this member saw it: from the first accept, the window or
-                        // three times the wait for that first accept, capped at a minute (§5.2). Only an
-                        // accept that reached it 5 s before that window closed was surely in the caller's
-                        // window too; anything later is standby by right and must not block the roster.
+                        // three times the link round trip to the first LocationRequest (falling back to
+                        // first accept if none), capped at a minute (§5.2). Only an accept that reached
+                        // it 5 s before that window closed was surely in the caller's window too; anything
+                        // later is standby by right and must not block the roster.
                         let seen = accept_seen_at.get(case_id);
-                        let in_window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first| {
+                        let in_window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first_acc| {
+                            let rtt_ref = loc_req_seen_at
+                                .get(case_id)
+                                .copied()
+                                .filter(|t| *t <= first_acc)
+                                .unwrap_or(first_acc);
                             let waited = alert_seen_at
                                 .get(case_id)
-                                .map(|t| first.saturating_duration_since(*t))
+                                .map(|t| rtt_ref.saturating_duration_since(*t))
                                 .unwrap_or_default();
                             let stretch = join_window.max((waited * 3).min(Duration::from_secs(60)));
-                            (first + stretch).checked_sub(Duration::from_secs(5)).unwrap_or(first)
+                            (first_acc + stretch).checked_sub(Duration::from_secs(5)).unwrap_or(first_acc)
                         });
                         if has_unestablished_seat && in_window_cutoff.is_some() {
                             let cutoff = in_window_cutoff.unwrap();
@@ -3268,7 +3337,7 @@ fn sign_set(
 /// chain seconds before the attestation came, and then no one broadcast the payouts.
 fn settle_wait(n: &Node, a: &Alerted) -> Duration {
     let t = &a.template;
-    let blocks = (t.commit_blocks + t.reveal_blocks + t.dispute_blocks + t.review_delay + 6) as u64;
+    let blocks = (t.endpoint_blocks + t.commit_blocks + t.reveal_blocks + t.dispute_blocks + t.review_delay + 6) as u64;
     let block_secs: u64 = match &n.light {
         Some(cl) => cl.median_block_spacing_secs().max(1),
         None => match n.rpc.network() {
@@ -3644,312 +3713,7 @@ fn upload_evidence(
     );
 }
 
-/// Pumps PR #49 coordination room (`coord_key`) and tactical scene channel (`scene_key`) messages
-/// and commands for a responder, enforcing `ChannelRateLimiter` and `UnitMemberRegistry`.
-#[allow(clippy::too_many_arguments)]
-fn pump_responder_channels(
-    n: &mut Node,
-    case_id: &str,
-    me: &str,
-    caller_id: &str,
-    seats: &[String],
-    coord_key: &mut Option<[u8; 32]>,
-    scene_key: Option<&[u8; 32]>,
-    rl: &mut crate::scene::ChannelRateLimiter,
-    reg: &mut crate::scene::UnitMemberRegistry,
-    resolved: &mut crate::scene::ResolvedTracker,
-    alert_point: Option<(f64, f64)>,
-    seen_hist: &mut usize,
-) {
-    resolved.set_total_seats(seats.len());
-    let now_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    // 1. Scan newly arrived envelopes in n.history
-    let end = n.history.len();
-    for i in *seen_hist..end {
-        let env = n.history[i].clone();
-        match &env.msg {
-            Msg::Accept {
-                case_id: cc,
-                mode,
-                lat,
-                lon,
-                accuracy_m,
-                ..
-            } if cc == case_id => {
-                let accept_pos = match (*lat, *lon) {
-                    (Some(la), Some(lo)) => Some(crate::scene::SignedPos {
-                        lat: la,
-                        lon: lo,
-                        accuracy_m: accuracy_m.unwrap_or(25.0),
-                        at_secs: now_ts,
-                    }),
-                    _ => None,
-                };
-                resolved.seed_accept(
-                    &env.sender,
-                    crate::seat_rank::TravelMode::parse(mode),
-                    accept_pos,
-                );
-            }
-            Msg::Cancel {
-                case_id: cc,
-                at_height,
-                reason,
-            } if cc == case_id && env.sender == caller_id => {
-                crate::events::emit(crate::events::Event::CaseCancelled {
-                    node: n.name.clone(),
-                    case: case_id.to_string(),
-                    at_height: (*at_height).max(env.height),
-                    reason: reason.clone(),
-                });
-            }
-            Msg::CoordKey { case_id: cc, sealed }
-                if cc == case_id && env.sender == caller_id && coord_key.is_none() =>
-            {
-                if let (Some(from), Ok(raw)) = (wire::xonly(caller_id), hex::decode(sealed)) {
-                    if let Some(k) =
-                        wire::unseal(&n.keys, &from, format!("{case_id}/coord").as_bytes(), &raw)
-                            .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                    {
-                        *coord_key = Some(k);
-                    }
-                }
-            }
-            Msg::UnitMember {
-                case_id: cc,
-                seat_key,
-                member_device_key,
-                role,
-                ..
-            } if cc == case_id && env.sender == *seat_key && seats.contains(seat_key) => {
-                let note_hash = format!("{case_id}:{seat_key}:{member_device_key}:{i}");
-                if reg.register(seat_key, member_device_key, &note_hash, role, i as u64)
-                    == crate::scene::RegisterMemberResult::Registered
-                {
-                    crate::events::emit(crate::events::Event::UnitMemberAdded {
-                        node: n.name.clone(),
-                        case: case_id.to_string(),
-                        seat: seat_key.clone(),
-                        member_device_key: member_device_key.clone(),
-                        role: role.clone(),
-                    });
-                }
-            }
-            Msg::CoordPost {
-                case_id: cc,
-                sealed,
-                byte_len,
-            } if cc == case_id => {
-                if let Some(ck) = coord_key.as_ref() {
-                    if rl.allow_coord_post(&env.sender, true, *byte_len as usize, now_ts) {
-                        if let Some(pt) =
-                            crate::scene::open_channel(ck, case_id, "coord", sealed)
-                        {
-                            if let Ok(text) = String::from_utf8(pt) {
-                                crate::events::emit(crate::events::Event::CoordMessage {
-                                    node: n.name.clone(),
-                                    case: case_id.to_string(),
-                                    sender: env.sender.clone(),
-                                    text,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            Msg::SceneEvent {
-                case_id: cc,
-                kind,
-                sealed,
-                byte_len,
-                voice_secs,
-            } if cc == case_id => {
-                if let Some(sk) = scene_key {
-                    let is_seated_or_caller = env.sender == caller_id
-                        || seats.contains(&env.sender)
-                        || reg.parent_seat(&env.sender).is_some();
-                    let bucket = reg
-                        .parent_seat(&env.sender)
-                        .unwrap_or(env.sender.as_str());
-                    if rl.allow_scene_event(
-                        bucket,
-                        is_seated_or_caller,
-                        kind,
-                        *byte_len as usize,
-                        *voice_secs,
-                        now_ts,
-                    ) {
-                        if let Some(pt) =
-                            crate::scene::open_channel(sk, case_id, "scene", sealed)
-                        {
-                            let max_pt = if kind == "still" {
-                                crate::scene::STILL_MAX_BYTES
-                            } else if kind == "voice" {
-                                crate::scene::VOICE_MAX_BYTES
-                            } else {
-                                crate::scene::COORD_TEXT_MAX_BYTES
-                            };
-                            if pt.len() <= max_pt {
-                            if let Ok(body) = String::from_utf8(pt) {
-                                if kind == "still" {
-                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-                                        let cam = v["camera"].as_str().unwrap_or("back");
-                                        let sha = v["sha256"].as_str().unwrap_or("");
-                                        n.log(&format!(
-                                            "scene still received ({cam}, {} B, sha256={})",
-                                            body.len(),
-                                            crate::pre(sha, 16)
-                                        ));
-                                    }
-                                }
-                                // Derive on-scene status strictly from Q5-verified signed position
-                                // updates (never from self-declared clear/contact calls; §11.5, PR #50).
-                                if seats.contains(&env.sender) {
-                                    if kind == "pos" {
-                                        if let (Some((alat, alon)), Ok(v)) = (
-                                            alert_point,
-                                            serde_json::from_str::<serde_json::Value>(&body),
-                                        ) {
-                                            if let (Some(la), Some(lo)) =
-                                                (v["lat"].as_f64(), v["lon"].as_f64())
-                                            {
-                                                let acc = v["accuracy_m"].as_f64().unwrap_or(25.0) as f32;
-                                                let at = v["at"].as_u64().unwrap_or(now_ts);
-                                                // Travel mode comes strictly from signed Msg::Accept (seeded above);
-                                                // accuracy capped at 50 m and `at` bounded within 30 s of now_ts.
-                                                resolved.record_position(
-                                                    &env.sender,
-                                                    crate::scene::SignedPos {
-                                                        lat: la,
-                                                        lon: lo,
-                                                        accuracy_m: acc,
-                                                        at_secs: at,
-                                                    },
-                                                    now_ts,
-                                                    alat,
-                                                    alon,
-                                                );
-                                            }
-                                        }
-                                    } else if kind == "resolved" {
-                                        if let Some(at_h) = resolved.record_resolved(&env.sender, env.height) {
-                                            crate::events::emit(crate::events::Event::SceneResolved {
-                                                node: n.name.clone(),
-                                                case: case_id.to_string(),
-                                                at_height: at_h,
-                                            });
-                                        }
-                                    }
-                                }
-                                crate::events::emit(crate::events::Event::SceneMessage {
-                                    node: n.name.clone(),
-                                    case: case_id.to_string(),
-                                    sender: env.sender.clone(),
-                                    kind: kind.clone(),
-                                    body,
-                                });
-                            }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    *seen_hist = end;
-
-    // 2. Drain outgoing CoordPost commands (available to seated + standby with coord_key)
-    while let Some(crate::commands::Command::CoordPost { text, .. }) =
-        crate::commands::take(Duration::ZERO, |x| {
-            matches!(x, crate::commands::Command::CoordPost { case, .. } if case == case_id)
-        })
-    {
-        let trimmed: String = text.chars().take(crate::scene::COORD_TEXT_MAX_BYTES).collect();
-        if trimmed.is_empty() || trimmed.len() > crate::scene::COORD_TEXT_MAX_BYTES {
-            continue;
-        }
-        if let Some(ck) = coord_key.as_ref() {
-            let sealed = crate::scene::seal_channel(ck, case_id, "coord", trimmed.as_bytes());
-            n.send_case(
-                case_id,
-                &[],
-                Msg::CoordPost {
-                    case_id: case_id.to_string(),
-                    sealed,
-                    byte_len: trimmed.len() as u16,
-                },
-                false,
-            );
-        }
-    }
-
-    // 3. Drain outgoing SceneCall commands (seated units only)
-    while let Some(crate::commands::Command::SceneCall { call, detail, .. }) =
-        crate::commands::take(Duration::ZERO, |x| {
-            matches!(x, crate::commands::Command::SceneCall { case, .. } if case == case_id)
-        })
-    {
-        if let Some(sk) = scene_key {
-            let body = if detail.is_empty() {
-                call.clone()
-            } else {
-                format!("{call}: {detail}")
-            };
-            let body_bytes = body.as_bytes();
-            if body_bytes.len() <= crate::scene::COORD_TEXT_MAX_BYTES {
-                let sealed = crate::scene::seal_channel(sk, case_id, "scene", body_bytes);
-                n.send_case(
-                    case_id,
-                    &[],
-                    Msg::SceneEvent {
-                        case_id: case_id.to_string(),
-                        kind: call,
-                        sealed,
-                        byte_len: body_bytes.len() as u16,
-                        voice_secs: 0,
-                    },
-                    false,
-                );
-            }
-        }
-    }
-
-    // 4. Drain outgoing AddUnitMember commands (seated units only, max 8/seat)
-    while let Some(crate::commands::Command::AddUnitMember {
-        member_device_key,
-        role,
-        ..
-    }) = crate::commands::take(Duration::ZERO, |x| {
-        matches!(x, crate::commands::Command::AddUnitMember { case, .. } if case == case_id)
-    }) {
-        if let (Some(sk), Some(to)) = (scene_key, wire::xonly(&member_device_key)) {
-            let sealed_scene_key = hex::encode(wire::seal(
-                &n.keys,
-                &to,
-                format!("{case_id}/scene").as_bytes(),
-                sk,
-            ));
-            n.send_case(
-                case_id,
-                &[],
-                Msg::UnitMember {
-                    case_id: case_id.to_string(),
-                    seat_key: me.to_string(),
-                    member_device_key,
-                    role,
-                    sealed_scene_key,
-                },
-                false,
-            );
-        }
-    }
-}
-
-/// Commit, wait for every seat's commitment, reveal.
+/// Commit, wait for every seat's commitment (or resolution + commit_blocks), reveal.
 fn vote(n: &mut Node, a: &Alerted, r: &Rostered, ballot: Ballot) {
     let c = a.case_hex.clone();
     let salt: [u8; 32] = rand::random();
@@ -3964,33 +3728,48 @@ fn vote(n: &mut Node, a: &Alerted, r: &Rostered, ballot: Ballot) {
     );
     let seats = r.seats.clone();
     let mut seen = std::collections::HashSet::new();
-    // a commitment is seen here once it is anchored; this seat reveals when every seat's is, or when
-    // the commit window (measured from the incident's block) has ended: nothing anchored later counts
+    // A commitment is seen here once it is anchored; this seat reveals when every seat's is
+    // anchored (early close) or when the commit window measured from resolution has ended (§9, PR #52).
     let inc_h = n
         .light
         .as_ref()
         .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid).map(|t| t.value))
         .or_else(|| n.rpc.tx_height(&r.incident_txid.to_string()))
         .unwrap_or_else(|| n.tip());
-    let by = inc_h + a.template.commit_blocks;
-    let got = n.collect_until(
-        by + 1,
-        secs(crate::slow(3600)),
-        |env, _| match &env.msg {
+    let wall_cap = Instant::now() + settle_wait(n, a);
+    loop {
+        for env in &n.history {
+            if let Msg::BallotCommit { case_id, .. } = &env.msg {
+                if *case_id == c && seats.contains(&env.sender) {
+                    seen.insert(env.sender.clone());
+                }
+            }
+        }
+        if seen.len() >= seats.len() {
+            break;
+        }
+        let mine: Vec<&wire::Envelope> = n
+            .history
+            .iter()
+            .filter(|e| e.msg.case_id() == Some(c.as_str()))
+            .collect();
+        let (res_h, _) = arb::resolution_height(&mine, a, &r.seats, inc_h);
+        let by = res_h.saturating_add(a.template.commit_blocks);
+        if n.tip() > by || Instant::now() >= wall_cap {
+            break;
+        }
+        let _ = n.wait(Duration::from_secs(2), |env, _| match &env.msg {
             Msg::BallotCommit { case_id, .. }
-                if *case_id == c
-                    && seats.contains(&env.sender)
-                    && seen.insert(env.sender.clone()) =>
+                if *case_id == c && seats.contains(&env.sender) =>
             {
                 Some(())
             }
             _ => None,
-        },
-        |v| v.len() >= seats.len(),
-    );
+        });
+    }
     n.log(&format!(
         "{} of {} commitments in; revealing",
-        got.len(),
+        seen.len(),
         seats.len()
     ));
     n.send_case(
@@ -4009,24 +3788,50 @@ fn vote(n: &mut Node, a: &Alerted, r: &Rostered, ballot: Ballot) {
 fn collect_reveals(n: &mut Node, a: &Alerted, r: &Rostered) -> Vec<Ballot> {
     let c = a.case_hex.clone();
     let seats = r.seats.clone();
-    let mut seen = std::collections::HashSet::new();
-    let by = n.rpc.tx_height(&r.incident_txid.to_string()).unwrap_or(n.tip()) + a.template.commit_blocks + a.template.reveal_blocks;
-    n.collect_until(
-        by + 1,
-        secs(crate::slow(3600)),
-        |env, _| match &env.msg {
-            Msg::BallotReveal {
+    let inc_h = n
+        .light
+        .as_ref()
+        .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid).map(|t| t.value))
+        .or_else(|| n.rpc.tx_height(&r.incident_txid.to_string()))
+        .unwrap_or_else(|| n.tip());
+    let mut out: std::collections::HashMap<String, Ballot> = std::collections::HashMap::new();
+    let wall_cap = Instant::now() + settle_wait(n, a);
+    loop {
+        for env in &n.history {
+            if let Msg::BallotReveal {
                 case_id, ballot, ..
-            } if *case_id == c
-                && seats.contains(&env.sender)
-                && seen.insert(env.sender.clone()) =>
+            } = &env.msg
             {
-                Some(ballot.clone())
+                if *case_id == c && seats.contains(&env.sender) {
+                    out.entry(env.sender.clone()).or_insert_with(|| ballot.clone());
+                }
+            }
+        }
+        if out.len() >= seats.len() {
+            break;
+        }
+        let mine: Vec<&wire::Envelope> = n
+            .history
+            .iter()
+            .filter(|e| e.msg.case_id() == Some(c.as_str()))
+            .collect();
+        let (res_h, _) = arb::resolution_height(&mine, a, &r.seats, inc_h);
+        let by = res_h
+            .saturating_add(a.template.commit_blocks)
+            .saturating_add(a.template.reveal_blocks);
+        if n.tip() > by || Instant::now() >= wall_cap {
+            break;
+        }
+        let _ = n.wait(Duration::from_secs(2), |env, _| match &env.msg {
+            Msg::BallotReveal { case_id, .. }
+                if *case_id == c && seats.contains(&env.sender) =>
+            {
+                Some(())
             }
             _ => None,
-        },
-        |v| v.len() >= seats.len(),
-    )
+        });
+    }
+    out.into_values().collect()
 }
 
 /// Evidence as announced: recorder, blobs (hash, size), archivists.
@@ -8216,6 +8021,36 @@ fn caller(mut n: Node) -> i32 {
     let xpriv =
         bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Regtest, &random_scalar().serialize())
             .unwrap();
+    let block_secs: u64 = match light.as_deref() {
+        Some(cl) => cl.median_block_spacing_secs().max(1),
+        None => match n.rpc.network() {
+            bitcoin::Network::Regtest => 2,
+            _ => 600,
+        },
+    };
+    let dispute_blocks = num("--dispute-blocks", 3u32);
+    // In interactive app mode (--ask-alert), default commit_blocks to ~24 h of blocks (from chain
+    // spacing) and endpoint_blocks to ~2 h of blocks (§9, PR #52) unless explicitly overridden.
+    // Regtest scripts (no --ask-alert) keep 4 / 0 blocks for fast automated runs.
+    let commit_blocks = match arg("--commit-blocks").and_then(|x| x.parse::<u32>().ok()) {
+        Some(v) => v,
+        None if flag("--ask-alert") => {
+            ((86_400u64 + block_secs - 1) / block_secs).clamp(144, 4_320) as u32
+        }
+        None => 4u32,
+    };
+    let reveal_blocks = num("--reveal-blocks", 3u32);
+    let endpoint_blocks = match arg("--endpoint-blocks").and_then(|x| x.parse::<u32>().ok()) {
+        Some(v) => v,
+        None if flag("--ask-alert") => {
+            ((7_200u64 + block_secs - 1) / block_secs).clamp(12, 360) as u32
+        }
+        None => 0u32,
+    };
+    let min_refund = 4u32
+        .saturating_mul(dispute_blocks + commit_blocks + reveal_blocks)
+        .saturating_add(endpoint_blocks)
+        .saturating_add(144);
     let template = Template {
         pots: [
             amt("--deposit", 100_000),
@@ -8227,16 +8062,17 @@ fn caller(mut n: Node) -> i32 {
         good_faith_pct: 50,
         max_signers: num("--max-signers", 5u8),
         joining_window: num("--window", 20u32),
-        dispute_blocks: num("--dispute-blocks", 3u32),
+        dispute_blocks,
         arb_fee: amt("--arb-fee", 20_000),
-        refund_delay: 12_960,
+        refund_delay: 12_960u32.max(min_refund),
         refund_xpub: bitcoin::bip32::Xpub::from_priv(&secp, &xpriv).to_string(),
-        commit_blocks: num("--commit-blocks", 4u32),
-        reveal_blocks: num("--reveal-blocks", 3u32),
+        commit_blocks,
+        reveal_blocks,
         review_delay: num("--review-delay", 2u32),
         review_pct: arg("--review-pct").and_then(|x| x.parse().ok()),
         min_labor_score: num("--min-labor-score", 0u32),
         stepdown_if_unfilled: !flag("--no-stepdown"),
+        endpoint_blocks,
     };
     let total: u64 = template.pots.iter().sum();
     let tip_now = light
@@ -8542,6 +8378,7 @@ fn caller(mut n: Node) -> i32 {
     // a protocol window, not a wait on a reply: as the template states it
     let window = Duration::from_secs(template.joining_window as u64);
     let mut end = alert_t + Duration::from_secs(crate::reply(600));
+    let mut first_loc_req: Option<Duration> = None;
     let mut first_accept = None;
     let mut cancelled_early: Option<String> = None;
     // Replay standings up front so the joining loop only closes early once `max` *established*
@@ -8692,6 +8529,9 @@ fn caller(mut n: Node) -> i32 {
                     continue;
                 }
                 sealed_bonds.insert(bond.clone());
+                if first_loc_req.is_none() {
+                    first_loc_req = Some(alert_t.elapsed());
+                }
                 if let Some(to) = wire::xonly(&who) {
                     let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
                     let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
@@ -8746,9 +8586,11 @@ fn caller(mut n: Node) -> i32 {
                     tight_radius_accepts.insert(who.clone());
                 }
                 if first_accept.is_none() {
+                    let rtt = first_loc_req.unwrap_or_else(|| alert_t.elapsed());
                     first_accept = Some(alert_t.elapsed());
-                    // Cap stretch at 60 s so slow first accepts never stall roster closure for minutes
-                    end = Instant::now() + window.max((alert_t.elapsed() * 3).min(Duration::from_secs(60)));
+                    // Stretch measures link latency (first LocationRequest, falling back to first
+                    // Accept if none), never human tap latency; capped at 60 s.
+                    end = Instant::now() + window.max((rtt * 3).min(Duration::from_secs(60)));
                 }
                 n.log(&format!(
                     "accepted by {} (bond {}, eta {} s)",
@@ -8916,7 +8758,7 @@ fn caller(mut n: Node) -> i32 {
     // the caller's pot key: fresh for this case, never the scoped key (review finding 16)
     let pot_k = random_scalar();
     keep_case_key(&n, &c, "pot", &pot_k);
-    let (set, _roster) = loop {
+    let (set, final_roster) = loop {
         let (set, roster) = loop {
         // each version a full refund delay from now: a re-rolled set may come many blocks later
         let cur_h = light
@@ -9326,6 +9168,26 @@ fn caller(mut n: Node) -> i32 {
     ));
     };
 
+    // Attach live coord + scene channel pump so the caller keeps receiving stills, voice clips,
+    // positions, and Q5 on-scene attestations throughout settlement (§11.5).
+    n.active_channel = Some(crate::node::ActiveChannelPump {
+        case_id: c.clone(),
+        me: n.me(),
+        caller_id: n.me(),
+        seats: final_roster.seats.clone(),
+        coord_key: Some(coord_key),
+        scene_key: Some(case_key),
+        rl: crate::scene::ChannelRateLimiter::default(),
+        reg: crate::scene::UnitMemberRegistry::default(),
+        resolved: crate::scene::ResolvedTracker::default(),
+        alert_point: Some((lat, lon)),
+        seen_hist: 0,
+        sent_on_scene: false,
+        sent_resolve: false,
+        cancelled: false,
+    });
+    n.pump_active_channel();
+
     // ------------------------------------------------ evidence, then wait for settlement
     let cancel_reason = cancelled_early.or_else(|| {
         flag("--cancel-after-seat").then(|| "test cancel after seat".to_string())
@@ -9557,7 +9419,7 @@ fn responder(mut n: Node) -> i32 {
             .as_secs()
     };
     let mut pos_at_secs = num("--pos-at", 0u64);
-    let max_distance_m = num("--max-distance-m", 0u64);
+    let mut max_distance_m = num("--max-distance-m", 0u64);
     let reach_m = num(
         "--reach-m",
         if max_distance_m > 0 { max_distance_m } else { 1_500u64 },
@@ -9575,15 +9437,59 @@ fn responder(mut n: Node) -> i32 {
         u8::from(home.resolution()),
     ));
     crate::events::emit(crate::events::Event::Listening { node: n.name.clone(), home: home.to_string(), cells: cells.len() });
-    let min_deposit = num("--min-deposit", 0u64);
-    let min_reward = num("--min-reward", 0u64);
-    let min_bounty = num("--min-bounty", 1u64);
-    let auto_accept = flag("--auto-accept");
+    let mut min_deposit = num("--min-deposit", 0u64);
+    let mut min_reward = num("--min-reward", 0u64);
+    let mut min_bounty = num("--min-bounty", 1u64);
+    let mut auto_accept = flag("--auto-accept");
+    let effective_auto = auto_accept && max_distance_m > 0;
+    if effective_auto {
+        n.log(&format!(
+            "auto-accept: on, max {max_distance_m} m (min deposit {min_deposit}, reward {min_reward}, bounty {min_bounty} sats)"
+        ));
+    } else if auto_accept {
+        n.log("auto-accept: off (max distance is 0 m)");
+    } else {
+        n.log("auto-accept: off");
+    }
+    crate::events::emit(crate::events::Event::AutoAcceptPolicy {
+        node: n.name.clone(),
+        enabled: effective_auto,
+        max_distance_m,
+    });
     let delay = num("--accept-delay-ms", 0u64);
     let me = n.me();
     let listen_until = Instant::now() + secs(num("--exit-after", 600u64));
     let mut passed_alerts: u32 = 0;
     let (a, sealed_point, loc_detail, confirm_after_ask) = loop {
+        // Apply any live auto-accept policy updates from Settings while on duty.
+        while let Some(crate::commands::Command::SetAutoAccept {
+            enabled,
+            max_distance_m: md,
+            min_deposit: dep,
+            min_reward: rew,
+            min_bounty: bnt,
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::SetAutoAccept { .. })
+        }) {
+            auto_accept = enabled;
+            max_distance_m = md;
+            min_deposit = dep;
+            min_reward = rew;
+            min_bounty = bnt;
+            let eff = auto_accept && max_distance_m > 0;
+            if eff {
+                n.log(&format!(
+                    "auto-accept updated live: on, max {max_distance_m} m (min deposit {min_deposit}, reward {min_reward}, bounty {min_bounty} sats)"
+                ));
+            } else {
+                n.log("auto-accept updated live: off");
+            }
+            crate::events::emit(crate::events::Event::AutoAcceptPolicy {
+                node: n.name.clone(),
+                enabled: eff,
+                max_distance_m,
+            });
+        }
         // Drain any live position updates from the app and re-centre cells if we moved a cell+.
         while let Some(crate::commands::Command::Position {
             lat: nlat,
@@ -10032,12 +9938,8 @@ fn responder(mut n: Node) -> i32 {
     // ------------------------------------------------ rosters until a set completes with me in it
     let corrupt = flag("--bad-partial");
     let caller_id = a.caller.clone();
-    let mut coord_key: Option<[u8; 32]> = None;
+    let coord_key: Option<[u8; 32]> = None;
     let mut scene_key: Option<[u8; 32]>;
-    let mut chan_rl = crate::scene::ChannelRateLimiter::default();
-    let mut member_reg = crate::scene::UnitMemberRegistry::default();
-    let mut resolved_tracker = crate::scene::ResolvedTracker::default();
-    let mut seen_hist: usize = 0;
     let mut saw_standby = false;
     let mut pending_roster: Option<Rostered> = None;
     let (set, r, my_seat, inc) = loop {
@@ -10443,6 +10345,26 @@ fn responder(mut n: Node) -> i32 {
         );
         return n.summary();
     }
+    // Attach live coord + scene channel pump to Node so stills, voice clips, positions, on-scene
+    // attestations, and resolution signals keep flowing through ballot, arbitration, and settlement.
+    n.active_channel = Some(crate::node::ActiveChannelPump {
+        case_id: c.clone(),
+        me: me.clone(),
+        caller_id: caller_id.clone(),
+        seats: r.seats.clone(),
+        coord_key,
+        scene_key,
+        rl: crate::scene::ChannelRateLimiter::default(),
+        reg: crate::scene::UnitMemberRegistry::default(),
+        resolved: crate::scene::ResolvedTracker::default(),
+        alert_point: sealed_point,
+        seen_hist: 0,
+        sent_on_scene: false,
+        sent_resolve: false,
+        cancelled: false,
+    });
+    n.pump_active_channel();
+
     upload_evidence(
         &mut n,
         &a,
@@ -10450,18 +10372,16 @@ fn responder(mut n: Node) -> i32 {
         num("--footage-kib", 512usize) * 1024,
     );
     let my_ballot = if flag("--ask-vote") {
-        // --ask-vote (the app): the attendee's own ballot, as it gives it. None given, or a malformed
-        // one, and none is cast: never a ballot the attendee did not give (review of M4 step 1: a
-        // default ballot was committed in the silent attendee's name).
-        // Cutoff is chain-anchored: stop waiting when the commit window nears its closing block so
-        // a late ballot never commits after the window has closed, and pump `n.pull` while waiting.
+        // --ask-vote (the app): the attendee's incident report, editable locally from seating and
+        // submitted whenever ready (§9, PR #52). The commit window opens at case resolution
+        // (on-scene majority RESOLVED, caller "I'm safe" after arrival, or template endpoint) and
+        // stays open for `commit_blocks` (~24 h in app mode), closing early once all seats commit.
         let inc_h = n
             .light
             .as_ref()
             .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid).map(|t| t.value))
             .or_else(|| n.rpc.tx_height(&r.incident_txid.to_string()))
             .unwrap_or_else(|| n.tip());
-        let commit_end = inc_h + a.template.commit_blocks;
         let margin = if a.template.commit_blocks >= 4 {
             2
         } else if a.template.commit_blocks == 3 {
@@ -10469,19 +10389,33 @@ fn responder(mut n: Node) -> i32 {
         } else {
             0
         };
-        let deadline_h = commit_end.saturating_sub(margin);
+        let block_secs_of = |n: &Node| -> u64 {
+            match &n.light {
+                Some(cl) => cl.median_block_spacing_secs().max(1),
+                None => match n.rpc.network() {
+                    bitcoin::Network::Regtest => 2,
+                    _ => 600,
+                },
+            }
+        };
+        let compute_deadline = |n: &Node| -> (u32, u32, u32, bool) {
+            let mine: Vec<&wire::Envelope> = n
+                .history
+                .iter()
+                .filter(|e| e.msg.case_id() == Some(c.as_str()))
+                .collect();
+            let (res_h, resolved_now) = arb::resolution_height(&mine, &a, &r.seats, inc_h);
+            let commit_end = res_h.saturating_add(a.template.commit_blocks);
+            let deadline_h = commit_end.saturating_sub(margin);
+            (res_h, commit_end, deadline_h, resolved_now)
+        };
+        let (mut last_res_h, commit_end, mut deadline_h, _) = compute_deadline(&n);
         let cur_h = n.tip();
         let rem_blocks = deadline_h.saturating_sub(cur_h);
-        let block_secs: u64 = match &n.light {
-            Some(cl) => cl.median_block_spacing_secs(),
-            None => match n.rpc.network() {
-                bitcoin::Network::Regtest => 2,
-                _ => 600,
-            },
-        };
+        let block_secs = block_secs_of(&n);
         let rem_secs = (rem_blocks as u64) * block_secs;
         n.log(&format!(
-            "ballot due: {rem_blocks} block(s) (~{rem_secs} s at {block_secs} s/block) until commit cutoff at height {deadline_h} (window ends {commit_end})"
+            "incident report open: {rem_blocks} block(s) (~{rem_secs} s at {block_secs} s/block) until commit cutoff at height {deadline_h} (resolution {last_res_h}, window ends {commit_end})"
         ));
         crate::events::emit(crate::events::Event::BallotDue {
             node: n.name.clone(),
@@ -10492,23 +10426,13 @@ fn responder(mut n: Node) -> i32 {
             remaining_secs: rem_secs,
         });
         let cs = c.clone();
-        let wall_cap = Instant::now() + secs(crate::slow(3600));
+        let wall_cap = Instant::now() + settle_wait(&n, &a);
         let mut last_h = cur_h;
         let got_vote = loop {
-            pump_responder_channels(
-                &mut n,
-                &c,
-                &me,
-                &caller_id,
-                &r.seats,
-                &mut coord_key,
-                scene_key.as_ref(),
-                &mut chan_rl,
-                &mut member_reg,
-                &mut resolved_tracker,
-                sealed_point,
-                &mut seen_hist,
-            );
+            if n.is_case_cancelled(&c) {
+                n.log("case cancelled before any seat arrived; skipping incident report");
+                break None;
+            }
             if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =
                 crate::commands::take(Duration::ZERO, |x| {
                     matches!(x, crate::commands::Command::ReleaseSeat { .. })
@@ -10540,6 +10464,8 @@ fn responder(mut n: Node) -> i32 {
             }) {
                 break Some(cmd);
             }
+            let (res_h, _, new_deadline_h, _) = compute_deadline(&n);
+            deadline_h = new_deadline_h;
             let h = n.tip();
             if h >= deadline_h {
                 n.log(&format!(
@@ -10547,13 +10473,11 @@ fn responder(mut n: Node) -> i32 {
                 ));
                 break None;
             }
-            if h > last_h {
+            if h > last_h || res_h != last_res_h {
                 last_h = h;
+                last_res_h = res_h;
                 let rb = deadline_h.saturating_sub(h);
-                let bs = match &n.light {
-                    Some(cl) => cl.median_block_spacing_secs(),
-                    None => block_secs,
-                };
+                let bs = block_secs_of(&n);
                 crate::events::emit(crate::events::Event::BallotTick {
                     node: n.name.clone(),
                     case: c.clone(),
@@ -10584,6 +10508,7 @@ fn responder(mut n: Node) -> i32 {
     };
     match &my_ballot {
         Some(b) => vote(&mut n, &a, &r, b.clone()),
+        None if n.is_case_cancelled(&c) => {}
         None => n.check("ballot given by the attendee", false, "none, or not one class per seat: no ballot cast"),
     }
     // --escalate: if the attending vote does not settle the case, take it to arbitration (§10.1).

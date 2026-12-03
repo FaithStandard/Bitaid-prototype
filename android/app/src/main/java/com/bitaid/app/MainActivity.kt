@@ -321,8 +321,22 @@ class MainActivity : AppCompatActivity() {
                         onFormChange = { next ->
                             val curChanged = !next.fiatCurrency.equals(formState.fiatCurrency, ignoreCase = true)
                             val nameChanged = next.name.trim() != formState.name.trim()
+                            val autoChanged = next.autoAccept != formState.autoAccept ||
+                                next.maxDistanceM != formState.maxDistanceM ||
+                                next.minDeposit != formState.minDeposit ||
+                                next.minReward != formState.minReward ||
+                                next.minBounty != formState.minBounty
                             formState = next
                             savePrefs()
+                            if (autoChanged && (snap.status == ServiceStatus.ON_DUTY || snap.status == ServiceStatus.CONNECTING || snap.status == ServiceStatus.BOOTSTRAPPING_TOR)) {
+                                NativeBridge.setAutoAccept(
+                                    enabled = next.autoAccept,
+                                    maxDistanceM = next.maxDistanceM.trim().toLongOrNull() ?: 0L,
+                                    minDeposit = next.minDeposit.trim().toLongOrNull() ?: 0L,
+                                    minReward = next.minReward.trim().toLongOrNull() ?: 0L,
+                                    minBounty = next.minBounty.trim().toLongOrNull() ?: 1L,
+                                )
+                            }
                             if (nameChanged) {
                                 refreshPhonePubkey()
                             }

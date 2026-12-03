@@ -40,6 +40,14 @@ pub enum Command {
     AddUnitMember { case: String, member_device_key: String, role: String },
     /// caller normal-PIN cancellation ("I'm safe", §5.1 / §11.5, PR #50; never emitted on duress PIN)
     CancelAlert { case: String, reason: String },
+    /// live update of responder auto-accept policy while on duty
+    SetAutoAccept {
+        enabled: bool,
+        max_distance_m: u64,
+        min_deposit: u64,
+        min_reward: u64,
+        min_bounty: u64,
+    },
 }
 
 static QUEUE: Mutex<Vec<Command>> = Mutex::new(Vec::new());
