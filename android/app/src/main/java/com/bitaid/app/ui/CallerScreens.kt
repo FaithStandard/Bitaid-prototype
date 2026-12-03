@@ -1470,8 +1470,14 @@ fun CallerActiveBody(
             }
         }
 
-        // Bottom quick actions: Hold to talk + Send photo + Type
+        // Bottom quick actions: Hold to talk + Send photo (15 s cooldown) + Type
         val ctx = androidx.compose.ui.platform.LocalContext.current
+        var lastPhotoTapMs by remember { mutableLongStateOf(0L) }
+        val photoCooldownSecs = if (lastPhotoTapMs > 0L && tick >= 0) {
+            (15L - ((System.currentTimeMillis() - lastPhotoTapMs).coerceAtLeast(0L) / 1000L)).coerceAtLeast(0L)
+        } else {
+            0L
+        }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -1487,18 +1493,27 @@ fun CallerActiveBody(
                 Text("🎙 Talk", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
             if (snap.recording.active && !snap.callerCancelling) {
+                val ready = photoCooldownSecs == 0L
                 OutlinedButton(
                     onClick = {
+                        lastPhotoTapMs = System.currentTimeMillis()
                         com.bitaid.app.RecordingService.snapStill(ctx)
                         answered.add("Photo" to "sent")
                     },
+                    enabled = ready,
                     modifier = Modifier
                         .weight(1.2f)
                         .height(56.dp),
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(2.dp, BitaidOrange),
+                    border = BorderStroke(2.dp, if (ready) BitaidOrange else BitaidBorder),
                 ) {
-                    Text("📷 Photo", color = BitaidOrange, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(
+                        text = if (ready) "📷 Photo" else "📷 ${photoCooldownSecs}s",
+                        color = if (ready) BitaidOrange else BitaidMuted,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
                 }
             }
             OutlinedButton(

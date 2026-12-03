@@ -9201,6 +9201,7 @@ fn caller(mut n: Node) -> i32 {
     let cancel_reason = cancelled_early.or_else(|| {
         flag("--cancel-after-seat").then(|| "test cancel after seat".to_string())
     });
+    let was_cancelled = cancel_reason.is_some();
     if let Some(reason) = cancel_reason {
         let h = light
             .as_ref()
@@ -9217,19 +9218,25 @@ fn caller(mut n: Node) -> i32 {
             false,
         );
         n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
-    } else if let Some(streamer) = n.evidence_streamers.remove(&c) {
+    }
+    // Always commit live recorded footage if any segments were queued — even on cancel-after-seat,
+    // since misuse findings can depend on it. Commit the Merkle root + chunk count over ALL sealed
+    // chunks so chunks uploaded after close (or handed over from the phone) verify against it.
+    if let Some(streamer) = n.evidence_streamers.remove(&c) {
         let queued = streamer.queued_count();
         let sum = streamer.finish();
-        if !sum.blobs.is_empty() {
+        if sum.total_chunks > 0 {
+            let decl = format!("caller_merkle:{}:{}", sum.merkle_root, sum.total_chunks);
             n.check(
                 &format!(
-                    "BCAEN live footage: {} chunks from {} segment(s), merkle_root={}",
+                    "BCAEN live footage: {}/{} chunks uploaded from {} segment(s), merkle_root={}",
                     sum.blobs.len(),
+                    sum.total_chunks,
                     sum.segments_uploaded,
                     crate::pre(&sum.merkle_root, 16)
                 ),
-                !sum.archivists.is_empty(),
-                &sum.merkle_root,
+                !sum.blobs.is_empty() && !sum.archivists.is_empty(),
+                &decl,
             );
             n.send_case(
                 &c,
@@ -9239,21 +9246,18 @@ fn caller(mut n: Node) -> i32 {
                     blobs: sum.blobs,
                     slice_roots: sum.slice_roots,
                     archivists: sum.archivists,
-                    source_declaration: Some(format!("caller_merkle:{}", sum.merkle_root)),
+                    source_declaration: Some(decl),
                     unit_member_note_hash: None,
                 },
                 true,
             );
         } else if queued > 0 {
-            // Real footage was queued but none of it reached an archivist: say so. Never fall back to
-            // the simulated upload, which would publish random bytes as this case's evidence. The
-            // segments stay on the phone.
             n.check(
-                &format!("BCAEN live footage uploaded ({queued} segment(s) queued, 0 chunks reached an archivist)"),
+                &format!("BCAEN live footage ({queued} segment(s) queued, 0 chunks sealed)"),
                 false,
                 "footage kept on the device",
             );
-        } else {
+        } else if !was_cancelled {
             upload_evidence(
                 &mut n,
                 &a,
@@ -9261,7 +9265,7 @@ fn caller(mut n: Node) -> i32 {
                 num("--footage-kib", 512usize) * 1024,
             );
         }
-    } else {
+    } else if !was_cancelled {
         upload_evidence(
             &mut n,
             &a,
