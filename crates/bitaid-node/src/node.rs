@@ -1255,9 +1255,97 @@ impl Node {
         }
         let r = self.pull_inner(timeout);
         self.drain_scene_stills();
+        self.drain_scene_voice();
         self.drain_evidence_segments();
         self.last_pull = Instant::now();
         r
+    }
+
+    /// Drains short PTT voice clips (<= 15 s) queued by the caller or seated responder and
+    /// publishes them encrypted on `scene_key` (`case_key`).
+    fn drain_scene_voice(&mut self) {
+        while let Some(crate::commands::Command::SceneVoice {
+            case,
+            secs,
+            sha256,
+            audio_b64,
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::SceneVoice { .. })
+        }) {
+            let Some(&sk) = self.case_keys.get(&case) else {
+                continue;
+            };
+            let payload = serde_json::json!({
+                "secs": secs,
+                "sha256": sha256,
+                "audio_b64": audio_b64,
+            })
+            .to_string();
+            if payload.is_empty()
+                || payload.len() > crate::scene::VOICE_MAX_BYTES
+                || secs == 0
+                || secs > crate::scene::VOICE_MAX_SECS
+            {
+                continue;
+            }
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let me = self.me();
+            if !self
+                .still_rl
+                .allow_scene_event(&me, true, "voice", payload.len(), secs, now_ts)
+            {
+                continue;
+            }
+            let sealed = crate::scene::seal_channel(&sk, &case, "scene", payload.as_bytes());
+            self.send_case(
+                &case,
+                &[],
+                Msg::SceneEvent {
+                    case_id: case.clone(),
+                    kind: "voice".into(),
+                    sealed,
+                    byte_len: payload.len().min(u16::MAX as usize) as u16,
+                    voice_secs: secs,
+                },
+                false,
+            );
+            self.log(&format!(
+                "scene voice sent ({secs}s, {} B, sha256={})",
+                payload.len(),
+                crate::pre(&sha256, 16)
+            ));
+        }
+        // Drain opt-in off-Tor callback number shares sent on `scene_key` (seated units + caller only).
+        while let Some(crate::commands::Command::SceneCall { case, call, detail }) =
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::SceneCall { call, .. } if call == "callback")
+            })
+        {
+            let Some(&sk) = self.case_keys.get(&case) else {
+                continue;
+            };
+            let trimmed = detail.trim();
+            if trimmed.is_empty() || trimmed.len() > crate::scene::COORD_TEXT_MAX_BYTES {
+                continue;
+            }
+            let sealed = crate::scene::seal_channel(&sk, &case, "scene", trimmed.as_bytes());
+            self.send_case(
+                &case,
+                &[],
+                Msg::SceneEvent {
+                    case_id: case.clone(),
+                    kind: call,
+                    sealed,
+                    byte_len: trimmed.len() as u16,
+                    voice_secs: 0,
+                },
+                false,
+            );
+            self.log("scene callback number shared (off-Tor opt-in, seated units only)");
+        }
     }
 
     /// Drains finalized 60 s local recording segments queued by Android's `RecordingService` and

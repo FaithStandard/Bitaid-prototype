@@ -337,6 +337,7 @@ pub struct StreamedEvidenceSummary {
     pub slice_roots: Vec<String>,
     pub archivists: Vec<String>,
     pub merkle_root: String,
+    pub total_chunks: usize,
     pub segments_uploaded: usize,
 }
 
@@ -347,7 +348,6 @@ pub struct StreamedEvidenceSummary {
 struct PendingChunk {
     spool: std::path::PathBuf,
     len: u64,
-    hash: [u8; 32],
     hash_hex: String,
     slice_root_hex: String,
 }
@@ -378,7 +378,10 @@ impl EvidenceStreamer {
         std::thread::spawn(move || {
             let mut next_chunk_idx = 0usize;
             let mut pending: std::collections::VecDeque<PendingChunk> = std::collections::VecDeque::new();
-            let mut uploaded_hashes: Vec<[u8; 32]> = Vec::new();
+            // All sealed chunk hashes in order (uploaded + still pending): anchored as merkle_root + count
+            // so chunks uploaded after close (or handed over from the phone) verify against the commitment.
+            let mut all_sealed_hashes: Vec<[u8; 32]> = Vec::new();
+            let mut uploaded_count = 0usize;
             let mut blobs: Vec<(String, u64)> = Vec::new();
             let mut slice_roots: Vec<String> = Vec::new();
             let mut ok_archivists: HashSet<String> = HashSet::new();
@@ -387,12 +390,13 @@ impl EvidenceStreamer {
             let mut next_retry_at = std::time::Instant::now();
             let mut flush_reply: Option<std::sync::mpsc::Sender<StreamedEvidenceSummary>> = None;
             let mut flush_deadline: Option<std::time::Instant> = None;
+            let mut post_close_deadline: Option<std::time::Instant> = None;
 
-            let emit_status = |up: usize, pend: usize, segs: usize, hashes: &[[u8; 32]]| {
-                let root = if hashes.is_empty() {
+            let emit_status = |up: usize, pend: usize, segs: usize, all_hashes: &[[u8; 32]]| {
+                let root = if all_hashes.is_empty() {
                     String::new()
                 } else {
-                    hex::encode(merkle_root_hashes(hashes))
+                    hex::encode(merkle_root_hashes(all_hashes))
                 };
                 crate::events::emit(crate::events::Event::EvidenceUploadStatus {
                     node: node_name.clone(),
@@ -437,10 +441,10 @@ impl EvidenceStreamer {
                                 let h = sha256(&blob);
                                 let spool = spool_dir.join(format!("{next_chunk_idx:06}"));
                                 std::fs::write(&spool, &blob)?;
+                                all_sealed_hashes.push(h);
                                 pending.push_back(PendingChunk {
                                     spool,
                                     len: blob.len() as u64,
-                                    hash: h,
                                     hash_hex: hex::encode(h),
                                     slice_root_hex: hex::encode(slice_root(&blob)),
                                 });
@@ -461,7 +465,7 @@ impl EvidenceStreamer {
                                     total / 1024,
                                     pending.len()
                                 );
-                                emit_status(uploaded_hashes.len(), pending.len(), segments_uploaded, &uploaded_hashes);
+                                emit_status(uploaded_count, pending.len(), segments_uploaded, &all_sealed_hashes);
                             }
                             Ok(_) => {}
                             Err(e) => {
@@ -474,7 +478,14 @@ impl EvidenceStreamer {
                         flush_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if pending.is_empty() || post_close_deadline.is_none() {
+                            break;
+                        }
+                        // recv_timeout returns at once on a closed channel: wait here instead, or the
+                        // post-close drain spins a core while it backs off on a weak link
+                        std::thread::sleep(wait);
+                    }
                 }
 
                 // Upload next pending chunk if retry timer allows.
@@ -509,11 +520,11 @@ impl EvidenceStreamer {
                             if let Some(d) = done.spool.parent() {
                                 let _ = std::fs::remove_dir(d); // only once empty
                             }
-                            uploaded_hashes.push(done.hash);
+                            uploaded_count += 1;
                             blobs.push((done.hash_hex, done.len));
                             slice_roots.push(done.slice_root_hex);
                             backoff_secs = 1;
-                            emit_status(uploaded_hashes.len(), pending.len(), segments_uploaded, &uploaded_hashes);
+                            emit_status(uploaded_count, pending.len(), segments_uploaded, &all_sealed_hashes);
                         } else {
                             next_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs);
                             backoff_secs = (backoff_secs * 2).min(15);
@@ -523,21 +534,36 @@ impl EvidenceStreamer {
 
                 if let Some(deadline) = flush_deadline {
                     if pending.is_empty() || std::time::Instant::now() >= deadline {
-                        let root = if uploaded_hashes.is_empty() {
+                        let root = if all_sealed_hashes.is_empty() {
                             String::new()
                         } else {
-                            hex::encode(merkle_root_hashes(&uploaded_hashes))
+                            hex::encode(merkle_root_hashes(&all_sealed_hashes))
                         };
                         let summary = StreamedEvidenceSummary {
-                            blobs,
-                            slice_roots,
-                            archivists: ok_archivists.into_iter().collect(),
+                            blobs: blobs.clone(),
+                            slice_roots: slice_roots.clone(),
+                            archivists: ok_archivists.iter().cloned().collect(),
                             merkle_root: root,
+                            total_chunks: all_sealed_hashes.len(),
                             segments_uploaded,
                         };
                         if let Some(reply) = flush_reply.take() {
                             let _ = reply.send(summary);
                         }
+                        flush_deadline = None;
+                        if pending.is_empty() {
+                            break;
+                        }
+                        // Keep draining remaining spooled chunks after close (up to 30 min) so
+                        // late-arriving blobs still reach BCAEN and match the anchored root+count.
+                        post_close_deadline = Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(1800),
+                        );
+                    }
+                }
+
+                if let Some(dl) = post_close_deadline {
+                    if pending.is_empty() || std::time::Instant::now() >= dl {
                         break;
                     }
                 }

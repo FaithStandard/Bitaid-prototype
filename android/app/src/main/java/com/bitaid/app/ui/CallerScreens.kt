@@ -984,6 +984,7 @@ fun CallerActiveBody(
     duressPin: String,
     stateEmergencyNumber: String = "",
     stateEmergencyLabel: String = "",
+    callerCallbackNumber: String = "",
     onCallStateEmergency: () -> Unit = {},
     onStopRecording: () -> Unit = {},
     onSendUpdate: (kind: String, body: String) -> Unit,
@@ -1470,35 +1471,146 @@ fun CallerActiveBody(
             }
         }
 
-        // Bottom quick actions: Hold to talk + Send photo + Type
+        // Opt-in off-Tor callback number share (seated responders only; never on alert or coord room)
+        var callbackShared by remember { mutableStateOf(false) }
+        if (callerCallbackNumber.isNotBlank() && !snap.callerCancelling && snap.callerActiveCase != null) {
+            OutlinedButton(
+                onClick = {
+                    if (!callbackShared) {
+                        snap.callerActiveCase?.let { cid ->
+                            com.bitaid.app.NativeBridge.sendSceneCall(cid, "callback", callerCallbackNumber.trim())
+                            callbackShared = true
+                            answered.add("Callback" to "shared (seated only)")
+                        }
+                    }
+                },
+                enabled = !callbackShared,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.5.dp, if (callbackShared) BitaidGreen else BitaidOrange),
+            ) {
+                Text(
+                    text = if (callbackShared) {
+                        "✓ Callback shared with seated responders (off-Tor)"
+                    } else {
+                        "📞 Share my number ($callerCallbackNumber) with seated units · off-Tor"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (callbackShared) BitaidGreen else BitaidDark,
+                )
+            }
+        }
+
+        // Playable responder voice replies received on the tactical scene channel
+        if (snap.sceneVoices.isNotEmpty() && !snap.callerCancelling) {
+            val ctxPlay = androidx.compose.ui.platform.LocalContext.current
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Responder voice replies", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = BitaidOrange)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        snap.sceneVoices.takeLast(6).forEach { v ->
+                            OutlinedButton(
+                                onClick = { com.bitaid.app.SceneVoiceRecorder.playBase64(ctxPlay, v.audioB64) },
+                                shape = RoundedCornerShape(99.dp),
+                                border = BorderStroke(1.dp, BitaidOrange),
+                            ) {
+                                Text("▶ ${v.sender.take(6)} (${v.secs}s)", fontSize = 11.sp, color = BitaidDark)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom quick actions: Real PTT voice clip (<=15s) + Send photo (15 s cooldown) + Type
         val ctx = androidx.compose.ui.platform.LocalContext.current
+        var pttRecording by remember { mutableStateOf(false) }
+        var pttStartMs by remember { mutableLongStateOf(0L) }
+        val pttSecs = if (pttRecording && tick >= 0) {
+            ((System.currentTimeMillis() - pttStartMs).coerceAtLeast(0L) / 1000L).coerceAtMost(15L)
+        } else {
+            0L
+        }
+        LaunchedEffect(pttRecording) {
+            if (pttRecording) {
+                delay(15_000L)
+                if (pttRecording) {
+                    pttRecording = false
+                    snap.callerActiveCase?.let { cid ->
+                        val s = com.bitaid.app.SceneVoiceRecorder.stopAndSend(cid)
+                        if (s > 0) answered.add("Voice" to "${s}s sent")
+                    }
+                }
+            }
+        }
+        var lastPhotoTapMs by remember { mutableLongStateOf(0L) }
+        val photoCooldownSecs = if (lastPhotoTapMs > 0L && tick >= 0) {
+            (15L - ((System.currentTimeMillis() - lastPhotoTapMs).coerceAtLeast(0L) / 1000L)).coerceAtLeast(0L)
+        } else {
+            0L
+        }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
-                    onSendUpdate("audio", "Voice clip requested (live audio stream active)")
-                    answered.add("Audio" to "sent")
+                    val cid = snap.callerActiveCase ?: return@Button
+                    if (!pttRecording) {
+                        if (com.bitaid.app.SceneVoiceRecorder.start(ctx)) {
+                            pttStartMs = System.currentTimeMillis()
+                            pttRecording = true
+                        }
+                    } else {
+                        pttRecording = false
+                        val s = com.bitaid.app.SceneVoiceRecorder.stopAndSend(cid)
+                        if (s > 0) answered.add("Voice" to "${s}s sent")
+                    }
                 },
                 modifier = Modifier
                     .weight(1.4f)
                     .height(56.dp),
                 shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (pttRecording) BitaidRed else BitaidDark,
+                    contentColor = Color.White,
+                ),
             ) {
-                Text("🎙 Talk", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(
+                    text = if (pttRecording) "⏹ Send (${pttSecs}s)" else "🎙 Talk",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
             }
             if (snap.recording.active && !snap.callerCancelling) {
+                val ready = photoCooldownSecs == 0L
                 OutlinedButton(
                     onClick = {
+                        lastPhotoTapMs = System.currentTimeMillis()
                         com.bitaid.app.RecordingService.snapStill(ctx)
                         answered.add("Photo" to "sent")
                     },
+                    enabled = ready,
                     modifier = Modifier
                         .weight(1.2f)
                         .height(56.dp),
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(2.dp, BitaidOrange),
+                    border = BorderStroke(2.dp, if (ready) BitaidOrange else BitaidBorder),
                 ) {
-                    Text("📷 Photo", color = BitaidOrange, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(
+                        text = if (ready) "📷 Photo" else "📷 ${photoCooldownSecs}s",
+                        color = if (ready) BitaidOrange else BitaidMuted,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
                 }
             }
             OutlinedButton(

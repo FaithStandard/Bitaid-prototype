@@ -991,6 +991,12 @@ fn pool_member(mut n: Node) -> i32 {
     // per case, what each responder's signed Accept committed to; and the cases whose incident this
     // member has co-signed (their roster can no longer be replaced)
     let mut accepted: HashMap<String, HashMap<String, case::AcceptInfo>> = HashMap::new();
+    // When this member first saw each case's alert and each accept, by its own clock: the §5.2
+    // skipped-veteran check counts only accepts that reached it well inside the joining window, so a
+    // late accept (standby by right) can never block a roster, by accident or on purpose.
+    let mut alert_seen_at: HashMap<String, Instant> = HashMap::new();
+    let mut accept_seen_at: HashMap<String, HashMap<String, Instant>> = HashMap::new();
+    let join_window = secs(num("--window", 20u64));
     let mut accepted_meta: HashMap<String, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     let mut cancelled: HashMap<String, u32> = HashMap::new();
@@ -1446,6 +1452,7 @@ fn pool_member(mut n: Node) -> i32 {
         match &env.msg {
             Msg::Alert { .. } => match Alerted::check(&s, &env.msg, chain_view(&n.rpc), &opid) {
                 Ok(a) => {
+                    alert_seen_at.entry(a.case_hex.clone()).or_insert_with(Instant::now);
                     n.log(&format!(
                         "alert {} in cell {} checked",
                         crate::pre(&a.case_hex, 8),
@@ -1605,6 +1612,11 @@ fn pool_member(mut n: Node) -> i32 {
                     .or_default()
                     .entry(s.clone())
                     .or_insert((env.height, *claimed_eta_secs));
+                accept_seen_at
+                    .entry(case_id.clone())
+                    .or_default()
+                    .entry(s.clone())
+                    .or_insert_with(Instant::now);
             }
             Msg::Release { case_id, at_height, .. } => {
                 let rel_h = (*at_height).max(env.height);
@@ -1755,6 +1767,84 @@ fn pool_member(mut n: Node) -> i32 {
                 ) {
                     n.log(&format!("roster v{} for {} refused: {e}", r.set_version, crate::pre(&case_id, 8)));
                     continue;
+                }
+                // §5.2 pool-side standing & ranking check over the accepted set:
+                // 1) Never co-sign a roster containing a suspended responder.
+                // 2) On initial seating (v0), refuse if an already-known non-released established
+                //    (labor_score > 0, clean) responder was skipped in favor of an unestablished seat.
+                {
+                    let pool_h = n.rpc.height();
+                    let pool_standings = crate::seat_rank::replay_responder_standings(&n.history);
+                    let pool_test_labor_pk: Option<String> = if !crate::production() {
+                        arg("--test-labor-pubkey-file")
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
+                    let labor_of = |who: &str| -> u32 {
+                        pool_standings
+                            .get(who)
+                            .map(|(l, _)| *l)
+                            .unwrap_or(0)
+                            .max(if pool_test_labor_pk.as_deref() == Some(who) { 5 } else { 0 })
+                    };
+                    if let Some(bad) = r.seats.iter().find(|seat| {
+                        pool_standings.get(seat.as_str()).is_some_and(|(_, st)| {
+                            matches!(
+                                st.status_at(pool_h),
+                                crate::seat_rank::StandingStatus::Suspended
+                                    | crate::seat_rank::StandingStatus::CooldownUntil(_)
+                            )
+                        })
+                    }) {
+                        n.log(&format!(
+                            "roster v{} for {} refused: seated responder {} is suspended",
+                            r.set_version,
+                            crate::pre(&case_id, 8),
+                            crate::pre(bad, 8)
+                        ));
+                        continue;
+                    }
+                    if r.set_version == 0 {
+                        let rel = seat_releases.get(case_id);
+                        let has_unestablished_seat = r.seats.iter().any(|seat| labor_of(seat) == 0);
+                        // The joining window as this member saw it: from the first accept, the window or
+                        // three times the wait for that first accept, capped at a minute (§5.2). Only an
+                        // accept that reached it 5 s before that window closed was surely in the caller's
+                        // window too; anything later is standby by right and must not block the roster.
+                        let seen = accept_seen_at.get(case_id);
+                        let in_window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first| {
+                            let waited = alert_seen_at
+                                .get(case_id)
+                                .map(|t| first.saturating_duration_since(*t))
+                                .unwrap_or_default();
+                            let stretch = join_window.max((waited * 3).min(Duration::from_secs(60)));
+                            (first + stretch).checked_sub(Duration::from_secs(5)).unwrap_or(first)
+                        });
+                        if has_unestablished_seat && in_window_cutoff.is_some() {
+                            let cutoff = in_window_cutoff.unwrap();
+                            let skipped_established = acc.keys().find(|cand| {
+                                seen.and_then(|m| m.get(cand.as_str())).is_some_and(|t| *t <= cutoff)
+                                    && !r.seats.contains(*cand)
+                                    && !rel.is_some_and(|rs| rs.contains(*cand))
+                                    && labor_of(cand) > 0
+                                    && pool_standings
+                                        .get(cand.as_str())
+                                        .map(|(_, st)| st.is_clean_at(pool_h))
+                                        .unwrap_or(true)
+                            });
+                            if let Some(vet) = skipped_established {
+                                n.log(&format!(
+                                    "roster v0 for {} refused: established responder {} skipped in favor of unestablished seat (§5.2)",
+                                    crate::pre(&case_id, 8),
+                                    crate::pre(vet, 8)
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                 }
                 // the roster must use the nonces this member reserved for the case
                 let mine: Option<Vec<String>> = assigned.get(case_id).map(|v| {
@@ -3698,7 +3788,7 @@ fn pump_responder_channels(
                             let max_pt = if kind == "still" {
                                 crate::scene::STILL_MAX_BYTES
                             } else if kind == "voice" {
-                                usize::MAX
+                                crate::scene::VOICE_MAX_BYTES
                             } else {
                                 crate::scene::COORD_TEXT_MAX_BYTES
                             };
@@ -6887,7 +6977,22 @@ fn arbitrator(mut n: Node) -> i32 {
         }
     };
     n.rpc.mine(1).ok();
-    let payout = n.rpc.new_spk().expect("payout address");
+    let payout = {
+        let tried = Instant::now();
+        loop {
+            match n.rpc.new_spk() {
+                Ok(spk) => break spk,
+                Err(e) if tried.elapsed() < Duration::from_secs(30) => {
+                    n.log(&format!("payout address rpc error ({e}); retrying"));
+                    n.pull(Duration::from_secs(2));
+                }
+                Err(e) => {
+                    n.check("responder payout address", false, &e.to_string());
+                    return n.summary();
+                }
+            }
+        }
+    };
     let corrupt = flag("--corrupt");
     n.subscribe("cases", vec![Filter::kinds(&[kind::ALERT, kind::CASE])]);
     // joining the pool: the bond registered where every replay can find it, so review panels can be
@@ -8411,6 +8516,8 @@ fn caller(mut n: Node) -> i32 {
             spk: String,
             eta_secs: u32,
             accept_hash: String,
+            acc_lat: Option<f64>,
+            acc_lon: Option<f64>,
         },
         Release {
             who: String,
@@ -8419,6 +8526,8 @@ fn caller(mut n: Node) -> i32 {
         },
     }
     let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> = std::collections::HashMap::new();
+    let mut tight_radius_accepts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    const TIGHT_EARLY_CLOSE_RADIUS_M: f64 = 1_500.0;
     let mut released_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut released_proofs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Separate key for the coordination room (seated + standby responders; §5.2, PR #49).
@@ -8452,7 +8561,7 @@ fn caller(mut n: Node) -> i32 {
     } else {
         None
     };
-    let established_count = |list: &[(String, Point, String)]| -> usize {
+    let established_count = |list: &[(String, Point, String)], tight: &std::collections::HashSet<String>| -> usize {
         list.iter()
             .filter(|(who, _, _)| {
                 let ls = pre_standings
@@ -8464,11 +8573,11 @@ fn caller(mut n: Node) -> i32 {
                     .get(who)
                     .map(|(_, st)| st.is_clean_at(pre_rank_h))
                     .unwrap_or(true);
-                ls > 0 && clean
+                ls > 0 && clean && tight.contains(who)
             })
             .count()
     };
-    while Instant::now() < end && established_count(&accepts) < max {
+    while Instant::now() < end && established_count(&accepts, &tight_radius_accepts) < max {
         // Flush any live caller triage/text/audio/duress updates to confirmed responders.
         while let Some(crate::commands::Command::CallerUpdate { kind, body }) =
             crate::commands::take(Duration::ZERO, |x| {
@@ -8538,6 +8647,8 @@ fn caller(mut n: Node) -> i32 {
                 bond_fallback,
                 payout_spk,
                 claimed_eta_secs,
+                lat: acc_lat,
+                lon: acc_lon,
                 ..
             } if *case_id == c => Some(CallerJoinMsg::Accept {
                 who: env.sender.clone(),
@@ -8549,6 +8660,8 @@ fn caller(mut n: Node) -> i32 {
                 spk: payout_spk.clone(),
                 eta_secs: *claimed_eta_secs,
                 accept_hash: ev.id.clone(),
+                acc_lat: *acc_lat,
+                acc_lon: *acc_lon,
             }),
             Msg::Release { case_id, reason, .. } if *case_id == c => Some(CallerJoinMsg::Release {
                 who: env.sender.clone(),
@@ -8600,6 +8713,8 @@ fn caller(mut n: Node) -> i32 {
                 spk,
                 eta_secs,
                 accept_hash,
+                acc_lat,
+                acc_lon,
             } => {
                 if accepts.iter().any(|x| x.0 == who) {
                     continue;
@@ -8620,6 +8735,15 @@ fn caller(mut n: Node) -> i32 {
                 // a responder's first valid Accept stands (review N3)
                 if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who) {
                     continue;
+                }
+                let within_tight = match (acc_lat, acc_lon) {
+                    (Some(la), Some(lo)) if la.is_finite() && lo.is_finite() => {
+                        crate::scene::haversine_m(la, lo, lat, lon) <= TIGHT_EARLY_CLOSE_RADIUS_M
+                    }
+                    _ => eta_secs <= 300,
+                };
+                if within_tight {
+                    tight_radius_accepts.insert(who.clone());
                 }
                 if first_accept.is_none() {
                     first_accept = Some(alert_t.elapsed());
@@ -9032,6 +9156,8 @@ fn caller(mut n: Node) -> i32 {
                 bond_fallback,
                 payout_spk,
                 claimed_eta_secs,
+                lat: acc_lat,
+                lon: acc_lon,
                 ..
             } if *case_id == c => Some(CallerJoinMsg::Accept {
                 who: env.sender.clone(),
@@ -9043,6 +9169,8 @@ fn caller(mut n: Node) -> i32 {
                 spk: payout_spk.clone(),
                 eta_secs: *claimed_eta_secs,
                 accept_hash: ev.id.clone(),
+                acc_lat: *acc_lat,
+                acc_lon: *acc_lon,
             }),
             _ => None,
         });
@@ -9072,6 +9200,7 @@ fn caller(mut n: Node) -> i32 {
                 spk,
                 eta_secs,
                 accept_hash,
+                ..
             }) => {
                 if !released_pks.contains(&who)
                     && !accepts.iter().any(|x| x.0 == who)
@@ -9201,6 +9330,7 @@ fn caller(mut n: Node) -> i32 {
     let cancel_reason = cancelled_early.or_else(|| {
         flag("--cancel-after-seat").then(|| "test cancel after seat".to_string())
     });
+    let was_cancelled = cancel_reason.is_some();
     if let Some(reason) = cancel_reason {
         let h = light
             .as_ref()
@@ -9217,19 +9347,25 @@ fn caller(mut n: Node) -> i32 {
             false,
         );
         n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
-    } else if let Some(streamer) = n.evidence_streamers.remove(&c) {
+    }
+    // Always commit live recorded footage if any segments were queued — even on cancel-after-seat,
+    // since misuse findings can depend on it. Commit the Merkle root + chunk count over ALL sealed
+    // chunks so chunks uploaded after close (or handed over from the phone) verify against it.
+    if let Some(streamer) = n.evidence_streamers.remove(&c) {
         let queued = streamer.queued_count();
         let sum = streamer.finish();
-        if !sum.blobs.is_empty() {
+        if sum.total_chunks > 0 {
+            let decl = format!("caller_merkle:{}:{}", sum.merkle_root, sum.total_chunks);
             n.check(
                 &format!(
-                    "BCAEN live footage: {} chunks from {} segment(s), merkle_root={}",
+                    "BCAEN live footage: {}/{} chunks uploaded from {} segment(s), merkle_root={}",
                     sum.blobs.len(),
+                    sum.total_chunks,
                     sum.segments_uploaded,
                     crate::pre(&sum.merkle_root, 16)
                 ),
-                !sum.archivists.is_empty(),
-                &sum.merkle_root,
+                !sum.blobs.is_empty() && !sum.archivists.is_empty(),
+                &decl,
             );
             n.send_case(
                 &c,
@@ -9239,21 +9375,18 @@ fn caller(mut n: Node) -> i32 {
                     blobs: sum.blobs,
                     slice_roots: sum.slice_roots,
                     archivists: sum.archivists,
-                    source_declaration: Some(format!("caller_merkle:{}", sum.merkle_root)),
+                    source_declaration: Some(decl),
                     unit_member_note_hash: None,
                 },
                 true,
             );
         } else if queued > 0 {
-            // Real footage was queued but none of it reached an archivist: say so. Never fall back to
-            // the simulated upload, which would publish random bytes as this case's evidence. The
-            // segments stay on the phone.
             n.check(
-                &format!("BCAEN live footage uploaded ({queued} segment(s) queued, 0 chunks reached an archivist)"),
+                &format!("BCAEN live footage ({queued} segment(s) queued, 0 chunks sealed)"),
                 false,
                 "footage kept on the device",
             );
-        } else {
+        } else if !was_cancelled {
             upload_evidence(
                 &mut n,
                 &a,
@@ -9261,7 +9394,7 @@ fn caller(mut n: Node) -> i32 {
                 num("--footage-kib", 512usize) * 1024,
             );
         }
-    } else {
+    } else if !was_cancelled {
         upload_evidence(
             &mut n,
             &a,
@@ -9838,7 +9971,22 @@ fn responder(mut n: Node) -> i32 {
     std::thread::sleep(Duration::from_millis(300 + delay));
     let sk = random_scalar();
     keep_case_key(&n, &c, "seat", &sk);
-    let payout = n.rpc.new_spk().expect("payout address");
+    let payout = {
+        let tried = Instant::now();
+        loop {
+            match n.rpc.new_spk() {
+                Ok(spk) => break spk,
+                Err(e) if tried.elapsed() < Duration::from_secs(30) => {
+                    n.log(&format!("payout address rpc error ({e}); retrying"));
+                    n.pull(Duration::from_secs(2));
+                }
+                Err(e) => {
+                    n.check("responder payout address", false, &e.to_string());
+                    return n.summary();
+                }
+            }
+        }
+    };
     let mode = crate::seat_rank::TravelMode::parse(&arg("--mode").unwrap_or_else(|| "walk".into()));
     let est_dist_m = h3o::CellIndex::from_str(&a.cell)
         .ok()

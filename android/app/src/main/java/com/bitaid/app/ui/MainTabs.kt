@@ -116,6 +116,7 @@ data class AppFormState(
     val stateEmergencyEnabled: Boolean = false,
     val stateEmergencyNumber: String = "",
     val stateEmergencyLabel: String = "",
+    val callerCallbackNumber: String = "",
     val fiatCurrency: String = "USD",
     val appearance: String = "system",
 )
@@ -207,7 +208,9 @@ fun MainAppScaffold(
     }
 
     val hasActiveEmergency = activeLoc != null || snap.alert != null || snap.ballotDue != null
-    val hasConnectActivity = snap.sceneMessages.isNotEmpty() || snap.sceneStills.isNotEmpty() || snap.coordMessages.isNotEmpty() || snap.callerUpdates.isNotEmpty()
+    val hasConnectActivity = snap.sceneMessages.isNotEmpty() || snap.sceneStills.isNotEmpty() ||
+        snap.sceneVoices.isNotEmpty() || snap.sceneCallbackNumber != null ||
+        snap.coordMessages.isNotEmpty() || snap.callerUpdates.isNotEmpty()
 
     Box(
         modifier = Modifier
@@ -824,6 +827,7 @@ private fun CallerTabBody(
                 duressPin = form.duressPin,
                 stateEmergencyNumber = if (form.stateEmergencyEnabled) form.stateEmergencyNumber else "",
                 stateEmergencyLabel = form.stateEmergencyLabel,
+                callerCallbackNumber = form.callerCallbackNumber,
                 onCallStateEmergency = onCallStateEmergency,
                 onStopRecording = onStopRecording,
                 onSendUpdate = onSendUpdate,
@@ -1538,6 +1542,14 @@ private fun SettingsTabBody(
         }
         PlainField("Duress PIN (optional)", "Looks cancelled on screen while silently keeping the alert active.", form.duressPin, KeyboardType.NumberPassword) {
             onFormChange(form.copy(duressPin = it))
+        }
+        PlainField(
+            label = "My callback number (optional, off-Tor)",
+            help = "Blank by default. Enables a 1-tap button during an alert to share your number with seated responders only (uses cellular outside Tor).",
+            value = form.callerCallbackNumber,
+            keyboardType = KeyboardType.Phone,
+        ) {
+            onFormChange(form.copy(callerCallbackNumber = it))
         }
         HorizontalDivider(color = BitaidBorder)
         Row(

@@ -80,6 +80,13 @@ data class SceneStillMsg(
     val jpegB64: String,
 )
 
+data class SceneVoiceMsg(
+    val sender: String,
+    val secs: Int,
+    val sha256: String,
+    val audioB64: String,
+)
+
 data class CloserStandbyOffer(
     val caseId: String,
     val standbyPubkey: String,
@@ -123,6 +130,8 @@ data class AppSnapshot(
     val coordMessages: List<CoordChatMsg> = emptyList(),
     val sceneMessages: List<SceneCallMsg> = emptyList(),
     val sceneStills: List<SceneStillMsg> = emptyList(),
+    val sceneVoices: List<SceneVoiceMsg> = emptyList(),
+    val sceneCallbackNumber: String? = null,
     val unitMembers: List<String> = emptyList(),
     val closerStandby: CloserStandbyOffer? = null,
     val fiatQuote: FiatQuote? = null,
@@ -548,6 +557,28 @@ object BitaidState {
                         } else {
                             cur
                         }
+                    } else if (kind == "voice") {
+                        val parsed = runCatching { JSONObject(body) }.getOrNull()
+                        val secs = parsed?.optInt("secs", 1) ?: 1
+                        val sha = parsed?.optString("sha256", "").orEmpty()
+                        val b64 = parsed?.optString("audio_b64", "").orEmpty()
+                        if (b64.isNotEmpty()) {
+                            val voice = SceneVoiceMsg(sender, secs, sha, b64)
+                            val line = "[scene:${sender.take(8)}] voice (${secs}s, sha=${sha.take(12)})"
+                            cur.copy(
+                                sceneVoices = (cur.sceneVoices + voice).takeLast(20),
+                                logs = (cur.logs + line).takeLast(MAX_LOGS),
+                            )
+                        } else {
+                            cur
+                        }
+                    } else if (kind == "callback") {
+                        val num = body.trim()
+                        val line = "[scene:${sender.take(8)}] shared callback number (off-Tor opt-in)"
+                        cur.copy(
+                            sceneCallbackNumber = num.ifBlank { cur.sceneCallbackNumber },
+                            logs = (cur.logs + line).takeLast(MAX_LOGS),
+                        )
                     } else {
                         val line = "[scene:${sender.take(8)}] ($kind) $body"
                         cur.copy(
@@ -604,6 +635,8 @@ object BitaidState {
                         coordMessages = emptyList(),
                         sceneMessages = emptyList(),
                         sceneStills = emptyList(),
+                        sceneVoices = emptyList(),
+                        sceneCallbackNumber = null,
                         unitMembers = emptyList(),
                         closerStandby = null,
                         listeningHome = "",

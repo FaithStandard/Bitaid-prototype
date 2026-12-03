@@ -66,6 +66,12 @@ object NativeBridge {
         atSecs: Long,
         jpegB64: String,
     )
+    external fun sendSceneVoice(
+        caseId: String,
+        secs: Int,
+        sha256: String,
+        audioB64: String,
+    )
     external fun queueEvidenceSegment(
         caseId: String,
         path: String,

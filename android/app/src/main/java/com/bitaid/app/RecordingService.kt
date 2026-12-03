@@ -452,6 +452,7 @@ class RecordingService : LifecycleService() {
     }
 
     private fun captureAndSendStill(manual: Boolean) {
+        if (stopping.get() || hashExecutor.isShutdown) return
         val nowMs = System.currentTimeMillis()
         if (nowMs - lastStillMs < STILL_MIN_INTERVAL_MS) {
             if (manual) logRec("still skipped (rate limit: wait 15 s)")
@@ -461,6 +462,14 @@ class RecordingService : LifecycleService() {
         val ic = imageCapture
         if (ic != null) {
             lastStillMs = nowMs
+            if (manual && autoStillsSent < AUTO_STILL_MAX_COUNT) {
+                // Push the next automatic still 30 s out so manual + auto never collide.
+                stillRunnable?.let {
+                    mainHandler.removeCallbacks(it)
+                    mainHandler.postDelayed(it, AUTO_STILL_INTERVAL_MS)
+                }
+            }
+            runCatching {
             ic.takePicture(
                 hashExecutor,
                 object : ImageCapture.OnImageCapturedCallback() {
@@ -490,6 +499,7 @@ class RecordingService : LifecycleService() {
                     }
                 },
             )
+            }.onFailure { logRec("still takePicture failed: ${it.message}") }
         } else {
             // Fallback for HALs that refused ImageCapture alongside VideoCapture: grab frame from newest .mp4
             val newestMp4 = dir.listFiles()

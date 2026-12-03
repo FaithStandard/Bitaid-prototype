@@ -52,6 +52,8 @@ import com.bitaid.app.AppSnapshot
 import com.bitaid.app.FiatDisplay
 import com.bitaid.app.NativeBridge
 import com.bitaid.app.SceneStillMsg
+import com.bitaid.app.SceneVoiceMsg
+import com.bitaid.app.SceneVoiceRecorder
 import com.bitaid.app.VerifiedLocation
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -500,6 +502,12 @@ internal fun EnRouteTakeoverScreen(
                         HorizontalDivider(color = BitaidBorder)
                         SceneStillStrip(stills = snap.sceneStills)
                     }
+                    HorizontalDivider(color = BitaidBorder)
+                    SceneVoiceBar(
+                        caseId = location.caseId,
+                        voices = snap.sceneVoices,
+                        callbackNumber = snap.sceneCallbackNumber,
+                    )
                     if (snap.sceneMessages.isNotEmpty()) {
                         HorizontalDivider(color = BitaidBorder)
                         snap.sceneMessages.takeLast(8).forEach { msg ->
@@ -747,6 +755,100 @@ internal fun SceneStillStrip(stills: List<SceneStillMsg>) {
                             contentDescription = "Scene photo thumbnail",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Tactical scene-channel voice clips (<= 15 s PTT + playable chips) and opt-in off-Tor caller
+ * callback button (seated units + caller only).
+ */
+@Composable
+internal fun SceneVoiceBar(
+    caseId: String,
+    voices: List<SceneVoiceMsg>,
+    callbackNumber: String?,
+) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var recording by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!callbackNumber.isNullOrBlank()) {
+            Button(
+                onClick = {
+                    val intent = android.content.Intent(
+                        android.content.Intent.ACTION_DIAL,
+                        android.net.Uri.parse("tel:${android.net.Uri.encode(callbackNumber.trim())}"),
+                    )
+                    runCatching { ctx.startActivity(intent) }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidGreen, contentColor = Color.White),
+            ) {
+                Text(
+                    text = "📞 Call caller ($callbackNumber) · off-Tor",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = {
+                    if (!recording) {
+                        if (SceneVoiceRecorder.start(ctx)) {
+                            recording = true
+                        }
+                    } else {
+                        recording = false
+                        SceneVoiceRecorder.stopAndSend(caseId)
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (recording) BitaidRed else BitaidDark,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Text(
+                    text = if (recording) "⏹ Send voice" else "🎙 Voice (≤15s)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            if (voices.isEmpty()) {
+                Text("No voice clips yet", fontSize = 12.sp, color = BitaidMuted)
+            }
+        }
+
+        if (voices.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                voices.asReversed().forEach { v ->
+                    OutlinedButton(
+                        onClick = { SceneVoiceRecorder.playBase64(ctx, v.audioB64) },
+                        shape = RoundedCornerShape(99.dp),
+                        border = BorderStroke(1.dp, BitaidOrange),
+                    ) {
+                        Text(
+                            text = "▶ ${v.sender.take(6)} (${v.secs}s)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BitaidDark,
                         )
                     }
                 }

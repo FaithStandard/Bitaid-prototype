@@ -23,6 +23,8 @@ pub const COORD_BURST: u32 = 5;
 pub const COORD_MAX_PER_CASE: u32 = 60;
 /// Max voice clip duration on the tactical scene channel (seconds).
 pub const VOICE_MAX_SECS: u16 = 15;
+/// Max plaintext JSON+base64 byte length for a <= 15 s voice clip on the tactical scene channel.
+pub const VOICE_MAX_BYTES: usize = 60_000;
 /// Minimum interval between voice clips per seated unit / caller (seconds).
 pub const VOICE_MIN_INTERVAL_SECS: u64 = 20;
 /// Max plaintext JSON+base64 byte length for a downscaled JPEG still on the tactical scene channel.
@@ -400,7 +402,11 @@ impl ChannelRateLimiter {
             return false;
         }
         if kind == "voice" {
-            if voice_secs == 0 || voice_secs > VOICE_MAX_SECS {
+            if voice_secs == 0
+                || voice_secs > VOICE_MAX_SECS
+                || byte_len == 0
+                || byte_len > VOICE_MAX_BYTES
+            {
                 return false;
             }
             let bucket = self
@@ -674,12 +680,14 @@ mod tests {
         // Priority safety call ("hold") still gets through even when text bucket is empty
         assert!(rl.allow_scene_event("r1", true, "hold", 16, 0, 1003));
 
-        // Voice: standby rejected, >15 s rejected, 1 per 20 s for seated/caller
-        assert!(!rl.allow_scene_event("standby", false, "voice", 0, 10, 1000));
-        assert!(!rl.allow_scene_event("r2", true, "voice", 0, VOICE_MAX_SECS + 1, 1000));
-        assert!(rl.allow_scene_event("r2", true, "voice", 0, 12, 1000));
-        assert!(!rl.allow_scene_event("r2", true, "voice", 0, 5, 1019));
-        assert!(rl.allow_scene_event("r2", true, "voice", 0, 5, 1020));
+        // Voice: standby rejected, >15 s or 0/oversized bytes rejected, 1 per 20 s for seated/caller
+        assert!(!rl.allow_scene_event("standby", false, "voice", 12_000, 10, 1000));
+        assert!(!rl.allow_scene_event("r2", true, "voice", 12_000, VOICE_MAX_SECS + 1, 1000));
+        assert!(!rl.allow_scene_event("r2", true, "voice", 0, 12, 1000));
+        assert!(!rl.allow_scene_event("r2", true, "voice", VOICE_MAX_BYTES + 1, 12, 1000));
+        assert!(rl.allow_scene_event("r2", true, "voice", 12_000, 12, 1000));
+        assert!(!rl.allow_scene_event("r2", true, "voice", 8_000, 5, 1019));
+        assert!(rl.allow_scene_event("r2", true, "voice", 8_000, 5, 1020));
 
         // Hard 60-post per-case cap
         let mut rl2 = ChannelRateLimiter::default();

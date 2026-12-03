@@ -881,6 +881,31 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneStill(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneVoice(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    secs: jni::sys::jint,
+    sha256: JString,
+    audio_b64: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(case), Some(sha), Some(b64)) = (
+            get_string(&mut env, &case_id),
+            get_string(&mut env, &sha256),
+            get_string(&mut env, &audio_b64),
+        ) {
+            commands::send(Command::SceneVoice {
+                case,
+                secs: secs.clamp(0, u16::MAX as i32) as u16,
+                sha256: sha,
+                audio_b64: b64,
+            });
+        }
+    }));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_queueEvidenceSegment(
     mut env: JNIEnv,
     _class: JClass,
