@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
@@ -15,6 +17,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
@@ -27,6 +30,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -59,6 +63,18 @@ class BitaidService : Service() {
     private var dutyLocationListener: LocationListener? = null
     private var roleStartedAtMs: Long = 0L
     private var consecutiveQuickFails: Int = 0
+
+    // M4 measurement state: screen-off alert delivery & duty battery drain
+    @Volatile
+    private var screenOffSinceMs: Long? = null
+    private var screenReceiver: BroadcastReceiver? = null
+    @Volatile
+    private var dutyBatteryStartMs: Long = 0L
+    @Volatile
+    private var dutyBatteryStartPct: Int = -1
+    @Volatile
+    private var dutyBatteryStartUah: Int = Int.MIN_VALUE
+    private var batteryCheckpointTask: ScheduledFuture<*>? = null
 
     data class RoleLaunchConfig(
         val role: String,
@@ -101,6 +117,7 @@ class BitaidService : Service() {
             storeInitError = "The secure store cannot be opened: ${e.message}"
         }
         registerFilteredNetworkCallback()
+        registerScreenReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -152,6 +169,7 @@ class BitaidService : Service() {
                 )
                 consecutiveQuickFails = 0
                 wantOnDuty.set(true)
+                BitaidState.markT1(role)
                 BitaidState.update { it.copy(warning = null) }
                 val manualLoc = intent.getBooleanExtra(EXTRA_MANUAL_LOC, false)
                 promoteForeground("Starting Tor ($role)...")
@@ -219,6 +237,7 @@ class BitaidService : Service() {
             faultAndStop("Tor failed: $err")
             return
         }
+        BitaidState.markT2TorReady()
         NativeBridge.setTorDormant(false)
         // Renew circuits on role start so stale links from a prior role are never carried over.
         NativeBridge.torNetworkChanged()
@@ -351,8 +370,30 @@ class BitaidService : Service() {
                 override fun onEvent(json: String) {
                     val type = BitaidState.applyNativeEvent(json)
                     when (type) {
-                        "Listening" -> updateNotification("On duty — listening for alerts")
+                        "Listening" -> {
+                            BitaidState.markT3Ready("responder")
+                            startBatteryDutySession()
+                            updateNotification("On duty — listening for alerts")
+                        }
+                        "ReadyToAlert" -> {
+                            BitaidState.markT3Ready("caller")
+                        }
+                        "CallerActive" -> {
+                            BitaidState.markT4Event("caller_active")
+                        }
                         "Alert" -> {
+                            BitaidState.markT4Event("alert_received")
+                            val offSince = screenOffSinceMs
+                            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                            val screenOff = !pm.isInteractive || offSince != null
+                            val offSecs = if (offSince != null) {
+                                ((SystemClock.elapsedRealtime() - offSince).coerceAtLeast(0L)) / 1000L
+                            } else {
+                                0L
+                            }
+                            BitaidState.recordM4Metric(
+                                "alert_delivery screen_off=$screenOff screen_off_secs=$offSecs"
+                            )
                             val (distM, posAge) = try {
                                 val obj = JSONObject(json)
                                 val d = if (obj.has("distance_m") && !obj.isNull("distance_m")) obj.optInt("distance_m") else null
@@ -449,6 +490,7 @@ class BitaidService : Service() {
     }
 
     private fun finishOffDuty() {
+        stopBatteryDutySession("off_duty")
         RecordingService.stop(applicationContext)
         NativeBridge.setTorDormant(true)
         BitaidState.update {
@@ -695,7 +737,98 @@ class BitaidService : Service() {
         dutyLocationListener = null
     }
 
+    private fun registerScreenReceiver() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isInteractive) {
+            screenOffSinceMs = SystemClock.elapsedRealtime()
+        }
+        val rec = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        if (screenOffSinceMs == null) {
+                            screenOffSinceMs = SystemClock.elapsedRealtime()
+                        }
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        screenOffSinceMs = null
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(rec, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(rec, filter)
+            }
+            screenReceiver = rec
+        }
+    }
+
+    private fun readBatterySnapshot(): Triple<Int, Int, Boolean> {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val uah = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+        val sticky = runCatching { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
+        val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        return Triple(pct, uah, charging)
+    }
+
+    private fun startBatteryDutySession() {
+        if (dutyBatteryStartMs != 0L) return
+        val (pct, uah, charging) = readBatterySnapshot()
+        dutyBatteryStartMs = SystemClock.elapsedRealtime()
+        dutyBatteryStartPct = pct
+        dutyBatteryStartUah = uah
+        BitaidState.recordM4Metric("battery_duty_start pct=$pct charge_uah=$uah charging=$charging")
+        batteryCheckpointTask?.cancel(false)
+        batteryCheckpointTask = worker.scheduleAtFixedRate(
+            { logBatteryCheckpoint("hourly") },
+            60L,
+            60L,
+            TimeUnit.MINUTES,
+        )
+    }
+
+    private fun logBatteryCheckpoint(tag: String) {
+        val startMs = dutyBatteryStartMs
+        if (startMs == 0L) return
+        val elapsedMin = ((SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)) / 60_000.0
+        val (pct, uah, charging) = readBatterySnapshot()
+        val deltaPct = if (dutyBatteryStartPct >= 0 && pct >= 0) dutyBatteryStartPct - pct else 0
+        val estPer24h = if (elapsedMin >= 1.0) deltaPct * (1440.0 / elapsedMin) else 0.0
+        val deltaMah = if (dutyBatteryStartUah != Int.MIN_VALUE && uah != Int.MIN_VALUE && dutyBatteryStartUah > 0 && uah > 0) {
+            (dutyBatteryStartUah - uah) / 1000.0
+        } else {
+            Double.NaN
+        }
+        val mahStr = if (deltaMah.isFinite()) "%.1f".format(deltaMah) else "n/a"
+        BitaidState.recordM4Metric(
+            "battery_duty tag=$tag duration_min=%.1f start_pct=$dutyBatteryStartPct now_pct=$pct delta_pct=$deltaPct est_pct_per_24h=%.2f delta_mah=$mahStr charging=$charging"
+                .format(elapsedMin, estPer24h)
+        )
+    }
+
+    private fun stopBatteryDutySession(tag: String) {
+        if (dutyBatteryStartMs != 0L) {
+            logBatteryCheckpoint(tag)
+            dutyBatteryStartMs = 0L
+        }
+        batteryCheckpointTask?.cancel(false)
+        batteryCheckpointTask = null
+    }
+
     override fun onDestroy() {
+        stopBatteryDutySession("destroy")
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver = null
         EmergencyAlarm.stop(this)
         wantOnDuty.set(false)
         pendingRelaunch = null

@@ -869,9 +869,10 @@ private fun CallerTabBody(
             ) {
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Preparing your escrows...", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    val waitLine = snap.callerWaitingNote.ifBlank { snap.lastProgress }
                     Text(
-                        if (snap.lastProgress.isNotBlank()) {
-                            snap.lastProgress
+                        if (waitLine.isNotBlank()) {
+                            waitLine
                         } else {
                             "Connecting to your home node over Tor and confirming the offer on the network."
                         },
@@ -1820,6 +1821,16 @@ private fun SettingsTabBody(
             colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
         ) {
             Text("Copy diagnostic report")
+        }
+        if (snap.m4Metrics.isNotEmpty()) {
+            Text("M4 measurements (cold start / screen-off / battery)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = BitaidOrange)
+            Text(
+                text = snap.m4Metrics.takeLast(15).joinToString("\n"),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                color = BitaidDark,
+            )
+            HorizontalDivider(color = BitaidBorder)
         }
         if (snap.checks.isNotEmpty()) {
             Text(
