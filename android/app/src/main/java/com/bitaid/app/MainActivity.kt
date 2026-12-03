@@ -1193,6 +1193,7 @@ class MainActivity : AppCompatActivity() {
             stateEmergencyEnabled = p.getBoolean("state_emergency_enabled", false),
             stateEmergencyNumber = p.getString("state_emergency_number", "").orEmpty(),
             stateEmergencyLabel = p.getString("state_emergency_label", "").orEmpty(),
+            callerCallbackNumber = p.getString("caller_callback_number", "").orEmpty(),
             fiatCurrency = p.getString("fiat_currency", "USD").orEmpty().ifBlank { "USD" },
             appearance = p.getString("appearance", "system").orEmpty().ifBlank { "system" },
         )
@@ -1264,6 +1265,7 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("state_emergency_enabled", f.stateEmergencyEnabled)
             .putString("state_emergency_number", f.stateEmergencyNumber.trim())
             .putString("state_emergency_label", f.stateEmergencyLabel.trim())
+            .putString("caller_callback_number", f.callerCallbackNumber.trim())
             .putString("fiat_currency", f.fiatCurrency)
             .putString("appearance", f.appearance)
             .remove("rpc")

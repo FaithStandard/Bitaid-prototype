@@ -59,7 +59,8 @@ POOL_IDLE=${POOL_IDLE:-$(( 120 + ${WINDOW:-6} + ${ALERT_DELAY:-3} ))}
   fi
   # LAG4: pool member 4 on a far slower link than the rest (a phone over Tor running behind)
   [ $i = 4 ] && [ -n "${LAG4:-}" ] && L4="BITAID_LAG=$LAG4" || L4=
-  env $L4 $pkf BITAID_WALLET=w $BIN/bitaid-node --role pool-member --name pool$i --id $i --n 4 --t 3 $extra $lg $R $RELAY --exit-after $POOL_IDLE 2>m3logs/pool$i.log & PIDS="$PIDS $!"
+  PX=""; [ -n "${RANKED_SEAT:-}" ] && PX="--test-labor-pubkey-file m3logs/r3.pub"
+  env $L4 $pkf BITAID_WALLET=w $BIN/bitaid-node --role pool-member --name pool$i --id $i --n 4 --t 3 $extra $lg $PX $R $RELAY --exit-after $POOL_IDLE 2>m3logs/pool$i.log & PIDS="$PIDS $!"
 done
 for a in 1 2; do
   BITAID_WALLET=w $BIN/bitaid-node --role archivist --name archivist$a $R $RELAY --listen 127.0.0.1:748$a --exit-after 120 2>m3logs/archivist$a.log & PIDS="$PIDS $!"
