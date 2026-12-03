@@ -340,9 +340,13 @@ pub struct StreamedEvidenceSummary {
     pub segments_uploaded: usize,
 }
 
+/// A sealed chunk waiting for upload. The ciphertext lives in a spool file on disk, never in memory:
+/// on a weak link minutes of 2.5 Mbit/s video pile up (~19 MB a minute), and a phone kills the whole
+/// process, node included, once that sits in RAM.
 #[derive(Clone, Debug)]
 struct PendingChunk {
-    blob: Vec<u8>,
+    spool: std::path::PathBuf,
+    len: u64,
     hash: [u8; 32],
     hash_hex: String,
     slice_root_hex: String,
@@ -409,31 +413,59 @@ impl EvidenceStreamer {
                 };
                 match rx.recv_timeout(wait) {
                     Ok(StreamerMsg::Segment { path, camera }) => {
-                        match std::fs::read(&path) {
-                            Ok(bytes) if !bytes.is_empty() => {
-                                for raw in bytes.chunks(EVIDENCE_CHUNK) {
-                                    let blob = seal_chunk(&evidence_key, &case_id, next_chunk_idx, raw);
-                                    next_chunk_idx += 1;
-                                    let h = sha256(&blob);
-                                    let sr = hex::encode(slice_root(&blob));
-                                    pending.push_back(PendingChunk {
-                                        blob,
-                                        hash: h,
-                                        hash_hex: hex::encode(h),
-                                        slice_root_hex: sr,
-                                    });
+                        // read 256 KiB at a time, seal, and spool the ciphertext next to the segment
+                        let spool_dir = std::path::PathBuf::from(format!("{path}.bcaen"));
+                        let res = (|| -> std::io::Result<(u64, usize)> {
+                            use std::io::Read;
+                            std::fs::create_dir_all(&spool_dir)?;
+                            let mut f = std::fs::File::open(&path)?;
+                            let mut buf = vec![0u8; EVIDENCE_CHUNK];
+                            let (mut total, mut n_chunks) = (0u64, 0usize);
+                            loop {
+                                let mut filled = 0;
+                                while filled < buf.len() {
+                                    let k = f.read(&mut buf[filled..])?;
+                                    if k == 0 {
+                                        break;
+                                    }
+                                    filled += k;
                                 }
+                                if filled == 0 {
+                                    break;
+                                }
+                                let blob = seal_chunk(&evidence_key, &case_id, next_chunk_idx, &buf[..filled]);
+                                let h = sha256(&blob);
+                                let spool = spool_dir.join(format!("{next_chunk_idx:06}"));
+                                std::fs::write(&spool, &blob)?;
+                                pending.push_back(PendingChunk {
+                                    spool,
+                                    len: blob.len() as u64,
+                                    hash: h,
+                                    hash_hex: hex::encode(h),
+                                    slice_root_hex: hex::encode(slice_root(&blob)),
+                                });
+                                next_chunk_idx += 1;
+                                total += filled as u64;
+                                n_chunks += 1;
+                                if filled < buf.len() {
+                                    break;
+                                }
+                            }
+                            Ok((total, n_chunks))
+                        })();
+                        match res {
+                            Ok((total, n_chunks)) if n_chunks > 0 => {
                                 segments_uploaded += 1;
                                 crate::say!(
                                     "[{node_name}] BCAEN queued {camera} segment ({} KiB, {} pending chunks)",
-                                    bytes.len() / 1024,
+                                    total / 1024,
                                     pending.len()
                                 );
                                 emit_status(uploaded_hashes.len(), pending.len(), segments_uploaded, &uploaded_hashes);
                             }
                             Ok(_) => {}
                             Err(e) => {
-                                crate::say!("[{node_name}] BCAEN could not read {path}: {e}");
+                                crate::say!("[{node_name}] BCAEN could not read or spool {path}: {e}");
                             }
                         }
                     }
@@ -449,8 +481,16 @@ impl EvidenceStreamer {
                 if let Some(front) = pending.front() {
                     if std::time::Instant::now() >= next_retry_at && !archivists.is_empty() {
                         let mut any_ok = false;
+                        let blob = match std::fs::read(&front.spool) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                crate::say!("[{node_name}] BCAEN spool {} unreadable ({e}); skipped", front.spool.display());
+                                pending.pop_front();
+                                continue;
+                            }
+                        };
                         for url in &archivists {
-                            match upload(url, &keys, &case_id, &front.blob) {
+                            match upload(url, &keys, &case_id, &blob) {
                                 Ok(_) => {
                                     any_ok = true;
                                     ok_archivists.insert(url.clone());
@@ -465,8 +505,12 @@ impl EvidenceStreamer {
                         }
                         if any_ok {
                             let done = pending.pop_front().unwrap();
+                            let _ = std::fs::remove_file(&done.spool);
+                            if let Some(d) = done.spool.parent() {
+                                let _ = std::fs::remove_dir(d); // only once empty
+                            }
                             uploaded_hashes.push(done.hash);
-                            blobs.push((done.hash_hex, done.blob.len() as u64));
+                            blobs.push((done.hash_hex, done.len));
                             slice_roots.push(done.slice_root_hex);
                             backoff_secs = 1;
                             emit_status(uploaded_hashes.len(), pending.len(), segments_uploaded, &uploaded_hashes);

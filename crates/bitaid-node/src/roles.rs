@@ -9218,6 +9218,7 @@ fn caller(mut n: Node) -> i32 {
         );
         n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
     } else if let Some(streamer) = n.evidence_streamers.remove(&c) {
+        let queued = streamer.queued_count();
         let sum = streamer.finish();
         if !sum.blobs.is_empty() {
             n.check(
@@ -9242,6 +9243,15 @@ fn caller(mut n: Node) -> i32 {
                     unit_member_note_hash: None,
                 },
                 true,
+            );
+        } else if queued > 0 {
+            // Real footage was queued but none of it reached an archivist: say so. Never fall back to
+            // the simulated upload, which would publish random bytes as this case's evidence. The
+            // segments stay on the phone.
+            n.check(
+                &format!("BCAEN live footage uploaded ({queued} segment(s) queued, 0 chunks reached an archivist)"),
+                false,
+                "footage kept on the device",
             );
         } else {
             upload_evidence(
