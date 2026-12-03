@@ -1,5 +1,6 @@
 package com.bitaid.app
 
+import android.os.SystemClock
 import org.json.JSONObject
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -92,6 +93,9 @@ data class RecordingState(
     val error: String? = null,
     val folderName: String = "",
     val segmentsCompleted: Int = 0,
+    val chunksUploaded: Int = 0,
+    val chunksPending: Int = 0,
+    val merkleRoot: String = "",
 )
 
 data class AppSnapshot(
@@ -109,6 +113,8 @@ data class AppSnapshot(
     val callerCancelling: Boolean = false,
     /** SOS pressed, alert not out yet (GPS wait, sending). Blocks a second press and the auto re-arm. */
     val callerSending: Boolean = false,
+    /** Sticky caller escrow-confirmation wait note (not overwritten by routine chain/gossip logs). */
+    val callerWaitingNote: String = "",
     val callerUpdates: List<String> = emptyList(),
     val listeningHome: String = "",
     val listeningCells: Int = 0,
@@ -126,6 +132,7 @@ data class AppSnapshot(
     val failed: Int = 0,
     val checks: List<CheckLine> = emptyList(),
     val logs: List<String> = emptyList(),
+    val m4Metrics: List<String> = emptyList(),
 )
 
 /**
@@ -140,6 +147,72 @@ object BitaidState {
 
     @Volatile
     private var acceptedAtMs: Long = 0L
+
+    // M4 cold-start timing marks (monotonic elapsedRealtime ms, matching scripts/cold_start.sh)
+    @Volatile
+    private var t0LaunchMs: Long = 0L
+    @Volatile
+    private var t1RoleStartMs: Long = 0L
+    @Volatile
+    private var t2TorReadyMs: Long = 0L
+    @Volatile
+    private var t3ReadyMs: Long = 0L
+    @Volatile
+    private var coldStartRole: String = ""
+    @Volatile
+    private var t4Logged: Boolean = false
+
+    fun recordM4Metric(line: String) {
+        val tagged = "[m4-measure] $line"
+        update { cur ->
+            cur.copy(
+                m4Metrics = (cur.m4Metrics + tagged).takeLast(60),
+                logs = (cur.logs + tagged).takeLast(MAX_LOGS),
+            )
+        }
+    }
+
+    fun markT0() {
+        if (t0LaunchMs == 0L) {
+            t0LaunchMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    fun markT1(role: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (t0LaunchMs == 0L) t0LaunchMs = now
+        t1RoleStartMs = now
+        t2TorReadyMs = 0L
+        t3ReadyMs = 0L
+        coldStartRole = role
+        t4Logged = false
+    }
+
+    fun markT2TorReady() {
+        val now = SystemClock.elapsedRealtime()
+        t2TorReadyMs = now
+        val torMs = if (t1RoleStartMs > 0L) now - t1RoleStartMs else 0L
+        recordM4Metric("cold_start_T2 role=$coldStartRole tor_ready_ms=$torMs since_T0_ms=${now - t0LaunchMs}")
+    }
+
+    fun markT3Ready(role: String) {
+        if (t3ReadyMs != 0L) return
+        val now = SystemClock.elapsedRealtime()
+        t3ReadyMs = now
+        val t1Rel = if (t1RoleStartMs > 0L) t1RoleStartMs - t0LaunchMs else 0L
+        val t2Rel = if (t2TorReadyMs > 0L) t2TorReadyMs - t0LaunchMs else 0L
+        val t3Rel = now - t0LaunchMs
+        val roleMs = if (t1RoleStartMs > 0L) now - t1RoleStartMs else 0L
+        recordM4Metric("cold_start_T3 role=$role T1=+${t1Rel}ms T2=+${t2Rel}ms T3=+${t3Rel}ms role_to_ready_ms=$roleMs")
+    }
+
+    fun markT4Event(label: String) {
+        if (t4Logged || t1RoleStartMs == 0L) return
+        t4Logged = true
+        val now = SystemClock.elapsedRealtime()
+        val sinceReady = if (t3ReadyMs > 0L) now - t3ReadyMs else 0L
+        recordM4Metric("cold_start_T4 role=$coldStartRole event=$label T4=+${now - t0LaunchMs}ms since_T3_ms=$sinceReady")
+    }
 
     @Volatile
     var snapshot: AppSnapshot = AppSnapshot()
@@ -188,8 +261,10 @@ object BitaidState {
                     val node = obj.optString("node")
                     val text = obj.optString("text")
                     val line = if (node.isEmpty()) text else "[$node] $text"
+                    val nextWait = if (text.startsWith("Waiting for your escrow")) text else cur.callerWaitingNote
                     cur.copy(
                         lastProgress = text,
+                        callerWaitingNote = nextWait,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
@@ -403,6 +478,7 @@ object BitaidState {
                         status = ServiceStatus.CALLER_READY,
                         statusDetail = "Caller ready — trigger SOS to alert",
                         callerSending = false,
+                        callerWaitingNote = "",
                         callerActiveCase = null,
                         callerResponders = 0,
                     )
@@ -498,6 +574,18 @@ object BitaidState {
                         closerStandby = CloserStandbyOffer(cid, pk, band, confirmed),
                     )
                 }
+                "EvidenceUploadStatus" -> {
+                    val up = obj.optInt("chunks_uploaded", 0)
+                    val pend = obj.optInt("chunks_pending", 0)
+                    val root = obj.optString("merkle_root", "")
+                    cur.copy(
+                        recording = cur.recording.copy(
+                            chunksUploaded = up,
+                            chunksPending = pend,
+                            merkleRoot = root,
+                        ),
+                    )
+                }
                 "RoleExited" -> {
                     val code = obj.optInt("code")
                     val line = "[app] role exited with code $code"
@@ -511,6 +599,7 @@ object BitaidState {
                         callerResponders = 0,
                         callerCancelling = false,
                         callerSending = false,
+                        callerWaitingNote = "",
                         callerUpdates = emptyList(),
                         coordMessages = emptyList(),
                         sceneMessages = emptyList(),

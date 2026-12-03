@@ -97,6 +97,15 @@ pub enum Event {
     CaseCancelled { node: String, case: String, at_height: u32, reason: String },
     /// a majority of on-scene seated units called "resolved", starting the endpoint clock (§11.5, PR #50)
     SceneResolved { node: String, case: String, at_height: u32 },
+    /// live BCAEN chunked upload progress for caller's recorded segments (§8)
+    EvidenceUploadStatus {
+        node: String,
+        case: String,
+        chunks_uploaded: usize,
+        chunks_pending: usize,
+        segments_uploaded: usize,
+        merkle_root: String,
+    },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

@@ -116,6 +116,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BitaidState.markT0()
         // Allow full-screen emergency alerts to wake a locked phone (Android 8.1+).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -701,6 +702,13 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder()
         sb.append("Status: ").append(snap.status.name).append(" — ").append(snap.statusDetail).append('\n')
         sb.append("Summary: ").append(snap.passed).append(" passed, ").append(snap.failed).append(" failed\n\n")
+        if (snap.m4Metrics.isNotEmpty()) {
+            sb.append("=== M4 Measurements ===\n")
+            for (m in snap.m4Metrics) {
+                sb.append(m).append('\n')
+            }
+            sb.append('\n')
+        }
         sb.append("=== Live Checks ===\n")
         for (c in snap.checks) {
             val tag = if (c.ok) "PASS" else "FAIL"
