@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
+import android.util.Size
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -25,6 +26,8 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -219,8 +222,17 @@ class RecordingService : LifecycleService() {
 
         var dualBound = false
         imageCapture = null
+        // ~1 MP is plenty for a 640 px still; full sensor resolution (12+ MP) decodes to a 48+ MB bitmap,
+        // doubled by the rotation copy: an OutOfMemoryError here would end the node's process too.
         fun makeImageCapture(): ImageCapture = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(Size(1280, 960), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER),
+                    )
+                    .build(),
+            )
             .build()
 
         if (backSelector != null && frontSelector != null) {
@@ -456,8 +468,9 @@ class RecordingService : LifecycleService() {
                                 rawBmp
                             }
                             processAndDispatchStill(dir, bmp, "back", nowMs)
-                        } catch (e: Exception) {
-                            logRec("still process failed: ${e.message}")
+                        } catch (e: Throwable) {
+                            // Throwable, not Exception: an OutOfMemoryError must cost one still, not the alert
+                            logRec("still process failed: ${e.javaClass.simpleName} ${e.message}")
                         } finally {
                             image.close()
                         }
@@ -484,7 +497,7 @@ class RecordingService : LifecycleService() {
                         if (bmp != null) {
                             processAndDispatchStill(dir, bmp, "back", nowMs)
                         }
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         logRec("still frame fallback failed: ${e.message}")
                     } finally {
                         runCatching { mmr.release() }
@@ -536,7 +549,7 @@ class RecordingService : LifecycleService() {
                 NativeBridge.sendSceneStill(caseId, cameraTag, sha, atMs / 1000L, b64)
                 logRec("still sent to scene (${jpegBytes.size} B, sha=${sha.take(12)})")
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             logRec("processAndDispatchStill failed: ${e.message}")
         }
     }
