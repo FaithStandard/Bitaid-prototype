@@ -1,5 +1,9 @@
 package com.bitaid.app.ui
 
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.provider.Settings as AndroidSettings
@@ -78,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import com.bitaid.app.AlertPrompt
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.BallotPrompt
+import com.bitaid.app.BitaidDeviceAdminReceiver
 import com.bitaid.app.FiatDisplay
 import com.bitaid.app.FiatQuote
 import com.bitaid.app.OfflineMapStore
@@ -1748,6 +1753,83 @@ private fun SettingsTabBody(
             ) {
                 onFormChange(form.copy(stateEmergencyNumber = it))
             }
+        }
+        HorizontalDivider(color = BitaidBorder)
+        Text(
+            "Lock-screen & pocket SOS (when Caller is armed)",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BitaidDark,
+        )
+        Text(
+            "• Lock-screen notification \"SOS\" action & Quick Settings tile open or fire SOS without unlocking.\n" +
+                "• Volume-Up + flip phone twice within 4 s fires SOS with zero idle sensor drain.",
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            color = BitaidMuted,
+        )
+        val duressCtx = LocalContext.current
+        val duressPrefs = remember(duressCtx) {
+            duressCtx.getSharedPreferences("bitaid_ui_prefs", Context.MODE_PRIVATE)
+        }
+        val dpm = remember(duressCtx) {
+            duressCtx.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+        }
+        val adminComp = remember(duressCtx) {
+            ComponentName(duressCtx, BitaidDeviceAdminReceiver::class.java)
+        }
+        var duressEnabled by remember {
+            mutableStateOf(
+                duressPrefs.getBoolean(BitaidDeviceAdminReceiver.PREF_ENABLED, false) &&
+                    (dpm?.isAdminActive(adminComp) == true),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Failed-unlock silent duress (off by default)",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BitaidDark,
+                )
+                Text(
+                    "3 failed lock-screen unlocks within 10 s silently fire SOS with no visible UI change. " +
+                        "Warning: kids or pocket taps can cause false alerts. Requires Android Device Admin (watch-login only).",
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = BitaidMuted,
+                )
+            }
+            Switch(
+                checked = duressEnabled,
+                onCheckedChange = { wantOn ->
+                    if (wantOn) {
+                        duressPrefs.edit().putBoolean(BitaidDeviceAdminReceiver.PREF_ENABLED, true).apply()
+                        duressEnabled = true
+                        if (dpm?.isAdminActive(adminComp) != true) {
+                            val addIntent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComp)
+                                putExtra(
+                                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                                    "Used only to detect 3 failed lock-screen unlock attempts in 10 s for Bitaid silent duress SOS.",
+                                )
+                            }
+                            runCatching { duressCtx.startActivity(addIntent) }
+                        }
+                    } else {
+                        duressPrefs.edit().putBoolean(BitaidDeviceAdminReceiver.PREF_ENABLED, false).apply()
+                        duressEnabled = false
+                        if (dpm?.isAdminActive(adminComp) == true) {
+                            runCatching { dpm.removeActiveAdmin(adminComp) }
+                        }
+                    }
+                },
+                colors = SwitchDefaults.colors(checkedTrackColor = BitaidOrange),
+            )
         }
     }
 

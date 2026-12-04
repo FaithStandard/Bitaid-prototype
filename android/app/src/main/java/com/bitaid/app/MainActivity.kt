@@ -139,6 +139,7 @@ class MainActivity : AppCompatActivity() {
         FiatPriceStore.loadCached(this, formState.fiatCurrency)?.let { cached ->
             BitaidState.update { it.copy(fiatQuote = cached) }
         }
+        handleSosIntent(intent)
 
         setContent {
             val systemDark = isSystemInDarkTheme()
@@ -471,6 +472,31 @@ class MainActivity : AppCompatActivity() {
                         onRunOnboardingAgain = { onboardingStep = STEP_ROLE },
                     )
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleSosIntent(intent)
+    }
+
+    private fun handleSosIntent(intent: Intent?) {
+        if (intent == null) return
+        val lockSos = intent.getBooleanExtra(EXTRA_LOCKSCREEN_SOS, false)
+        val triggerKind = intent.getStringExtra(EXTRA_SOS_TRIGGER_KIND).orEmpty()
+        if (!lockSos && triggerKind.isBlank()) return
+        // Consume extras so config changes or resumes never re-fire the same trigger.
+        intent.removeExtra(EXTRA_LOCKSCREEN_SOS)
+        intent.removeExtra(EXTRA_SOS_TRIGGER_KIND)
+        selectedRole = MODE_CALLER
+        activeTab = MODE_CALLER
+        onboardingStep = STEP_MAIN
+        if (triggerKind.isNotBlank()) {
+            val snap = BitaidState.snapshot
+            if (snap.status == ServiceStatus.CALLER_READY && !snap.callerSending) {
+                dispatchCallerAlert(triggerKind, 0L)
             }
         }
     }
@@ -1382,6 +1408,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_LOCKSCREEN_SOS = "lockscreen_sos"
+        const val EXTRA_SOS_TRIGGER_KIND = "sos_trigger_kind"
+
         private const val PREFS = "bitaid_ui_prefs"
         private const val MODE_CALLER = "caller"
         private const val MODE_RESPONDER = "responder"
