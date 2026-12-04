@@ -478,6 +478,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         permTick++
         resumeTick++
+        BitaidState.checkHomeNodeStaleness()
         FiatPriceStore.maybeRefreshForeground(
             context = this,
             currency = formState.fiatCurrency,

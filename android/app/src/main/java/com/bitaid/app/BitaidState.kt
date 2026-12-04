@@ -113,6 +113,8 @@ data class AppSnapshot(
     val status: ServiceStatus = ServiceStatus.OFF_DUTY,
     val statusDetail: String = "Off duty",
     val lastProgress: String = "",
+    val homeNodeLive: Boolean = true,
+    val lastHomeNodeOkMs: Long = 0L,
     val warning: String? = null,
     val alert: AlertPrompt? = null,
     val location: VerifiedLocation? = null,
@@ -158,6 +160,25 @@ data class AppSnapshot(
 object BitaidState {
     private const val MAX_CHECKS = 200
     private const val MAX_LOGS = 200
+    private val LAST_ANSWER_RE = Regex("last answer (\\d+) s ago")
+
+    fun checkHomeNodeStaleness(maxAgeMs: Long = 70_000L) {
+        val cur = snapshot
+        val liveStatus = cur.status == ServiceStatus.ON_DUTY ||
+            cur.status == ServiceStatus.CALLER_READY ||
+            cur.status == ServiceStatus.ACTIVE_CASE
+        if (!liveStatus || !cur.homeNodeLive) return
+        val lastOk = cur.lastHomeNodeOkMs
+        if (lastOk > 0L && (System.currentTimeMillis() - lastOk) > maxAgeMs) {
+            update { s ->
+                if (s.homeNodeLive && s.lastHomeNodeOkMs == lastOk) {
+                    s.copy(homeNodeLive = false)
+                } else {
+                    s
+                }
+            }
+        }
+    }
 
     private val lock = Any()
     private val listeners = CopyOnWriteArrayList<(AppSnapshot) -> Unit>()
@@ -279,8 +300,44 @@ object BitaidState {
                     val text = obj.optString("text")
                     val line = if (node.isEmpty()) text else "[$node] $text"
                     val nextWait = if (text.startsWith("Waiting for your escrow")) text else cur.callerWaitingNote
+                    val lower = text.lowercase()
+                    var live = cur.homeNodeLive
+                    var lastOk = cur.lastHomeNodeOkMs
+                    if (lower.contains("chain stats:")) {
+                        val m = LAST_ANSWER_RE.find(lower)
+                        if (m != null) {
+                            val ageSecs = m.groupValues[1].toLongOrNull() ?: 999L
+                            if (ageSecs <= 60L) {
+                                live = true
+                                lastOk = System.currentTimeMillis() - ageSecs * 1000L
+                            } else {
+                                live = false
+                            }
+                        } else if (lower.contains("last answer never")) {
+                            live = false
+                        }
+                    } else if (
+                        lower.contains("link closed") ||
+                        lower.contains("disconnected") ||
+                        lower.contains("unreachable") ||
+                        lower.contains("connection refused") ||
+                        lower.contains("connection reset") ||
+                        lower.contains("broken pipe") ||
+                        lower.contains("timed out")
+                    ) {
+                        live = false
+                    } else if (
+                        lower.contains("connected to ") ||
+                        lower.contains("light answer") ||
+                        lower.contains("chain tip ")
+                    ) {
+                        live = true
+                        lastOk = System.currentTimeMillis()
+                    }
                     cur.copy(
                         lastProgress = text,
+                        homeNodeLive = live,
+                        lastHomeNodeOkMs = lastOk,
                         callerWaitingNote = nextWait,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
@@ -335,6 +392,8 @@ object BitaidState {
                     cur.copy(
                         status = ServiceStatus.ON_DUTY,
                         statusDetail = "On duty — listening on $cells cells ($home)",
+                        homeNodeLive = true,
+                        lastHomeNodeOkMs = System.currentTimeMillis(),
                         // a new listening round: the last case's prompt and location are over
                         alert = null,
                         location = null,
@@ -494,6 +553,8 @@ object BitaidState {
                     cur.copy(
                         status = ServiceStatus.CALLER_READY,
                         statusDetail = "Caller ready — trigger SOS to alert",
+                        homeNodeLive = true,
+                        lastHomeNodeOkMs = System.currentTimeMillis(),
                         callerSending = false,
                         callerWaitingNote = "",
                         callerActiveCase = null,
