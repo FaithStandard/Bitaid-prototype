@@ -17,14 +17,28 @@ data class OfflineRegion(
     val maxLon: Double,
 )
 
+data class InstalledOfflineMap(
+    val id: String,
+    val name: String,
+    val path: String,
+)
+
 data class OfflineMapState(
     val downloadingRegionId: String? = null,
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val error: String? = null,
-    val installedMapPath: String? = null,
-    val installedRegionName: String? = null,
-)
+    val installedMaps: List<InstalledOfflineMap> = emptyList(),
+) {
+    val installedMapPaths: List<String>
+        get() = installedMaps.map { it.path }
+
+    val installedMapPath: String?
+        get() = installedMaps.firstOrNull()?.path
+
+    val installedRegionName: String?
+        get() = installedMaps.takeIf { it.isNotEmpty() }?.joinToString(" + ") { it.name }
+}
 
 /**
  * Manages offline regional Mapsforge `.map` extracts downloaded once over Tor (`q-map` circuit),
@@ -83,42 +97,86 @@ object OfflineMapStore {
     private val executor = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
 
-    fun regionForPosition(lat: Double, lon: Double): OfflineRegion? {
-        if (!lat.isFinite() || !lon.isFinite()) return null
-        return REGIONS
-            .filter { lat in it.minLat..it.maxLat && lon in it.minLon..it.maxLon }
-            .minByOrNull { it.approxMb }
+    private val UMBRELLA_IDS = setOf("spain", "central-america")
+
+    /**
+     * Returns all offline regions matching `(lat, lon)` (including neighbouring sub-regions within
+     * `borderMarginDeg` so border areas like La Ribera / Navarra + La Rioja are both offered),
+     * ordered with exact-box matches first and then by distance to each region's center (never by
+     * smallest file size, which previously made 13 MB La Rioja beat 30 MB Navarra across their
+     * overlap box). Umbrella country/continent files are excluded whenever sub-regions match.
+     */
+    fun regionsForPosition(
+        lat: Double,
+        lon: Double,
+        borderMarginDeg: Double = 0.15,
+    ): List<OfflineRegion> {
+        if (!lat.isFinite() || !lon.isFinite()) return emptyList()
+        val exact = REGIONS.filter { lat in it.minLat..it.maxLat && lon in it.minLon..it.maxLon }
+        val nearby = REGIONS.filter { r ->
+            lat in (r.minLat - borderMarginDeg)..(r.maxLat + borderMarginDeg) &&
+                lon in (r.minLon - borderMarginDeg)..(r.maxLon + borderMarginDeg)
+        }
+        val combined = (exact + nearby).distinctBy { it.id }
+        val subRegions = combined.filterNot { it.id in UMBRELLA_IDS }
+        val candidates = if (subRegions.isNotEmpty()) subRegions else combined
+        val exactIds = exact.mapTo(HashSet()) { it.id }
+        return candidates.sortedWith(
+            compareBy<OfflineRegion>(
+                { if (it.id in exactIds) 0 else 1 },
+                { r ->
+                    val cLat = (r.minLat + r.maxLat) / 2.0
+                    val cLon = (r.minLon + r.maxLon) / 2.0
+                    val dLat = lat - cLat
+                    val dLon = lon - cLon
+                    dLat * dLat + dLon * dLon
+                },
+            ),
+        )
     }
+
+    fun regionForPosition(lat: Double, lon: Double): OfflineRegion? =
+        regionsForPosition(lat, lon).firstOrNull()
 
     private fun mapDir(context: Context): File = File(context.filesDir, "offline_maps")
 
     fun refreshInstalled(context: Context) {
         val dir = mapDir(context)
-        val found = dir.listFiles()?.firstOrNull { f ->
-            f.isFile && f.name.endsWith(".map") && f.length() > 20L
-        }
-        val regionName = found?.let { f ->
-            val id = f.name.removeSuffix(".map")
-            REGIONS.firstOrNull { it.id == id }?.name ?: id
-        }
+        val installed = dir.listFiles()
+            ?.filter { f -> f.isFile && f.name.endsWith(".map") && f.length() > 20L }
+            ?.sortedBy { it.name }
+            ?.map { f ->
+                val id = f.name.removeSuffix(".map")
+                val name = REGIONS.firstOrNull { it.id == id }?.name ?: id
+                InstalledOfflineMap(id = id, name = name, path = f.absolutePath)
+            }
+            .orEmpty()
         BitaidState.update { cur ->
             cur.copy(
                 offlineMap = cur.offlineMap.copy(
-                    installedMapPath = found?.absolutePath,
-                    installedRegionName = regionName,
+                    installedMaps = installed,
                 ),
             )
         }
     }
 
-    fun deleteInstalled(context: Context) {
+    fun deleteInstalled(context: Context, regionId: String? = null) {
         val dir = mapDir(context)
-        dir.listFiles()?.forEach { f ->
-            if (f.name.endsWith(".map") || f.name.endsWith(".map.part")) {
-                f.delete()
+        if (regionId != null) {
+            val mapFile = File(dir, "$regionId.map")
+            val partFile = File(dir, "$regionId.map.part")
+            val path = mapFile.absolutePath
+            mapFile.delete()
+            partFile.delete()
+            com.bitaid.app.ui.invalidateMapBoundsCache(path)
+        } else {
+            dir.listFiles()?.forEach { f ->
+                if (f.name.endsWith(".map") || f.name.endsWith(".map.part")) {
+                    f.delete()
+                }
             }
+            com.bitaid.app.ui.invalidateMapBoundsCache()
         }
-        com.bitaid.app.ui.invalidateMapBoundsCache()
         refreshInstalled(context)
     }
 
@@ -192,12 +250,15 @@ object OfflineMapStore {
                     com.bitaid.app.ui.invalidateMapBoundsCache(destFile.absolutePath)
                     BitaidState.update { cur ->
                         cur.copy(
-                            offlineMap = OfflineMapState(
-                                installedMapPath = destFile.absolutePath,
-                                installedRegionName = regionName,
+                            offlineMap = cur.offlineMap.copy(
+                                downloadingRegionId = null,
+                                downloadedBytes = 0L,
+                                totalBytes = 0L,
+                                error = null,
                             ),
                         )
                     }
+                    refreshInstalled(appCtx)
                 } else {
                     BitaidState.update { cur ->
                         cur.copy(

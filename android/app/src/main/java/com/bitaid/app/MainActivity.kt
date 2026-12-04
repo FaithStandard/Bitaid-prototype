@@ -374,8 +374,8 @@ class MainActivity : AppCompatActivity() {
                         onDownloadRegionMap = { id, name, url, sha ->
                             OfflineMapStore.startDownload(this, id, name, url, sha)
                         },
-                        onDeleteOfflineMap = {
-                            OfflineMapStore.deleteInstalled(this)
+                        onDeleteOfflineMap = { regionId ->
+                            OfflineMapStore.deleteInstalled(this, regionId)
                             Toast.makeText(this, "Offline map removed", Toast.LENGTH_SHORT).show()
                         },
                         onStartCaller = {
