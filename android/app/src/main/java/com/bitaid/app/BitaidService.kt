@@ -19,6 +19,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -675,11 +676,24 @@ class BitaidService : Service() {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_LOCKSCREEN_SOS, true)
             putExtra(MainActivity.EXTRA_SOS_TRIGGER_KIND, kind)
+            putExtra(MainActivity.EXTRA_SOS_TOKEN, MainActivity.SOS_TOKEN)
         }
-        runCatching { startActivity(uiIntent) }.onFailure {
-            // Fallback if background activity start is blocked by OEM policy: dispatch directly.
+        // Android 10+ (and MIUI) usually block a background activity start *silently*: no exception.
+        // So check a few seconds later whether the alert actually started, and dispatch it directly if not.
+        val started = runCatching { startActivity(uiIntent) }.isSuccess
+        if (!started) {
             handleSosTrigger(kind, silentDuress = true)
+            return
         }
+        Handler(Looper.getMainLooper()).postDelayed({
+            val s = BitaidState.snapshot
+            if (s.status == ServiceStatus.CALLER_READY && !s.callerSending) {
+                BitaidState.update {
+                    it.copy(logs = (it.logs + "[sos] screen did not open for $kind; sending directly").takeLast(200))
+                }
+                handleSosTrigger(kind, silentDuress = true)
+            }
+        }, 3_000L)
     }
 
     private fun bestLastKnownLocation(): Location? {
