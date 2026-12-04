@@ -315,6 +315,10 @@ fun MainAppScaffold(
                 }
             }
 
+            // Vendor-specific background-kill checklist (Xiaomi/MIUI, Samsung, Huawei, Oppo).
+            // Shows a red item on Home until acknowledged so background Tor/alert links aren't killed.
+            VendorBackgroundWarningBanner()
+
             if (!snap.warning.isNullOrBlank()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -892,7 +896,7 @@ private fun CallerTabBody(
                 border = BorderStroke(1.5.dp, BitaidOrange),
             ) {
                 Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Home node unreachable — reconnecting…", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                    Text("Home node unreachable — SOS will be delayed", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
                     Text(
                         "Your phone lost contact with your home node over Tor. SOS will be ready again as soon as the link returns.",
                         fontSize = 13.sp,
@@ -2106,5 +2110,121 @@ private fun encodeQrBitmap(content: String, sizePx: Int): Bitmap? {
         bmp
     } catch (_: Exception) {
         null
+    }
+}
+
+@Composable
+private fun VendorBackgroundWarningBanner() {
+    val ctx = LocalContext.current
+    val mfr = remember { android.os.Build.MANUFACTURER.orEmpty().lowercase() }
+    val vendorLabel = remember(mfr) {
+        when {
+            mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") -> "Xiaomi / MIUI"
+            mfr.contains("samsung") -> "Samsung"
+            mfr.contains("huawei") || mfr.contains("honor") -> "Huawei / Honor"
+            mfr.contains("oppo") || mfr.contains("realme") || mfr.contains("oneplus") -> "Oppo / OnePlus"
+            else -> null
+        }
+    } ?: return
+
+    val prefs = remember(ctx) {
+        ctx.getSharedPreferences("bitaid_ui_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    var done by remember { mutableStateOf(prefs.getBoolean("vendor_bg_done", false)) }
+    var showDialog by remember { mutableStateOf(false) }
+    if (done) return
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { showDialog = true },
+        shape = RoundedCornerShape(14.dp),
+        color = BitaidRed.copy(alpha = 0.14f),
+        border = BorderStroke(1.5.dp, BitaidRed),
+    ) {
+        Text(
+            text = "Background kill risk ($vendorLabel): tap to enable Autostart & No restrictions",
+            color = BitaidRed,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+        )
+    }
+
+    if (showDialog) {
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            title = { Text("Keep Bitaid alive on $vendorLabel", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "$vendorLabel kills background apps and cuts Tor links when the screen is off. Set these three items so alerts and SOS stay connected:",
+                        fontSize = 13.sp,
+                        color = BitaidDark,
+                    )
+                    Text("1. Autostart / Background launch: ON", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Text("2. Battery saver: No restrictions (Unrestricted)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    Text("3. Lock Bitaid in Recents (overview screen)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    OutlinedButton(
+                        onClick = {
+                            val candidates = when {
+                                mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") -> listOf(
+                                    android.content.ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+                                    android.content.ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"),
+                                )
+                                mfr.contains("huawei") || mfr.contains("honor") -> listOf(
+                                    android.content.ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+                                )
+                                mfr.contains("oppo") || mfr.contains("realme") || mfr.contains("oneplus") -> listOf(
+                                    android.content.ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+                                )
+                                else -> emptyList()
+                            }
+                            var launched = false
+                            for (cn in candidates) {
+                                val ok = runCatching {
+                                    ctx.startActivity(android.content.Intent().setComponent(cn).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }.isSuccess
+                                if (ok) {
+                                    launched = true
+                                    break
+                                }
+                            }
+                            if (!launched) {
+                                runCatching {
+                                    ctx.startActivity(
+                                        android.content.Intent(
+                                            AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            android.net.Uri.fromParts("package", ctx.packageName, null),
+                                        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Open $vendorLabel settings", fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        prefs.edit().putBoolean("vendor_bg_done", true).apply()
+                        done = true
+                        showDialog = false
+                    },
+                ) {
+                    Text("I've done this", fontWeight = FontWeight.Bold, color = BitaidOrange)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDialog = false }) {
+                    Text("Later", color = BitaidMuted)
+                }
+            },
+        )
     }
 }

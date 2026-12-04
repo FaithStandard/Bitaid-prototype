@@ -2,6 +2,11 @@ package com.bitaid.app
 
 import android.os.SystemClock
 import org.json.JSONObject
+import java.io.File
+import java.io.FileWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 enum class ServiceStatus {
@@ -160,7 +165,57 @@ data class AppSnapshot(
 object BitaidState {
     private const val MAX_CHECKS = 200
     private const val MAX_LOGS = 200
+    private const val MAX_DIAG_SESSIONS = 5
     private val LAST_ANSWER_RE = Regex("last answer (\\d+) s ago")
+
+    private val diagLock = Any()
+    @Volatile
+    private var diagFile: File? = null
+
+    fun initDiagLog(filesDir: File) {
+        synchronized(diagLock) {
+            if (diagFile != null) return
+            runCatching {
+                val dir = File(filesDir, "diag").apply { mkdirs() }
+                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val f = File(dir, "session-$ts.txt")
+                diagFile = f
+                val existing = dir.listFiles { it.isFile && it.name.startsWith("session-") && it.name.endsWith(".txt") }
+                    ?.sortedByDescending { it.name }
+                    .orEmpty()
+                existing.drop(MAX_DIAG_SESSIONS).forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    private fun appendDiagLine(line: String) {
+        val f = diagFile ?: return
+        synchronized(diagLock) {
+            runCatching {
+                val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                FileWriter(f, true).use { fw ->
+                    fw.write("$ts $line\n")
+                }
+            }
+        }
+    }
+
+    fun readPreviousSessionLog(filesDir: File, maxBytes: Int = 65_536): Pair<String, String>? {
+        val curName = diagFile?.name
+        val dir = File(filesDir, "diag")
+        val prev = dir.listFiles { it.isFile && it.name.startsWith("session-") && it.name.endsWith(".txt") && it.name != curName && it.length() > 0L }
+            ?.maxByOrNull { it.name }
+            ?: return null
+        return runCatching {
+            val bytes = prev.readBytes()
+            val text = if (bytes.size > maxBytes) {
+                "...(truncated)\n" + String(bytes, bytes.size - maxBytes, maxBytes, Charsets.UTF_8)
+            } else {
+                String(bytes, Charsets.UTF_8)
+            }
+            prev.name to text
+        }.getOrNull()
+    }
 
     fun checkHomeNodeStaleness(maxAgeMs: Long = 70_000L) {
         val cur = snapshot
@@ -172,7 +227,12 @@ object BitaidState {
         if (lastOk > 0L && (System.currentTimeMillis() - lastOk) > maxAgeMs) {
             update { s ->
                 if (s.homeNodeLive && s.lastHomeNodeOkMs == lastOk) {
-                    s.copy(homeNodeLive = false)
+                    val detail = if (s.status == ServiceStatus.CALLER_READY) {
+                        "Home node unreachable — SOS will be delayed"
+                    } else {
+                        "Home node unreachable — reconnecting…"
+                    }
+                    s.copy(homeNodeLive = false, statusDetail = detail)
                 } else {
                     s
                 }
@@ -202,6 +262,7 @@ object BitaidState {
 
     fun recordM4Metric(line: String) {
         val tagged = "[m4-measure] $line"
+        appendDiagLine(tagged)
         update { cur ->
             cur.copy(
                 m4Metrics = (cur.m4Metrics + tagged).takeLast(60),
@@ -334,10 +395,19 @@ object BitaidState {
                         live = true
                         lastOk = System.currentTimeMillis()
                     }
+                    appendDiagLine(line)
+                    val nextDetail = when {
+                        !live && cur.status == ServiceStatus.CALLER_READY -> "Home node unreachable — SOS will be delayed"
+                        !live && (cur.status == ServiceStatus.ON_DUTY || cur.status == ServiceStatus.ACTIVE_CASE) -> "Home node unreachable — reconnecting…"
+                        live && !cur.homeNodeLive && cur.status == ServiceStatus.CALLER_READY -> "Caller ready — trigger SOS to alert"
+                        live && !cur.homeNodeLive && cur.status == ServiceStatus.ON_DUTY -> "On duty — listening on ${cur.listeningCells} cells (${cur.listeningHome})"
+                        else -> cur.statusDetail
+                    }
                     cur.copy(
                         lastProgress = text,
                         homeNodeLive = live,
                         lastHomeNodeOkMs = lastOk,
+                        statusDetail = nextDetail,
                         callerWaitingNote = nextWait,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
@@ -349,6 +419,8 @@ object BitaidState {
                         ok = obj.optBoolean("ok"),
                         detail = obj.optString("detail"),
                     )
+                    val tag = if (c.ok) "PASS" else "FAIL"
+                    appendDiagLine("[$tag] ${c.what}${if (c.detail.isNotBlank()) " (${c.detail})" else ""}")
                     cur.copy(
                         passed = cur.passed + if (c.ok) 1 else 0,
                         failed = cur.failed + if (c.ok) 0 else 1,

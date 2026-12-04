@@ -721,7 +721,12 @@ impl Node {
             return;
         }
         let tip = if let Some(cl) = &self.light {
-            let _ = cl.sync_anchors(Duration::from_secs(2));
+            let min_gap = if cl.is_active_case() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(cl.median_block_spacing_secs().max(60))
+            };
+            let _ = cl.sync_anchors(min_gap);
             crate::light_client::ChainSource::height(cl.as_ref())
         } else {
             self.rpc.sync();

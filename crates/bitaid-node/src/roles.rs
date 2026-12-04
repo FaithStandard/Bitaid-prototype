@@ -8017,10 +8017,6 @@ fn caller(mut n: Node) -> i32 {
     }
 
     // ------------------------------------------------ registration
-    let (w, k) = (random_scalar(), even(random_scalar()));
-    let xpriv =
-        bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Regtest, &random_scalar().serialize())
-            .unwrap();
     let block_secs: u64 = match light.as_deref() {
         Some(cl) => cl.median_block_spacing_secs().max(1),
         None => match n.rpc.network() {
@@ -8051,12 +8047,138 @@ fn caller(mut n: Node) -> i32 {
         .saturating_mul(dispute_blocks + commit_blocks + reveal_blocks)
         .saturating_add(endpoint_blocks)
         .saturating_add(144);
+    let pots = [
+        amt("--deposit", 100_000),
+        amt("--reward", 600_000),
+        amt("--bounty", 300_000),
+    ];
+    let total: u64 = pots.iter().sum();
+    let tip_now = light
+        .as_ref()
+        .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+        .unwrap_or_else(|| n.rpc.height());
+
+    // In app mode (--ask-alert), reuse the previous registration's unspent funding output across
+    // Android background kills instead of funding a brand-new escrow on every restart.
+    let reg_secret_name = format!("caller_reg_{}.json", name_of(&n));
+    let reg_secret_dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
+        format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into()))
+    });
+    let reg_secret_path = format!("{reg_secret_dir}/{reg_secret_name}");
+    let reused: Option<(Scalar, Scalar, bitcoin::bip32::Xpriv, OutPoint, u32)> = if flag("--ask-alert") {
+        crate::secrets::read(&reg_secret_name, &reg_secret_path)
+            .ok()
+            .flatten()
+            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+            .and_then(|v| {
+                let saved_oracle = v["oracle"].as_str()?;
+                let saved_total = v["total"].as_u64()?;
+                let saved_fb = v["fallback"].as_u64()? as u32;
+                if saved_oracle != okey
+                    || saved_total != total
+                    || saved_fb < tip_now.saturating_add(funding_margin()).saturating_add(144)
+                {
+                    return None;
+                }
+                let wb: [u8; 32] = hex::decode(v["w"].as_str()?).ok()?.try_into().ok()?;
+                let kb: [u8; 32] = hex::decode(v["k"].as_str()?).ok()?.try_into().ok()?;
+                let sw = Scalar::from_slice(&wb).ok()?;
+                let sk = Scalar::from_slice(&kb).ok()?;
+                let sxpriv = bitcoin::bip32::Xpriv::from_str(v["xpriv"].as_str()?).ok()?;
+                let sfop = OutPoint::from_str(v["fop"].as_str()?).ok()?;
+                let stree = outputs::funding(
+                    &secp,
+                    &xo(&sw),
+                    &xo(&sk),
+                    &wire::xonly(&okey)?,
+                    saved_fb,
+                );
+                let live = match light.as_deref() {
+                    Some(cl) => light_chain_view(cl)(&sfop),
+                    None => chain_view(&n.rpc)(&sfop),
+                };
+                match live {
+                    Some((val, spk)) if val == total && spk == stree.script_pubkey() => {
+                        Some((sw, sk, sxpriv, sfop, saved_fb))
+                    }
+                    _ => None,
+                }
+            })
+    } else {
+        None
+    };
+
+    let (w, k, xpriv, fop, fallback) = if let Some((rw, rk, rxpriv, rfop, rfb)) = reused {
+        n.log(&format!(
+            "reusing unspent caller escrow {rfop} (fallback {rfb}, {total} sats)"
+        ));
+        (rw, rk, rxpriv, rfop, rfb)
+    } else {
+        let (nw, nk) = (random_scalar(), even(random_scalar()));
+        let nxpriv = bitcoin::bip32::Xpriv::new_master(
+            bitcoin::Network::Regtest,
+            &random_scalar().serialize(),
+        )
+        .unwrap();
+        let nfb = tip_now + fallback_blocks();
+        keep_keys("funding", &name_of(&n), &nk, &nw, &okey, nfb);
+        let ntree = outputs::funding(
+            &secp,
+            &xo(&nw),
+            &xo(&nk),
+            &wire::xonly(&okey).unwrap(),
+            nfb,
+        );
+        // Fund off the message thread so Tor wallet RPC latency never stalls incoming events.
+        let nfop = {
+            let rpc = n.rpc.clone();
+            let spk = ntree.script_pubkey();
+            let (tx_f, rx_f) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx_f.send(rpc.fund(&spk, total));
+            });
+            loop {
+                match rx_f.try_recv() {
+                    Ok(Ok(op)) => break op,
+                    Ok(Err(e)) => {
+                        n.check("funding output created", false, &e);
+                        return n.summary();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        n.check("funding output created", false, "funding thread ended");
+                        return n.summary();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        n.pull(Duration::from_millis(250));
+                    }
+                }
+            }
+        };
+        if flag("--ask-alert") {
+            let saved = serde_json::json!({
+                "w": hex::encode(nw.serialize()),
+                "k": hex::encode(nk.serialize()),
+                "xpriv": nxpriv.to_string(),
+                "fop": nfop.to_string(),
+                "fallback": nfb,
+                "oracle": okey,
+                "total": total,
+            })
+            .to_string();
+            let _ = std::fs::create_dir_all(&reg_secret_dir);
+            let _ = crate::secrets::write(&reg_secret_name, &reg_secret_path, &saved);
+        }
+        (nw, nk, nxpriv, nfop, nfb)
+    };
+    let tree = outputs::funding(
+        &secp,
+        &xo(&w),
+        &xo(&k),
+        &wire::xonly(&okey).unwrap(),
+        fallback,
+    );
     let template = Template {
-        pots: [
-            amt("--deposit", 100_000),
-            amt("--reward", 600_000),
-            amt("--bounty", 300_000),
-        ],
+        pots,
         // interveners' share of the bounty (the rest to documenters), as the caller chose: 50..=90
         intervener_pct: num("--intervener-pct", 70u8).clamp(50, 90),
         good_faith_pct: 50,
@@ -8073,45 +8195,6 @@ fn caller(mut n: Node) -> i32 {
         min_labor_score: num("--min-labor-score", 0u32),
         stepdown_if_unfilled: !flag("--no-stepdown"),
         endpoint_blocks,
-    };
-    let total: u64 = template.pots.iter().sum();
-    let tip_now = light
-        .as_ref()
-        .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
-        .unwrap_or_else(|| n.rpc.height());
-    let fallback = tip_now + fallback_blocks();
-    keep_keys("funding", &name_of(&n), &k, &w, &okey, fallback);
-    let tree = outputs::funding(
-        &secp,
-        &xo(&w),
-        &xo(&k),
-        &wire::xonly(&okey).unwrap(),
-        fallback,
-    );
-    // Fund off the message thread so Tor wallet RPC latency never stalls incoming events.
-    let fop = {
-        let rpc = n.rpc.clone();
-        let spk = tree.script_pubkey();
-        let (tx_f, rx_f) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx_f.send(rpc.fund(&spk, total));
-        });
-        loop {
-            match rx_f.try_recv() {
-                Ok(Ok(op)) => break op,
-                Ok(Err(e)) => {
-                    n.check("funding output created", false, &e);
-                    return n.summary();
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    n.check("funding output created", false, "funding thread ended");
-                    return n.summary();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    n.pull(Duration::from_millis(250));
-                }
-            }
-        }
     };
     if flag("--mine") {
         n.rpc.mine(1).ok();
@@ -8201,6 +8284,9 @@ fn caller(mut n: Node) -> i32 {
                 return n.summary();
             }
         }
+    }
+    if let Some(cl) = light.as_deref() {
+        cl.set_active_case(true);
     }
     // the exact location stays with the caller; the alert broadcasts its cell and a commitment to it
     let salt = hex::encode(rand::random::<[u8; 16]>());
@@ -8876,6 +8962,9 @@ fn caller(mut n: Node) -> i32 {
             }
         }
     };
+    if let Some(cl) = light.as_deref() {
+        cl.set_active_case(true);
+    }
     n.check(
         &format!(
             "pre-signed set v{} complete and verified across machines",
@@ -9248,7 +9337,7 @@ fn caller(mut n: Node) -> i32 {
                 false,
                 "footage kept on the device",
             );
-        } else if !was_cancelled {
+        } else if !was_cancelled && !crate::production() && !flag("--ask-alert") {
             upload_evidence(
                 &mut n,
                 &a,
@@ -9256,7 +9345,7 @@ fn caller(mut n: Node) -> i32 {
                 num("--footage-kib", 512usize) * 1024,
             );
         }
-    } else if !was_cancelled {
+    } else if !was_cancelled && !crate::production() && !flag("--ask-alert") {
         upload_evidence(
             &mut n,
             &a,
@@ -9843,6 +9932,9 @@ fn responder(mut n: Node) -> i32 {
             Err(e) => n.check("alert checked", false, &e),
         }
     };
+    if let Some(cl) = light.as_deref() {
+        cl.set_active_case(true);
+    }
     n.check(
         &format!(
             "alert {} in cell {} checked: registration, wallet signature, funding output on chain",
@@ -10365,12 +10457,16 @@ fn responder(mut n: Node) -> i32 {
     });
     n.pump_active_channel();
 
-    upload_evidence(
-        &mut n,
-        &a,
-        &archivists,
-        num("--footage-kib", 512usize) * 1024,
-    );
+    if !crate::production() && !flag("--ask-accept") && !flag("--ask-vote") {
+        upload_evidence(
+            &mut n,
+            &a,
+            &archivists,
+            num("--footage-kib", 512usize) * 1024,
+        );
+    } else {
+        n.log("no responder footage");
+    }
     let my_ballot = if flag("--ask-vote") {
         // --ask-vote (the app): the attendee's incident report, editable locally from seating and
         // submitted whenever ready (§9, PR #52). The commit window opens at case resolution
