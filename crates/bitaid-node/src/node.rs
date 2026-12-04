@@ -1305,8 +1305,7 @@ impl Node {
                 ..
             } if cc == case_id
                 && accuracy_m.is_finite()
-                && *accuracy_m >= 0.0
-                && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M =>
+                && *accuracy_m >= 0.0 =>
             {
                 self.active_channel
                     .as_ref()
@@ -1369,8 +1368,7 @@ impl Node {
                 } if cc == &ch.case_id
                     && ch.seats.contains(&env.sender)
                     && accuracy_m.is_finite()
-                    && *accuracy_m >= 0.0
-                    && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M =>
+                    && *accuracy_m >= 0.0 =>
                 {
                     if ch.resolved.mark_on_scene(&env.sender) {
                         let cnt = ch.resolved.on_scene_count();
@@ -1733,7 +1731,50 @@ impl Node {
             }
         }
 
-        // 4. Drain outgoing AddUnitMember commands (seated units only, max 8/seat)
+        // 4. Drain manual "I'm here" on-scene arrival claims (seated units only; §11.5)
+        while let Some(crate::commands::Command::ClaimOnScene {
+            lat,
+            lon,
+            accuracy_m,
+            at,
+            ..
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::ClaimOnScene { case, .. } if case == &ch.case_id)
+        }) {
+            if ch.seats.contains(&ch.me) && !ch.sent_on_scene {
+                ch.sent_on_scene = true;
+                let la = if lat.is_finite() { lat } else { 0.0 };
+                let lo = if lon.is_finite() { lon } else { 0.0 };
+                let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 { accuracy_m } else { 999.0 };
+                let at_ts = if at > 0 { at } else { now_ts };
+                if ch.resolved.mark_on_scene(&ch.me) {
+                    let cnt = ch.resolved.on_scene_count();
+                    crate::events::emit(crate::events::Event::SeatOnScene {
+                        node: self.name.clone(),
+                        case: ch.case_id.clone(),
+                        seat: ch.me.clone(),
+                        on_scene_count: cnt,
+                    });
+                }
+                self.send_case(
+                    &ch.case_id,
+                    &[],
+                    Msg::OnScene {
+                        case_id: ch.case_id.clone(),
+                        lat: la,
+                        lon: lo,
+                        accuracy_m: acc,
+                        at_secs: at_ts,
+                    },
+                    false,
+                );
+                self.log(&format!(
+                    "sent anchored OnScene claim (manual I'm here, ±{acc:.0} m)"
+                ));
+            }
+        }
+
+        // 5. Drain outgoing AddUnitMember commands (seated units only, max 8/seat)
         while let Some(crate::commands::Command::AddUnitMember {
             member_device_key,
             role,
@@ -1924,17 +1965,14 @@ impl Node {
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::SceneStill { .. })
         }) {
-            if let Some(&sk) = self.case_keys.get(&case) {
-                self.publish_scene_still(&case, &sk, &camera, &sha256, at_secs, &jpeg_b64);
-            } else {
-                let q = self.pending_stills.entry(case).or_default();
-                if q.len() >= 2 {
-                    q.pop_front();
-                }
-                q.push_back((camera, sha256, at_secs, jpeg_b64));
+            let q = self.pending_stills.entry(case).or_default();
+            if q.len() >= 4 {
+                q.pop_front();
             }
+            q.push_back((camera, sha256, at_secs, jpeg_b64));
         }
-        // Flush any buffered stills for cases whose `case_key` is now available.
+        // Flush at most ONE buffered still per case per pull (respecting the 15 s rate bucket
+        // so back-to-back startup/buffered stills are staggered instead of silently dropped).
         let ready_cases: Vec<String> = self
             .pending_stills
             .keys()
@@ -1942,17 +1980,23 @@ impl Node {
             .cloned()
             .collect();
         for cid in ready_cases {
-            if let (Some(sk), Some(mut q)) = (
-                self.case_keys.get(&cid).copied(),
-                self.pending_stills.remove(&cid),
-            ) {
-                while let Some((camera, sha256, at_secs, jpeg_b64)) = q.pop_front() {
-                    self.publish_scene_still(&cid, &sk, &camera, &sha256, at_secs, &jpeg_b64);
+            let Some(&sk) = self.case_keys.get(&cid) else { continue };
+            let next = self.pending_stills.get(&cid).and_then(|q| q.front().cloned());
+            if let Some((camera, sha256, at_secs, jpeg_b64)) = next {
+                if self.publish_scene_still(&cid, &sk, &camera, &sha256, at_secs, &jpeg_b64) {
+                    if let Some(q) = self.pending_stills.get_mut(&cid) {
+                        q.pop_front();
+                        if q.is_empty() {
+                            self.pending_stills.remove(&cid);
+                        }
+                    }
                 }
             }
         }
     }
 
+    /// Attempts to publish a still; returns `true` if sent (or permanently invalid/dropped),
+    /// `false` if temporarily rate-limited so the caller can retry after the 15 s bucket opens.
     fn publish_scene_still(
         &mut self,
         case_id: &str,
@@ -1961,7 +2005,7 @@ impl Node {
         sha256: &str,
         at_secs: u64,
         jpeg_b64: &str,
-    ) {
+    ) -> bool {
         let payload = serde_json::json!({
             "camera": camera,
             "at": at_secs,
@@ -1971,11 +2015,11 @@ impl Node {
         .to_string();
         if payload.is_empty() || payload.len() > crate::scene::STILL_MAX_BYTES {
             self.log(&format!(
-                "scene still dropped: size {} exceeds {} B cap",
+                "scene still dropped ({camera}): size {} exceeds {} B cap",
                 payload.len(),
                 crate::scene::STILL_MAX_BYTES
             ));
-            return;
+            return true;
         }
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1983,7 +2027,7 @@ impl Node {
             .as_secs();
         let me = self.me();
         if !self.still_rl.allow_scene_event(&me, true, "still", payload.len(), 0, now_ts) {
-            return;
+            return false;
         }
         let sealed = crate::scene::seal_channel(scene_key, case_id, "scene", payload.as_bytes());
         self.send_case(
@@ -2003,6 +2047,7 @@ impl Node {
             payload.len(),
             crate::pre(sha256, 16)
         ));
+        true
     }
 
     fn pull_inner(&mut self, timeout: Duration) -> bool {

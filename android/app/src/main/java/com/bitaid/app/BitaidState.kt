@@ -245,6 +245,25 @@ object BitaidState {
 
     @Volatile
     private var acceptedAtMs: Long = 0L
+    @Volatile
+    var lastFixLat: Double = Double.NaN
+        private set
+    @Volatile
+    var lastFixLon: Double = Double.NaN
+        private set
+    @Volatile
+    var lastFixAccuracyM: Float = 999f
+        private set
+    @Volatile
+    var lastFixAtSecs: Long = 0L
+        private set
+
+    fun recordFix(lat: Double, lon: Double, accuracyM: Float, atSecs: Long) {
+        lastFixLat = lat
+        lastFixLon = lon
+        lastFixAccuracyM = accuracyM
+        lastFixAtSecs = atSecs
+    }
 
     // M4 cold-start timing marks (monotonic elapsedRealtime ms, matching scripts/cold_start.sh)
     @Volatile

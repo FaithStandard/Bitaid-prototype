@@ -460,6 +460,38 @@ internal fun EnRouteTakeoverScreen(
 
         // Tactical scene channel (seated units + UnitMembers + caller ONLY; §5.2, PR #49)
         if (snap.seatStatus != "standby") {
+            // Manual "I'm here" on-scene claim (§11.5): sends OnScene with the current signed fix
+            // even if indoor/network accuracy failed the automatic Q5 threshold.
+            var claimedOnScene by remember(location.caseId) { mutableStateOf(false) }
+            val onSceneNow = claimedOnScene || snap.callerOnSceneCount > 0
+            Button(
+                onClick = {
+                    val lat = if (com.bitaid.app.BitaidState.lastFixLat.isFinite()) com.bitaid.app.BitaidState.lastFixLat else location.lat
+                    val lon = if (com.bitaid.app.BitaidState.lastFixLon.isFinite()) com.bitaid.app.BitaidState.lastFixLon else location.lon
+                    val acc = com.bitaid.app.BitaidState.lastFixAccuracyM
+                    val at = if (com.bitaid.app.BitaidState.lastFixAtSecs > 0L) com.bitaid.app.BitaidState.lastFixAtSecs else (System.currentTimeMillis() / 1000L)
+                    NativeBridge.sendClaimOnScene(location.caseId, lat, lon, acc, at)
+                    claimedOnScene = true
+                },
+                enabled = !onSceneNow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (onSceneNow) BitaidGreen else BitaidDark,
+                    contentColor = Color.White,
+                    disabledContainerColor = BitaidGreen.copy(alpha = 0.85f),
+                    disabledContentColor = Color.White,
+                ),
+            ) {
+                Text(
+                    text = if (onSceneNow) "✓ On scene (arrival anchored)" else "📍 I'm here (mark on scene)",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),

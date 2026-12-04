@@ -745,19 +745,30 @@ class RecordingService : LifecycleService() {
             runCatching { stillFile.writeBytes(jpegBytes) }
             val sha = sha256BytesHex(jpegBytes)
             appendManifestStillEntry(dir, stillFile.name, cameraTag, atMs, jpegBytes.size.toLong(), sha)
+            logRec("still captured ($cameraTag, ${jpegBytes.size} B, sha=${sha.take(12)})")
 
             val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-            val dispatch = Runnable {
-                val caseId = BitaidState.snapshot.callerActiveCase
-                if (!caseId.isNullOrBlank()) {
-                    NativeBridge.sendSceneStill(caseId, cameraTag, sha, atMs / 1000L, b64)
-                    logRec("still sent to scene ($cameraTag, ${jpegBytes.size} B, sha=${sha.take(12)})")
+            // Retry up to 30x (60 s) if callerActiveCase isn't set yet (e.g. startup front still
+            // snapped right at alert press before Event::CallerActive arrives).
+            val attempts = AtomicInteger(0)
+            val dispatch = object : Runnable {
+                override fun run() {
+                    if (stopping.get()) return
+                    val caseId = BitaidState.snapshot.callerActiveCase
+                    if (!caseId.isNullOrBlank()) {
+                        NativeBridge.sendSceneStill(caseId, cameraTag, sha, atMs / 1000L, b64)
+                        logRec("still queued to scene ($cameraTag, ${jpegBytes.size} B, sha=${sha.take(12)})")
+                    } else if (attempts.incrementAndGet() <= 30) {
+                        mainHandler.postDelayed(this, 2_000L)
+                    } else {
+                        logRec("still not sent ($cameraTag): no active case after 60 s")
+                    }
                 }
             }
             if (delaySendMs > 0L) {
                 mainHandler.postDelayed(dispatch, delaySendMs)
             } else {
-                dispatch.run()
+                mainHandler.post(dispatch)
             }
         } catch (e: Throwable) {
             logRec("processAndDispatchStill failed: ${e.message}")
