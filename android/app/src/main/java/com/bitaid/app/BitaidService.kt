@@ -19,6 +19,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -78,6 +79,7 @@ class BitaidService : Service() {
     private var livenessTask: ScheduledFuture<*>? = null
     @Volatile
     private var ballotReminderSentForCase: String? = null
+    private var volumeFlipDetector: VolumeFlipSosDetector? = null
 
     data class RoleLaunchConfig(
         val role: String,
@@ -192,9 +194,15 @@ class BitaidService : Service() {
                 )
                 worker.execute { startTorAndRole(cfg) }
             }
+            ACTION_TRIGGER_SOS -> {
+                val kind = intent.getStringExtra(EXTRA_TRIGGER_KIND).orEmpty().ifBlank { "lockscreen_notif" }
+                val silent = intent.getBooleanExtra(EXTRA_SILENT_DURESS, false)
+                handleSosTrigger(kind, silentDuress = silent)
+            }
             ACTION_STOP -> {
                 wantOnDuty.set(false)
                 pendingRelaunch = null
+                stopVolumeFlipDetector()
                 stopDutyLocationUpdates()
                 stopBatteryDutySession("off_duty")
                 NativeBridge.sendOffDuty()
@@ -389,9 +397,13 @@ class BitaidService : Service() {
                         }
                         "ReadyToAlert" -> {
                             BitaidState.markT3Ready("caller")
+                            startVolumeFlipDetector()
+                            updateNotification("Caller ready — SOS armed")
                         }
                         "CallerActive" -> {
                             BitaidState.markT4Event("caller_active")
+                            stopVolumeFlipDetector()
+                            updateNotification("Emergency active — help requested")
                         }
                         "Alert" -> {
                             BitaidState.markT4Event("alert_received")
@@ -471,6 +483,7 @@ class BitaidService : Service() {
                         "Fatal" -> {
                             wantOnDuty.set(false)
                             pendingRelaunch = null
+                            stopVolumeFlipDetector()
                             updateNotification("Node fault — stopped")
                             releaseWakeLock()
                             stopSelf()
@@ -530,6 +543,7 @@ class BitaidService : Service() {
     }
 
     private fun finishOffDuty() {
+        stopVolumeFlipDetector()
         stopBatteryDutySession("off_duty")
         RecordingService.stop(applicationContext)
         NativeBridge.setTorDormant(true)
@@ -585,13 +599,127 @@ class BitaidService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return NotificationCompat.Builder(this, CHANNEL_DUTY)
+        val builder = NotificationCompat.Builder(this, CHANNEL_DUTY)
             .setContentTitle("Bitaid (Signet)")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .setContentIntent(pi)
-            .build()
+        if (BitaidState.snapshot.status == ServiceStatus.CALLER_READY) {
+            val sosIntent = Intent(this, BitaidService::class.java).apply {
+                action = ACTION_TRIGGER_SOS
+                putExtra(EXTRA_TRIGGER_KIND, "lockscreen_notif")
+                putExtra(EXTRA_SILENT_DURESS, false)
+            }
+            val sosPi = PendingIntent.getService(
+                this,
+                15,
+                sosIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .addAction(
+                    NotificationCompat.Action.Builder(
+                        android.R.drawable.ic_dialog_alert,
+                        "SOS",
+                        sosPi,
+                    ).setAuthenticationRequired(false).build(),
+                )
+        }
+        return builder.build()
+    }
+
+    private fun startVolumeFlipDetector() {
+        if (volumeFlipDetector != null) return
+        volumeFlipDetector = VolumeFlipSosDetector(applicationContext) {
+            handleSosTrigger("vol_up_double_flip", silentDuress = false)
+        }.also { it.start() }
+    }
+
+    private fun stopVolumeFlipDetector() {
+        volumeFlipDetector?.stop()
+        volumeFlipDetector = null
+    }
+
+    private fun handleSosTrigger(kind: String, silentDuress: Boolean) {
+        val snap = BitaidState.snapshot
+        if (snap.status != ServiceStatus.CALLER_READY || snap.callerSending) {
+            BitaidState.update {
+                it.copy(logs = (it.logs + "[telemetry] sos_repeat_ignored kind=$kind").takeLast(200))
+            }
+            return
+        }
+        if (silentDuress) {
+            // Silent duress (4c): no visible UI change; log telemetry, start neutral local recording,
+            // and raise the alert directly with the freshest last-known fix.
+            stopVolumeFlipDetector()
+            val line = "[telemetry] sos_trigger=$kind touch_to_fire_ms=0 abandoned_before=0"
+            BitaidState.update {
+                it.copy(
+                    callerSending = true,
+                    logs = (it.logs + line).takeLast(200),
+                )
+            }
+            RecordingService.start(applicationContext, snap.callerActiveCase.orEmpty())
+            val loc = bestLastKnownLocation()
+            if (loc != null) {
+                NativeBridge.sendRaiseAlert(true, loc.latitude, loc.longitude)
+            } else {
+                NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
+            }
+            return
+        }
+        // Visible lock-screen / volume-flip trigger (4a / 4b): open MainActivity over lock screen
+        // so the standard dispatchCallerAlert path runs (recording + live GPS + optional dialer).
+        val uiIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_LOCKSCREEN_SOS, true)
+            putExtra(MainActivity.EXTRA_SOS_TRIGGER_KIND, kind)
+            putExtra(MainActivity.EXTRA_SOS_TOKEN, MainActivity.SOS_TOKEN)
+        }
+        // Android 10+ (and MIUI) usually block a background activity start *silently*: no exception.
+        // So check a few seconds later whether the alert actually started, and dispatch it directly if not.
+        val started = runCatching { startActivity(uiIntent) }.isSuccess
+        if (!started) {
+            handleSosTrigger(kind, silentDuress = true)
+            return
+        }
+        Handler(Looper.getMainLooper()).postDelayed({
+            val s = BitaidState.snapshot
+            if (s.status == ServiceStatus.CALLER_READY && !s.callerSending) {
+                BitaidState.update {
+                    it.copy(logs = (it.logs + "[sos] screen did not open for $kind; sending directly").takeLast(200))
+                }
+                handleSosTrigger(kind, silentDuress = true)
+            }
+        }, 3_000L)
+    }
+
+    private fun bestLastKnownLocation(): Location? {
+        val hasFine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+            if (hasFine) add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }
+        var best: Location? = null
+        for (p in providers) {
+            val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+            if (best == null || loc.elapsedRealtimeNanos > best.elapsedRealtimeNanos) {
+                best = loc
+            }
+        }
+        return best
     }
 
     private fun postAlertNotification(distanceM: Int?, positionAgeSecs: Long?) {
@@ -878,6 +1006,7 @@ class BitaidService : Service() {
     }
 
     override fun onDestroy() {
+        stopVolumeFlipDetector()
         stopBatteryDutySession("destroy")
         screenReceiver?.let { runCatching { unregisterReceiver(it) } }
         screenReceiver = null
@@ -899,6 +1028,10 @@ class BitaidService : Service() {
         const val ACTION_START_RESPONDER = "com.bitaid.app.START_RESPONDER"
         const val ACTION_START_CALLER = "com.bitaid.app.START_CALLER"
         const val ACTION_STOP = "com.bitaid.app.STOP"
+        const val ACTION_TRIGGER_SOS = "com.bitaid.app.TRIGGER_SOS"
+
+        const val EXTRA_TRIGGER_KIND = "trigger_kind"
+        const val EXTRA_SILENT_DURESS = "silent_duress"
 
         const val EXTRA_NAME = "name"
         const val EXTRA_PEER = "peer"

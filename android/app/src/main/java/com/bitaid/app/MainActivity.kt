@@ -139,6 +139,7 @@ class MainActivity : AppCompatActivity() {
         FiatPriceStore.loadCached(this, formState.fiatCurrency)?.let { cached ->
             BitaidState.update { it.copy(fiatQuote = cached) }
         }
+        handleSosIntent(intent)
 
         setContent {
             val systemDark = isSystemInDarkTheme()
@@ -471,6 +472,41 @@ class MainActivity : AppCompatActivity() {
                         onRunOnboardingAgain = { onboardingStep = STEP_ROLE },
                     )
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleSosIntent(intent)
+    }
+
+    private fun handleSosIntent(intent: Intent?) {
+        if (intent == null) return
+        val lockSos = intent.getBooleanExtra(EXTRA_LOCKSCREEN_SOS, false)
+        val triggerKind = intent.getStringExtra(EXTRA_SOS_TRIGGER_KIND).orEmpty()
+        if (!lockSos && triggerKind.isBlank()) return
+        // Consume extras so config changes or resumes never re-fire the same trigger.
+        intent.removeExtra(EXTRA_LOCKSCREEN_SOS)
+        intent.removeExtra(EXTRA_SOS_TRIGGER_KIND)
+        selectedRole = MODE_CALLER
+        activeTab = MODE_CALLER
+        onboardingStep = STEP_MAIN
+        // MainActivity is exported (launcher), so any app can start it with these extras. Only raise
+        // an alert when the intent carries this process's secret token, which only BitaidService
+        // (same process) can put there. A foreign trigger just opens the caller tab.
+        val tokenOk = intent.getStringExtra(EXTRA_SOS_TOKEN) == SOS_TOKEN
+        intent.removeExtra(EXTRA_SOS_TOKEN)
+        if (triggerKind.isNotBlank() && !tokenOk) {
+            BitaidState.update {
+                it.copy(logs = (it.logs + "[sos] ignored a trigger from outside the app ($triggerKind)").takeLast(200))
+            }
+        }
+        if (triggerKind.isNotBlank() && tokenOk) {
+            val snap = BitaidState.snapshot
+            if (snap.status == ServiceStatus.CALLER_READY && !snap.callerSending) {
+                dispatchCallerAlert(triggerKind, 0L)
             }
         }
     }
@@ -1382,6 +1418,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_LOCKSCREEN_SOS = "lockscreen_sos"
+        const val EXTRA_SOS_TRIGGER_KIND = "sos_trigger_kind"
+        const val EXTRA_SOS_TOKEN = "sos_token"
+        /** Random per process; never leaves it. Proves an SOS intent came from BitaidService. */
+        internal val SOS_TOKEN: String = java.util.UUID.randomUUID().toString()
+
         private const val PREFS = "bitaid_ui_prefs"
         private const val MODE_CALLER = "caller"
         private const val MODE_RESPONDER = "responder"

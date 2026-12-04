@@ -87,5 +87,31 @@
                 android:value="Recycled-phone Bitaid Core home node dashboard and confirmation proof cache" />
         </service>
 
+        <!-- 4a: Quick Settings SOS tile (works over lock screen via MainActivity showWhenLocked) -->
+        <service
+            android:name=".BitaidSosTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_dialog_alert"
+            android:label="Bitaid SOS"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- 4c: Opt-in failed-unlock silent duress (off by default in Settings) -->
+        <receiver
+            android:name=".BitaidDeviceAdminReceiver"
+            android:exported="true"
+            android:label="Bitaid Silent Duress"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin_sos" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+
     </application>
 </manifest>
