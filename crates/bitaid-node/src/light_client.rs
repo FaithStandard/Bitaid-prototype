@@ -408,6 +408,9 @@ pub struct CoreLight {
     asks: AtomicU64,
     /// answers accepted (verified and applied), to tell lost or slow answers from a quiet chain
     answers: AtomicU64,
+    /// When `false` (idle on duty / caller ready), `follow()` sleeps for `max(block_spacing, 60 s)`
+    /// on a condvar instead of polling every 2 s (~27× fewer Tor asks on signet, ~300× on mainnet).
+    active_case: (Mutex<bool>, std::sync::Condvar),
 }
 
 impl CoreLight {
@@ -469,7 +472,20 @@ impl CoreLight {
             syncing: Mutex::new(()),
             asks: AtomicU64::new(0),
             answers: AtomicU64::new(0),
+            active_case: (Mutex::new(false), std::sync::Condvar::new()),
         })
+    }
+
+    pub fn set_active_case(&self, active: bool) {
+        let mut g = self.active_case.0.lock().unwrap();
+        if *g != active {
+            *g = active;
+            self.active_case.1.notify_all();
+        }
+    }
+
+    pub fn is_active_case(&self) -> bool {
+        *self.active_case.0.lock().unwrap()
     }
 
     pub fn ask_count(&self) -> u64 {
@@ -715,10 +731,29 @@ impl CoreLight {
             .spawn(move || {
                 let mut last_stats = Instant::now();
                 loop {
-                    std::thread::sleep(interval);
                     let Some(cl) = w.upgrade() else {
                         break;
                     };
+                    let sleep_for = {
+                        let active = cl.is_active_case();
+                        let net = cl.state.lock().unwrap().headers.network();
+                        if active || net == Network::Regtest {
+                            interval
+                        } else {
+                            // Idle on duty / caller ready: poll at most once per expected block
+                            // or once per 60 s (whichever is longer), waking immediately on case start.
+                            Duration::from_secs(cl.median_block_spacing_secs().max(60))
+                        }
+                    };
+                    {
+                        let guard = cl.active_case.0.lock().unwrap();
+                        if !*guard {
+                            let _ = cl.active_case.1.wait_timeout(guard, sleep_for);
+                        } else {
+                            drop(guard);
+                            std::thread::sleep(sleep_for);
+                        }
+                    }
                     if !cl.is_distrusted() {
                         let _ = cl.sync_anchors(Duration::ZERO);
                     }

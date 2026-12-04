@@ -921,14 +921,29 @@ fn run_link(
     let wl = label.clone();
     let wr = written.clone();
     std::thread::spawn(move || {
-        for line in orx {
-            if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")) {
-                crate::say!("gossip: write to {wl} failed ({e}); closing the link");
-                // the reader side ends with it, so the peer redials and catches up from the replay
-                let _ = w.shutdown(std::net::Shutdown::Both);
-                break;
+        // Send a tiny keepalive every 4 min (well inside Tor's ~10 min idle circuit timeout) so
+        // idle links stay up without churning circuits and draining phone battery.
+        const KEEPALIVE_SECS: u64 = 240;
+        loop {
+            match orx.recv_timeout(Duration::from_secs(KEEPALIVE_SECS)) {
+                Ok(line) => {
+                    if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")) {
+                        crate::say!("gossip: write to {wl} failed ({e}); closing the link");
+                        // the reader side ends with it, so the peer redials and catches up from the replay
+                        let _ = w.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                    wr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(e) = w.write_all(b"{\"ping\":1}\n") {
+                        crate::say!("gossip: keepalive to {wl} failed ({e}); closing the link");
+                        let _ = w.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            wr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
     let mut key: Option<String> = None;
@@ -998,6 +1013,9 @@ fn run_link(
                     Ok(None) => break String::new(),
                     Err(e) => break format!(": {e}"),
                 }
+            }
+            if buf == b"{\"ping\":1}" {
+                continue;
             }
             if buf.starts_with(b"{\"local\"") {
                 if incoming {
@@ -1231,11 +1249,11 @@ impl Gossip {
                         ),
                         Err(e) => crate::say!("gossip: cannot reach {p}: {e}"),
                     }
-                    if t0.elapsed() > Duration::from_secs(30) {
+                    if t0.elapsed() > Duration::from_secs(120) {
                         wait = 1;
                     }
                     std::thread::sleep(Duration::from_secs(wait));
-                    wait = (wait * 2).min(30);
+                    wait = (wait * 2).min(120);
                 }
             });
         }

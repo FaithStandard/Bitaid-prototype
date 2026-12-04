@@ -109,6 +109,7 @@ class BitaidService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        BitaidState.initDiagLog(filesDir)
         createChannels()
         try {
             val store = KeystoreSecretStore(applicationContext)
@@ -195,6 +196,7 @@ class BitaidService : Service() {
                 wantOnDuty.set(false)
                 pendingRelaunch = null
                 stopDutyLocationUpdates()
+                stopBatteryDutySession("off_duty")
                 NativeBridge.sendOffDuty()
                 if (BitaidState.inCase) {
                     // an accepted case is not dropped: its vote is owed and its pay is collected, and

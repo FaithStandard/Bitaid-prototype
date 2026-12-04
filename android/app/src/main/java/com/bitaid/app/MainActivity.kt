@@ -116,6 +116,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BitaidState.initDiagLog(filesDir)
         BitaidState.markT0()
         // Allow full-screen emergency alerts to wake a locked phone (Android 8.1+).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -733,6 +734,11 @@ class MainActivity : AppCompatActivity() {
         sb.append("\n=== Logs ===\n")
         for (line in snap.logs) {
             sb.append(line).append('\n')
+        }
+        BitaidState.readPreviousSessionLog(filesDir)?.let { (prevName, prevText) ->
+            sb.append("\n=== Previous Session (").append(prevName).append(") ===\n")
+            sb.append(prevText)
+            if (!prevText.endsWith("\n")) sb.append('\n')
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Bitaid Report", sb.toString()))
