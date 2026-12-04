@@ -528,6 +528,18 @@ class RecordingService : LifecycleService() {
         }
     }
 
+    /** Runs [action] once no stopped segment is still finalizing (polled every 50 ms, at least 250 ms,
+     *  at most 3 s), so the camera is never unbound or reused under a file that is still being written. */
+    private fun afterFinalized(since: Long, action: () -> Unit) {
+        val waited = System.currentTimeMillis() - since
+        if ((openRecordings.get() > 0 && waited < 3_000L) || waited < 250L) {
+            mainHandler.postDelayed({ afterFinalized(since, action) }, 50L)
+            return
+        }
+        if (openRecordings.get() > 0) logRec("rotation: segment still finalizing after 3 s; continuing")
+        action()
+    }
+
     private fun scheduleRotation() {
         rotateRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
@@ -536,10 +548,10 @@ class RecordingService : LifecycleService() {
             backRecording = null
             frontRecording?.stop()
             frontRecording = null
-            // Brief 250 ms gap lets MediaMuxer finalize cleanly before opening the next segment.
-            mainHandler.postDelayed(
-                {
-                    if (stopping.get()) return@postDelayed
+            // Wait for the stopped segment(s) to finalize (max 3 s) before touching the camera: unbinding
+            // for the front still while the muxer is still writing can leave that minute's file truncated.
+            afterFinalized(System.currentTimeMillis()) {
+                    if (stopping.get()) return@afterFinalized
                     val provider = cameraProvider
                     if (!isDualCamera && !frontStillDisabled && provider != null &&
                         autoStillsSent < AUTO_STILL_MAX_COUNT &&
@@ -565,9 +577,7 @@ class RecordingService : LifecycleService() {
                     } else {
                         startNextSegment()
                     }
-                },
-                250L,
-            )
+            }
         }
         rotateRunnable = r
         mainHandler.postDelayed(r, SEGMENT_DURATION_MS)
