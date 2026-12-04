@@ -425,7 +425,11 @@ class BitaidService : Service() {
                             postAutoAcceptedNotification(distM)
                             updateNotification("Accepted automatically (within $distM m)")
                         }
-                        "Location" -> updateNotification("Responding — location verified")
+                        "Location" -> {
+                            updateNotification("Responding — location verified")
+                            // Switch to high-rate GPS while en route so Q5 arrival fires promptly.
+                            startDutyLocationUpdates(highRate = true)
+                        }
                         "BallotDue" -> {
                             // Incident report is available to draft any time after seating; do not
                             // alarm while the responder is still en route — notify on resolution
@@ -713,7 +717,7 @@ class BitaidService : Service() {
         wakeLock = null
     }
 
-    private fun startDutyLocationUpdates() {
+    private fun startDutyLocationUpdates(highRate: Boolean = false) {
         stopDutyLocationUpdates()
         val hasFine = ContextCompat.checkSelfPermission(
             this,
@@ -729,18 +733,21 @@ class BitaidService : Service() {
             override fun onLocationChanged(loc: Location) {
                 val ageMs = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000L
                 val atSecs = ((System.currentTimeMillis() - ageMs).coerceAtLeast(0L)) / 1000L
+                BitaidState.recordFix(loc.latitude, loc.longitude, loc.accuracy, atSecs)
                 NativeBridge.sendPosition(loc.latitude, loc.longitude, loc.accuracy, atSecs)
             }
         }
+        val gpsIntervalMs = if (highRate) 5_000L else 30_000L
+        val netIntervalMs = if (highRate) 15_000L else 45_000L
         try {
             // minDistance = 0f so a stationary responder on duty keeps receiving fresh fixes
-            // (<= 30-45 s old) instead of letting the fix age past the 120 s auto-accept limit.
+            // (<= 30-45 s old; 5 s GPS while en route) instead of aging past auto-accept/Q5 limits.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
             ) {
                 lm.requestLocationUpdates(
                     LocationManager.FUSED_PROVIDER,
-                    30_000L,
+                    gpsIntervalMs,
                     0f,
                     listener,
                     Looper.getMainLooper(),
@@ -749,7 +756,7 @@ class BitaidService : Service() {
             if (hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
-                    30_000L,
+                    gpsIntervalMs,
                     0f,
                     listener,
                     Looper.getMainLooper(),
@@ -758,7 +765,7 @@ class BitaidService : Service() {
             if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 lm.requestLocationUpdates(
                     LocationManager.NETWORK_PROVIDER,
-                    45_000L,
+                    netIntervalMs,
                     0f,
                     listener,
                     Looper.getMainLooper(),

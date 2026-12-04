@@ -1647,7 +1647,6 @@ fn pool_member(mut n: Node) -> i32 {
                     && lon.is_finite()
                     && accuracy_m.is_finite()
                     && *accuracy_m >= 0.0
-                    && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M
                 {
                     on_scene
                         .entry(case_id.clone())
@@ -9548,6 +9547,8 @@ fn responder(mut n: Node) -> i32 {
     let delay = num("--accept-delay-ms", 0u64);
     let me = n.me();
     let listen_until = Instant::now() + secs(num("--exit-after", 600u64));
+    let mut last_sub_center = (lat, lon);
+    let mut last_sub_at = Instant::now();
     let mut passed_alerts: u32 = 0;
     let (a, sealed_point, loc_detail, confirm_after_ask) = loop {
         // Apply any live auto-accept policy updates from Settings while on duty.
@@ -9599,20 +9600,33 @@ fn responder(mut n: Node) -> i32 {
                 lon = nlon;
                 pos_accuracy_m = accuracy_m as f64;
                 pos_at_secs = at;
-                let (new_home, new_cells) = reach_cells(lat, lon, reach_m);
-                if new_cells != cells {
-                    home = new_home;
-                    cells = new_cells;
-                    n.subscribe(
-                        "alerts",
-                        vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
-                    );
-                    n.log(&format!("moved; alert subscription now {} cells around {home}", cells.len()));
-                    crate::events::emit(crate::events::Event::ListeningCells {
-                        node: n.name.clone(),
-                        home: home.to_string(),
-                        cells: cells.len(),
-                    });
+                // Re-centre alert cells only on a real move (> 200 m and > accuracy) and at most
+                // once every 2 min, preventing subscription jitter on stationary ±100 m fixes.
+                let moved_m = crate::scene::haversine_m(
+                    lat,
+                    lon,
+                    last_sub_center.0,
+                    last_sub_center.1,
+                );
+                let move_threshold = 200.0_f64.max(pos_accuracy_m);
+                if moved_m > move_threshold && last_sub_at.elapsed() >= Duration::from_secs(120) {
+                    let (new_home, new_cells) = reach_cells(lat, lon, reach_m);
+                    last_sub_center = (lat, lon);
+                    last_sub_at = Instant::now();
+                    if new_cells != cells {
+                        home = new_home;
+                        cells = new_cells;
+                        n.subscribe(
+                            "alerts",
+                            vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
+                        );
+                        n.log(&format!("moved ({moved_m:.0} m); alert subscription now {} cells around {home}", cells.len()));
+                        crate::events::emit(crate::events::Event::ListeningCells {
+                            node: n.name.clone(),
+                            home: home.to_string(),
+                            cells: cells.len(),
+                        });
+                    }
                 }
             }
         }

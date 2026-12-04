@@ -87,6 +87,13 @@ object NativeBridge {
         minReward: Long,
         minBounty: Long,
     )
+    external fun sendClaimOnScene(
+        caseId: String,
+        lat: Double,
+        lon: Double,
+        accuracyM: Float,
+        atEpochSecs: Long,
+    )
     external fun sendVote(
         caseId: String,
         classesJson: String,

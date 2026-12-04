@@ -3824,8 +3824,7 @@ pub fn resolution_height(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_
             } if *case_id == a.case_hex
                 && seats.contains(&e.sender)
                 && accuracy_m.is_finite()
-                && *accuracy_m >= 0.0
-                && *accuracy_m <= crate::scene::MAX_POS_ACCURACY_M =>
+                && *accuracy_m >= 0.0 =>
             {
                 on_scene
                     .entry(e.sender.as_str())

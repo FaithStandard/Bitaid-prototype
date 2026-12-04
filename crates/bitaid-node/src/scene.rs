@@ -37,7 +37,8 @@ pub const STILL_MAX_PER_CASE: u32 = 20;
 pub const MAX_UNIT_MEMBERS_PER_SEAT: usize = 8;
 /// Hard cap on client-reported GPS accuracy (metres) used in Q5 speed and on-scene radius checks.
 /// Fixes worse than this are rejected from on-scene status so a client cannot claim `accuracy_m = 1e6`.
-pub const MAX_POS_ACCURACY_M: f32 = 50.0;
+/// Maximum horizontal GPS accuracy radius accepted for automatic Q5 arrival checks (metres).
+pub const MAX_POS_ACCURACY_M: f32 = 100.0;
 /// Maximum allowed clock skew (seconds) between a fix's self-reported `at_secs` and node receive time.
 pub const MAX_POS_CLOCK_SKEW_SECS: u64 = 30;
 
@@ -514,12 +515,13 @@ pub fn verify_position_track(
             };
         }
     }
-    // On scene if any plausible fix with acceptable accuracy (<= 50 m) is within 150 m (+ capped accuracy).
+    // On scene if any plausible fix with acceptable accuracy (<= 100 m) is within 150 m
+    // (never add self-reported accuracy to the arrival radius).
     if track.iter().any(|p| {
         p.accuracy_m.is_finite()
             && p.accuracy_m >= 0.0
             && p.accuracy_m <= MAX_POS_ACCURACY_M
-            && haversine_m(p.lat, p.lon, alert_lat, alert_lon) <= 150.0 + p.accuracy_m as f64
+            && haversine_m(p.lat, p.lon, alert_lat, alert_lon) <= 150.0
     }) {
         return PosTrackVerdict::EnRouteOrPresent;
     }
@@ -613,7 +615,7 @@ impl ResolvedTracker {
         match verify_position_track(mode, alert_lat, alert_lon, track) {
             PosTrackVerdict::EnRouteOrPresent => {
                 let d = haversine_m(pos.lat, pos.lon, alert_lat, alert_lon);
-                if d <= 150.0 + pos.accuracy_m as f64 {
+                if d <= 150.0 {
                     self.on_scene_seats.insert(seat_key.to_string());
                     return true;
                 }

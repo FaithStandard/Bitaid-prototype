@@ -1008,6 +1008,29 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_setAutoAccept(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendClaimOnScene(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    lat: jdouble,
+    lon: jdouble,
+    accuracy_m: jni::sys::jfloat,
+    at_epoch_secs: jni::sys::jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(case) = get_string(&mut env, &case_id) {
+            commands::send(Command::ClaimOnScene {
+                case,
+                lat,
+                lon,
+                accuracy_m,
+                at: at_epoch_secs.max(0) as u64,
+            });
+        }
+    }));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendOffDuty(
     _env: JNIEnv,
     _class: JClass,

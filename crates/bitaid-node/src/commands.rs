@@ -48,6 +48,14 @@ pub enum Command {
         min_reward: u64,
         min_bounty: u64,
     },
+    /// seated responder manually claims arrival ("I'm here") with its current signed fix (§11.5)
+    ClaimOnScene {
+        case: String,
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        at: u64,
+    },
 }
 
 static QUEUE: Mutex<Vec<Command>> = Mutex::new(Vec::new());
