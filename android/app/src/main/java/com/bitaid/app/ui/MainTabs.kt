@@ -148,7 +148,7 @@ fun MainAppScaffold(
     phonePubkeyHex: String,
     onCopyPhonePubkey: () -> Unit,
     onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
-    onDeleteOfflineMap: () -> Unit,
+    onDeleteOfflineMap: (String?) -> Unit,
     onStartCaller: () -> Unit,
     pendingCountdown: Pair<String, Long>?,
     onFingerprintSos: () -> Unit,
@@ -1409,7 +1409,7 @@ private fun SettingsTabBody(
     phonePubkeyHex: String,
     onCopyPhonePubkey: () -> Unit,
     onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
-    onDeleteOfflineMap: () -> Unit,
+    onDeleteOfflineMap: (String?) -> Unit,
     onPickEmergencyContact: () -> Unit,
     onOpenPermissions: () -> Unit,
     onScanQr: () -> Unit,
@@ -1995,21 +1995,34 @@ private fun SettingsTabBody(
         }
         Text(rateLine, fontSize = 12.sp, color = BitaidMuted)
         HorizontalDivider(color = BitaidBorder)
-        Text("Offline street map (downloaded once over Tor)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        Text("Offline street maps (downloaded once over Tor; multiple regions stitch across borders)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
         val ms = snap.offlineMap
-        if (ms.installedMapPath != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("Installed: ${ms.installedRegionName ?: "Regional map"}", fontSize = 13.sp, color = BitaidDark)
-                OutlinedButton(onClick = onDeleteOfflineMap, shape = RoundedCornerShape(10.dp)) {
-                    Text("Delete", color = BitaidRed)
+        val installedIds = ms.installedMaps.mapTo(HashSet()) { it.id }
+        if (ms.installedMaps.isNotEmpty()) {
+            ms.installedMaps.forEach { m ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "Installed: ${m.name}",
+                        fontSize = 13.sp,
+                        color = BitaidDark,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(onClick = { onDeleteOfflineMap(m.id) }, shape = RoundedCornerShape(10.dp)) {
+                        Text("Delete", color = BitaidRed)
+                    }
                 }
             }
-        } else {
-            OfflineMapStore.REGIONS.forEach { reg ->
+        }
+        val availableRegions = OfflineMapStore.REGIONS.filterNot { it.id in installedIds }
+        if (availableRegions.isNotEmpty()) {
+            if (ms.installedMaps.isNotEmpty()) {
+                Text("Add another region (for border coverage):", fontSize = 12.sp, color = BitaidMuted)
+            }
+            availableRegions.forEach { reg ->
                 OutlinedButton(
                     onClick = { onDownloadRegionMap(reg.id, reg.name, reg.defaultUrl, reg.sha256) },
                     enabled = ms.downloadingRegionId == null,

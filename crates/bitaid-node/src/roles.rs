@@ -9372,7 +9372,12 @@ fn caller(mut n: Node) -> i32 {
                 .filter(|x| paid.iter().any(|(p, l)| *p == x.ending.pot && *l == x.ending.label))
                 .map(|x| x.tx.compute_txid()),
         );
-        for _ in 0..4 {
+        // Wait up to three block intervals (at least 60 s) for the payouts to confirm: four 2 s tries
+        // ended the check before the next block whenever a payout was broadcast late (2026-12-05 test:
+        // the bounty went out 11 s before the check, with 20 s blocks, and was confirmed a block later).
+        let deadline = Instant::now()
+            + Duration::from_secs((cl.median_block_spacing_secs() * 3).max(60));
+        while Instant::now() < deadline {
             let missing: Vec<String> =
                 want.iter().filter(|t| cl.tx_height(t).is_none()).map(|t| t.to_string()).collect();
             if missing.is_empty() {

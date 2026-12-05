@@ -5,6 +5,7 @@ import android.graphics.Color as AndroidColor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -20,6 +21,8 @@ import org.mapsforge.core.model.Rotation
 import org.mapsforge.map.android.graphics.AndroidGraphicFactory
 import org.mapsforge.map.android.util.AndroidUtil
 import org.mapsforge.map.android.view.MapView
+import org.mapsforge.map.datastore.MapDataStore
+import org.mapsforge.map.datastore.MultiMapDataStore
 import org.mapsforge.map.layer.Layer
 import org.mapsforge.map.layer.overlay.Circle
 import org.mapsforge.map.layer.overlay.FixedPixelCircle
@@ -54,8 +57,23 @@ internal fun mapFileContains(mapFilePath: String, lat: Double, lon: Double): Boo
     return bb.contains(LatLong(lat, lon))
 }
 
+internal fun mapFilesContain(mapFilePaths: List<String>, lat: Double, lon: Double): Boolean =
+    mapFilePaths.any { mapFileContains(it, lat, lon) }
+
 internal fun invalidateMapBoundsCache(mapFilePath: String? = null) {
     if (mapFilePath == null) boundsCache.clear() else boundsCache.remove(mapFilePath)
+}
+
+private fun openMapDataStore(mapFilePaths: List<String>): MapDataStore {
+    val existing = mapFilePaths.map(::File).filter { it.isFile }
+    if (existing.size <= 1) {
+        return MapFile(existing.first())
+    }
+    val multi = MultiMapDataStore(MultiMapDataStore.DataPolicy.RETURN_ALL)
+    existing.forEachIndexed { idx, file ->
+        multi.addMapDataStore(MapFile(file), idx == 0, idx == 0)
+    }
+    return multi
 }
 
 /**
@@ -84,7 +102,7 @@ private class ScrimLayer(private val argbColor: Int) : Layer() {
  */
 @Composable
 internal fun OfflineMapsforgeReachView(
-    mapFilePath: String,
+    mapFilePaths: List<String>,
     centerLat: Double,
     centerLon: Double,
     reachM: Long,
@@ -97,44 +115,45 @@ internal fun OfflineMapsforgeReachView(
         AndroidGraphicFactory.createInstance(context.applicationContext as Application)
     }
 
-    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+    key(mapFilePaths) {
+        var mapViewRef by remember { mutableStateOf<MapView?>(null) }
 
-    DisposableEffect(mapFilePath) {
-        onDispose {
-            runCatching { mapViewRef?.destroyAll() }
-            mapViewRef = null
-        }
-    }
-
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            MapView(ctx).apply {
-                isClickable = true
-                mapScaleBar.isVisible = false
-                setBuiltInZoomControls(false)
-                val tileCache = AndroidUtil.createTileCache(
-                    ctx,
-                    "bitaid_offline_tiles",
-                    model.displayModel.tileSize,
-                    1f,
-                    model.frameBufferModel.overdrawFactor,
-                )
-                val mapFile = MapFile(File(mapFilePath))
-                val tileLayer = TileRendererLayer(
-                    tileCache,
-                    mapFile,
-                    model.mapViewPosition,
-                    AndroidGraphicFactory.INSTANCE,
-                ).apply {
-                    setXmlRenderTheme(MapsforgeThemes.DEFAULT)
-                }
-                layerManager.layers.add(tileLayer)
-                // Index 1: #19191C at 40% alpha scrim over bright street tiles
-                layerManager.layers.add(ScrimLayer(AndroidColor.argb(102, 25, 25, 28)))
-                mapViewRef = this
+        DisposableEffect(mapFilePaths) {
+            onDispose {
+                runCatching { mapViewRef?.destroyAll() }
+                mapViewRef = null
             }
-        },
+        }
+
+        AndroidView(
+            modifier = modifier,
+            factory = { ctx ->
+                MapView(ctx).apply {
+                    isClickable = true
+                    mapScaleBar.isVisible = false
+                    setBuiltInZoomControls(false)
+                    val tileCache = AndroidUtil.createTileCache(
+                        ctx,
+                        "bitaid_offline_tiles",
+                        model.displayModel.tileSize,
+                        1f,
+                        model.frameBufferModel.overdrawFactor,
+                    )
+                    val mapDataStore = openMapDataStore(mapFilePaths)
+                    val tileLayer = TileRendererLayer(
+                        tileCache,
+                        mapDataStore,
+                        model.mapViewPosition,
+                        AndroidGraphicFactory.INSTANCE,
+                    ).apply {
+                        setXmlRenderTheme(MapsforgeThemes.DEFAULT)
+                    }
+                    layerManager.layers.add(tileLayer)
+                    // Index 1: #19191C at 40% alpha scrim over bright street tiles
+                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(102, 25, 25, 28)))
+                    mapViewRef = this
+                }
+            },
         update = { mv ->
             val center = LatLong(centerLat, centerLon)
             val zoom = pickZoomForReach(centerLat, reachM).toByte()
@@ -220,7 +239,8 @@ internal fun OfflineMapsforgeReachView(
             layers.add(FixedPixelCircle(center, 8f, dotFill, dotStroke))
             mv.layerManager.redrawLayers()
         },
-    )
+        )
+    }
 }
 
 /**
@@ -229,7 +249,7 @@ internal fun OfflineMapsforgeReachView(
  */
 @Composable
 internal fun OfflineMapsforgeEnRouteView(
-    mapFilePath: String,
+    mapFilePaths: List<String>,
     callerLat: Double,
     callerLon: Double,
     responderPos: Pair<Double, Double>?,
@@ -241,43 +261,44 @@ internal fun OfflineMapsforgeEnRouteView(
         AndroidGraphicFactory.createInstance(context.applicationContext as Application)
     }
 
-    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+    key(mapFilePaths) {
+        var mapViewRef by remember { mutableStateOf<MapView?>(null) }
 
-    DisposableEffect(mapFilePath) {
-        onDispose {
-            runCatching { mapViewRef?.destroyAll() }
-            mapViewRef = null
-        }
-    }
-
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            MapView(ctx).apply {
-                isClickable = true
-                mapScaleBar.isVisible = false
-                setBuiltInZoomControls(false)
-                val tileCache = AndroidUtil.createTileCache(
-                    ctx,
-                    "bitaid_enroute_tiles",
-                    model.displayModel.tileSize,
-                    1f,
-                    model.frameBufferModel.overdrawFactor,
-                )
-                val mapFile = MapFile(File(mapFilePath))
-                val tileLayer = TileRendererLayer(
-                    tileCache,
-                    mapFile,
-                    model.mapViewPosition,
-                    AndroidGraphicFactory.INSTANCE,
-                ).apply {
-                    setXmlRenderTheme(MapsforgeThemes.DEFAULT)
-                }
-                layerManager.layers.add(tileLayer)
-                layerManager.layers.add(ScrimLayer(AndroidColor.argb(90, 25, 25, 28)))
-                mapViewRef = this
+        DisposableEffect(mapFilePaths) {
+            onDispose {
+                runCatching { mapViewRef?.destroyAll() }
+                mapViewRef = null
             }
-        },
+        }
+
+        AndroidView(
+            modifier = modifier,
+            factory = { ctx ->
+                MapView(ctx).apply {
+                    isClickable = true
+                    mapScaleBar.isVisible = false
+                    setBuiltInZoomControls(false)
+                    val tileCache = AndroidUtil.createTileCache(
+                        ctx,
+                        "bitaid_enroute_tiles",
+                        model.displayModel.tileSize,
+                        1f,
+                        model.frameBufferModel.overdrawFactor,
+                    )
+                    val mapDataStore = openMapDataStore(mapFilePaths)
+                    val tileLayer = TileRendererLayer(
+                        tileCache,
+                        mapDataStore,
+                        model.mapViewPosition,
+                        AndroidGraphicFactory.INSTANCE,
+                    ).apply {
+                        setXmlRenderTheme(MapsforgeThemes.DEFAULT)
+                    }
+                    layerManager.layers.add(tileLayer)
+                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(90, 25, 25, 28)))
+                    mapViewRef = this
+                }
+            },
         update = { mv ->
             val callerPt = LatLong(callerLat, callerLon)
             val centerPt = if (responderPos != null) {
@@ -338,5 +359,6 @@ internal fun OfflineMapsforgeEnRouteView(
             layers.add(FixedPixelCircle(callerPt, 10f, callerFill, callerStroke))
             mv.layerManager.redrawLayers()
         },
-    )
+        )
+    }
 }

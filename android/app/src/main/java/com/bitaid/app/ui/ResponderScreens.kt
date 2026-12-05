@@ -326,12 +326,12 @@ fun ResponderHomeBody(
                     .height(440.dp)
                     .clip(RoundedCornerShape(20.dp)),
             ) {
-                val installedPath = snap.offlineMap.installedMapPath
-                val inMapBounds = installedPath != null && mapCenter != null &&
-                    mapFileContains(installedPath, mapCenter.first, mapCenter.second)
-                if (installedPath != null && inMapBounds && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
+                val installedPaths = snap.offlineMap.installedMapPaths
+                val inMapBounds = installedPaths.isNotEmpty() && mapCenter != null &&
+                    mapFilesContain(installedPaths, mapCenter.first, mapCenter.second)
+                if (inMapBounds && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
                     OfflineMapsforgeReachView(
-                        mapFilePath = installedPath,
+                        mapFilePaths = installedPaths,
                         centerLat = mapCenter.first,
                         centerLon = mapCenter.second,
                         reachM = reachM,
@@ -549,12 +549,12 @@ fun ResponderHomeBody(
                             .fillMaxSize()
                             .background(BitaidBg),
                     ) {
-                        val installedPath = snap.offlineMap.installedMapPath
-                        val inMapBounds = installedPath != null && mapCenter != null &&
-                            mapFileContains(installedPath, mapCenter.first, mapCenter.second)
-                        if (installedPath != null && inMapBounds && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
+                        val installedPaths = snap.offlineMap.installedMapPaths
+                        val inMapBounds = installedPaths.isNotEmpty() && mapCenter != null &&
+                            mapFilesContain(installedPaths, mapCenter.first, mapCenter.second)
+                        if (inMapBounds && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
                             OfflineMapsforgeReachView(
-                                mapFilePath = installedPath,
+                                mapFilePaths = installedPaths,
                                 centerLat = mapCenter.first,
                                 centerLon = mapCenter.second,
                                 reachM = reachM,
@@ -671,48 +671,91 @@ fun ResponderHomeBody(
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = BitaidOrange)
                     }
                 }
-            } else if (mapState.installedMapPath == null ||
-                (mapCenter != null && !mapFileContains(mapState.installedMapPath, mapCenter.first, mapCenter.second))
-            ) {
-                val outsideCurrent = mapState.installedMapPath != null
-                val suggested = mapCenter?.let { OfflineMapStore.regionForPosition(it.first, it.second) }
-                    ?: OfflineMapStore.REGIONS.first()
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (outsideCurrent) {
-                        Text(
-                            text = "You're outside the ${mapState.installedRegionName ?: "installed"} map.",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = BitaidOrange,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            onDownloadRegionMap(
-                                suggested.id,
-                                suggested.name,
-                                suggested.defaultUrl,
-                                suggested.sha256,
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, BitaidBorder),
+            } else {
+                val installedPaths = mapState.installedMapPaths
+                val installedIds = mapState.installedMaps.mapTo(HashSet()) { it.id }
+                val outsideCurrent = installedPaths.isNotEmpty() &&
+                    mapCenter != null && !mapFilesContain(installedPaths, mapCenter.first, mapCenter.second)
+                val needsMap = installedPaths.isEmpty() || outsideCurrent
+                val matchingRegions = mapCenter?.let { OfflineMapStore.regionsForPosition(it.first, it.second) }
+                    .orEmpty()
+                val missingMatching = matchingRegions.filterNot { it.id in installedIds }
+                if (needsMap) {
+                    val suggestions = missingMatching.ifEmpty { listOf(OfflineMapStore.REGIONS.first()) }.take(3)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text(
-                            text = "Download offline street map (${suggested.name}, ~${suggested.approxMb} MB over Tor)",
-                            fontSize = 12.sp,
-                            color = BitaidDark,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        if (outsideCurrent) {
+                            Text(
+                                text = "You're outside the ${mapState.installedRegionName ?: "installed"} map.",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = BitaidOrange,
+                            )
+                        } else if (suggestions.size > 1) {
+                            Text(
+                                text = "Near a regional border — pick one or download both for full coverage:",
+                                fontSize = 11.sp,
+                                color = BitaidMuted,
+                            )
+                        }
+                        suggestions.forEach { reg ->
+                            OutlinedButton(
+                                onClick = {
+                                    onDownloadRegionMap(
+                                        reg.id,
+                                        reg.name,
+                                        reg.defaultUrl,
+                                        reg.sha256,
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, BitaidBorder),
+                            ) {
+                                Text(
+                                    text = "Download ${reg.name} (~${reg.approxMb} MB over Tor)",
+                                    fontSize = 12.sp,
+                                    color = BitaidDark,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                        if (!mapState.error.isNullOrBlank()) {
+                            Text(mapState.error, fontSize = 11.sp, color = BitaidRed)
+                        }
                     }
-                    if (!mapState.error.isNullOrBlank()) {
-                        Text(mapState.error, fontSize = 11.sp, color = BitaidRed)
+                } else if (mapState.installedMaps.size < 2 && missingMatching.isNotEmpty()) {
+                    val borderReg = missingMatching.first()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onDownloadRegionMap(
+                                    borderReg.id,
+                                    borderReg.name,
+                                    borderReg.defaultUrl,
+                                    borderReg.sha256,
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, BitaidBorder),
+                        ) {
+                            Text(
+                                text = "Near border: + Add ${borderReg.name} (~${borderReg.approxMb} MB)",
+                                fontSize = 11.sp,
+                                color = BitaidMuted,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }

@@ -209,11 +209,11 @@ internal fun EnRouteTakeoverScreen(
                     .height(310.dp)
                     .clip(RoundedCornerShape(20.dp)),
             ) {
-                val installedPath = snap.offlineMap.installedMapPath
-                val inBounds = installedPath != null && mapFileContains(installedPath, location.lat, location.lon)
-                if (installedPath != null && inBounds) {
+                val installedPaths = snap.offlineMap.installedMapPaths
+                val inBounds = installedPaths.isNotEmpty() && mapFilesContain(installedPaths, location.lat, location.lon)
+                if (inBounds) {
                     OfflineMapsforgeEnRouteView(
-                        mapFilePath = installedPath,
+                        mapFilePaths = installedPaths,
                         callerLat = location.lat,
                         callerLon = location.lon,
                         responderPos = responderPos,
@@ -283,11 +283,11 @@ internal fun EnRouteTakeoverScreen(
                         .fillMaxSize()
                         .background(BitaidBg),
                 ) {
-                    val installedPath = snap.offlineMap.installedMapPath
-                    val inBounds = installedPath != null && mapFileContains(installedPath, location.lat, location.lon)
-                    if (installedPath != null && inBounds) {
+                    val installedPaths = snap.offlineMap.installedMapPaths
+                    val inBounds = installedPaths.isNotEmpty() && mapFilesContain(installedPaths, location.lat, location.lon)
+                    if (inBounds) {
                         OfflineMapsforgeEnRouteView(
-                            mapFilePath = installedPath,
+                            mapFilePaths = installedPaths,
                             callerLat = location.lat,
                             callerLon = location.lon,
                             responderPos = responderPos,
