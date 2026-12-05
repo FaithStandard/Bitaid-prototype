@@ -1653,7 +1653,7 @@ internal fun BallotDueCard(
                             Triple(
                                 "JUSTIFIABLE_HOMICIDE",
                                 "Justifiable homicide (within aid bounds)",
-                                "Lethal force against an active lethal threat while that threat lasted to protect victims or responders. Permitted as aid under §11.6 — not a misconduct flag.",
+                                "Lethal force based on an honest, reasonable real-time read of imminent lethal danger from the responder's vantage point (e.g. uncooperative suspect making a sudden reach or hostile move in a high-stakes moment — no duty to wait for a weapon to clear). Within aid bounds (§11.6), not misconduct.",
                             ),
                             Triple(
                                 "PUNISHMENT",
@@ -1673,7 +1673,7 @@ internal fun BallotDueCard(
                             Triple(
                                 "MANSLAUGHTER",
                                 "Manslaughter (reckless / negligent killing)",
-                                "Unintended killing caused by reckless or negligent force off the aid path — e.g. firing blindly, obvious disregard for bystander safety, or lethal force against someone who was no lethal threat.",
+                                "Unintended killing from blatantly reckless or negligent force with no reasonable threat read from the responder's vantage point (e.g. firing blindly, obvious avoidable bystander risk per Q8, or lethal force against someone visibly compliant or uninvolved).",
                             ),
                             Triple(
                                 "MURDER",
