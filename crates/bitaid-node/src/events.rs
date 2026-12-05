@@ -36,6 +36,8 @@ pub enum Event {
         target_lon: Option<f64>,
         window_secs: u64,
     },
+    /// an early approximate alert prompt was withdrawn (e.g. exact location failed commitment check)
+    AlertWithdrawn { node: String, case: String },
     /// an alert matched the responder's `--auto-accept` policy and was accepted without prompting
     AutoAccepted {
         node: String,

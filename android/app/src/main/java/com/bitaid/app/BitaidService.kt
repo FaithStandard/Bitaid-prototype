@@ -88,6 +88,12 @@ class BitaidService : Service() {
     @Volatile
     private var ballotReminderSentForCase: String? = null
     @Volatile
+    private var ringingCaseId: String? = null
+    @Volatile
+    private var lastGpsFixMs: Long = 0L
+    @Volatile
+    private var lastGpsAccuracyM: Float = Float.MAX_VALUE
+    @Volatile
     private var restoredAfterBoot: Boolean = false
     private var volumeFlipDetector: VolumeFlipSosDetector? = null
 
@@ -425,6 +431,7 @@ class BitaidService : Service() {
                     val type = BitaidState.applyNativeEvent(json)
                     when (type) {
                         "Listening" -> {
+                            ringingCaseId = null
                             BitaidState.markT3Ready("responder")
                             startBatteryDutySession()
                             // Release continuous wakelock once idle; AlarmManager wakes briefly every 4 min.
@@ -475,15 +482,31 @@ class BitaidService : Service() {
                             BitaidState.recordM4Metric(
                                 "alert_delivery screen_off=$screenOff screen_off_secs=$offSecs"
                             )
-                            val (distM, posAge) = try {
-                                val obj = JSONObject(json)
-                                val d = if (obj.has("distance_m") && !obj.isNull("distance_m")) obj.optInt("distance_m") else null
-                                val a = if (obj.has("position_age_secs") && !obj.isNull("position_age_secs")) obj.optLong("position_age_secs") else null
-                                Pair(d, a)
-                            } catch (_: Exception) {
-                                Pair(null, null)
+                            val alertObj = runCatching { JSONObject(json) }.getOrNull()
+                            val alertCaseId = alertObj?.optString("case", "").orEmpty()
+                            val distM = if (alertObj != null && alertObj.has("distance_m") && !alertObj.isNull("distance_m")) {
+                                alertObj.optInt("distance_m")
+                            } else {
+                                null
                             }
-                            postAlertNotification(distM, posAge)
+                            val posAge = if (alertObj != null && alertObj.has("position_age_secs") && !alertObj.isNull("position_age_secs")) {
+                                alertObj.optLong("position_age_secs")
+                            } else {
+                                null
+                            }
+                            val isApprox = alertObj == null || !alertObj.has("target_lat") || alertObj.isNull("target_lat")
+                            postAlertNotification(
+                                caseId = alertCaseId,
+                                distanceM = distM,
+                                positionAgeSecs = posAge,
+                                approximate = isApprox,
+                            )
+                        }
+                        "AlertWithdrawn" -> {
+                            ringingCaseId = null
+                            EmergencyAlarm.stop(this)
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            nm.cancel(ALERT_NOTIF_ID)
                         }
                         "AutoAccepted" -> {
                             val distM = try {
@@ -495,6 +518,7 @@ class BitaidService : Service() {
                             updateNotification("Accepted automatically (within $distM m)")
                         }
                         "Location" -> {
+                            ringingCaseId = null
                             updateNotification("Responding — location verified")
                             // Switch to high-rate GPS while en route so Q5 arrival fires promptly.
                             startDutyLocationUpdates(highRate = true)
@@ -510,6 +534,15 @@ class BitaidService : Service() {
                             if (bp != null) {
                                 postBallotNotification(bp.remainingSecs, reminder = false)
                                 updateNotification("Case resolved — submit your Incident report")
+                            }
+                            // Caller side: stop local recording cleanly after a 30 s post-resolution
+                            // tail so the final segment flushes into the single BCAEN commitment.
+                            if (BitaidState.snapshot.callerActiveCase != null) {
+                                worker.schedule(
+                                    { RecordingService.stop(applicationContext) },
+                                    30L,
+                                    TimeUnit.SECONDS,
+                                )
                             }
                         }
                         "BallotTick" -> {
@@ -881,7 +914,12 @@ class BitaidService : Service() {
         return best
     }
 
-    private fun postAlertNotification(distanceM: Int?, positionAgeSecs: Long?) {
+    private fun postAlertNotification(
+        caseId: String,
+        distanceM: Int?,
+        positionAgeSecs: Long?,
+        approximate: Boolean = false,
+    ) {
         val pi = PendingIntent.getActivity(
             this,
             1,
@@ -890,12 +928,13 @@ class BitaidService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val approxPrefix = if (approximate) "Approx. " else "About "
         val body = when {
             distanceM != null && (positionAgeSecs ?: 0L) >= 120L -> {
                 val mins = (positionAgeSecs ?: 0L) / 60L
-                "About $distanceM m from where you were $mins min ago — tap to review"
+                "${approxPrefix}$distanceM m from where you were $mins min ago — tap to review"
             }
-            distanceM != null -> "About $distanceM m away — tap to accept or decline"
+            distanceM != null -> "${approxPrefix}$distanceM m away — tap to accept or decline"
             else -> "Tap to review and accept or decline"
         }
         val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
@@ -909,8 +948,14 @@ class BitaidService : Service() {
             .setContentIntent(pi)
             .setFullScreenIntent(pi, true)
             .build()
-        EmergencyAlarm.start(this)
-        BitaidState.recordM4Metric("ringing at ${System.currentTimeMillis()}")
+        // Idempotent per case: a second Alert update (exact distance after early approximate ring)
+        // updates the notification text without restarting EmergencyAlarm or double-logging.
+        val isNewAlarm = caseId.isBlank() || ringingCaseId != caseId
+        if (isNewAlarm) {
+            ringingCaseId = caseId.ifBlank { null }
+            EmergencyAlarm.start(this)
+            BitaidState.recordM4Metric("ringing at ${System.currentTimeMillis()}")
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(ALERT_NOTIF_ID, notif)
     }
@@ -1092,6 +1137,17 @@ class BitaidService : Service() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         val listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
+                val nowMs = SystemClock.elapsedRealtime()
+                val isGpsLike = loc.provider == LocationManager.GPS_PROVIDER ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && loc.provider == LocationManager.FUSED_PROVIDER && loc.accuracy <= 50f)
+                if (isGpsLike) {
+                    lastGpsFixMs = nowMs
+                    lastGpsAccuracyM = loc.accuracy
+                } else if (highRate && (nowMs - lastGpsFixMs) < 30_000L && loc.accuracy > lastGpsAccuracyM) {
+                    // During an active case, ignore coarser ±100 m network fixes when a fresh
+                    // (< 30 s) GPS fix is already active so live tracks stay clean.
+                    return
+                }
                 val ageMs = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000L
                 val atSecs = ((System.currentTimeMillis() - ageMs).coerceAtLeast(0L)) / 1000L
                 BitaidState.recordFix(loc.latitude, loc.longitude, loc.accuracy, atSecs)
