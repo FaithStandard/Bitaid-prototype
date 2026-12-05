@@ -219,6 +219,7 @@ internal fun EnRouteTakeoverScreen(
                         responderPos = responderPos,
                         distanceM = distM,
                         modifier = Modifier.fillMaxSize(),
+                        otherSeats = snap.seatPositions.values.map { it.lat to it.lon },
                     )
                     Text(
                         text = "© OpenStreetMap contributors",
@@ -293,6 +294,7 @@ internal fun EnRouteTakeoverScreen(
                             responderPos = responderPos,
                             distanceM = distM,
                             modifier = Modifier.fillMaxSize(),
+                            otherSeats = snap.seatPositions.values.map { it.lat to it.lon },
                         )
                     } else {
                         EnRouteFallbackCanvas(
@@ -463,17 +465,54 @@ internal fun EnRouteTakeoverScreen(
             // Manual "I'm here" on-scene claim (§11.5): sends OnScene with the current signed fix
             // even if indoor/network accuracy failed the automatic Q5 threshold.
             var claimedOnScene by remember(location.caseId) { mutableStateOf(false) }
+            var confirmFarClaim by remember(location.caseId) { mutableStateOf(false) }
             val onSceneNow = claimedOnScene || snap.callerOnSceneCount > 0
+            val hasRealFix = com.bitaid.app.BitaidState.lastFixAtSecs > 0L &&
+                com.bitaid.app.BitaidState.lastFixLat.isFinite() &&
+                com.bitaid.app.BitaidState.lastFixLon.isFinite() &&
+                !(com.bitaid.app.BitaidState.lastFixLat == 0.0 && com.bitaid.app.BitaidState.lastFixLon == 0.0)
+            val sendClaimNow: () -> Unit = {
+                val lat = com.bitaid.app.BitaidState.lastFixLat
+                val lon = com.bitaid.app.BitaidState.lastFixLon
+                val acc = com.bitaid.app.BitaidState.lastFixAccuracyM
+                val at = com.bitaid.app.BitaidState.lastFixAtSecs
+                NativeBridge.sendClaimOnScene(location.caseId, lat, lon, acc, at)
+                claimedOnScene = true
+            }
+            if (confirmFarClaim) {
+                AlertDialog(
+                    onDismissRequest = { confirmFarClaim = false },
+                    title = { Text("You look > 150 m away") },
+                    text = {
+                        Text(
+                            "Your GPS reads about ${distM ?: "?"} m from the caller. " +
+                                "Only claim on-scene if you are physically with the caller (e.g. indoor GPS drift).",
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmFarClaim = false
+                            sendClaimNow()
+                        }) {
+                            Text("Yes, I'm here", color = BitaidOrange, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmFarClaim = false }) {
+                            Text("Cancel", color = BitaidMuted)
+                        }
+                    },
+                )
+            }
             Button(
                 onClick = {
-                    val lat = if (com.bitaid.app.BitaidState.lastFixLat.isFinite()) com.bitaid.app.BitaidState.lastFixLat else location.lat
-                    val lon = if (com.bitaid.app.BitaidState.lastFixLon.isFinite()) com.bitaid.app.BitaidState.lastFixLon else location.lon
-                    val acc = com.bitaid.app.BitaidState.lastFixAccuracyM
-                    val at = if (com.bitaid.app.BitaidState.lastFixAtSecs > 0L) com.bitaid.app.BitaidState.lastFixAtSecs else (System.currentTimeMillis() / 1000L)
-                    NativeBridge.sendClaimOnScene(location.caseId, lat, lon, acc, at)
-                    claimedOnScene = true
+                    if (distM != null && distM > 150L) {
+                        confirmFarClaim = true
+                    } else {
+                        sendClaimNow()
+                    }
                 },
-                enabled = !onSceneNow,
+                enabled = !onSceneNow && hasRealFix,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp),
@@ -481,12 +520,16 @@ internal fun EnRouteTakeoverScreen(
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (onSceneNow) BitaidGreen else BitaidDark,
                     contentColor = Color.White,
-                    disabledContainerColor = BitaidGreen.copy(alpha = 0.85f),
-                    disabledContentColor = Color.White,
+                    disabledContainerColor = if (onSceneNow) BitaidGreen.copy(alpha = 0.85f) else BitaidBorder,
+                    disabledContentColor = if (onSceneNow) Color.White else BitaidMuted,
                 ),
             ) {
                 Text(
-                    text = if (onSceneNow) "✓ On scene (arrival anchored)" else "📍 I'm here (mark on scene)",
+                    text = when {
+                        onSceneNow -> "✓ On scene (arrival anchored)"
+                        !hasRealFix -> "Waiting for GPS fix to mark on scene…"
+                        else -> "📍 I'm here (mark on scene)"
+                    },
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                 )
@@ -651,7 +694,7 @@ private fun EnRouteFallbackCanvas(
     }
 }
 
-private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+internal fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
     val r = 6_371_000.0
     val dLat = Math.toRadians(lat2 - lat1)
     val dLon = Math.toRadians(lon2 - lon1)

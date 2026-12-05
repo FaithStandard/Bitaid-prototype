@@ -149,8 +149,8 @@ internal fun OfflineMapsforgeReachView(
                         setXmlRenderTheme(MapsforgeThemes.DEFAULT)
                     }
                     layerManager.layers.add(tileLayer)
-                    // Index 1: #19191C at 40% alpha scrim over bright street tiles
-                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(102, 25, 25, 28)))
+                    // Index 1: pure black transparent scrim (no grey floor lift, preserves map contrast)
+                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(82, 0, 0, 0)))
                     mapViewRef = this
                 }
             },
@@ -255,6 +255,7 @@ internal fun OfflineMapsforgeEnRouteView(
     responderPos: Pair<Double, Double>?,
     distanceM: Long?,
     modifier: Modifier = Modifier,
+    otherSeats: List<Pair<Double, Double>> = emptyList(),
 ) {
     val context = LocalContext.current
     if (mapsforgeInit.compareAndSet(false, true)) {
@@ -295,7 +296,7 @@ internal fun OfflineMapsforgeEnRouteView(
                         setXmlRenderTheme(MapsforgeThemes.DEFAULT)
                     }
                     layerManager.layers.add(tileLayer)
-                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(90, 25, 25, 28)))
+                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(72, 0, 0, 0)))
                     mapViewRef = this
                 }
             },
@@ -339,6 +340,21 @@ internal fun OfflineMapsforgeEnRouteView(
                     setStyle(Style.STROKE)
                 }
                 layers.add(FixedPixelCircle(respPt, 9f, respFill, respStroke))
+            }
+
+            if (otherSeats.isNotEmpty()) {
+                val peerFill = gf.createPaint().apply {
+                    color = AndroidColor.rgb(33, 150, 243)
+                    setStyle(Style.FILL)
+                }
+                val peerStroke = gf.createPaint().apply {
+                    color = AndroidColor.WHITE
+                    strokeWidth = 3f
+                    setStyle(Style.STROKE)
+                }
+                otherSeats.forEach { (la, lo) ->
+                    layers.add(FixedPixelCircle(LatLong(la, lo), 7f, peerFill, peerStroke))
+                }
             }
 
             // Caller verified beacon

@@ -9273,6 +9273,10 @@ fn caller(mut n: Node) -> i32 {
         sent_on_scene: false,
         sent_resolve: false,
         cancelled: false,
+        initial_pos: None,
+        last_pos_sent: None,
+        last_pos_log: None,
+        last_pos_rx_log: None,
     });
     n.pump_active_channel();
 
@@ -10473,6 +10477,10 @@ fn responder(mut n: Node) -> i32 {
         sent_on_scene: false,
         sent_resolve: false,
         cancelled: false,
+        initial_pos: (pos_at_secs > 0).then_some((lat, lon, pos_accuracy_m as f32, pos_at_secs)),
+        last_pos_sent: None,
+        last_pos_log: None,
+        last_pos_rx_log: None,
     });
     n.pump_active_channel();
 

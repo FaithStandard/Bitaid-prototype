@@ -116,6 +116,12 @@ pub struct ActiveChannelPump {
     pub sent_on_scene: bool,
     pub sent_resolve: bool,
     pub cancelled: bool,
+    /// Optional initial responder fix `(lat, lon, accuracy_m, at_secs)` carried into seating so
+    /// stationary responders already near the caller publish `"pos"` and verify on-scene at once.
+    pub initial_pos: Option<(f64, f64, f32, u64)>,
+    pub last_pos_sent: Option<(f64, f64, Instant)>,
+    pub last_pos_log: Option<Instant>,
+    pub last_pos_rx_log: Option<Instant>,
 }
 
 /// Blocks a sender's claimed height may run ahead of this node's chain.
@@ -1587,6 +1593,10 @@ impl Node {
                                                         );
                                                         if now_on && !was_on {
                                                             let cnt = ch.resolved.on_scene_count();
+                                                            self.log(&format!(
+                                                                "seat {} verified on scene (Q5, ±{acc:.0} m)",
+                                                                crate::pre(&env.sender, 12)
+                                                            ));
                                                             crate::events::emit(
                                                                 crate::events::Event::SeatOnScene {
                                                                     node: self.name.clone(),
@@ -1595,6 +1605,19 @@ impl Node {
                                                                     on_scene_count: cnt,
                                                                 },
                                                             );
+                                                        }
+                                                        if env.sender != ch.me {
+                                                            let now_inst = Instant::now();
+                                                            if ch.last_pos_rx_log.map_or(true, |t| {
+                                                                now_inst.duration_since(t)
+                                                                    >= Duration::from_secs(30)
+                                                            }) {
+                                                                ch.last_pos_rx_log = Some(now_inst);
+                                                                self.log(&format!(
+                                                                    "scene pos received from {} ({la:.5}, {lo:.5}, ±{acc:.0} m)",
+                                                                    crate::pre(&env.sender, 12)
+                                                                ));
+                                                            }
                                                         }
                                                         if now_on
                                                             && env.sender == ch.me
@@ -1771,6 +1794,145 @@ impl Node {
                 self.log(&format!(
                     "sent anchored OnScene claim (manual I'm here, ±{acc:.0} m)"
                 ));
+            }
+        }
+
+        // 4b. Drain live responder GPS fixes while seated: verify Q5 on-scene locally (without
+        // waiting for our own gossip echo) and publish throttled signed `"pos"` scene events so
+        // the caller and other seats verify arrival and see live responder positions (§11.5).
+        if ch.seats.contains(&ch.me) {
+            let mut latest_fix: Option<(f64, f64, f32, u64)> = ch.initial_pos.take().filter(|(la, lo, acc, _)| {
+                la.is_finite()
+                    && lo.is_finite()
+                    && (-90.0..=90.0).contains(la)
+                    && (-180.0..=180.0).contains(lo)
+                    && acc.is_finite()
+                    && *acc >= 0.0
+            });
+            while let Some(crate::commands::Command::Position {
+                lat,
+                lon,
+                accuracy_m,
+                at,
+            }) = crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::Position { .. })
+            }) {
+                if lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                    && accuracy_m.is_finite()
+                    && accuracy_m >= 0.0
+                {
+                    latest_fix = Some((lat, lon, accuracy_m, at));
+                }
+            }
+            if let Some((la, lo, acc, raw_at)) = latest_fix {
+                let at_ts = if raw_at > 0 { raw_at } else { now_ts };
+                if let Some((alat, alon)) = ch.alert_point {
+                    let was_on = ch.resolved.is_on_scene(&ch.me);
+                    let now_on = ch.resolved.record_position(
+                        &ch.me,
+                        crate::scene::SignedPos {
+                            lat: la,
+                            lon: lo,
+                            accuracy_m: acc,
+                            at_secs: at_ts,
+                        },
+                        now_ts,
+                        alat,
+                        alon,
+                    );
+                    if now_on && !was_on {
+                        let cnt = ch.resolved.on_scene_count();
+                        self.log(&format!(
+                            "seat {} verified on scene (local Q5, ±{acc:.0} m)",
+                            crate::pre(&ch.me, 12)
+                        ));
+                        crate::events::emit(crate::events::Event::SeatOnScene {
+                            node: self.name.clone(),
+                            case: ch.case_id.clone(),
+                            seat: ch.me.clone(),
+                            on_scene_count: cnt,
+                        });
+                    }
+                    if now_on && !ch.sent_on_scene {
+                        ch.sent_on_scene = true;
+                        self.send_case(
+                            &ch.case_id,
+                            &[],
+                            Msg::OnScene {
+                                case_id: ch.case_id.clone(),
+                                lat: la,
+                                lon: lo,
+                                accuracy_m: acc,
+                                at_secs: at_ts,
+                            },
+                            false,
+                        );
+                        self.log(&format!(
+                            "sent anchored OnScene attestation (Q5 within 150 m, ±{acc:.0} m)"
+                        ));
+                    }
+                }
+                if let Some(sk) = ch.scene_key.as_ref() {
+                    let now_inst = Instant::now();
+                    let on_scene = ch.resolved.is_on_scene(&ch.me);
+                    let should_send = match ch.last_pos_sent {
+                        None => true,
+                        Some((prev_la, prev_lo, prev_t)) => {
+                            let elapsed = now_inst.duration_since(prev_t);
+                            let moved_m = crate::scene::haversine_m(la, lo, prev_la, prev_lo);
+                            if elapsed < Duration::from_secs(crate::scene::POS_MIN_INTERVAL_SECS) {
+                                false
+                            } else if moved_m > 10.0 {
+                                true
+                            } else if !on_scene {
+                                elapsed >= Duration::from_secs(10)
+                            } else {
+                                elapsed >= Duration::from_secs(30)
+                            }
+                        }
+                    };
+                    if should_send {
+                        let payload = serde_json::json!({
+                            "lat": la,
+                            "lon": lo,
+                            "accuracy_m": acc,
+                            "at": at_ts,
+                        })
+                        .to_string();
+                        if payload.len() <= crate::scene::COORD_TEXT_MAX_BYTES {
+                            let sealed = crate::scene::seal_channel(
+                                sk,
+                                &ch.case_id,
+                                "scene",
+                                payload.as_bytes(),
+                            );
+                            self.send_case(
+                                &ch.case_id,
+                                &[],
+                                Msg::SceneEvent {
+                                    case_id: ch.case_id.clone(),
+                                    kind: "pos".into(),
+                                    sealed,
+                                    byte_len: payload.len() as u16,
+                                    voice_secs: 0,
+                                },
+                                false,
+                            );
+                            ch.last_pos_sent = Some((la, lo, now_inst));
+                            if ch.last_pos_log.map_or(true, |t| {
+                                now_inst.duration_since(t) >= Duration::from_secs(30)
+                            }) {
+                                ch.last_pos_log = Some(now_inst);
+                                self.log(&format!(
+                                    "scene pos sent ({la:.5}, {lo:.5}, ±{acc:.0} m)"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
 

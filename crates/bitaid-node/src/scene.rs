@@ -33,6 +33,10 @@ pub const STILL_MAX_BYTES: usize = 60_000;
 pub const STILL_MIN_INTERVAL_SECS: u64 = 15;
 /// Hard cap on stills per sender/seat per case.
 pub const STILL_MAX_PER_CASE: u32 = 20;
+/// Minimum interval between signed `"pos"` updates per seat bucket (seconds).
+pub const POS_MIN_INTERVAL_SECS: u64 = 8;
+/// Hard cap on signed `"pos"` updates per seat per case (1 hour at 10 s).
+pub const POS_MAX_PER_CASE: u32 = 360;
 /// Max delegated `UnitMember` devices a single seated unit may add per case.
 pub const MAX_UNIT_MEMBERS_PER_SEAT: usize = 8;
 /// Hard cap on client-reported GPS accuracy (metres) used in Q5 speed and on-scene radius checks.
@@ -302,6 +306,8 @@ struct SenderBucket {
     last_voice_ts: Option<u64>,
     last_still_ts: Option<u64>,
     total_stills: u32,
+    last_pos_ts: Option<u64>,
+    total_pos: u32,
 }
 
 impl SenderBucket {
@@ -313,6 +319,8 @@ impl SenderBucket {
             last_voice_ts: None,
             last_still_ts: None,
             total_stills: 0,
+            last_pos_ts: None,
+            total_pos: 0,
         }
     }
 
@@ -353,6 +361,20 @@ impl SenderBucket {
         }
         self.last_still_ts = Some(now_ts);
         self.total_stills += 1;
+        true
+    }
+
+    fn take_pos(&mut self, now_ts: u64) -> bool {
+        if self.total_pos >= POS_MAX_PER_CASE {
+            return false;
+        }
+        if let Some(prev) = self.last_pos_ts {
+            if now_ts.saturating_sub(prev) < POS_MIN_INTERVAL_SECS {
+                return false;
+            }
+        }
+        self.last_pos_ts = Some(now_ts);
+        self.total_pos += 1;
         true
     }
 }
@@ -425,6 +447,16 @@ impl ChannelRateLimiter {
                 .entry(bucket_key.to_string())
                 .or_insert_with(|| SenderBucket::new(now_ts));
             return bucket.take_still(now_ts);
+        }
+        if kind == "pos" {
+            if byte_len == 0 || byte_len > COORD_TEXT_MAX_BYTES {
+                return false;
+            }
+            let bucket = self
+                .buckets
+                .entry(bucket_key.to_string())
+                .or_insert_with(|| SenderBucket::new(now_ts));
+            return bucket.take_pos(now_ts);
         }
         // Priority tactical button calls (hold/challenge/shots/bang/taser) are small and bypass
         // text burst exhaustion, still capped at COORD_TEXT_MAX_BYTES.
@@ -707,7 +739,7 @@ mod tests {
         assert!(!rl.allow_coord_post("r1", true, 40, 1003));
 
         // UnitMember traffic charged to parent seat's bucket ("r1") cannot bypass burst!
-        assert!(!rl.allow_scene_event("r1", true, "pos", 40, 0, 1003));
+        assert!(!rl.allow_scene_event("r1", true, "clear", 40, 0, 1003));
         // Priority safety call ("hold") still gets through even when text bucket is empty
         assert!(rl.allow_scene_event("r1", true, "hold", 16, 0, 1003));
 
@@ -950,5 +982,29 @@ mod tests {
         }
         // Past STILL_MAX_PER_CASE is rejected even after waiting
         assert!(!rl.allow_scene_event("caller1", true, "still", 10_000, 0, t + 600));
+    }
+
+    #[test]
+    fn scene_pos_has_own_bucket_and_does_not_starve_text() {
+        let mut rl = ChannelRateLimiter::default();
+        assert!(!rl.allow_scene_event("standby1", false, "pos", 64, 0, 1000));
+        assert!(rl.allow_scene_event("seat1", true, "pos", 64, 0, 1000));
+        // Second pos within POS_MIN_INTERVAL_SECS is rejected
+        assert!(!rl.allow_scene_event(
+            "seat1",
+            true,
+            "pos",
+            64,
+            0,
+            1000 + POS_MIN_INTERVAL_SECS - 1
+        ));
+        // 70 pos updates (more than COORD_MAX_PER_CASE=60) all succeed at 10 s cadence
+        let mut t = 1000;
+        for _ in 1..70 {
+            t += 10;
+            assert!(rl.allow_scene_event("seat1", true, "pos", 64, 0, t));
+        }
+        // Text/tactical calls are still completely unstarved
+        assert!(rl.allow_scene_event("seat1", true, "clear", 16, 0, t + 1));
     }
 }
