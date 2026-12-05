@@ -282,7 +282,7 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
         { cat "$WIN/app_light.txt"; [ -n "$PAIR_TOK" ] && echo "Pair: $PAIR_TOK"; } \
           | qrencode -s 6 -o "$WIN/app_light_qr.png"
       fi
-      echo "APP_LIGHT QR written to app_light_qr.png"
+      echo "APP_LIGHT QR written to app_light_qr.png (this QR pairs ONE phone; for another, run PC_26)"
     fi
     echo "APP_LIGHT (Settings; also in app_light.txt):"; sed 's/^/  /' "$WIN/app_light.txt"
   fi
@@ -298,6 +298,28 @@ pair)
   mkdir -p "$HOME/bitaid-light"; touch "$HOME/bitaid-light/own.keys"
   if ! grep -qx "$KEY" "$HOME/bitaid-light/own.keys"; then echo "$KEY" >> "$HOME/bitaid-light/own.keys"; fi
   if grep -qx "$KEY" "$HOME/bitaid-light/own.keys"; then echo "paired ✓ (${KEY%"${KEY#????????}"}…)"; else echo "PAIR_FAILED: could not verify key in own.keys"; exit 1; fi
+  ;;
+newpair)
+  # mint a fresh one-time pairing token for an additional phone (no Core restart needed) and
+  # regenerate app_light_qr.png with it (wallet RPC + token piped only into qrencode).
+  if [ ! -s "$WIN/app_light.txt" ]; then echo "NEWPAIR_FAILED: $WIN/app_light.txt missing — start PC_20 first"; exit 1; fi
+  mkdir -p "$HOME/bitaid-light"
+  PAIR_TOK=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+  (umask 077; printf '%s %s\n' "$PAIR_TOK" "$(date +%s)" >> "$HOME/bitaid-light/pending_pair.tok")
+  ONION=$(cat "$L/onion.txt" 2>/dev/null || true)
+  if command -v qrencode >/dev/null 2>&1; then
+    if [ "$CHAIN" != public ] && [ "$CHAIN" != mainnet ] && [ -n "$ONION" ] && [ -n "${PASS:-}" ]; then
+      { cat "$WIN/app_light.txt"; echo "Wallet: http://bitaid:$PASS@$ONION:18443"; echo "Pair: $PAIR_TOK"; } \
+        | qrencode -s 6 -o "$WIN/app_light_qr.png"
+    else
+      { cat "$WIN/app_light.txt"; echo "Pair: $PAIR_TOK"; } \
+        | qrencode -s 6 -o "$WIN/app_light_qr.png"
+    fi
+    echo "NEW_PAIR_QR written to app_light_qr.png (pairs ONE additional phone; no restart needed)"
+  else
+    echo "NEWPAIR_FAILED: qrencode not installed"
+    exit 1
+  fi
   ;;
 alert)
   # the app's run (APP=1): a caller on this machine at the position the app was set to, once the app

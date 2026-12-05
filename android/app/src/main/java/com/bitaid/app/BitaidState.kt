@@ -624,6 +624,14 @@ object BitaidState {
                         cur
                     }
                 }
+                "AlertWithdrawn" -> {
+                    val cid = obj.optString("case")
+                    val line = "[app] alert ${cid.take(8)} withdrawn (location check failed)"
+                    cur.copy(
+                        alert = if (cur.alert?.caseId == cid) null else cur.alert,
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
                 "AlertPassed" -> {
                     // the role passed on this alert; if the app had already shown it as joined (an
                     // accept tapped after the joining window closed), undo that and say why

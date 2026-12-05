@@ -388,6 +388,8 @@ impl EvidenceStreamer {
             let mut segments_uploaded = 0usize;
             let mut backoff_secs = 1u64;
             let mut next_retry_at = std::time::Instant::now();
+            let mut rate_window_start = std::time::Instant::now();
+            let mut rate_window_bytes = 0u64;
             let mut flush_reply: Option<std::sync::mpsc::Sender<StreamedEvidenceSummary>> = None;
             let mut flush_deadline: Option<std::time::Instant> = None;
             let mut post_close_deadline: Option<std::time::Instant> = None;
@@ -515,6 +517,7 @@ impl EvidenceStreamer {
                             }
                         }
                         if any_ok {
+                            rate_window_bytes += blob.len() as u64;
                             let done = pending.pop_front().unwrap();
                             let _ = std::fs::remove_file(&done.spool);
                             if let Some(d) = done.spool.parent() {
@@ -530,6 +533,20 @@ impl EvidenceStreamer {
                             backoff_secs = (backoff_secs * 2).min(15);
                         }
                     }
+                }
+
+                // Log measured BCAEN upload rate & backlog every 60 s while active.
+                if rate_window_start.elapsed() >= std::time::Duration::from_secs(60) {
+                    let secs = rate_window_start.elapsed().as_secs_f64().max(1.0);
+                    let kbps = ((rate_window_bytes as f64) * 8.0 / 1000.0) / secs;
+                    if rate_window_bytes > 0 || !pending.is_empty() {
+                        crate::say!(
+                            "[{node_name}] BCAEN upload {kbps:.0} kbps, backlog {}",
+                            pending.len()
+                        );
+                    }
+                    rate_window_start = std::time::Instant::now();
+                    rate_window_bytes = 0;
                 }
 
                 if let Some(deadline) = flush_deadline {

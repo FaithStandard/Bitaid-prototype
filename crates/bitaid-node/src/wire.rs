@@ -225,6 +225,9 @@ pub enum Msg {
         /// responders who accepted (Specification §13): the cell alone is broadcast
         #[serde(default)]
         place: String,
+        /// Caller unix-epoch millisecond timestamp when the alert was sent (for latency diagnostics).
+        #[serde(default)]
+        sent_ms: u64,
     },
     /// Caller to one responder whose acceptance it checked: the exact location the alert committed
     /// to, sealed to that responder (latitude, longitude and the commitment's salt, as JSON)

@@ -295,7 +295,7 @@ impl TipSource for LinkTipSource {
             if left.is_zero() {
                 return Err(format!("tip source {} timed out", crate::pre(&self.signer_pubkey, 12)));
             }
-            let Some((lid, env)) = self.link.recv_answer(left) else {
+            let Some((lid, env)) = self.link.recv_answer_for(&req_id, left) else {
                 return Err(format!("tip source {} timed out", crate::pre(&self.signer_pubkey, 12)));
             };
             if lid != link_id {
@@ -544,7 +544,7 @@ impl CoreLight {
             if left.is_zero() {
                 return Err("anchor LightAsk timed out waiting for Core answer".into());
             }
-            let Some((lid, env)) = link.recv_answer(left) else {
+            let Some((lid, env)) = link.recv_answer_for(&req_id, left) else {
                 return Err("anchor LightAsk timed out waiting for Core answer".into());
             };
             if lid != link_id {
@@ -1376,7 +1376,7 @@ impl CoreLight {
             if left.is_zero() {
                 return Err("LightAsk timed out waiting for Core answer".into());
             }
-            let Some((lid, env)) = self.link.recv_answer(left) else {
+            let Some((lid, env)) = self.link.recv_answer_for(&req_id, left) else {
                 return Err("LightAsk timed out waiting for Core answer".into());
             };
             if lid != link_id {

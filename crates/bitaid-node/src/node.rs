@@ -200,6 +200,8 @@ pub struct Node {
     /// Per-case streaming BCAEN uploaders (§8) and pre-roster segment buffers.
     pub(crate) evidence_archivists: HashMap<String, Vec<String>>,
     pub(crate) evidence_streamers: HashMap<String, crate::blossom::EvidenceStreamer>,
+    /// Cases whose `Msg::Evidence` has already been committed; never spawn a second streamer for them.
+    pub(crate) evidence_committed: std::collections::HashSet<String>,
     pending_segments: HashMap<String, VecDeque<(String, String)>>,
     /// Active seated-case coord + scene channel pump (runs on every `Node::pull`).
     pub(crate) active_channel: Option<ActiveChannelPump>,
@@ -575,6 +577,7 @@ impl Node {
             pending_stills: HashMap::new(),
             evidence_archivists: HashMap::new(),
             evidence_streamers: HashMap::new(),
+            evidence_committed: std::collections::HashSet::new(),
             pending_segments: HashMap::new(),
             active_channel: None,
             observer: None,
@@ -2187,6 +2190,16 @@ impl Node {
             .collect();
 
         for cid in ready_cases {
+            if self.evidence_committed.contains(&cid) {
+                if let Some(dropped) = self.pending_segments.remove(&cid) {
+                    self.log(&format!(
+                        "BCAEN evidence already committed for {}; dropping {} late segment(s)",
+                        crate::pre(&cid, 8),
+                        dropped.len()
+                    ));
+                }
+                continue;
+            }
             if !self.evidence_streamers.contains_key(&cid) {
                 if let (Some(&ck), Some(arch)) = (
                     self.case_keys.get(&cid),

@@ -8342,6 +8342,10 @@ fn caller(mut n: Node) -> i32 {
     }
     // the exact location stays with the caller; the alert broadcasts its cell and a commitment to it
     let salt = hex::encode(rand::random::<[u8; 16]>());
+    let sent_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     let alert = Msg::Alert {
         case_id: case_hex.clone(),
         cell: cell.clone(),
@@ -8349,6 +8353,7 @@ fn caller(mut n: Node) -> i32 {
         template: template.clone(),
         pre_trigger: hex::encode([0u8; 32]),
         place: case::place_commitment(&case_hex, lat, lon, &salt),
+        sent_ms,
     };
     let alert_t = Instant::now();
     let fine_cell = cell_of(lat, lon);
@@ -8363,10 +8368,6 @@ fn caller(mut n: Node) -> i32 {
         alert.clone(),
         None,
     );
-    let sent_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
     n.log(&format!("alert sent at {sent_ms}"));
     n.log(&format!("ALERT case {} in H3 cell {cell}", crate::pre(&case_hex, 8)));
     crate::events::emit(crate::events::Event::CallerActive {
@@ -9050,16 +9051,50 @@ fn caller(mut n: Node) -> i32 {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as u32;
-            let _ = cl.sync_once_at(
-                vec![],
-                vec![fop.to_string()],
-                None,
-                0,
-                Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
-                now_ts,
-            );
-            if let Err(e) = cl.sign_gate(&[], &[fop]) {
+            // A responder is already seated and on the way: a transient tip-source timeout must not
+            // end the case. Retry the gate (refreshing each time) before giving up, and if it still
+            // fails, tell the seats so they are released instead of waiting for an incident.
+            let mut gate_err = None;
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    n.log(&format!("sign gate attempt {} failed; retrying", attempt));
+                    n.pull(Duration::from_secs(5));
+                }
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as u32;
+                let _ = cl.sync_once_at(
+                    vec![],
+                    vec![fop.to_string()],
+                    None,
+                    0,
+                    Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+                    now_ts,
+                );
+                match cl.sign_gate(&[], &[fop]) {
+                    Ok(_) => {
+                        gate_err = None;
+                        break;
+                    }
+                    Err(e) => gate_err = Some(e),
+                }
+            }
+            let _ = now_ts;
+            if let Some(e) = gate_err {
                 n.check("light client sign gate verified before pre-signing", false, &e);
+                let h = crate::light_client::ChainSource::height(cl);
+                n.send_case(
+                    &c,
+                    &[],
+                    Msg::Cancel {
+                        case_id: c.clone(),
+                        at_height: h,
+                        reason: "caller aborted before pre-signing (chain check failed)".into(),
+                    },
+                    true,
+                );
+                n.pull(Duration::from_secs(3));
                 return n.summary();
             }
         }
@@ -9430,53 +9465,11 @@ fn caller(mut n: Node) -> i32 {
         );
         n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
     }
-    // Always commit live recorded footage if any segments were queued — even on cancel-after-seat,
-    // since misuse findings can depend on it. Commit the Merkle root + chunk count over ALL sealed
-    // chunks so chunks uploaded after close (or handed over from the phone) verify against it.
-    if let Some(streamer) = n.evidence_streamers.remove(&c) {
-        let queued = streamer.queued_count();
-        let sum = streamer.finish();
-        if sum.total_chunks > 0 {
-            let decl = format!("caller_merkle:{}:{}", sum.merkle_root, sum.total_chunks);
-            n.check(
-                &format!(
-                    "BCAEN live footage: {}/{} chunks uploaded from {} segment(s), merkle_root={}",
-                    sum.blobs.len(),
-                    sum.total_chunks,
-                    sum.segments_uploaded,
-                    crate::pre(&sum.merkle_root, 16)
-                ),
-                !sum.blobs.is_empty() && !sum.archivists.is_empty(),
-                &decl,
-            );
-            n.send_case(
-                &c,
-                &[],
-                Msg::Evidence {
-                    case_id: c.clone(),
-                    blobs: sum.blobs,
-                    slice_roots: sum.slice_roots,
-                    archivists: sum.archivists,
-                    source_declaration: Some(decl),
-                    unit_member_note_hash: None,
-                },
-                true,
-            );
-        } else if queued > 0 {
-            n.check(
-                &format!("BCAEN live footage ({queued} segment(s) queued, 0 chunks sealed)"),
-                false,
-                "footage kept on the device",
-            );
-        } else if !was_cancelled && !crate::production() && !flag("--ask-alert") {
-            upload_evidence(
-                &mut n,
-                &a,
-                &archivists,
-                num("--footage-kib", 512usize) * 1024,
-            );
-        }
-    } else if !was_cancelled && !crate::production() && !flag("--ask-alert") {
+    // In non-app mode (automated regtest), upload simulated footage before settlement.
+    // In interactive app mode (--ask-alert), keep `n.evidence_streamers` alive throughout the
+    // emergency so ALL segments recorded until resolution/stop go into the single streamer and
+    // are committed together once recording stops (never spawning a second orphaned streamer).
+    if !flag("--ask-alert") && !was_cancelled && !crate::production() {
         upload_evidence(
             &mut n,
             &a,
@@ -9487,6 +9480,50 @@ fn caller(mut n: Node) -> i32 {
     let Some(paid) = settle(&mut n, &a, &set, &view, true) else {
         return n.summary();
     };
+    if flag("--ask-alert") {
+        // Give RecordingService a brief drain window to flush its final segment on close, then
+        // commit the Merkle root over ALL recorded segments and mark the case committed so
+        // `drain_evidence_segments` never spawns a second orphaned streamer.
+        n.pull(Duration::from_secs(2));
+        n.evidence_committed.insert(c.clone());
+        if let Some(streamer) = n.evidence_streamers.remove(&c) {
+            let queued = streamer.queued_count();
+            let sum = streamer.finish();
+            if sum.total_chunks > 0 {
+                let decl = format!("caller_merkle:{}:{}", sum.merkle_root, sum.total_chunks);
+                n.check(
+                    &format!(
+                        "BCAEN live footage: {}/{} chunks uploaded from {} segment(s), merkle_root={}",
+                        sum.blobs.len(),
+                        sum.total_chunks,
+                        sum.segments_uploaded,
+                        crate::pre(&sum.merkle_root, 16)
+                    ),
+                    !sum.blobs.is_empty() && !sum.archivists.is_empty(),
+                    &decl,
+                );
+                n.send_case(
+                    &c,
+                    &[],
+                    Msg::Evidence {
+                        case_id: c.clone(),
+                        blobs: sum.blobs,
+                        slice_roots: sum.slice_roots,
+                        archivists: sum.archivists,
+                        source_declaration: Some(decl),
+                        unit_member_note_hash: None,
+                    },
+                    true,
+                );
+            } else if queued > 0 {
+                n.check(
+                    &format!("BCAEN live footage ({queued} segment(s) queued, 0 chunks sealed)"),
+                    false,
+                    "footage kept on the device",
+                );
+            }
+        }
+    }
     if flag("--mine") {
         n.rpc.mine(1).ok();
     }
@@ -9774,8 +9811,16 @@ fn responder(mut n: Node) -> i32 {
         }
         let slice = Duration::from_secs(5).min(listen_until.saturating_duration_since(Instant::now()));
         let Some((env, got, alert_sent_ms)) = n.wait(slice, |env, ev| {
-            matches!(env.msg, Msg::Alert { .. })
-                .then(|| (env.clone(), crate::gossip::arrived(&ev.id).unwrap_or_else(Instant::now), (ev.created_at as u128) * 1000))
+            if let Msg::Alert { sent_ms, .. } = &env.msg {
+                let ts_ms = if *sent_ms > 0 {
+                    *sent_ms as u128
+                } else {
+                    (ev.created_at as u128) * 1000
+                };
+                Some((env.clone(), crate::gossip::arrived(&ev.id).unwrap_or_else(Instant::now), ts_ms))
+            } else {
+                None
+            }
         }) else {
             if Instant::now() < listen_until {
                 continue;
@@ -9847,12 +9892,65 @@ fn responder(mut n: Node) -> i32 {
                 n.log("alert above what my bond backs (twice the reward and bounty); ignored")
             }
             Ok(a) if a.template.pots[2] >= min_bounty => {
+                // Drop replayed alerts for cases already closed/cancelled or past their expiry
+                // window so restarting the responder role never rings again for a finished case.
+                let already_closed = n.is_case_cancelled(&a.case_hex)
+                    || n.history.iter().any(|e| {
+                        e.msg.case_id() == Some(a.case_hex.as_str())
+                            && matches!(e.msg, Msg::Resolve { .. } | Msg::Cancel { .. })
+                    });
+                let max_age_ms = ((a.template.joining_window as u128)
+                    .max(HUMAN_PROMPT_SECS as u128)
+                    + 120)
+                    * 1000;
+                let alert_age_ms = rx_ms.saturating_sub(alert_sent_ms);
+                if already_closed || (flag("--ask-accept") && alert_age_ms > max_age_ms) {
+                    n.log(&format!(
+                        "alert {} already closed or expired (age {} ms); ignored",
+                        crate::pre(&a.case_hex, 8),
+                        alert_age_ms
+                    ));
+                    continue;
+                }
                 n.log(&format!(
                     "alert {} in cell {} arrived and checked in {:.2} s",
                     crate::pre(&a.case_hex, 8),
                     a.cell,
                     t_check.elapsed().as_secs_f64()
                 ));
+                // Speed first (Batch J): in manual prompt mode, emit the approximate prompt and
+                // start ringing IMMEDIATELY after alert checks pass — before the ~2.6 s sealed
+                // location round trip. Once Place verifies, emit an updated Alert with the exact
+                // distance; if Place fails its commitment check, emit AlertWithdrawn to stop the
+                // alarm and clear the prompt.
+                let mut early_prompted = false;
+                if flag("--ask-accept") && !auto_accept {
+                    let pos_age_early = position_age_secs(now_epoch(), pos_at_secs);
+                    let acc_pad_early = if pos_accuracy_m.is_finite() { pos_accuracy_m } else { 0.0 };
+                    let approx_dist_m = min_distance_to_cell_m(lat, lon, &a.cell)
+                        .map(|d| (d + acc_pad_early).round() as u32);
+                    let prompt_secs_early = (a.template.joining_window as u64).max(HUMAN_PROMPT_SECS);
+                    let window_early = Duration::from_secs(prompt_secs_early).saturating_sub(got.elapsed());
+                    if !window_early.is_zero() {
+                        crate::events::emit(crate::events::Event::Alert {
+                            node: n.name.clone(),
+                            case: a.case_hex.clone(),
+                            cell: a.cell.clone(),
+                            deposit: a.template.pots[0],
+                            reward: a.template.pots[1],
+                            bounty: a.template.pots[2],
+                            intervener_pct: a.template.intervener_pct,
+                            distance_m: approx_dist_m,
+                            position_age_secs: pos_age_early,
+                            my_lat: Some(lat),
+                            my_lon: Some(lon),
+                            target_lat: None,
+                            target_lon: None,
+                            window_secs: window_early.as_secs(),
+                        });
+                        early_prompted = true;
+                    }
+                }
                 // Location on request (§14.1): ask the caller for the sealed coordinates before
                 // deciding, committing to nothing. Verify against the alert's commitment and cell.
                 let req_t = Instant::now();
@@ -9946,6 +10044,12 @@ fn responder(mut n: Node) -> i32 {
                             "alert {}: exact location missing or failed commitment check; passing",
                             crate::pre(&cid, 8)
                         ));
+                        if early_prompted {
+                            crate::events::emit(crate::events::Event::AlertWithdrawn {
+                                node: n.name.clone(),
+                                case: cid.clone(),
+                            });
+                        }
                         continue;
                     }
                 }
@@ -10312,7 +10416,50 @@ fn responder(mut n: Node) -> i32 {
             return n.summary();
         }
         match wait_roster_acks(&mut n, &view, &a, &r) {
-            Ok(k) => n.log(&format!("roster v{} confirmed by {k} pool members", r.set_version)),
+            Ok(k) => {
+                n.log(&format!("roster v{} confirmed by {k} pool members", r.set_version));
+                // Start the live coord + scene channel pump immediately at roster confirmation
+                // (do not wait ~70 s for the incident tx to confirm on chain), so nearby responders
+                // can stream `"pos"`, verify Q5 on-scene, and exchange chat/stills right away.
+                let sk_now = n.case_keys.get(&c).copied();
+                if let Some(ch) = n.active_channel.as_mut() {
+                    if ch.case_id == c {
+                        ch.seats = r.seats.clone();
+                        if ch.scene_key.is_none() {
+                            ch.scene_key = sk_now;
+                        }
+                        if ch.coord_key.is_none() {
+                            ch.coord_key = coord_key;
+                        }
+                    }
+                } else {
+                    n.active_channel = Some(crate::node::ActiveChannelPump {
+                        case_id: c.clone(),
+                        me: me.clone(),
+                        caller_id: caller_id.clone(),
+                        seats: r.seats.clone(),
+                        coord_key,
+                        scene_key: sk_now,
+                        rl: crate::scene::ChannelRateLimiter::default(),
+                        reg: crate::scene::UnitMemberRegistry::default(),
+                        resolved: crate::scene::ResolvedTracker::default(),
+                        alert_point: n.caller_live_pos.get(c.as_str()).copied().or(sealed_point),
+                        caller_trail: sealed_point
+                            .into_iter()
+                            .chain(n.caller_live_pos.get(c.as_str()).copied())
+                            .collect(),
+                        seen_hist: 0,
+                        sent_on_scene: false,
+                        sent_resolve: false,
+                        cancelled: false,
+                        initial_pos: (pos_at_secs > 0).then_some((lat, lon, pos_accuracy_m as f32, pos_at_secs)),
+                        last_pos_sent: None,
+                        last_pos_log: None,
+                        last_pos_rx_log: None,
+                    });
+                }
+                n.pump_active_channel();
+            }
             Err(e) => {
                 n.log(&format!("roster v{} not confirmed: {e}; waiting for another", r.set_version));
                 continue;
@@ -10413,6 +10560,7 @@ fn responder(mut n: Node) -> i32 {
         enum IncOrReplace {
             Incident(String),
             Replace(Rostered),
+            Aborted(String),
         }
         let got_inc = n.wait(secs(1800), |env, _| {
             if env.sender != cid {
@@ -10421,6 +10569,11 @@ fn responder(mut n: Node) -> i32 {
             match &env.msg {
                 Msg::Incident { case_id, txid } if *case_id == c && *txid == expected_txid => {
                     Some(IncOrReplace::Incident(txid.clone()))
+                }
+                // The caller gave up before the incident existed (nothing is pre-signed or paid
+                // yet): release the seat at once instead of waiting 30 minutes.
+                Msg::Cancel { case_id, reason, .. } if *case_id == c => {
+                    Some(IncOrReplace::Aborted(reason.clone()))
                 }
                 Msg::Roster { case_id, set_version, .. }
                     if *case_id == c && *set_version > cur_v =>
@@ -10440,6 +10593,17 @@ fn responder(mut n: Node) -> i32 {
                 continue;
             }
             Some(IncOrReplace::Incident(txid)) => Some(txid),
+            Some(IncOrReplace::Aborted(reason)) => {
+                n.log(&format!("caller ended the case before the incident: {reason}; seat released"));
+                crate::events::emit(crate::events::Event::SeatStatus {
+                    node: n.name.clone(),
+                    case: c.clone(),
+                    status: "released".into(),
+                    detail: format!("The caller ended the case before it started ({reason})"),
+                });
+                n.active_channel = None;
+                return n.summary();
+            }
             None => None,
         };
         if flag("--release-on-v0") && r.set_version == 0 {
@@ -10609,32 +10773,42 @@ fn responder(mut n: Node) -> i32 {
         );
         return n.summary();
     }
-    // Attach live coord + scene channel pump to Node so stills, voice clips, positions, on-scene
-    // attestations, and resolution signals keep flowing through ballot, arbitration, and settlement.
-    n.active_channel = Some(crate::node::ActiveChannelPump {
-        case_id: c.clone(),
-        me: me.clone(),
-        caller_id: caller_id.clone(),
-        seats: r.seats.clone(),
-        coord_key,
-        scene_key,
-        rl: crate::scene::ChannelRateLimiter::default(),
-        reg: crate::scene::UnitMemberRegistry::default(),
-        resolved: crate::scene::ResolvedTracker::default(),
-        alert_point: n.caller_live_pos.get(c.as_str()).copied().or(sealed_point),
-        caller_trail: sealed_point
-            .into_iter()
-            .chain(n.caller_live_pos.get(c.as_str()).copied())
-            .collect(),
-        seen_hist: 0,
-        sent_on_scene: false,
-        sent_resolve: false,
-        cancelled: false,
-        initial_pos: (pos_at_secs > 0).then_some((lat, lon, pos_accuracy_m as f32, pos_at_secs)),
-        last_pos_sent: None,
-        last_pos_log: None,
-        last_pos_rx_log: None,
-    });
+    // Ensure live coord + scene channel pump is attached and has final roster seats & keys
+    // (preserving resolved/on-scene/trail state if already started at roster v0 confirmation).
+    if let Some(ch) = n.active_channel.as_mut().filter(|ch| ch.case_id == c) {
+        ch.seats = r.seats.clone();
+        if ch.coord_key.is_none() {
+            ch.coord_key = coord_key;
+        }
+        if ch.scene_key.is_none() {
+            ch.scene_key = scene_key;
+        }
+    } else {
+        n.active_channel = Some(crate::node::ActiveChannelPump {
+            case_id: c.clone(),
+            me: me.clone(),
+            caller_id: caller_id.clone(),
+            seats: r.seats.clone(),
+            coord_key,
+            scene_key,
+            rl: crate::scene::ChannelRateLimiter::default(),
+            reg: crate::scene::UnitMemberRegistry::default(),
+            resolved: crate::scene::ResolvedTracker::default(),
+            alert_point: n.caller_live_pos.get(c.as_str()).copied().or(sealed_point),
+            caller_trail: sealed_point
+                .into_iter()
+                .chain(n.caller_live_pos.get(c.as_str()).copied())
+                .collect(),
+            seen_hist: 0,
+            sent_on_scene: false,
+            sent_resolve: false,
+            cancelled: false,
+            initial_pos: (pos_at_secs > 0).then_some((lat, lon, pos_accuracy_m as f32, pos_at_secs)),
+            last_pos_sent: None,
+            last_pos_log: None,
+            last_pos_rx_log: None,
+        });
+    }
     n.pump_active_channel();
 
     if !crate::production() && !flag("--ask-accept") && !flag("--ask-vote") {

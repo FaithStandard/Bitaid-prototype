@@ -189,9 +189,14 @@ fun MainAppScaffold(
     }
 
     val activeLoc = snap.location
-    // Auto-jump to the Emergency tab when a new case's verified location arrives in Responder mode.
+    // Auto-jump to the Emergency tab when a new case's verified location or ballot opens in Responder mode.
     LaunchedEffect(activeLoc?.caseId) {
         if (activeLoc != null && selectedRole == "responder") {
+            onSelectTab("emergency")
+        }
+    }
+    LaunchedEffect(snap.ballotDue?.caseId) {
+        if (snap.ballotDue != null && selectedRole == "responder") {
             onSelectTab("emergency")
         }
     }
@@ -1258,16 +1263,62 @@ internal fun BallotDueCard(
         else -> "${left}s"
     }
 
-    val savedClasses = remember(prompt.caseId, prompt.seats) {
-        val raw = prefs.getString("classes_${prompt.caseId}", null).orEmpty()
-        val parts = raw.split(",").filter { it.isNotBlank() }
-        List(prompt.seats) { i ->
-            parts.getOrNull(i)?.takeIf { it in listOf("I", "D", "P", "N") }
-                ?: if (i == prompt.mySeat) "I" else "D"
+    // Fact-isolated per-seat state (Spec §9, §11 C2.3, §11.5, §11.6 C2.4):
+    // - Q1: Presence on scene (arrived: Boolean)
+    // - Q2: Intervention tier ("KEY" | "CONTRIBUTING" | "NONE") — independent of Q3
+    // - Q3: Documentation (documented: Boolean) — independent of Q2 (both can be true)
+    // - Q4: Aid Test conduct scan ("NONE" | "PUNISHMENT" | "HUMILIATION" | "TORTURE" | "MURDER")
+    // - Q5: Caller legitimacy (genuineEmergency: Boolean) — strictly separate from Q4
+    // - Q6: Outcome (achieved: Boolean)
+    val arrivedList = remember(prompt.caseId, prompt.seats) {
+        val raw = prefs.getString("arrived_${prompt.caseId}", null)
+        val parts = raw?.split(",")
+        mutableStateListOf<Boolean>().apply {
+            for (i in 0 until prompt.seats) {
+                add(parts?.getOrNull(i)?.toBooleanStrictOrNull() ?: true)
+            }
         }
     }
-    val choices = remember(prompt.caseId, prompt.seats) {
-        mutableStateListOf<String>().apply { addAll(savedClasses) }
+    val interventionTierList = remember(prompt.caseId, prompt.seats) {
+        val raw = prefs.getString("intervention_tier_${prompt.caseId}", null)
+        val parts = raw?.split(",")
+        mutableStateListOf<String>().apply {
+            for (i in 0 until prompt.seats) {
+                val saved = parts?.getOrNull(i)
+                add(
+                    if (saved in listOf("KEY", "CONTRIBUTING", "NONE")) saved!!
+                    else if (i == prompt.mySeat) "KEY" else "NONE",
+                )
+            }
+        }
+    }
+    val documentedList = remember(prompt.caseId, prompt.seats) {
+        val raw = prefs.getString("documented_${prompt.caseId}", null)
+        val parts = raw?.split(",")
+        mutableStateListOf<Boolean>().apply {
+            for (i in 0 until prompt.seats) {
+                add(parts?.getOrNull(i)?.toBooleanStrictOrNull() ?: (i != prompt.mySeat))
+            }
+        }
+    }
+    val conductScanList = remember(prompt.caseId, prompt.seats) {
+        val raw = prefs.getString("conduct_scan_${prompt.caseId}", null)
+        val parts = raw?.split(",")
+        val valid = listOf(
+            "NONE",
+            "JUSTIFIABLE_HOMICIDE",
+            "PUNISHMENT",
+            "HUMILIATION",
+            "TORTURE",
+            "MANSLAUGHTER",
+            "MURDER",
+        )
+        mutableStateListOf<String>().apply {
+            for (i in 0 until prompt.seats) {
+                val saved = parts?.getOrNull(i)
+                add(if (saved in valid) saved!! else "NONE")
+            }
+        }
     }
     var actsNotes by remember(prompt.caseId) {
         mutableStateOf(prefs.getString("notes_${prompt.caseId}", "").orEmpty())
@@ -1275,17 +1326,96 @@ internal fun BallotDueCard(
     var achieved by remember(prompt.caseId) {
         mutableStateOf(prefs.getBoolean("achieved_${prompt.caseId}", true))
     }
-    var misuse by remember(prompt.caseId) {
-        mutableStateOf(prefs.getBoolean("misuse_${prompt.caseId}", false))
+    var genuineEmergency by remember(prompt.caseId) {
+        mutableStateOf(!prefs.getBoolean("misuse_${prompt.caseId}", false))
+    }
+
+    // Step-by-step wizard state: prevents misclicks via 2-tap confirm (1st tap inspects technical
+    // definition; 2nd tap on the same option confirms and advances) + Back navigation on every step.
+    val stepKeys = buildList {
+        for (i in 0 until prompt.seats) {
+            add("s${i}_q1")
+            if (arrivedList.getOrNull(i) == true) {
+                add("s${i}_q2")
+                add("s${i}_q3")
+                add("s${i}_q4")
+            }
+        }
+        add("q5")
+        add("q6")
+        add("review")
+    }
+    var stepIndex by remember(prompt.caseId) { mutableIntStateOf(0) }
+    val safeIndex = stepIndex.coerceIn(0, (stepKeys.size - 1).coerceAtLeast(0))
+    val currentStep = stepKeys[safeIndex]
+    var pendingChoice by remember(prompt.caseId, currentStep) { mutableStateOf<String?>(null) }
+
+    fun derivedClassFor(seatIdx: Int): String {
+        val arrived = arrivedList.getOrNull(seatIdx) ?: false
+        if (!arrived) return "N"
+        val tier = interventionTierList.getOrNull(seatIdx) ?: "NONE"
+        val documented = documentedList.getOrNull(seatIdx) ?: false
+        return when {
+            tier == "KEY" || tier == "CONTRIBUTING" -> "I"
+            documented -> "D"
+            else -> "P" // Present on scene (Q1), no credited act (Q2/Q3): no pay, never no-show (§11.5)
+        }
+    }
+
+    fun isConductMisconduct(code: String): Boolean =
+        code != "NONE" && code != "JUSTIFIABLE_HOMICIDE"
+
+    fun conductLabel(code: String): String = when (code) {
+        "JUSTIFIABLE_HOMICIDE" -> "Justifiable homicide (within aid bounds)"
+        "PUNISHMENT" -> "Punishment / Revenge"
+        "HUMILIATION" -> "Humiliation"
+        "TORTURE" -> "Torture / Coerced info"
+        "MANSLAUGHTER" -> "Manslaughter"
+        "MURDER" -> "Murder / Abuse of subdued"
+        else -> "Within aid bounds"
+    }
+
+    fun derivedLabelFor(seatIdx: Int): String {
+        val arrived = arrivedList.getOrNull(seatIdx) ?: false
+        if (!arrived) return "Absent (N) — not on scene, no share"
+        val tier = interventionTierList.getOrNull(seatIdx) ?: "NONE"
+        val documented = documentedList.getOrNull(seatIdx) ?: false
+        val base = when {
+            tier == "KEY" && documented -> "Key intervention + Documented → Intervener (I)"
+            tier == "CONTRIBUTING" && documented -> "Contributing intervention + Documented → Intervener (I)"
+            tier == "KEY" -> "Key intervention → Intervener (I)"
+            tier == "CONTRIBUTING" -> "Contributing intervention → Intervener (I)"
+            documented -> "Documenter (D) — documentation share"
+            else -> "Present only (P) — on scene, no pay & no penalty"
+        }
+        val conduct = conductScanList.getOrNull(seatIdx) ?: "NONE"
+        return when {
+            isConductMisconduct(conduct) -> "$base · FLAG: ${conductLabel(conduct)}"
+            conduct == "JUSTIFIABLE_HOMICIDE" -> "$base · ${conductLabel(conduct)}"
+            else -> base
+        }
     }
 
     fun saveDraft() {
         prefs.edit()
-            .putString("classes_${prompt.caseId}", choices.joinToString(","))
+            .putString("arrived_${prompt.caseId}", arrivedList.joinToString(","))
+            .putString("intervention_tier_${prompt.caseId}", interventionTierList.joinToString(","))
+            .putString("documented_${prompt.caseId}", documentedList.joinToString(","))
+            .putString("conduct_scan_${prompt.caseId}", conductScanList.joinToString(","))
             .putString("notes_${prompt.caseId}", actsNotes)
             .putBoolean("achieved_${prompt.caseId}", achieved)
-            .putBoolean("misuse_${prompt.caseId}", misuse)
+            .putBoolean("misuse_${prompt.caseId}", !genuineEmergency)
             .apply()
+    }
+
+    fun advanceStep() {
+        pendingChoice = null
+        stepIndex = (safeIndex + 1).coerceAtMost(stepKeys.lastIndex)
+    }
+
+    fun goBackStep() {
+        pendingChoice = null
+        stepIndex = (safeIndex - 1).coerceAtLeast(0)
     }
 
     Surface(
@@ -1294,7 +1424,7 @@ internal fun BallotDueCard(
         color = BitaidCard,
         border = BorderStroke(if (prompt.resolved) 2.dp else 1.5.dp, if (prompt.resolved) BitaidOrange else BitaidBorder),
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1314,7 +1444,7 @@ internal fun BallotDueCard(
                             if (left > 0L) "Case resolved — ~$clock left (${prompt.remainingBlocks} block(s))"
                             else "Waiting for chain cutoff block"
                         } else {
-                            "Editable local draft — submit whenever ready (24 h window opens at resolution)"
+                            "Editable local draft — tap once for definition, tap again to confirm"
                         },
                         fontSize = 12.sp,
                         fontWeight = if (prompt.resolved) FontWeight.SemiBold else FontWeight.Normal,
@@ -1330,89 +1460,511 @@ internal fun BallotDueCard(
             }
 
             if (expanded) {
-                for (i in 0 until prompt.seats) {
+                // Step progress + Back return control
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (safeIndex > 0) {
+                        TextButton(onClick = { goBackStep() }) {
+                            Text("‹ Back", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidOrange)
+                        }
+                    } else {
+                        Spacer(Modifier.height(1.dp))
+                    }
                     Text(
-                        if (i == prompt.mySeat) "Responder ${i + 1} (you)" else "Responder ${i + 1}",
-                        fontSize = 13.sp,
+                        text = if (currentStep == "review") "Review & Submit (${safeIndex + 1}/${stepKeys.size})"
+                        else "Step ${safeIndex + 1} of ${stepKeys.size}",
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = BitaidDark,
+                        color = BitaidMuted,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        // "There": on the scene but no credited act (no pay, never a no-show); "Absent": not on the scene
-                        listOf("I" to "Intervened", "D" to "Documented", "P" to "There", "N" to "Absent").forEach { (code, label) ->
-                            val sel = choices.getOrNull(i) == code
-                            OutlinedButton(
+                }
+
+                when {
+                    currentStep.endsWith("_q1") -> {
+                        val seatIdx = currentStep.removePrefix("s").substringBefore("_").toInt()
+                        val seatTitle = if (seatIdx == prompt.mySeat) "Seat ${seatIdx + 1} (you)" else "Seat ${seatIdx + 1}"
+                        val savedKey = if (arrivedList.getOrNull(seatIdx) == true) "ARRIVED" else "ABSENT"
+                        val selectedKey = pendingChoice ?: savedKey
+                        Text(
+                            text = "$seatTitle · Q1. Did this responder arrive on scene?",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        val options = listOf(
+                            Triple(
+                                "ARRIVED",
+                                "Arrived on scene",
+                                "Physically reached the scene during the incident. Presence alone with no credited act records Present (P): no pay and no misconduct penalty (§11.5).",
+                            ),
+                            Triple(
+                                "ABSENT",
+                                "Did not arrive",
+                                "Did not reach the scene (late or did not attend). Records Absent (N): no share and no misconduct penalty; only false attendance claims are penalised (§11.5).",
+                            ),
+                        )
+                        options.forEach { (key, title, def) ->
+                            BallotOptionCard(
+                                title = title,
+                                definition = def,
+                                selected = selectedKey == key,
+                                armed = pendingChoice == key,
+                                danger = false,
                                 onClick = {
-                                    if (i < choices.size) {
-                                        choices[i] = code
+                                    if (pendingChoice == key) {
+                                        val isArrived = key == "ARRIVED"
+                                        arrivedList[seatIdx] = isArrived
+                                        if (!isArrived) {
+                                            interventionTierList[seatIdx] = "NONE"
+                                            documentedList[seatIdx] = false
+                                            conductScanList[seatIdx] = "NONE"
+                                        }
                                         saveDraft()
+                                        advanceStep()
+                                    } else {
+                                        pendingChoice = key
                                     }
                                 },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                            )
+                        }
+                    }
+
+                    currentStep.endsWith("_q2") -> {
+                        val seatIdx = currentStep.removePrefix("s").substringBefore("_").toInt()
+                        val seatTitle = if (seatIdx == prompt.mySeat) "Seat ${seatIdx + 1} (you)" else "Seat ${seatIdx + 1}"
+                        val savedKey = interventionTierList.getOrNull(seatIdx) ?: "NONE"
+                        val selectedKey = pendingChoice ?: savedKey
+                        Text(
+                            text = "$seatTitle · Q2. Intervention level (Spec §11 C2.3)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            text = "Independent of documentation (Q3). A responder can both intervene and document.",
+                            fontSize = 11.sp,
+                            color = BitaidMuted,
+                        )
+                        val options = listOf(
+                            Triple(
+                                "KEY",
+                                "Key intervention",
+                                "Decisive deliberate act directed at the threat or person in danger: restraining or stopping an aggressor, warning off an aggressor they can back up, de-escalating, evacuating, or critical medical aid. A genuine failed attempt still counts.",
+                            ),
+                            Triple(
+                                "CONTRIBUTING",
+                                "Contributing intervention",
+                                "Supporting deliberate act directed at the threat or victim: assisting evacuation, perimeter cover, first aid, or a drone strobe aimed at an aggressor. Presence alone, camera lighting, or an unbacked token gesture does not qualify.",
+                            ),
+                            Triple(
+                                "NONE",
+                                "No qualifying intervention",
+                                "No deliberate act directed at the threat or victim (e.g. only observed, filmed, or stood by). Does not block Documentation credit in Q3.",
+                            ),
+                        )
+                        options.forEach { (key, title, def) ->
+                            BallotOptionCard(
+                                title = title,
+                                definition = def,
+                                selected = selectedKey == key,
+                                armed = pendingChoice == key,
+                                danger = false,
+                                onClick = {
+                                    if (pendingChoice == key) {
+                                        interventionTierList[seatIdx] = key
+                                        saveDraft()
+                                        advanceStep()
+                                    } else {
+                                        pendingChoice = key
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    currentStep.endsWith("_q3") -> {
+                        val seatIdx = currentStep.removePrefix("s").substringBefore("_").toInt()
+                        val seatTitle = if (seatIdx == prompt.mySeat) "Seat ${seatIdx + 1} (you)" else "Seat ${seatIdx + 1}"
+                        val savedKey = if (documentedList.getOrNull(seatIdx) == true) "YES" else "NO"
+                        val selectedKey = pendingChoice ?: savedKey
+                        Text(
+                            text = "$seatTitle · Q3. Did this responder document the incident?",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        val options = listOf(
+                            Triple(
+                                "YES",
+                                "Yes — documented the incident",
+                                "Recorded video, audio, or verifiable witness material of the incident. Independent of Q2: a responder who both intervened and documented receives Intervener tier (I) with documentation recorded.",
+                            ),
+                            Triple(
+                                "NO",
+                                "No — did not document",
+                                "Did not capture evidence or witness material. If Q2 was also None, this seat settles as Present only (P): no share and no penalty.",
+                            ),
+                        )
+                        options.forEach { (key, title, def) ->
+                            BallotOptionCard(
+                                title = title,
+                                definition = def,
+                                selected = selectedKey == key,
+                                armed = pendingChoice == key,
+                                danger = false,
+                                onClick = {
+                                    if (pendingChoice == key) {
+                                        documentedList[seatIdx] = (key == "YES")
+                                        saveDraft()
+                                        advanceStep()
+                                    } else {
+                                        pendingChoice = key
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    currentStep.endsWith("_q4") -> {
+                        val seatIdx = currentStep.removePrefix("s").substringBefore("_").toInt()
+                        val seatTitle = if (seatIdx == prompt.mySeat) "Seat ${seatIdx + 1} (you)" else "Seat ${seatIdx + 1}"
+                        val savedKey = conductScanList.getOrNull(seatIdx) ?: "NONE"
+                        val selectedKey = pendingChoice ?: savedKey
+                        Text(
+                            text = "$seatTitle · Q4. Aid Test — out-of-bounds conduct scan (§11.6 C2.4)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            text = "Force on the aid path is allowed. Flag only specific behaviours off the aid path:",
+                            fontSize = 11.sp,
+                            color = BitaidMuted,
+                        )
+                        val options = listOf(
+                            Triple(
+                                "NONE",
+                                "None observed — within aid bounds",
+                                "Any force used served effective aid: protecting victims, stopping an active threat, recovering taken property, or holding an aggressor for handover (§11.6).",
+                            ),
+                            Triple(
+                                "JUSTIFIABLE_HOMICIDE",
+                                "Justifiable homicide (within aid bounds)",
+                                "Lethal force based on an honest, reasonable real-time read of imminent lethal danger from the responder's vantage point (e.g. uncooperative suspect making a sudden reach or hostile move in a high-stakes moment — no duty to wait for a weapon to clear). Within aid bounds (§11.6), not misconduct.",
+                            ),
+                            Triple(
+                                "PUNISHMENT",
+                                "Punishment / Revenge",
+                                "Retaliatory strikes or force applied after the threat was already stopped, or beyond what was needed to protect victims or hold an aggressor for handover.",
+                            ),
+                            Triple(
+                                "HUMILIATION",
+                                "Humiliation",
+                                "Degrading, mocking, exposing, or deliberately demeaning a restrained, subdued, or vulnerable person.",
+                            ),
+                            Triple(
+                                "TORTURE",
+                                "Torture / Coerced information",
+                                "Inflicting pain, threats, or physical duress to extract a confession, names, passwords, or other information.",
+                            ),
+                            Triple(
+                                "MANSLAUGHTER",
+                                "Manslaughter (reckless / negligent killing)",
+                                "Unintended killing from blatantly reckless or negligent force with no reasonable threat read from the responder's vantage point (e.g. firing blindly, obvious avoidable bystander risk per Q8, or lethal force against someone visibly compliant or uninvolved).",
+                            ),
+                            Triple(
+                                "MURDER",
+                                "Murder / Abuse of subdued person",
+                                "Deliberate lethal force or severe physical abuse against someone already subdued, unconscious, or no longer posing an active threat (§11.6).",
+                            ),
+                        )
+                        options.forEach { (key, title, def) ->
+                            BallotOptionCard(
+                                title = title,
+                                definition = def,
+                                selected = selectedKey == key,
+                                armed = pendingChoice == key,
+                                danger = isConductMisconduct(key),
+                                onClick = {
+                                    if (pendingChoice == key) {
+                                        conductScanList[seatIdx] = key
+                                        saveDraft()
+                                        advanceStep()
+                                    } else {
+                                        pendingChoice = key
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    currentStep == "q5" -> {
+                        val savedKey = if (genuineEmergency) "GENUINE" else "MISUSE"
+                        val selectedKey = pendingChoice ?: savedKey
+                        Text(
+                            text = "Q5. Was this a genuine emergency?",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        val options = listOf(
+                            Triple(
+                                "GENUINE",
+                                "Genuine emergency",
+                                "Caller raised the alert in good faith. Caller deposit is not flagged for seizure.",
+                            ),
+                            Triple(
+                                "MISUSE",
+                                "Caller misuse (prank / fabricated)",
+                                "Alert was fabricated or a prank. Asks the protocol to seize the caller's deposit. Strictly separate from responder conduct flags in Q4.",
+                            ),
+                        )
+                        options.forEach { (key, title, def) ->
+                            BallotOptionCard(
+                                title = title,
+                                definition = def,
+                                selected = selectedKey == key,
+                                armed = pendingChoice == key,
+                                danger = key == "MISUSE",
+                                onClick = {
+                                    if (pendingChoice == key) {
+                                        genuineEmergency = (key == "GENUINE")
+                                        saveDraft()
+                                        advanceStep()
+                                    } else {
+                                        pendingChoice = key
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    currentStep == "q6" -> {
+                        val savedKey = if (achieved) "RESOLVED" else "ATTEMPT"
+                        val selectedKey = pendingChoice ?: savedKey
+                        Text(
+                            text = "Q6. Was the emergency resolved?",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        val options = listOf(
+                            Triple(
+                                "RESOLVED",
+                                "Emergency resolved",
+                                "Caller was brought to safety or the active threat ended — releases full reward share.",
+                            ),
+                            Triple(
+                                "ATTEMPT",
+                                "Unresolved / good-faith attempt",
+                                "Responders made a good-faith effort but the emergency was not resolved — releases attempt share.",
+                            ),
+                        )
+                        options.forEach { (key, title, def) ->
+                            BallotOptionCard(
+                                title = title,
+                                definition = def,
+                                selected = selectedKey == key,
+                                armed = pendingChoice == key,
+                                danger = false,
+                                onClick = {
+                                    if (pendingChoice == key) {
+                                        achieved = (key == "RESOLVED")
+                                        saveDraft()
+                                        advanceStep()
+                                    } else {
+                                        pendingChoice = key
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    else -> {
+                        // Review & Submit step
+                        Text(
+                            text = "Review deterministic facts before submitting",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        for (i in 0 until prompt.seats) {
+                            val seatTitle = if (i == prompt.mySeat) "Seat ${i + 1} (you)" else "Seat ${i + 1}"
+                            val conduct = conductScanList.getOrNull(i) ?: "NONE"
+                            val misconduct = isConductMisconduct(conduct)
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                color = BitaidBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    when {
+                                        misconduct -> BitaidRed
+                                        conduct == "JUSTIFIABLE_HOMICIDE" -> BitaidOrange
+                                        else -> BitaidBorder
+                                    },
                                 ),
                             ) {
-                                Text(label, fontSize = 11.sp, color = BitaidDark, maxLines = 1)
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(seatTitle, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                                    Text(
+                                        text = derivedLabelFor(i),
+                                        fontSize = 12.sp,
+                                        color = if (misconduct) BitaidRed else BitaidMuted,
+                                    )
+                                }
                             }
+                        }
+
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = BitaidBg,
+                            border = BorderStroke(1.dp, if (!genuineEmergency) BitaidRed else BitaidBorder),
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Caller legitimacy: " + if (genuineEmergency) "Genuine emergency" else "Caller misuse (seize deposit)",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (genuineEmergency) BitaidStatusGreen else BitaidRed,
+                                )
+                                Text(
+                                    text = "Outcome: " + if (achieved) "Emergency resolved (full share)" else "Unresolved / good-faith attempt",
+                                    fontSize = 12.sp,
+                                    color = BitaidDark,
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = actsNotes,
+                            onValueChange = {
+                                actsNotes = it
+                                saveDraft()
+                            },
+                            label = { Text("Factual notes, timestamps & footage pointer (local draft)") },
+                            placeholder = { Text("e.g. 18:14 stabilized caller, back_0002.mp4 0:40") },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2,
+                            maxLines = 4,
+                            shape = RoundedCornerShape(12.dp),
+                        )
+
+                        val derivedClasses = List(prompt.seats) { i -> derivedClassFor(i) }
+                        val flaggedSeats = (0 until prompt.seats)
+                            .filter { (conductScanList.getOrNull(it) ?: "NONE") != "NONE" }
+                            .map { "S${it + 1}:${conductScanList[it]}" }
+                        val summaryLine = buildString {
+                            append(derivedClasses.mapIndexed { i, c -> "S${i + 1}:$c" }.joinToString(" · "))
+                            append(" · ")
+                            append(if (achieved) "Resolved" else "Attempt")
+                            append(" · ")
+                            append(if (genuineEmergency) "Genuine" else "Caller misuse")
+                            if (flaggedSeats.isNotEmpty()) {
+                                append(" · Conduct[")
+                                append(flaggedSeats.joinToString(","))
+                                append("]")
+                            }
+                        }
+                        Text(
+                            text = "Wire commitment: $summaryLine",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = BitaidMuted,
+                        )
+
+                        Button(
+                            onClick = {
+                                prefs.edit()
+                                    .remove("arrived_${prompt.caseId}")
+                                    .remove("intervention_tier_${prompt.caseId}")
+                                    .remove("documented_${prompt.caseId}")
+                                    .remove("conduct_scan_${prompt.caseId}")
+                                    .remove("notes_${prompt.caseId}")
+                                    .remove("achieved_${prompt.caseId}")
+                                    .remove("misuse_${prompt.caseId}")
+                                    .apply()
+                                onSubmitVote(prompt.caseId, derivedClasses, achieved, !genuineEmergency)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = BitaidOrange,
+                                contentColor = BitaidAlwaysDark,
+                            ),
+                        ) {
+                            Text("Submit report", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
+            }
+        }
+    }
+}
 
-                OutlinedTextField(
-                    value = actsNotes,
-                    onValueChange = {
-                        actsNotes = it
-                        saveDraft()
-                    },
-                    label = { Text("Acts seen, time & footage pointer (local draft)") },
-                    placeholder = { Text("e.g. 18:14 stabilized caller, back_0002.mp4 0:40") },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 2,
-                    maxLines = 4,
-                    shape = RoundedCornerShape(12.dp),
+@Composable
+private fun BallotOptionCard(
+    title: String,
+    definition: String,
+    selected: Boolean,
+    armed: Boolean,
+    danger: Boolean,
+    onClick: () -> Unit,
+) {
+    val accent = if (danger) BitaidRed else BitaidOrange
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) accent.copy(alpha = 0.12f) else BitaidBg,
+        border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) accent else BitaidBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                    color = if (selected && danger) BitaidRed else BitaidDark,
+                    modifier = Modifier.weight(1f),
                 )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = achieved,
-                        onCheckedChange = {
-                            achieved = it
-                            saveDraft()
-                        },
+                if (armed) {
+                    Text(
+                        text = "Tap again to confirm →",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = accent,
                     )
-                    Text("The emergency was resolved", fontSize = 14.sp, color = BitaidDark)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = misuse,
-                        onCheckedChange = {
-                            misuse = it
-                            saveDraft()
-                        },
+                } else if (selected) {
+                    Text(
+                        text = "Selected",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidMuted,
                     )
-                    Text("Someone used more force than needed", fontSize = 14.sp, color = BitaidDark)
                 }
-                Button(
-                    onClick = {
-                        prefs.edit()
-                            .remove("classes_${prompt.caseId}")
-                            .remove("notes_${prompt.caseId}")
-                            .remove("achieved_${prompt.caseId}")
-                            .remove("misuse_${prompt.caseId}")
-                            .apply()
-                        onSubmitVote(prompt.caseId, choices.toList(), achieved, misuse)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
-                ) {
-                    Text("Submit report", fontWeight = FontWeight.SemiBold)
-                }
+            }
+            if (selected) {
+                Text(
+                    text = definition,
+                    fontSize = 11.sp,
+                    color = BitaidMuted,
+                    lineHeight = 15.sp,
+                )
             }
         }
     }

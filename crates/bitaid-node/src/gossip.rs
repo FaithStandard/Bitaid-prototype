@@ -397,6 +397,21 @@ pub struct LocalLink {
     shared: Arc<Mutex<Shared>>,
     ask_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
     answer_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
+    answer_stash: AnswerStash,
+}
+
+/// `LightAnswer`s taken off the shared answer channel by a thread waiting for a different request.
+/// Several threads ask at once (the light client's follow loop, the sign gate's tip sources, the
+/// anchor fetch); before this, a waiter dropped every answer that wasn't its own, so concurrent
+/// asks timed out (field test 2026-12-05: both tip sources "timed out" at the sign gate while the
+/// active-case follow loop was polling, and the caller's case aborted).
+type AnswerStash = Arc<Mutex<std::collections::VecDeque<(u64, crate::wire::Envelope)>>>;
+
+fn answer_id(env: &crate::wire::Envelope) -> Option<&str> {
+    match &env.msg {
+        crate::wire::Msg::LightAnswer { id, .. } => Some(id.as_str()),
+        _ => None,
+    }
 }
 
 impl LocalLink {
@@ -501,6 +516,37 @@ impl LocalLink {
         self.answer_rx.lock().unwrap().recv_timeout(timeout).ok()
     }
 
+    /// Waits for the `LightAnswer` whose `id` is `req_id`. Answers for other requests are kept in a
+    /// shared stash for their own waiters instead of being dropped; the channel is read in short
+    /// slices so concurrent waiters each get a turn.
+    pub fn recv_answer_for(&self, req_id: &str, timeout: Duration) -> Option<(u64, crate::wire::Envelope)> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let mut st = self.answer_stash.lock().unwrap();
+                if let Some(pos) = st.iter().position(|(_, e)| answer_id(e) == Some(req_id)) {
+                    return st.remove(pos);
+                }
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let slice = left.min(Duration::from_millis(100));
+            let got = self.answer_rx.lock().unwrap().recv_timeout(slice).ok();
+            if let Some((lid, env)) = got {
+                if answer_id(&env) == Some(req_id) {
+                    return Some((lid, env));
+                }
+                let mut st = self.answer_stash.lock().unwrap();
+                if st.len() >= 64 {
+                    st.pop_front();
+                }
+                st.push_back((lid, env));
+            }
+        }
+    }
+
     /// Non-blocking check for a link-local `LightAnswer`.
     pub fn try_recv_answer(&self) -> Option<(u64, crate::wire::Envelope)> {
         self.answer_rx.lock().unwrap().try_recv().ok()
@@ -513,6 +559,7 @@ pub struct Gossip {
     tx: Sender<Event>,
     ask_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
     answer_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
+    answer_stash: AnswerStash,
     listen_addr: Option<std::net::SocketAddr>,
     subs: Vec<(String, Vec<Filter>)>,
     delivered: Bounded,
@@ -1303,6 +1350,7 @@ impl Gossip {
             tx,
             ask_rx: Arc::new(Mutex::new(ask_rx)),
             answer_rx: Arc::new(Mutex::new(answer_rx)),
+            answer_stash: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             listen_addr,
             subs: vec![],
             delivered: Bounded::new(MAX_SEEN),
@@ -1321,6 +1369,7 @@ impl Gossip {
             shared: self.shared.clone(),
             ask_rx: self.ask_rx.clone(),
             answer_rx: self.answer_rx.clone(),
+            answer_stash: self.answer_stash.clone(),
         }
     }
 
