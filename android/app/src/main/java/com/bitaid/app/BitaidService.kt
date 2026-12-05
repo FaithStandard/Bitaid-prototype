@@ -906,6 +906,7 @@ class BitaidService : Service() {
             .setFullScreenIntent(pi, true)
             .build()
         EmergencyAlarm.start(this)
+        BitaidState.recordM4Metric("ringing at ${System.currentTimeMillis()}")
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(ALERT_NOTIF_ID, notif)
     }

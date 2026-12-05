@@ -146,6 +146,8 @@ fun MainAppScaffold(
     mapCenter: Pair<Double, Double>?,
     onLocate: () -> Unit,
     phonePubkeyHex: String,
+    phonePaired: Boolean,
+    onOpenPairing: () -> Unit,
     onCopyPhonePubkey: () -> Unit,
     onDownloadRegionMap: (regionId: String, regionName: String, url: String, sha256: String) -> Unit,
     onDeleteOfflineMap: (String?) -> Unit,
@@ -323,6 +325,26 @@ fun MainAppScaffold(
             // Vendor-specific background-kill checklist (Xiaomi/MIUI, Samsung, Huawei, Oppo).
             // Shows a red item on Home until acknowledged so background Tor/alert links aren't killed.
             VendorBackgroundWarningBanner()
+
+            if (!phonePaired && form.peer.isNotBlank() && form.coreKey.isNotBlank()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenPairing),
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isDarkTheme) Color(0xFF3A2910) else Color(0xFFFFF3E0),
+                    border = BorderStroke(1.5.dp, BitaidOrange),
+                ) {
+                    Text(
+                        text = "Not paired: slower until you pair — tap to register this phone",
+                        color = BitaidDark,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
+            }
 
             if (!snap.warning.isNullOrBlank()) {
                 Surface(

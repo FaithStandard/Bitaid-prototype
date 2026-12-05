@@ -194,7 +194,12 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
   # peer dialled, so the Core accepts its own onion address besides the local port
   # the owner's own phones (paired with  sh scripts/net_pc.sh pair <key>) ask at the owner's budget
   mkdir -p "$HOME/bitaid-light"
-  BITAID_OWN_KEYS_FILE="$HOME/bitaid-light/own.keys" BITAID_PUBKEY_FILE="$L/core.pub" BITAID_LINK_NAMES="${ONION%.onion}.onion:7700" BITAID_WALLET=w nohup target/release/bitaid-node --role core --name core-pc --listen-gossip 127.0.0.1:7700 >/dev/null 2>"$L/core.log" </dev/null &
+  PAIR_TOK=""
+  if [ "$APP" = 1 ]; then
+    PAIR_TOK=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    (umask 077; printf '%s %s\n' "$PAIR_TOK" "$(date +%s)" > "$HOME/bitaid-light/pending_pair.tok")
+  fi
+  BITAID_PAIR_TOKEN_FILE="$HOME/bitaid-light/pending_pair.tok" BITAID_OWN_KEYS_FILE="$HOME/bitaid-light/own.keys" BITAID_PUBKEY_FILE="$L/core.pub" BITAID_LINK_NAMES="${ONION%.onion}.onion:7700" BITAID_WALLET=w nohup target/release/bitaid-node --role core --name core-pc --listen-gossip 127.0.0.1:7700 >/dev/null 2>"$L/core.log" </dev/null &
   sleep 1
   # (APP=1: pool1 and pool2 also listen on gossip, each with its own onion port, and answer the app's
   # tip checks: the light client signs only when 2 independent sources agree with its Core)
@@ -269,12 +274,13 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
       echo "Anchor: $AH:$($CLI getblockhash $AH)"; } > "$WIN/app_light.txt"
     if command -v qrencode >/dev/null 2>&1; then
       if [ "$CHAIN" != public ] && [ "$CHAIN" != mainnet ]; then
-        # Test chains only: pipe the wallet RPC straight into the QR PNG via stdin; never write
-        # it to app_light.txt, a temp file, or the terminal.
-        { cat "$WIN/app_light.txt"; echo "Wallet: http://bitaid:$PASS@$ONION:18443"; } \
+        # Test chains only: pipe wallet RPC + one-time pair token straight into the QR PNG via stdin;
+        # never write either secret to app_light.txt, a temp file, or the terminal.
+        { cat "$WIN/app_light.txt"; echo "Wallet: http://bitaid:$PASS@$ONION:18443"; [ -n "$PAIR_TOK" ] && echo "Pair: $PAIR_TOK"; } \
           | qrencode -s 6 -o "$WIN/app_light_qr.png"
       else
-        qrencode -s 6 -o "$WIN/app_light_qr.png" < "$WIN/app_light.txt"
+        { cat "$WIN/app_light.txt"; [ -n "$PAIR_TOK" ] && echo "Pair: $PAIR_TOK"; } \
+          | qrencode -s 6 -o "$WIN/app_light_qr.png"
       fi
       echo "APP_LIGHT QR written to app_light_qr.png"
     fi
@@ -290,7 +296,8 @@ pair)
   KEY=$(printf %s "${2:-}" | tr -d ' \r\n' | tr 'A-F' 'a-f')
   if ! printf %s "$KEY" | grep -Eq '^[0-9a-f]{64}$'; then echo "PAIR_FAILED: expected the 64-character key the app shows"; exit 1; fi
   mkdir -p "$HOME/bitaid-light"; touch "$HOME/bitaid-light/own.keys"
-  if grep -qx "$KEY" "$HOME/bitaid-light/own.keys"; then echo "PAIRED (already): ${KEY%"${KEY#????????}"}…"; else echo "$KEY" >> "$HOME/bitaid-light/own.keys"; echo "PAIRED: ${KEY%"${KEY#????????}"}…"; fi
+  if ! grep -qx "$KEY" "$HOME/bitaid-light/own.keys"; then echo "$KEY" >> "$HOME/bitaid-light/own.keys"; fi
+  if grep -qx "$KEY" "$HOME/bitaid-light/own.keys"; then echo "paired ✓ (${KEY%"${KEY#????????}"}…)"; else echo "PAIR_FAILED: could not verify key in own.keys"; exit 1; fi
   ;;
 alert)
   # the app's run (APP=1): a caller on this machine at the position the app was set to, once the app

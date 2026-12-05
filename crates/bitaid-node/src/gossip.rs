@@ -430,6 +430,21 @@ impl LocalLink {
             .map_err(|_| format!("link {link_id} queue full or closed"))
     }
 
+    /// Sends the Core's signed `PairReply` to a link that is still before its bond proof (the one
+    /// unbonded `PairRequest` a phone may send while onboarding). Only a `PairReply` may go this way.
+    pub fn send_pair_reply(&self, link_id: u64, raw_envelope: &[u8]) -> Result<(), String> {
+        let env = crate::wire::verify(raw_envelope).map_err(|e| format!("bad pair reply: {e}"))?;
+        if !matches!(env.msg, crate::wire::Msg::PairReply { .. }) {
+            return Err("only a PairReply may go to an unauthenticated link".into());
+        }
+        let line = Self::encode_local(raw_envelope)?;
+        let g = self.shared.lock().unwrap();
+        let l = g.links.get(&link_id).ok_or_else(|| format!("link {link_id} not connected"))?;
+        l.out
+            .try_send(line)
+            .map_err(|_| format!("link {link_id} queue full or closed"))
+    }
+
     /// Returns the IDs of all established outbound links (e.g. phone → Core or caller → workers).
     pub fn outbound_links(&self) -> Vec<u64> {
         let g = self.shared.lock().unwrap();
@@ -965,6 +980,29 @@ fn run_link(
                 }
                 Err(e) => break format!(": {e}"),
             }
+            if buf.starts_with(b"{\"local\"") {
+                // Allow a single unbonded PairRequest during phone onboarding: forward to
+                // light_server, wait briefly for the signed PairReply to flush, then close
+                // the link immediately (never granting gossip access without a bond proof).
+                if let Ok(env) = parse_local_frame(&buf) {
+                    if matches!(env.msg, crate::wire::Msg::PairRequest { .. }) {
+                        let before = written.load(std::sync::atomic::Ordering::Relaxed);
+                        let _ = ask_tx.send((id, env));
+                        let wait_end = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < wait_end
+                            && written.load(std::sync::atomic::Ordering::Relaxed) == before
+                        {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        break String::new();
+                    }
+                }
+                junk += 1;
+                if junk > MAX_JUNK {
+                    break ": too many lines before a proof".into();
+                }
+                continue;
+            }
             if !buf.starts_with(b"{\"proof\"") {
                 // anything else before the proof is dropped unread
                 junk += 1;
@@ -1028,10 +1066,12 @@ fn run_link(
                 }
                 match parse_local_frame(&buf) {
                     Ok(env) => match env.msg {
-                        crate::wire::Msg::LightAsk { .. } => {
+                        crate::wire::Msg::LightAsk { .. }
+                        | crate::wire::Msg::PairRequest { .. } => {
                             let _ = ask_tx.send((id, env));
                         }
-                        crate::wire::Msg::LightAnswer { .. } => {
+                        crate::wire::Msg::LightAnswer { .. }
+                        | crate::wire::Msg::PairReply { .. } => {
                             let _ = answer_tx.send((id, env));
                         }
                         _ => {

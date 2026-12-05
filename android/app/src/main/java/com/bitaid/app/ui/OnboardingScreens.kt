@@ -1,8 +1,11 @@
 package com.bitaid.app.ui
 
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,7 +27,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,6 +45,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -49,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.BarcodeCallback
 import com.journeyapps.barcodescanner.BarcodeResult
 import com.journeyapps.barcodescanner.DecoratedBarcodeView
@@ -181,15 +189,27 @@ fun PairByQrScreen(
     hasTipSources: Boolean,
     hasAnchor: Boolean,
     hasWallet: Boolean,
+    phonePaired: Boolean,
+    pairingInProgress: Boolean,
+    pairingError: String?,
+    phonePubkeyHex: String,
+    form: AppFormState,
+    onFormChange: (AppFormState) -> Unit,
+    onCopyPhonePubkey: () -> Unit,
     onBack: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onQrScanned: (String) -> Unit,
     onPasteClipboard: () -> Unit,
-    onEnterByHand: () -> Unit,
+    onManualSaveAndPair: (walletUrl: String, pairToken: String) -> Unit,
     onContinue: () -> Unit,
+    onSkipPairingContinue: () -> Unit,
 ) {
     val allCoreFilled = hasPeer && hasCoreKey
     var lastScanned by remember { mutableStateOf("") }
+    var showManualForm by remember { mutableStateOf(false) }
+    var showSkipFallback by remember { mutableStateOf(false) }
+    var manualWallet by remember { mutableStateOf("") }
+    var manualPairTok by remember { mutableStateOf("") }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -294,21 +314,40 @@ fun PairByQrScreen(
 
         Spacer(Modifier.height(20.dp))
         Text(
-            text = "The code fills in",
+            text = "Connection & pairing status",
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             color = BitaidMuted,
         )
         Spacer(Modifier.height(10.dp))
 
-        PairingCheckRow("Your home node's address", hasPeer)
-        PairingCheckRow("Your home node's key", hasCoreKey)
-        PairingCheckRow("Two second opinions to check it against", hasTipSources)
-        PairingCheckRow("A starting block", hasAnchor)
-        PairingCheckRow(if (hasWallet) "Your wallet" else "Wallet: enter by hand", hasWallet)
+        // Two primary setup checks: Home node found -> This phone registered
+        PairingCheckRow("Home node found", allCoreFilled)
+        PairingCheckRow(
+            label = when {
+                phonePaired -> "This phone registered"
+                pairingInProgress -> "Registering this phone with your home node…"
+                else -> "This phone registered"
+            },
+            checked = phonePaired,
+            loading = pairingInProgress,
+        )
+        if (!pairingError.isNullOrBlank() && !phonePaired) {
+            Text(
+                text = "Auto-pairing note: $pairingError",
+                fontSize = 12.sp,
+                color = BitaidRed,
+                modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+            )
+        }
 
-        Spacer(Modifier.height(22.dp))
-        if (allCoreFilled) {
+        Spacer(Modifier.height(6.dp))
+        PairingCheckRow("Two second opinions (tip sources)", hasTipSources)
+        PairingCheckRow("Starting block (anchor)", hasAnchor)
+        PairingCheckRow(if (hasWallet) "Wallet configured" else "Wallet (optional / manual)", hasWallet)
+
+        Spacer(Modifier.height(18.dp))
+        if (allCoreFilled && phonePaired) {
             Button(
                 onClick = onContinue,
                 modifier = Modifier
@@ -318,6 +357,93 @@ fun PairByQrScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
             ) {
                 Text("Continue", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(10.dp))
+        } else if (allCoreFilled && !phonePaired) {
+            OutlinedButton(
+                onClick = { showSkipFallback = !showSkipFallback },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.5.dp, BitaidOrange),
+            ) {
+                Text(
+                    if (showSkipFallback) "Hide manual pairing QR" else "Skip for now (pair manually later)",
+                    color = BitaidDark,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            if (showSkipFallback) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = BitaidCard,
+                    border = BorderStroke(1.dp, BitaidBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "Manual fallback (PC_24)",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            "Copy this phone's key and paste it into PC_24 (or sh scripts/net_pc.sh pair <key>) so your home node gives this phone priority rate limits.",
+                            fontSize = 12.sp,
+                            color = BitaidMuted,
+                        )
+                        if (phonePubkeyHex.isNotBlank()) {
+                            val qrBmp = remember(phonePubkeyHex) {
+                                runCatching {
+                                    val m = QRCodeWriter().encode(phonePubkeyHex, BarcodeFormat.QR_CODE, 420, 420)
+                                    val bmp = Bitmap.createBitmap(420, 420, Bitmap.Config.RGB_565)
+                                    for (x in 0 until 420) {
+                                        for (y in 0 until 420) {
+                                            bmp.setPixel(x, y, if (m.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE)
+                                        }
+                                    }
+                                    bmp
+                                }.getOrNull()
+                            }
+                            if (qrBmp != null) {
+                                Image(
+                                    bitmap = qrBmp.asImageBitmap(),
+                                    contentDescription = "This phone's public key QR",
+                                    modifier = Modifier.size(190.dp),
+                                )
+                            }
+                            Text(
+                                text = phonePubkeyHex,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = BitaidDark,
+                                textAlign = TextAlign.Center,
+                            )
+                            OutlinedButton(
+                                onClick = onCopyPhonePubkey,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text("Copy this phone's key", color = BitaidDark, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Button(
+                            onClick = onSkipPairingContinue,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+                        ) {
+                            Text("Continue without pairing", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -334,35 +460,117 @@ fun PairByQrScreen(
         }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
-            onClick = onEnterByHand,
+            onClick = { showManualForm = !showManualForm },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp),
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(2.dp, BitaidDark),
         ) {
-            Text("Enter the details by hand", color = BitaidDark, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                if (showManualForm) "Hide manual form" else "Enter the details by hand",
+                color = BitaidDark,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        if (showManualForm) {
+            Spacer(Modifier.height(12.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Manual home-node details", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+                    OutlinedTextField(
+                        value = form.peer,
+                        onValueChange = { onFormChange(form.copy(peer = it)) },
+                        label = { Text("Core peer (.onion:7700)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = form.coreKey,
+                        onValueChange = { onFormChange(form.copy(coreKey = it)) },
+                        label = { Text("Core pubkey (64 hex)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = form.tipSources,
+                        onValueChange = { onFormChange(form.copy(tipSources = it)) },
+                        label = { Text("Tip sources (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = form.anchor,
+                        onValueChange = { onFormChange(form.copy(anchor = it)) },
+                        label = { Text("Anchor height:hash (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = manualWallet,
+                        onValueChange = { manualWallet = it },
+                        label = { Text("Wallet RPC URL (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = manualPairTok,
+                        onValueChange = { manualPairTok = it },
+                        label = { Text("One-time pair token (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            onManualSaveAndPair(manualWallet.trim(), manualPairTok.trim())
+                            manualPairTok = ""
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color.White),
+                    ) {
+                        Text("Save & register this phone", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun PairingCheckRow(label: String, checked: Boolean) {
+private fun PairingCheckRow(label: String, checked: Boolean, loading: Boolean = false) {
     Row(
         modifier = Modifier.padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(20.dp)
-                .clip(CircleShape)
-                .background(if (checked) BitaidOrange else Color.Transparent)
-                .border(2.dp, if (checked) BitaidOrange else Color(0xFFCFCCC4), CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checked) {
-                Text("✓", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        if (loading && !checked) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+                color = BitaidOrange,
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(if (checked) BitaidStatusGreen else Color.Transparent)
+                    .border(2.dp, if (checked) BitaidStatusGreen else Color(0xFFCFCCC4), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    Text("✓", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
         Text(

@@ -8363,6 +8363,11 @@ fn caller(mut n: Node) -> i32 {
         alert.clone(),
         None,
     );
+    let sent_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    n.log(&format!("alert sent at {sent_ms}"));
     n.log(&format!("ALERT case {} in H3 cell {cell}", crate::pre(&case_hex, 8)));
     crate::events::emit(crate::events::Event::CallerActive {
         node: n.name.clone(),
@@ -9768,9 +9773,9 @@ fn responder(mut n: Node) -> i32 {
             return n.summary();
         }
         let slice = Duration::from_secs(5).min(listen_until.saturating_duration_since(Instant::now()));
-        let Some((env, got)) = n.wait(slice, |env, ev| {
+        let Some((env, got, alert_sent_ms)) = n.wait(slice, |env, ev| {
             matches!(env.msg, Msg::Alert { .. })
-                .then(|| (env.clone(), crate::gossip::arrived(&ev.id).unwrap_or_else(Instant::now)))
+                .then(|| (env.clone(), crate::gossip::arrived(&ev.id).unwrap_or_else(Instant::now), (ev.created_at as u128) * 1000))
         }) else {
             if Instant::now() < listen_until {
                 continue;
@@ -9786,6 +9791,14 @@ fn responder(mut n: Node) -> i32 {
             }
             return n.summary();
         };
+        let rx_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        n.log(&format!(
+            "alert received at {rx_ms} (sent {alert_sent_ms}, Δ {} ms)",
+            rx_ms.saturating_sub(alert_sent_ms)
+        ));
         // Pick up any position update that arrived while waiting for the alert.
         while let Some(crate::commands::Command::Position {
             lat: nlat,
