@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Bitaid Core</title>
+<title>Bitaid Home Node</title>
 <style>
   :root {
     --orange: #F7931A;
@@ -49,29 +49,35 @@
     gap: 14px;
     flex-wrap: wrap;
   }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-title { font-size: 18px; font-weight: 800; letter-spacing: -0.02em; }
+  .brand-sub { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  .mode-switch {
+    display: inline-flex;
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
   }
-  .brand-title {
-    font-size: 18px;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-  }
-  .brand-sub {
-    font-size: 11px;
+  .mode-btn {
+    border: none;
+    background: transparent;
     color: var(--muted);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 6px 12px;
+    border-radius: 999px;
+    cursor: pointer;
   }
-  .header-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
+  .mode-btn.active {
+    background: var(--orange);
+    color: var(--always-dark);
   }
+
   .pill {
     display: inline-flex;
     align-items: center;
@@ -83,12 +89,7 @@
     background: var(--subtle);
     border: 1px solid var(--border);
   }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--muted);
-  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(24,214,90,0.55); }
   .dot.warn { background: var(--orange); }
   .dot.err { background: var(--red); }
@@ -96,9 +97,10 @@
   nav {
     display: flex;
     gap: 6px;
-    padding: 10px 20px 0;
+    padding: 8px 20px 0;
     border-bottom: 1px solid var(--border);
     background: var(--card);
+    flex-wrap: wrap;
   }
   .tab {
     background: transparent;
@@ -110,25 +112,19 @@
     font-weight: 700;
     padding: 10px 14px;
     cursor: pointer;
-    transition: color 0.12s, border-color 0.12s;
   }
   .tab:hover { color: var(--text); }
-  .tab.active {
-    color: var(--orange);
-    border-bottom-color: var(--orange);
-  }
+  .tab.active { color: var(--orange); border-bottom-color: var(--orange); }
 
-  main {
-    max-width: 1100px;
-    margin: 0 auto;
-    padding: 18px 20px 36px;
-  }
+  main { max-width: 1120px; margin: 0 auto; padding: 18px 20px 36px; }
+  .mode-section { display: none; }
+  .mode-section.active { display: block; }
   .panel { display: none; }
   .panel.active { display: block; }
 
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
     gap: 16px;
     margin-bottom: 16px;
   }
@@ -138,36 +134,11 @@
     border-radius: 16px;
     padding: 16px;
   }
-  .card h2 {
-    margin: 0 0 4px;
-    font-size: 15px;
-    font-weight: 800;
-  }
-  .card .sub {
-    margin: 0 0 14px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    flex: 1;
-    min-width: 110px;
-  }
-  label {
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
+  .card h2 { margin: 0 0 4px; font-size: 15px; font-weight: 800; }
+  .card .sub { margin: 0 0 14px; font-size: 12px; color: var(--muted); }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 120px; }
+  label { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
   input, select {
     background: var(--subtle);
     color: var(--text);
@@ -192,32 +163,26 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    transition: opacity 0.12s, transform 0.06s;
   }
   .btn:active { transform: scale(0.98); }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn-primary {
-    background: var(--orange);
-    color: var(--always-dark);
-  }
-  .btn-outline {
-    background: transparent;
-    color: var(--text);
-    border: 1.5px solid var(--border);
-  }
+  .btn-primary { background: var(--orange); color: var(--always-dark); }
+  .btn-outline { background: transparent; color: var(--text); border: 1.5px solid var(--border); }
   .btn-outline:hover { border-color: var(--orange); }
-  .btn-danger {
-    background: rgba(198,40,40,0.14);
-    color: #ef5350;
-    border: 1.5px solid rgba(198,40,40,0.45);
-  }
+  .btn-danger { background: rgba(198,40,40,0.14); color: #ef5350; border: 1.5px solid rgba(198,40,40,0.45); }
   .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
 
-  .svc-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
-    gap: 8px;
+  .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .stat {
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px;
   }
+  .stat-k { font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; }
+  .stat-v { font-size: 17px; font-weight: 800; margin-top: 2px; font-family: var(--mono); }
+
+  .svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 8px; }
   .svc {
     background: var(--subtle);
     border: 1px solid var(--border);
@@ -252,15 +217,10 @@
     align-items: center;
     justify-content: center;
     border: 2px solid var(--orange);
-    min-width: 240px;
-    min-height: 240px;
+    min-width: 230px;
+    min-height: 230px;
   }
-  .qr-box img {
-    display: block;
-    width: 240px;
-    height: 240px;
-    image-rendering: pixelated;
-  }
+  .qr-box img { display: block; width: 230px; height: 230px; image-rendering: pixelated; }
 
   .terminal {
     background: #111114;
@@ -271,17 +231,16 @@
     font-family: var(--mono);
     font-size: 12px;
     line-height: 1.45;
-    height: 360px;
+    height: 320px;
     overflow-y: auto;
     white-space: pre-wrap;
     word-break: break-word;
   }
-  .role-bar {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-bottom: 10px;
-  }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-family: var(--sans); font-size: 11px; text-transform: uppercase; }
+
+  .role-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
   .role-chip {
     background: var(--subtle);
     color: var(--muted);
@@ -292,11 +251,8 @@
     font-weight: 700;
     cursor: pointer;
   }
-  .role-chip.active {
-    background: rgba(247,147,26,0.16);
-    border-color: var(--orange);
-    color: var(--orange);
-  }
+  .role-chip.active { background: rgba(247,147,26,0.16); border-color: var(--orange); color: var(--orange); }
+
   .banner {
     background: rgba(247,147,26,0.12);
     border: 1px solid var(--orange);
@@ -337,212 +293,380 @@
       <circle cx="32" cy="32" r="6" fill="#F7931A"/>
     </svg>
     <div>
-      <div class="brand-title">Bitaid Core</div>
-      <div class="brand-sub">PC Node &amp; Test Control Plane</div>
+      <div class="brand-title">Bitaid Home Node</div>
+      <div class="brand-sub" id="modeSubtitle">Responder Companion &amp; Trustless Chain Auditor</div>
     </div>
   </div>
   <div class="header-right">
+    <div class="mode-switch">
+      <button class="mode-btn active" id="modeHomeBtn" onclick="switchMode('home')">Home Node</button>
+      <button class="mode-btn" id="modeLabBtn" onclick="switchMode('lab')">Test Lab (PC_20)</button>
+    </div>
     <div class="pill"><span id="statusDot" class="dot"></span><span id="statusLabel">Checking...</span></div>
     <div class="pill" id="chainPill">chain: —</div>
-    <div class="pill" id="pairedPill">0 phones paired</div>
     <button class="btn btn-outline btn-sm" id="themeBtn" onclick="toggleTheme()">Light</button>
   </div>
 </header>
 
-<nav>
-  <button class="tab active" data-tab="overview" onclick="switchTab('overview')">Overview</button>
-  <button class="tab" data-tab="pair" onclick="switchTab('pair')">Pair Phones (QR)</button>
-  <button class="tab" data-tab="testcase" onclick="switchTab('testcase')">Test Case (Caller)</button>
-  <button class="tab" data-tab="logs" onclick="switchTab('logs')">Logs &amp; Diagnostics</button>
+<!-- HOME NODE NAV -->
+<nav id="nav-home">
+  <button class="tab active" data-htab="h-overview" onclick="switchHomeTab('h-overview')">Node &amp; Chain Audit</button>
+  <button class="tab" data-htab="h-pair" onclick="switchHomeTab('h-pair')">Paired Device (Key-Pair)</button>
+  <button class="tab" data-htab="h-wallet" onclick="switchHomeTab('h-wallet')">Wallet &amp; Funding</button>
+  <button class="tab" data-htab="h-logs" onclick="switchHomeTab('h-logs')">Home Core Log</button>
+</nav>
+
+<!-- TEST LAB NAV -->
+<nav id="nav-lab" style="display:none;">
+  <button class="tab active" data-ltab="l-overview" onclick="switchLabTab('l-overview')">Lab Overview</button>
+  <button class="tab" data-ltab="l-pair" onclick="switchLabTab('l-pair')">Pair Phones (QR)</button>
+  <button class="tab" data-ltab="l-testcase" onclick="switchLabTab('l-testcase')">Test Case (Caller)</button>
+  <button class="tab" data-ltab="l-logs" onclick="switchLabTab('l-logs')">Lab Logs</button>
 </nav>
 
 <main>
   <div id="actionBanner" class="banner"></div>
 
-  <!-- OVERVIEW TAB -->
-  <section id="tab-overview" class="panel active">
-    <div class="grid">
+  <!-- =================================================================== -->
+  <!-- MODE 1: REAL STANDALONE HOME NODE (NO SIMULATION)                   -->
+  <!-- =================================================================== -->
+  <div id="mode-home" class="mode-section active">
+
+    <!-- H1: NODE & CHAIN AUDIT -->
+    <section id="tab-h-overview" class="panel active">
+      <div class="grid">
+        <div class="card">
+          <h2>Home Node Setup</h2>
+          <p class="sub">Runs <strong>only</strong> your own Core + Tor hidden service backed by your Bitcoin Core full node — zero simulated pools or arbitrators.</p>
+          <div class="row" style="margin-bottom:10px;">
+            <div class="field">
+              <label for="hChainSel">Bitcoin Network</label>
+              <select id="hChainSel">
+                <option value="public" selected>Public Signet (realistic)</option>
+                <option value="signet">Local Signet (PoW test)</option>
+                <option value="regtest">Regtest (local dev)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="hWalletInput">Bitcoin Core Wallet</label>
+              <input id="hWalletInput" type="text" value="bitaid" />
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:10px;">
+            <label for="hRpcInput">Bitcoin Core RPC URL (optional — auto-detects local/Windows signet)</label>
+            <input id="hRpcInput" type="text" placeholder="http://user:pass@127.0.0.1:38332 (leave blank to auto-detect)" />
+          </div>
+          <div class="field" style="margin-bottom:12px;">
+            <label for="hTipsInput">Independent Tip Sources (optional — bonded workers pubkey@onion:port)</label>
+            <input id="hTipsInput" type="text" placeholder="pubkey1@addr1.onion:7701,pubkey2@addr2.onion:7702" />
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" onclick="homeStart()">Start Home Node</button>
+            <button class="btn btn-danger" onclick="homeStop()">Stop Home Node</button>
+            <button class="btn btn-outline" onclick="refreshHome()">Refresh</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Trustless Bitcoin Chain Audit</h2>
+          <p class="sub">Your Home Node verifies blocks, UTXOs, and Merkle proofs directly from your own <code>bitcoind</code> — never on a peer's word.</p>
+          <div class="stat-row">
+            <div class="stat"><div class="stat-k">Bitcoin Core</div><div class="stat-v" id="hStatBtc">—</div></div>
+            <div class="stat"><div class="stat-k">Block Height</div><div class="stat-v" id="hStatHeight">—</div></div>
+            <div class="stat"><div class="stat-k">Sync Progress</div><div class="stat-v" id="hStatSync">—</div></div>
+            <div class="stat"><div class="stat-k">Home Core / Tor</div><div class="stat-v" id="hStatCore">—</div></div>
+          </div>
+          <div class="kv">
+            <div><div class="kv-k">Best Block Hash</div><div class="kv-v" id="hBestHash">—</div></div>
+          </div>
+          <div class="kv">
+            <div><div class="kv-k">Tor Onion Endpoint</div><div class="kv-v" id="hOnion">—</div></div>
+            <button class="btn btn-outline btn-sm" onclick="copyText('hOnion')">Copy</button>
+          </div>
+          <div class="kv">
+            <div><div class="kv-k">Core Identity Pubkey</div><div class="kv-v" id="hPubkey">—</div></div>
+            <button class="btn btn-outline btn-sm" onclick="copyText('hPubkey')">Copy</button>
+          </div>
+          <div class="kv">
+            <div><div class="kv-k">Chain Anchor</div><div class="kv-v" id="hAnchor">—</div></div>
+            <button class="btn btn-outline btn-sm" onclick="copyText('hAnchor')">Copy</button>
+          </div>
+        </div>
+      </div>
+
       <div class="card">
-        <h2>Core Session (PC_20 Compatible)</h2>
-        <p class="sub">Start/stop directly here, or attach live to a running <code>PC_20.bat</code> session.</p>
-        <div class="row" style="margin-bottom:12px;">
+        <h2>Recent Chain Proofs &amp; Peer Events</h2>
+        <p class="sub">Live audit events served to your paired phone (<code>LightAsk</code> / <code>LightAnswer</code> / checkpoints / links).</p>
+        <div id="hProofBox" class="terminal" style="height:175px;">(no proofs served yet)</div>
+      </div>
+    </section>
+
+    <!-- H2: PAIRED DEVICE (KEY-PAIR) -->
+    <section id="tab-h-pair" class="panel">
+      <div class="grid">
+        <div class="card" style="text-align:center;">
+          <h2>Pair Responder Phone</h2>
+          <p class="sub">Scan in the Android app: <strong>Settings → Scan Core QR</strong>. Links your phone to this Home Node over Tor.</p>
+          <div class="qr-box" id="hQrBox">
+            <span style="color:#555;font-size:12px;">Start Home Node to generate pairing QR</span>
+          </div>
+          <div style="margin-top:14px;" class="row">
+            <button class="btn btn-primary" style="flex:1;" onclick="homeNewPair()">Mint New One-Time QR (no restart)</button>
+          </div>
+          <p class="sub" style="margin-top:10px;margin-bottom:0;" id="hQrMeta">Pending one-time tokens: 0</p>
+        </div>
+
+        <div class="card">
+          <h2>Authorised Devices (<code>~/.bitaid-home/own.keys</code>)</h2>
+          <p class="sub">Only these phone keys can query this Home Node at your budget. Revoke immediately if a phone is lost.</p>
+          <div id="hPairedList" style="margin-bottom:14px;"></div>
+          <div class="field" style="margin-bottom:10px;">
+            <label for="hManualKey">Pair Manually (64-hex phone identity key)</label>
+            <input id="hManualKey" type="text" placeholder="64-char hex from Settings > This phone's key" />
+          </div>
+          <button class="btn btn-outline" onclick="homeManualPair()">Pair Device Key</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2-of-2 Co-Sign Policy &amp; Guardrails (Spec §7.1 &amp; Appendix B.4)</h2>
+        <p class="sub">Phone signs in the field; your Home Node co-signs only when the acceptance matches the Bitcoin-anchored log and stays inside your limits (amount, area, hours). Cold wallet keys remain in your Bitcoin wallet, never on the Core.</p>
+        <div class="row" style="margin-bottom:10px;">
           <div class="field">
-            <label for="chainSel">Chain</label>
-            <select id="chainSel">
-              <option value="signet" selected>signet (local PoW)</option>
-              <option value="regtest">regtest (fast)</option>
-              <option value="public">public signet</option>
+            <label for="pModeSel">Co-Sign Mode</label>
+            <select id="pModeSel">
+              <option value="auto_within_limits">2-of-2 Auto-Co-Sign (within limits)</option>
+              <option value="manual_confirm">Manual Approval Required (future)</option>
             </select>
           </div>
           <div class="field">
-            <label for="blockInput">Block (s)</label>
-            <input id="blockInput" type="number" min="5" max="600" value="20" />
+            <label for="pMaxSats">Max Exposure (sats)</label>
+            <input id="pMaxSats" type="number" min="1000" step="10000" value="1000000" />
           </div>
           <div class="field">
-            <label for="poolInput">Pool</label>
-            <input id="poolInput" type="text" value="bitaid" />
+            <label for="pRadiusKm">Max Area Radius (km)</label>
+            <input id="pRadiusKm" type="number" min="0.5" max="250" step="0.5" value="15" />
           </div>
         </div>
-        <div class="row">
-          <button class="btn btn-primary" id="startBtn" onclick="runStart()">Start Core (APP=1)</button>
-          <button class="btn btn-danger" id="stopBtn" onclick="runStop()">Stop Core</button>
-          <button class="btn btn-outline" onclick="refreshAll()">Refresh</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Node &amp; Services Health</h2>
-        <p class="sub">Live WSL process probe — green means process is running.</p>
-        <div class="svc-grid" id="svcGrid"></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Core Connection &amp; Anchor Details</h2>
-      <p class="sub">Read from <code>app_light.txt</code> and Tor hidden service (no secrets displayed).</p>
-      <div class="kv">
-        <div><div class="kv-k">Tor Onion Peer</div><div class="kv-v" id="kvPeer">—</div></div>
-        <button class="btn btn-outline btn-sm" onclick="copyText('kvPeer')">Copy</button>
-      </div>
-      <div class="kv">
-        <div><div class="kv-k">Core Pubkey</div><div class="kv-v" id="kvPubkey">—</div></div>
-        <button class="btn btn-outline btn-sm" onclick="copyText('kvPubkey')">Copy</button>
-      </div>
-      <div class="kv">
-        <div><div class="kv-k">Tip Sources (Pool 1 &amp; 2)</div><div class="kv-v" id="kvTips">—</div></div>
-        <button class="btn btn-outline btn-sm" onclick="copyText('kvTips')">Copy</button>
-      </div>
-      <div class="kv">
-        <div><div class="kv-k">Chain Anchor</div><div class="kv-v" id="kvAnchor">—</div></div>
-        <button class="btn btn-outline btn-sm" onclick="copyText('kvAnchor')">Copy</button>
-      </div>
-    </div>
-  </section>
-
-  <!-- PAIR PHONES TAB -->
-  <section id="tab-pair" class="panel">
-    <div class="grid">
-      <div class="card" style="text-align:center;">
-        <h2>Phone Pairing QR</h2>
-        <p class="sub">Scan in Android app: <strong>Settings → Scan Core QR</strong>. Each QR pairs one phone.</p>
-        <div class="qr-box" id="qrBox">
-          <span style="color:#555;font-size:12px;">No QR yet — start Core first</span>
-        </div>
-        <div style="margin-top:14px;" class="row">
-          <button class="btn btn-primary" style="flex:1;" onclick="runNewPair()">Mint New Phone QR (no restart)</button>
-        </div>
-        <p class="sub" style="margin-top:10px;margin-bottom:0;" id="qrMeta">Pending one-time tokens: 0</p>
-      </div>
-
-      <div class="card">
-        <h2>Paired Phones (<code>own.keys</code>)</h2>
-        <p class="sub">Devices authorised to query this Core at the owner's budget.</p>
-        <div id="pairedList" style="margin-bottom:14px;"></div>
-        <div class="field" style="margin-bottom:10px;">
-          <label for="manualKeyInput">Manual Pair (64-hex phone identity key)</label>
-          <input id="manualKeyInput" type="text" placeholder="paste 64-char hex key from Settings > This phone's key" />
-        </div>
-        <button class="btn btn-outline" onclick="runManualPair()">Pair Key Manually</button>
-      </div>
-    </div>
-  </section>
-
-  <!-- TEST CASE TAB -->
-  <section id="tab-testcase" class="panel">
-    <div class="grid">
-      <div class="card">
-        <h2>Send Test Caller Alert</h2>
-        <p class="sub">Runs <code>scripts/net_pc.sh alert</code> from the PC caller wallet so your on-duty Android responder receives it.</p>
         <div class="row" style="margin-bottom:12px;">
           <div class="field">
-            <label for="latInput">Latitude</label>
-            <input id="latInput" type="number" step="0.0001" value="13.6929" />
+            <label for="pLat">Home Area Lat</label>
+            <input id="pLat" type="number" step="0.0001" value="13.6929" />
           </div>
           <div class="field">
-            <label for="lonInput">Longitude</label>
-            <input id="lonInput" type="number" step="0.0001" value="-89.2182" />
+            <label for="pLon">Home Area Lon</label>
+            <input id="pLon" type="number" step="0.0001" value="-89.2182" />
           </div>
           <div class="field">
-            <label for="winInput">Window (s)</label>
-            <input id="winInput" type="number" min="20" max="600" value="120" />
+            <label for="pStart">Active Hours Start</label>
+            <input id="pStart" type="text" value="00:00" placeholder="00:00" />
+          </div>
+          <div class="field">
+            <label for="pEnd">Active Hours End</label>
+            <input id="pEnd" type="text" value="23:59" placeholder="23:59" />
           </div>
         </div>
-        <div class="row">
-          <button class="btn btn-primary" onclick="runAlert()">Send Caller Alert</button>
-          <button class="btn btn-outline" onclick="runAudit()">Run Audit</button>
-          <button class="btn btn-outline" onclick="runBalances()">Wallet Balances</button>
+        <button class="btn btn-primary" onclick="saveHomePolicy()">Save 2-of-2 Policy</button>
+      </div>
+    </section>
+
+    <!-- H3: WALLET & FUNDING -->
+    <section id="tab-h-wallet" class="panel">
+      <div class="grid">
+        <div class="card">
+          <h2>Home Node Wallet Balance</h2>
+          <p class="sub">Backed directly by your Bitcoin Core wallet. Responders hold their bond and fee UTXOs here.</p>
+          <div class="stat-row">
+            <div class="stat"><div class="stat-k">Confirmed</div><div class="stat-v" id="wConfirmed">—</div></div>
+            <div class="stat"><div class="stat-k">Unconfirmed</div><div class="stat-v" id="wUnconfirmed">—</div></div>
+            <div class="stat"><div class="stat-k">Bond-Ready UTXOs</div><div class="stat-v" id="wBondUtxos">—</div></div>
+            <div class="stat"><div class="stat-k">Fee UTXOs</div><div class="stat-v" id="wFeeUtxos">—</div></div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" onclick="homeNewAddress()">Generate Receive Address</button>
+            <button class="btn btn-outline" onclick="refreshHomeWallet()">Refresh Wallet</button>
+          </div>
+          <div id="wAddrCard" style="display:none;margin-top:14px;">
+            <div class="kv">
+              <div><div class="kv-k">Receive Address (bech32)</div><div class="kv-v" id="wAddrText">—</div></div>
+              <button class="btn btn-outline btn-sm" onclick="copyText('wAddrText')">Copy</button>
+            </div>
+            <div style="text-align:center;margin-top:10px;">
+              <div class="qr-box" id="wRecvQr" style="min-width:180px;min-height:180px;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Unspent Outputs (UTXOs)</h2>
+          <p class="sub">Real coins in your Bitcoin Core wallet (top 25 by size). Future step: per-transaction manual funding &amp; co-sign approval queue.</p>
+          <div style="max-height:300px;overflow-y:auto;">
+            <table>
+              <thead><tr><th>Outpoint</th><th>Amount (BTC)</th><th>Confs</th></tr></thead>
+              <tbody id="wUtxoBody"><tr><td colspan="3" style="color:var(--muted);">Click Refresh Wallet</td></tr></tbody>
+            </table>
+          </div>
         </div>
       </div>
+    </section>
 
+    <!-- H4: HOME CORE LOG -->
+    <section id="tab-h-logs" class="panel">
       <div class="card">
-        <h2>Live Case Milestones</h2>
-        <p class="sub">Filtered real-time events from <code>caller.log</code>.</p>
-        <div id="milestoneBox" class="terminal" style="height:210px;">(no caller milestones yet)</div>
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <div>
+            <h2 style="margin:0;">Home Core Log</h2>
+            <p class="sub" style="margin:2px 0 0;">Live stream of <code>~/.bitaid-home/home_core.log</code> or action console.</p>
+          </div>
+          <div class="row">
+            <button class="role-chip active" id="hLogHomeBtn" onclick="setHomeLogView('home')">Home Core</button>
+            <button class="role-chip" id="hLogActBtn" onclick="setHomeLogView('action')">Action Console</button>
+            <input id="hLogFilter" type="text" placeholder="Filter..." style="width:160px;padding:6px 10px;" oninput="renderHomeLogs()" />
+          </div>
+        </div>
+        <div id="hLogTerminal" class="terminal">(loading...)</div>
       </div>
-    </div>
-  </section>
+    </section>
+  </div>
 
-  <!-- LOGS TAB -->
-  <section id="tab-logs" class="panel">
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <div>
-          <h2 style="margin:0;">Live Node Logs</h2>
-          <p class="sub" style="margin:2px 0 0;">Auto-refreshes every 3 seconds.</p>
+  <!-- =================================================================== -->
+  <!-- MODE 2: TEST LAB (PC_20.bat SIMULATION HARNESS)                     -->
+  <!-- =================================================================== -->
+  <div id="mode-lab" class="mode-section">
+    <section id="tab-l-overview" class="panel active">
+      <div class="grid">
+        <div class="card">
+          <h2>Test Lab Session (PC_20.bat Compatible)</h2>
+          <p class="sub">Full local simulation (pool 1–4, archivist, 3 arbitrators, block producer) for testing Android APKs.</p>
+          <div class="row" style="margin-bottom:12px;">
+            <div class="field">
+              <label for="chainSel">Chain</label>
+              <select id="chainSel">
+                <option value="signet" selected>signet (local PoW)</option>
+                <option value="regtest">regtest (fast)</option>
+                <option value="public">public signet</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="blockInput">Block (s)</label>
+              <input id="blockInput" type="number" min="5" max="600" value="20" />
+            </div>
+            <div class="field">
+              <label for="poolInput">Pool</label>
+              <input id="poolInput" type="text" value="bitaid" />
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" onclick="runStart()">Start Test Lab (APP=1)</button>
+            <button class="btn btn-danger" onclick="runStop()">Stop Lab</button>
+            <button class="btn btn-outline" onclick="refreshLab()">Refresh</button>
+          </div>
         </div>
-        <div class="row">
-          <input id="logFilter" type="text" placeholder="Filter text..." style="width:180px;padding:6px 10px;" oninput="renderLogs()" />
-          <button class="btn btn-outline btn-sm" onclick="copyLogs()">Copy</button>
+        <div class="card">
+          <h2>Simulated Services Health</h2>
+          <p class="sub">Live WSL process probe — green means process is running.</p>
+          <div class="svc-grid" id="svcGrid"></div>
         </div>
       </div>
-      <div class="role-bar" id="roleBar"></div>
-      <div id="logTerminal" class="terminal">(loading...)</div>
-    </div>
-  </section>
+      <div class="card">
+        <h2>Lab Connection &amp; Anchor Details</h2>
+        <div class="kv"><div><div class="kv-k">Tor Onion Peer</div><div class="kv-v" id="kvPeer">—</div></div><button class="btn btn-outline btn-sm" onclick="copyText('kvPeer')">Copy</button></div>
+        <div class="kv"><div><div class="kv-k">Core Pubkey</div><div class="kv-v" id="kvPubkey">—</div></div><button class="btn btn-outline btn-sm" onclick="copyText('kvPubkey')">Copy</button></div>
+        <div class="kv"><div><div class="kv-k">Tip Sources (Pool 1 &amp; 2)</div><div class="kv-v" id="kvTips">—</div></div><button class="btn btn-outline btn-sm" onclick="copyText('kvTips')">Copy</button></div>
+        <div class="kv"><div><div class="kv-k">Chain Anchor</div><div class="kv-v" id="kvAnchor">—</div></div><button class="btn btn-outline btn-sm" onclick="copyText('kvAnchor')">Copy</button></div>
+      </div>
+    </section>
+
+    <section id="tab-l-pair" class="panel">
+      <div class="grid">
+        <div class="card" style="text-align:center;">
+          <h2>Test Lab Pairing QR</h2>
+          <p class="sub">Scan in Android app: <strong>Settings → Scan Core QR</strong>.</p>
+          <div class="qr-box" id="qrBox"><span style="color:#555;font-size:12px;">No QR yet — start Test Lab first</span></div>
+          <div style="margin-top:14px;" class="row">
+            <button class="btn btn-primary" style="flex:1;" onclick="runNewPair()">Mint New Phone QR (no restart)</button>
+          </div>
+          <p class="sub" style="margin-top:10px;margin-bottom:0;" id="qrMeta">Pending one-time tokens: 0</p>
+        </div>
+        <div class="card">
+          <h2>Lab Paired Phones (<code>own.keys</code>)</h2>
+          <div id="pairedList" style="margin-bottom:14px;"></div>
+          <div class="field" style="margin-bottom:10px;">
+            <label for="manualKeyInput">Manual Pair (64-hex phone identity key)</label>
+            <input id="manualKeyInput" type="text" placeholder="64-char hex key" />
+          </div>
+          <button class="btn btn-outline" onclick="runManualPair()">Pair Key Manually</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-l-testcase" class="panel">
+      <div class="grid">
+        <div class="card">
+          <h2>Send Test Caller Alert</h2>
+          <p class="sub">Runs <code>scripts/net_pc.sh alert</code> from the PC caller wallet.</p>
+          <div class="row" style="margin-bottom:12px;">
+            <div class="field"><label for="latInput">Latitude</label><input id="latInput" type="number" step="0.0001" value="13.6929" /></div>
+            <div class="field"><label for="lonInput">Longitude</label><input id="lonInput" type="number" step="0.0001" value="-89.2182" /></div>
+            <div class="field"><label for="winInput">Window (s)</label><input id="winInput" type="number" min="20" max="600" value="120" /></div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" onclick="runAlert()">Send Caller Alert</button>
+            <button class="btn btn-outline" onclick="runAudit()">Run Audit</button>
+            <button class="btn btn-outline" onclick="runBalances()">Wallet Balances</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Live Case Milestones</h2>
+          <div id="milestoneBox" class="terminal" style="height:210px;">(no caller milestones yet)</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-l-logs" class="panel">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h2 style="margin:0;">Lab Node Logs</h2>
+          <div class="row">
+            <input id="logFilter" type="text" placeholder="Filter text..." style="width:180px;padding:6px 10px;" oninput="renderLabLogs()" />
+            <button class="btn btn-outline btn-sm" onclick="copyLabLogs()">Copy</button>
+          </div>
+        </div>
+        <div class="role-bar" id="roleBar"></div>
+        <div id="logTerminal" class="terminal">(loading...)</div>
+      </div>
+    </section>
+  </div>
 </main>
 
 <div id="toast" class="toast"></div>
 
 <script>
+let currentMode = 'home';
+let homeLogView = 'home';
+let homeLogLines = [];
+let lastHomeQrMtime = 0;
+
 const ROLES = [
-  ['action', 'Action Console'],
-  ['core', 'Core'],
-  ['caller', 'Caller'],
-  ['pool1', 'Pool 1'],
-  ['pool2', 'Pool 2'],
-  ['pool3', 'Pool 3'],
-  ['pool4', 'Pool 4'],
-  ['archivist', 'Archivist'],
-  ['arb1', 'Arb 1'],
-  ['arb2', 'Arb 2'],
-  ['arb3', 'Arb 3'],
+  ['action', 'Action Console'], ['core', 'Core'], ['caller', 'Caller'],
+  ['pool1', 'Pool 1'], ['pool2', 'Pool 2'], ['pool3', 'Pool 3'], ['pool4', 'Pool 4'],
+  ['archivist', 'Archivist'], ['arb1', 'Arb 1'], ['arb2', 'Arb 2'], ['arb3', 'Arb 3'],
   ['block_producer', 'Blocks'],
 ];
 const SVC_LABELS = [
-  ['bitcoind', 'bitcoind'],
-  ['tor', 'Tor (.onion)'],
-  ['core', 'Core Gossip'],
-  ['block_producer', 'Block Prod'],
-  ['pool1', 'Pool 1'],
-  ['pool2', 'Pool 2'],
-  ['pool3', 'Pool 3'],
-  ['pool4', 'Pool 4'],
-  ['archivist', 'Archivist'],
-  ['arb1', 'Arb 1'],
-  ['arb2', 'Arb 2'],
-  ['arb3', 'Arb 3'],
-  ['caller', 'PC Caller'],
+  ['bitcoind', 'bitcoind'], ['tor', 'Tor (.onion)'], ['core', 'Core Gossip'], ['block_producer', 'Block Prod'],
+  ['pool1', 'Pool 1'], ['pool2', 'Pool 2'], ['pool3', 'Pool 3'], ['pool4', 'Pool 4'],
+  ['archivist', 'Archivist'], ['arb1', 'Arb 1'], ['arb2', 'Arb 2'], ['arb3', 'Arb 3'], ['caller', 'PC Caller'],
 ];
-
-let activeRole = 'action';
-let lastLogLines = [];
-let lastQrMtime = 0;
+let activeLabRole = 'action';
+let lastLabLogLines = [];
+let lastLabQrMtime = 0;
 
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2600);
+  setTimeout(() => el.classList.remove('show'), 2800);
 }
 
 function toggleTheme() {
@@ -552,24 +676,34 @@ function toggleTheme() {
   document.getElementById('themeBtn').textContent = dark ? 'Dark' : 'Light';
 }
 
-function switchTab(name) {
-  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
-  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-  if (name === 'logs') fetchLogs();
-  if (name === 'testcase') fetchCallerMilestones();
+function switchMode(mode) {
+  currentMode = mode;
+  document.getElementById('modeHomeBtn').classList.toggle('active', mode === 'home');
+  document.getElementById('modeLabBtn').classList.toggle('active', mode === 'lab');
+  document.getElementById('mode-home').classList.toggle('active', mode === 'home');
+  document.getElementById('mode-lab').classList.toggle('active', mode === 'lab');
+  document.getElementById('nav-home').style.display = mode === 'home' ? 'flex' : 'none';
+  document.getElementById('nav-lab').style.display = mode === 'lab' ? 'flex' : 'none';
+  document.getElementById('modeSubtitle').textContent = mode === 'home'
+    ? 'Responder Companion & Trustless Chain Auditor'
+    : 'PC_20.bat Full Network Test Harness';
+  if (mode === 'home') refreshHome();
+  else refreshLab();
 }
 
-function buildRoleBar() {
-  const bar = document.getElementById('roleBar');
-  bar.innerHTML = ROLES.map(([id, lbl]) =>
-    `<button class="role-chip ${id === activeRole ? 'active' : ''}" onclick="selectRole('${id}')">${lbl}</button>`
-  ).join('');
+function switchHomeTab(name) {
+  document.querySelectorAll('#nav-home .tab').forEach(b => b.classList.toggle('active', b.dataset.htab === name));
+  document.querySelectorAll('#mode-home .panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'h-pair') loadHomePolicy();
+  if (name === 'h-wallet') refreshHomeWallet();
+  if (name === 'h-logs') fetchHomeLogs();
 }
 
-function selectRole(role) {
-  activeRole = role;
-  buildRoleBar();
-  fetchLogs();
+function switchLabTab(name) {
+  document.querySelectorAll('#nav-lab .tab').forEach(b => b.classList.toggle('active', b.dataset.ltab === name));
+  document.querySelectorAll('#mode-lab .panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'l-logs') fetchLabLogs();
+  if (name === 'l-testcase') fetchCallerMilestones();
 }
 
 function copyText(id) {
@@ -578,11 +712,7 @@ function copyText(id) {
   navigator.clipboard.writeText(txt).then(() => showToast('Copied to clipboard'));
 }
 
-function copyLogs() {
-  navigator.clipboard.writeText(lastLogLines.join('\n')).then(() => showToast('Logs copied'));
-}
-
-async function apiPost(url, payload) {
+async function apiPost(url, payload, onDone) {
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -590,28 +720,210 @@ async function apiPost(url, payload) {
   });
   const data = await res.json().catch(() => ({ ok: false, message: 'Bad response' }));
   showToast(data.message || (res.ok ? 'Done' : 'Error'));
-  activeRole = 'action';
-  buildRoleBar();
-  refreshAll();
+  if (onDone) onDone(data);
 }
+
+// ==================== HOME NODE ====================
+function homeStart() {
+  apiPost('/api/home/start', {
+    chain: document.getElementById('hChainSel').value,
+    wallet: document.getElementById('hWalletInput').value.trim() || 'bitaid',
+    rpc_url: document.getElementById('hRpcInput').value.trim(),
+    tip_sources: document.getElementById('hTipsInput').value.trim(),
+  }, () => { setHomeLogView('action'); refreshHome(); });
+}
+function homeStop() { apiPost('/api/home/stop', {}, refreshHome); }
+function homeNewPair() { apiPost('/api/home/newpair', {}, refreshHome); }
+function homeManualPair() {
+  const key = document.getElementById('hManualKey').value.trim();
+  apiPost('/api/home/pair', { key }, () => { document.getElementById('hManualKey').value = ''; refreshHome(); });
+}
+function homeUnpair(key) {
+  apiPost('/api/home/unpair', { key }, refreshHome);
+}
+
+async function loadHomePolicy() {
+  try {
+    const res = await fetch('/api/home/policy');
+    const p = await res.json();
+    document.getElementById('pModeSel').value = p.cosign_mode || 'auto_within_limits';
+    document.getElementById('pMaxSats').value = p.max_amount_sats ?? 1000000;
+    document.getElementById('pRadiusKm').value = p.area_radius_km ?? 15;
+    document.getElementById('pLat').value = p.area_lat ?? 13.6929;
+    document.getElementById('pLon').value = p.area_lon ?? -89.2182;
+    document.getElementById('pStart').value = p.hours_start || '00:00';
+    document.getElementById('pEnd').value = p.hours_end || '23:59';
+  } catch (_) {}
+}
+
+function saveHomePolicy() {
+  apiPost('/api/home/policy', {
+    cosign_mode: document.getElementById('pModeSel').value,
+    max_amount_sats: parseInt(document.getElementById('pMaxSats').value, 10) || 1000000,
+    area_radius_km: parseFloat(document.getElementById('pRadiusKm').value) || 15,
+    area_lat: parseFloat(document.getElementById('pLat').value) || 13.6929,
+    area_lon: parseFloat(document.getElementById('pLon').value) || -89.2182,
+    hours_start: document.getElementById('pStart').value.trim() || '00:00',
+    hours_end: document.getElementById('pEnd').value.trim() || '23:59',
+    require_log_match: true,
+  });
+}
+
+async function homeNewAddress() {
+  const res = await fetch('/api/home/newaddress', { method: 'POST' });
+  const d = await res.json().catch(() => ({ ok: false }));
+  if (d.ok && d.address) {
+    document.getElementById('wAddrText').textContent = d.address;
+    document.getElementById('wAddrCard').style.display = 'block';
+    document.getElementById('wRecvQr').innerHTML =
+      `<img src="/api/home/receive_qr.png?t=${Date.now()}" style="width:180px;height:180px;" alt="Receive QR" onerror="this.parentElement.innerHTML='<span style=color:#555;font-size:11px>Copy address above</span>'" />`;
+    showToast('Generated new receive address');
+  } else {
+    showToast(d.message || 'Could not generate address');
+  }
+}
+
+async function refreshHomeWallet() {
+  try {
+    const res = await fetch('/api/home/wallet');
+    const w = await res.json();
+    document.getElementById('wConfirmed').textContent = (w.confirmed || 0).toFixed(6) + ' BTC';
+    document.getElementById('wUnconfirmed').textContent = (w.unconfirmed || 0).toFixed(6) + ' BTC';
+    document.getElementById('wBondUtxos').textContent = String(w.bond_ready_utxos || 0);
+    document.getElementById('wFeeUtxos').textContent = String(w.fee_utxos || 0);
+    const body = document.getElementById('wUtxoBody');
+    const list = w.utxos || [];
+    if (!list.length) {
+      body.innerHTML = `<tr><td colspan="3" style="color:var(--muted);">${w.ok ? 'No UTXOs yet — fund using Receive Address' : (w.error || 'Wallet unavailable')}</td></tr>`;
+    } else {
+      body.innerHTML = list.map(u =>
+        `<tr><td>${u.txid.slice(0,12)}…:${u.vout}</td><td>${Number(u.amount).toFixed(6)}</td><td>${u.confirmations}</td></tr>`
+      ).join('');
+    }
+  } catch (_) {}
+}
+
+function setHomeLogView(v) {
+  homeLogView = v;
+  document.getElementById('hLogHomeBtn').classList.toggle('active', v === 'home');
+  document.getElementById('hLogActBtn').classList.toggle('active', v === 'action');
+  fetchHomeLogs();
+}
+
+function renderHomeLogs() {
+  const filt = document.getElementById('hLogFilter').value.trim().toLowerCase();
+  const lines = filt ? homeLogLines.filter(l => l.toLowerCase().includes(filt)) : homeLogLines;
+  const term = document.getElementById('hLogTerminal');
+  const atBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 40;
+  term.textContent = lines.length ? lines.join('\n') : '(no matching lines)';
+  if (atBottom) term.scrollTop = term.scrollHeight;
+}
+
+async function fetchHomeLogs() {
+  try {
+    const url = homeLogView === 'action' ? '/api/logs?role=action&lines=250' : '/api/home/logs?lines=250';
+    const res = await fetch(url);
+    const d = await res.json();
+    homeLogLines = d.lines || [];
+    renderHomeLogs();
+    if (d.proofs) {
+      const box = document.getElementById('hProofBox');
+      box.textContent = d.proofs.length ? d.proofs.join('\n') : '(no proofs served yet)';
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch (_) {}
+}
+
+async function fetchHomeStatus() {
+  try {
+    const res = await fetch('/api/home/status');
+    const s = await res.json();
+
+    if (currentMode === 'home') {
+      const dot = document.getElementById('statusDot');
+      const lbl = document.getElementById('statusLabel');
+      if (s.action && s.action.state === 'running') {
+        dot.className = 'dot warn';
+        lbl.textContent = 'Running: ' + s.action.name;
+      } else if (s.core_running && s.bitcoind_ok) {
+        dot.className = 'dot on';
+        lbl.textContent = 'Home Node Online';
+      } else if (s.bitcoind_ok) {
+        dot.className = 'dot warn';
+        lbl.textContent = 'bitcoind Ready (Core stopped)';
+      } else {
+        dot.className = 'dot';
+        lbl.textContent = s.wsl_ok ? 'Home Node Offline' : 'WSL Probe Error';
+      }
+      document.getElementById('chainPill').textContent =
+        s.bitcoind_ok ? `${s.chain} · #${s.blocks}` : 'bitcoind: offline';
+
+      const banner = document.getElementById('actionBanner');
+      if (s.action && s.action.state === 'running') {
+        const last = (s.action.tail || []).slice(-1)[0] || '';
+        banner.textContent = `Running: ${s.action.name} — ${last}`;
+        banner.classList.add('show');
+      } else {
+        banner.classList.remove('show');
+      }
+    }
+
+    document.getElementById('hStatBtc').textContent = s.bitcoind_ok ? (s.ibd ? 'Syncing…' : 'Synced') : 'Offline';
+    document.getElementById('hStatHeight').textContent = s.bitcoind_ok ? `#${s.blocks}` : '—';
+    document.getElementById('hStatSync').textContent = s.bitcoind_ok ? `${(Number(s.verificationprogress || 0) * 100).toFixed(2)}%` : '—';
+    document.getElementById('hStatCore').textContent = `${s.core_running ? 'ON' : 'OFF'} / ${s.tor_running ? 'ON' : 'OFF'}`;
+    document.getElementById('hBestHash').textContent = s.bestblockhash || '—';
+    document.getElementById('hOnion').textContent = s.onion ? `${s.onion}:7700` : '—';
+    document.getElementById('hPubkey').textContent = s.core_pubkey || '—';
+    document.getElementById('hAnchor').textContent = s.anchor || '—';
+
+    if (s.qr_mtime && s.qr_mtime !== lastHomeQrMtime) {
+      lastHomeQrMtime = s.qr_mtime;
+      document.getElementById('hQrBox').innerHTML = `<img src="/api/home/qr.png?t=${s.qr_mtime}" alt="Home Pairing QR" />`;
+    } else if (!s.qr_mtime) {
+      document.getElementById('hQrBox').innerHTML = `<span style="color:#555;font-size:12px;">Start Home Node to generate pairing QR</span>`;
+    }
+    document.getElementById('hQrMeta').textContent =
+      `Pending one-time tokens: ${s.pending_tokens || 0}` +
+      (s.qr_mtime ? ` · Updated ${new Date(s.qr_mtime * 1000).toLocaleTimeString()}` : '');
+
+    const plist = document.getElementById('hPairedList');
+    const keys = s.paired_keys || [];
+    if (!keys.length) {
+      plist.innerHTML = `<div class="kv"><div class="kv-v" style="color:var(--muted);">No phone paired yet.</div></div>`;
+    } else {
+      plist.innerHTML = keys.map((k, idx) =>
+        `<div class="kv"><div><div class="kv-k">Device ${idx + 1}</div><div class="kv-v">${k}</div></div>` +
+        `<button class="btn btn-danger btn-sm" onclick="homeUnpair('${k}')">Unpair</button></div>`
+      ).join('');
+    }
+  } catch (_) {}
+}
+
+function refreshHome() {
+  fetchHomeStatus();
+  fetchHomeLogs();
+}
+
+// ==================== TEST LAB (PC_20) ====================
+function buildRoleBar() {
+  document.getElementById('roleBar').innerHTML = ROLES.map(([id, lbl]) =>
+    `<button class="role-chip ${id === activeLabRole ? 'active' : ''}" onclick="selectLabRole('${id}')">${lbl}</button>`
+  ).join('');
+}
+function selectLabRole(role) { activeLabRole = role; buildRoleBar(); fetchLabLogs(); }
+function copyLabLogs() { navigator.clipboard.writeText(lastLabLogLines.join('\n')).then(() => showToast('Logs copied')); }
 
 function runStart() {
   apiPost('/api/action/start', {
     chain: document.getElementById('chainSel').value,
     block_secs: parseInt(document.getElementById('blockInput').value, 10) || 20,
     pool: document.getElementById('poolInput').value.trim() || 'bitaid',
-  });
+  }, () => { activeLabRole = 'action'; buildRoleBar(); refreshLab(); });
 }
-function runStop() {
-  apiPost('/api/action/stop', { chain: document.getElementById('chainSel').value });
-}
-function runNewPair() {
-  apiPost('/api/action/newpair', { chain: document.getElementById('chainSel').value });
-}
-function runManualPair() {
-  const key = document.getElementById('manualKeyInput').value.trim();
-  apiPost('/api/action/pair', { key });
-}
+function runStop() { apiPost('/api/action/stop', { chain: document.getElementById('chainSel').value }, refreshLab); }
+function runNewPair() { apiPost('/api/action/newpair', { chain: document.getElementById('chainSel').value }, refreshLab); }
+function runManualPair() { apiPost('/api/action/pair', { key: document.getElementById('manualKeyInput').value.trim() }, refreshLab); }
 function runAlert() {
   apiPost('/api/action/alert', {
     chain: document.getElementById('chainSel').value,
@@ -619,33 +931,27 @@ function runAlert() {
     lon: parseFloat(document.getElementById('lonInput').value),
     window: parseInt(document.getElementById('winInput').value, 10) || 120,
     pool: document.getElementById('poolInput').value.trim() || 'bitaid',
-  });
+  }, refreshLab);
 }
-function runAudit() {
-  apiPost('/api/action/audit', { chain: document.getElementById('chainSel').value });
-}
-function runBalances() {
-  apiPost('/api/action/balances', { chain: document.getElementById('chainSel').value });
-}
+function runAudit() { apiPost('/api/action/audit', { chain: document.getElementById('chainSel').value }, refreshLab); }
+function runBalances() { apiPost('/api/action/balances', { chain: document.getElementById('chainSel').value }, refreshLab); }
 
-function renderLogs() {
+function renderLabLogs() {
   const filt = document.getElementById('logFilter').value.trim().toLowerCase();
-  const lines = filt ? lastLogLines.filter(l => l.toLowerCase().includes(filt)) : lastLogLines;
+  const lines = filt ? lastLabLogLines.filter(l => l.toLowerCase().includes(filt)) : lastLabLogLines;
   const term = document.getElementById('logTerminal');
   const atBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 40;
   term.textContent = lines.length ? lines.join('\n') : '(no matching lines)';
   if (atBottom) term.scrollTop = term.scrollHeight;
 }
-
-async function fetchLogs() {
+async function fetchLabLogs() {
   try {
-    const res = await fetch('/api/logs?role=' + encodeURIComponent(activeRole) + '&lines=250');
+    const res = await fetch('/api/logs?role=' + encodeURIComponent(activeLabRole) + '&lines=250');
     const data = await res.json();
-    lastLogLines = data.lines || [];
-    renderLogs();
+    lastLabLogLines = data.lines || [];
+    renderLabLogs();
   } catch (_) {}
 }
-
 async function fetchCallerMilestones() {
   try {
     const res = await fetch('/api/logs?role=caller&lines=200');
@@ -656,91 +962,49 @@ async function fetchCallerMilestones() {
     box.scrollTop = box.scrollHeight;
   } catch (_) {}
 }
-
-async function fetchStatus() {
+async function fetchLabStatus() {
   try {
     const res = await fetch('/api/status');
     const s = await res.json();
-
-    const dot = document.getElementById('statusDot');
-    const lbl = document.getElementById('statusLabel');
-    if (s.action && s.action.state === 'running') {
-      dot.className = 'dot warn';
-      lbl.textContent = 'Running: ' + s.action.name;
-    } else if (s.online) {
-      dot.className = 'dot on';
-      lbl.textContent = 'Core Online';
-    } else {
-      dot.className = 'dot';
-      lbl.textContent = s.wsl_ok ? 'Core Offline' : 'WSL Probe Error';
+    if (currentMode === 'lab') {
+      const dot = document.getElementById('statusDot');
+      const lbl = document.getElementById('statusLabel');
+      if (s.action && s.action.state === 'running') { dot.className = 'dot warn'; lbl.textContent = 'Running: ' + s.action.name; }
+      else if (s.online) { dot.className = 'dot on'; lbl.textContent = 'Test Lab Online'; }
+      else { dot.className = 'dot'; lbl.textContent = s.wsl_ok ? 'Test Lab Offline' : 'WSL Probe Error'; }
+      document.getElementById('chainPill').textContent =
+        s.chain && s.chain !== 'offline' ? `${s.chain} · #${s.block_height}` : 'chain: offline';
     }
-
-    document.getElementById('chainPill').textContent =
-      s.chain && s.chain !== 'offline' ? `${s.chain} · #${s.block_height}` : 'chain: offline';
-    const pkCount = (s.paired_keys || []).length;
-    document.getElementById('pairedPill').textContent = `${pkCount} phone${pkCount === 1 ? '' : 's'} paired`;
-
-    // Action banner
-    const banner = document.getElementById('actionBanner');
-    if (s.action && s.action.state === 'running') {
-      const lastLine = (s.action.tail || []).slice(-1)[0] || '';
-      banner.textContent = `Running: ${s.action.name} — ${lastLine}`;
-      banner.classList.add('show');
-    } else if (!s.wsl_ok && s.probe_error) {
-      banner.textContent = `WSL/shell probe note: ${s.probe_error}`;
-      banner.classList.add('show');
-    } else {
-      banner.classList.remove('show');
-    }
-
-    // Services grid
-    const grid = document.getElementById('svcGrid');
-    grid.innerHTML = SVC_LABELS.map(([k, title]) => {
+    document.getElementById('svcGrid').innerHTML = SVC_LABELS.map(([k, title]) => {
       const up = Boolean(s.services && s.services[k]);
       return `<div class="svc"><span>${title}</span><span class="dot ${up ? 'on' : ''}"></span></div>`;
     }).join('');
-
-    // Connection details
     const light = s.light || {};
     document.getElementById('kvPeer').textContent = light.core_peer || (s.onion ? s.onion + ':7700' : '—');
     document.getElementById('kvPubkey').textContent = light.core_pubkey || '—';
     document.getElementById('kvTips').textContent = light.tip_sources || '—';
     document.getElementById('kvAnchor').textContent = light.anchor || '—';
 
-    // QR refresh when file mtime changes
-    if (s.qr_available && s.qr_mtime !== lastQrMtime) {
-      lastQrMtime = s.qr_mtime;
-      document.getElementById('qrBox').innerHTML =
-        `<img src="/api/qr.png?t=${s.qr_mtime}" alt="Bitaid Core Pairing QR" />`;
-    } else if (!s.qr_available) {
-      document.getElementById('qrBox').innerHTML =
-        `<span style="color:#555;font-size:12px;">No QR yet — start Core first</span>`;
+    if (s.qr_available && s.qr_mtime !== lastLabQrMtime) {
+      lastLabQrMtime = s.qr_mtime;
+      document.getElementById('qrBox').innerHTML = `<img src="/api/qr.png?t=${s.qr_mtime}" alt="Lab Pairing QR" />`;
     }
-    document.getElementById('qrMeta').textContent =
-      `Pending one-time tokens: ${s.pending_tokens || 0}` +
-      (s.qr_mtime ? ` · Updated ${new Date(s.qr_mtime * 1000).toLocaleTimeString()}` : '');
-
-    // Paired keys list
+    document.getElementById('qrMeta').textContent = `Pending one-time tokens: ${s.pending_tokens || 0}`;
     const plist = document.getElementById('pairedList');
-    if (pkCount === 0) {
-      plist.innerHTML = `<div class="kv"><div class="kv-v" style="color:var(--muted);">No phones paired yet.</div></div>`;
-    } else {
-      plist.innerHTML = s.paired_keys.map((k, idx) =>
-        `<div class="kv"><div><div class="kv-k">Phone ${idx + 1}</div><div class="kv-v">${k}</div></div></div>`
-      ).join('');
-    }
+    const keys = s.paired_keys || [];
+    plist.innerHTML = keys.length
+      ? keys.map((k, idx) => `<div class="kv"><div><div class="kv-k">Phone ${idx + 1}</div><div class="kv-v">${k}</div></div></div>`).join('')
+      : `<div class="kv"><div class="kv-v" style="color:var(--muted);">No phones paired yet.</div></div>`;
   } catch (_) {}
 }
-
-function refreshAll() {
-  fetchStatus();
-  fetchLogs();
-  fetchCallerMilestones();
-}
+function refreshLab() { fetchLabStatus(); fetchLabLogs(); fetchCallerMilestones(); }
 
 buildRoleBar();
-refreshAll();
-setInterval(refreshAll, 3000);
+refreshHome();
+setInterval(() => {
+  if (currentMode === 'home') refreshHome();
+  else refreshLab();
+}, 3500);
 </script>
 </body>
 </html>

@@ -8,10 +8,12 @@ or default browser. Zero external Python dependencies (stdlib only).
 """
 
 import argparse
+import base64
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -379,6 +381,161 @@ fi
         except OSError as exc:
             return {"role": role, "lines": [f"Could not read {path.name}: {exc}"], "milestones": []}
 
+    # --- Standalone Home Node (no simulation) ---
+
+    def _home_script_cmd(self, subcmd: str, env_vars: Optional[Dict[str, str]] = None) -> str:
+        # Use local repo's home_node.sh if ~/Bitaid-prototype hasn't pulled it yet,
+        # while preferring the compiled release binary from ~/Bitaid-prototype.
+        local_script_wsl = win_to_wsl_path(self.repo_dir / "scripts" / "home_node.sh")
+        env_prefix = ""
+        if env_vars:
+            parts = [f"{k}={shlex.quote(str(v))}" for k, v in env_vars.items() if v is not None and str(v) != ""]
+            if parts:
+                env_prefix = " ".join(parts) + " "
+        return (
+            f'HS="scripts/home_node.sh"; [ -f "$HS" ] || HS={shlex.quote(local_script_wsl)}; '
+            f'NB="target/release/bitaid-node"; '
+            f'[ -x "$HOME/Bitaid-prototype/target/release/bitaid-node" ] && NB="$HOME/Bitaid-prototype/target/release/bitaid-node"; '
+            f'BITAID_NODE_BIN="$NB" {env_prefix}sh "$HS" {subcmd}'
+        )
+
+    def get_home_status(self) -> Dict[str, Any]:
+        rc, out = self._run_sh(self._home_script_cmd("status"), timeout=10)
+        with self.lock:
+            action = {
+                "state": self.action_state,
+                "name": self.action_name,
+                "exit_code": self.action_exit_code,
+                "tail": self.action_lines[-30:],
+            }
+        if rc == 0:
+            for line in reversed(out.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        data = json.loads(line)
+                        data["wsl_ok"] = True
+                        data["action"] = action
+                        return data
+                    except json.JSONDecodeError:
+                        pass
+        return {
+            "wsl_ok": False,
+            "probe_error": out.strip()[:240],
+            "bitcoind_ok": False,
+            "chain": "offline",
+            "blocks": 0,
+            "headers": 0,
+            "bestblockhash": "",
+            "ibd": False,
+            "verificationprogress": 0.0,
+            "pruned": False,
+            "core_running": False,
+            "tor_running": False,
+            "onion": "",
+            "core_pubkey": "",
+            "anchor": "",
+            "paired_keys": [],
+            "pending_tokens": 0,
+            "qr_mtime": 0,
+            "configured_chain": "public",
+            "wallet": "bitaid",
+            "tip_sources": "",
+            "action": action,
+        }
+
+    def get_home_wallet(self) -> Dict[str, Any]:
+        rc, out = self._run_sh(self._home_script_cmd("wallet"), timeout=10)
+        if rc == 0:
+            for line in reversed(out.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        data = json.loads(line)
+                        data["ok"] = True
+                        return data
+                    except json.JSONDecodeError:
+                        pass
+        return {"ok": False, "error": out.strip()[:240], "confirmed": 0.0, "unconfirmed": 0.0, "immature": 0.0, "utxos": []}
+
+    def get_home_newaddress(self) -> Dict[str, Any]:
+        rc, out = self._run_sh(self._home_script_cmd("newaddress"), timeout=10)
+        addr = ""
+        for line in out.splitlines():
+            s = line.strip()
+            if s and not s.startswith(("NO_", "BITCOIN_", "error")):
+                addr = s
+        if rc == 0 and addr:
+            return {"ok": True, "address": addr}
+        return {"ok": False, "message": out.strip()[:240] or "Could not generate address"}
+
+    def get_home_qr_bytes(self, filename: str) -> Optional[bytes]:
+        if filename not in ("home_pair_qr.png", "receive_qr.png"):
+            return None
+        rc, out = self._run_sh(f'base64 -w 0 "$HOME/.bitaid-home/{filename}" 2>/dev/null || true', timeout=6)
+        b64 = out.strip()
+        if rc == 0 and b64:
+            try:
+                return base64.b64decode(b64)
+            except Exception:
+                return None
+        return None
+
+    def read_home_log(self, max_lines: int = 200) -> Dict[str, Any]:
+        max_lines = max(20, min(max_lines, 1000))
+        rc, out = self._run_sh(f'tail -n {max_lines} "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=6)
+        lines = out.splitlines() if rc == 0 and out.strip() else ["(no home_core.log yet — start Home Node)"]
+        proofs = [ln for ln in lines if re.search(r"light|pair|link up|link down|checkpoint|anchor|proof", ln, re.I)][-60:]
+        return {"lines": lines, "proofs": proofs}
+
+    def get_home_policy(self) -> Dict[str, Any]:
+        default_policy = {
+            "cosign_mode": "auto_within_limits",
+            "max_amount_sats": 1000000,
+            "area_lat": 13.6929,
+            "area_lon": -89.2182,
+            "area_radius_km": 15.0,
+            "hours_start": "00:00",
+            "hours_end": "23:59",
+            "require_log_match": True,
+        }
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/policy.json" 2>/dev/null || true', timeout=6)
+        if rc == 0 and out.strip():
+            try:
+                loaded = json.loads(out.strip())
+                if isinstance(loaded, dict):
+                    default_policy.update(loaded)
+            except json.JSONDecodeError:
+                pass
+        return default_policy
+
+    def save_home_policy(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        try:
+            mode = str(body.get("cosign_mode", "auto_within_limits"))
+            if mode not in ("auto_within_limits", "manual_confirm"):
+                mode = "auto_within_limits"
+            policy = {
+                "cosign_mode": mode,
+                "max_amount_sats": max(1000, min(int(body.get("max_amount_sats", 1000000)), 100_000_000)),
+                "area_lat": max(-90.0, min(float(body.get("area_lat", 13.6929)), 90.0)),
+                "area_lon": max(-180.0, min(float(body.get("area_lon", -89.2182)), 180.0)),
+                "area_radius_km": max(0.5, min(float(body.get("area_radius_km", 15.0)), 250.0)),
+                "hours_start": str(body.get("hours_start", "00:00"))[:5],
+                "hours_end": str(body.get("hours_end", "23:59"))[:5],
+                "require_log_match": bool(body.get("require_log_match", True)),
+            }
+        except (TypeError, ValueError):
+            return False, "Invalid policy values", {}
+        raw = json.dumps(policy, indent=2)
+        b64 = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        rc, out = self._run_sh(
+            f'mkdir -p "$HOME/.bitaid-home" && printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/policy.json"',
+            timeout=6,
+        )
+        if rc == 0:
+            return True, "Saved 2-of-2 co-sign policy (~/.bitaid-home/policy.json)", policy
+        return False, out.strip()[:200] or "Failed to save policy", policy
+
 
 def make_handler(ctrl: CoreController):
     ui_path = SCRIPT_DIR / "ui.html"
@@ -451,6 +608,41 @@ def make_handler(ctrl: CoreController):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            # --- Home Node GET endpoints ---
+            if path == "/api/home/status":
+                self._send_json(ctrl.get_home_status())
+                return
+
+            if path == "/api/home/wallet":
+                self._send_json(ctrl.get_home_wallet())
+                return
+
+            if path == "/api/home/policy":
+                self._send_json(ctrl.get_home_policy())
+                return
+
+            if path == "/api/home/logs":
+                try:
+                    lines = int((qs.get("lines") or ["200"])[0])
+                except ValueError:
+                    lines = 200
+                self._send_json(ctrl.read_home_log(lines))
+                return
+
+            if path in ("/api/home/qr.png", "/api/home/receive_qr.png"):
+                fname = "home_pair_qr.png" if path.endswith("/qr.png") else "receive_qr.png"
+                img = ctrl.get_home_qr_bytes(fname)
+                if not img:
+                    self.send_error(HTTPStatus.NOT_FOUND, "QR not generated yet")
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(img)))
+                self.end_headers()
+                self.wfile.write(img)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -545,6 +737,73 @@ def make_handler(ctrl: CoreController):
                 cmd = f"CHAIN={chain} sh scripts/net_pc.sh balances"
                 ok, msg = ctrl.start_async_action("Check Test Wallet Balances", cmd)
                 self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            # --- Home Node POST endpoints (standalone companion, no simulation) ---
+            if path == "/api/home/start":
+                chain = str(body.get("chain", "public")).strip().lower()
+                if chain not in ALLOWED_CHAINS:
+                    self._send_json({"ok": False, "message": "Invalid chain"}, HTTPStatus.BAD_REQUEST)
+                    return
+                wallet = re.sub(r"[^a-zA-Z0-9._-]", "", str(body.get("wallet", "bitaid"))) or "bitaid"
+                rpc_url = str(body.get("rpc_url", "")).strip()
+                if rpc_url and not re.match(r"^https?://[^\s'\"`$;|&<>]+$", rpc_url):
+                    self._send_json({"ok": False, "message": "Invalid RPC URL format"}, HTTPStatus.BAD_REQUEST)
+                    return
+                tip_sources = str(body.get("tip_sources", "")).strip()
+                if tip_sources and not re.match(r"^[0-9a-fA-F@.:,a-z0-9_-]+$", tip_sources):
+                    self._send_json({"ok": False, "message": "Invalid tip sources format"}, HTTPStatus.BAD_REQUEST)
+                    return
+                cmd = ctrl._home_script_cmd(
+                    "start",
+                    {"CHAIN": chain, "WALLET": wallet, "RPC_URL": rpc_url, "TIP_SOURCES": tip_sources},
+                )
+                ok, msg = ctrl.start_async_action(f"Start Home Node ({chain})", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/home/stop":
+                cmd = ctrl._home_script_cmd("stop")
+                ok, msg = ctrl.start_async_action("Stop Home Node", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/home/newpair":
+                cmd = ctrl._home_script_cmd("newpair")
+                ok, msg = ctrl.start_async_action("Mint Home Node pairing QR", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/home/pair":
+                key = str(body.get("key", "")).strip().lower()
+                if not re.fullmatch(r"[0-9a-f]{64}", key):
+                    self._send_json(
+                        {"ok": False, "message": "Expected a 64-character hex phone identity key"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                cmd = ctrl._home_script_cmd(f"pair {key}")
+                ok, msg = ctrl.start_async_action(f"Pair phone {key[:8]}...", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/home/unpair":
+                key = str(body.get("key", "")).strip().lower()
+                if not re.fullmatch(r"[0-9a-f]{64}", key):
+                    self._send_json({"ok": False, "message": "Invalid key"}, HTTPStatus.BAD_REQUEST)
+                    return
+                cmd = ctrl._home_script_cmd(f"unpair {key}")
+                ok, msg = ctrl.start_async_action(f"Unpair phone {key[:8]}...", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/home/newaddress":
+                self._send_json(ctrl.get_home_newaddress())
+                return
+
+            if path == "/api/home/policy":
+                ok, msg, pol = ctrl.save_home_policy(body)
+                self._send_json({"ok": ok, "message": msg, "policy": pol}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
