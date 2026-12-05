@@ -8156,6 +8156,14 @@ fn caller(mut n: Node) -> i32 {
         ));
         (rw, rk, rxpriv, rfop, rfb)
     } else {
+        // Auto-resumed after a phone restart: never fund a new escrow (a paid action) without the
+        // person there. They re-arm from the app.
+        if std::env::var("BITAID_NO_AUTO_FUND").is_ok_and(|v| v == "1") {
+            let text = "Restored after restart, but the previous escrow can't be reused. Open Bitaid and start Caller to fund a new one.";
+            n.log(text);
+            crate::events::emit(crate::events::Event::Fatal { node: n.name.clone(), text: text.to_string() });
+            return 3;
+        }
         let (nw, nk) = (random_scalar(), even(random_scalar()));
         let nxpriv = bitcoin::bip32::Xpriv::new_master(
             bitcoin::Network::Regtest,

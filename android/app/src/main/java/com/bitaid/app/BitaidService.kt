@@ -323,6 +323,8 @@ class BitaidService : Service() {
             put("BITAID_RPC", rpcUrl)
             put("BITAID_WALLET", cfg.wallet)
             put("BITAID_REPLY_MIN", "900")
+            // Boot auto-resume may reuse the saved escrow but never funds a new one (paid action).
+            if (restoredAfterBoot) put("BITAID_NO_AUTO_FUND", "1")
             put("BITAID_SAT_SCALE", cfg.satScale.ifBlank { "1" })
             put("BITAID_TIME_SCALE", cfg.timeScale.ifBlank { "1" })
             if (cfg.coreKey.isNotBlank()) {
@@ -603,6 +605,31 @@ class BitaidService : Service() {
         BitaidState.update {
             if (it.status == ServiceStatus.FAULT) it
             else it.copy(status = ServiceStatus.OFF_DUTY, statusDetail = "Off duty", alert = null, ballotDue = null)
+        }
+        // A role restored after a restart that then stopped must not look armed: the foreground
+        // notification goes with stopSelf(), so leave a visible one saying it is not running.
+        if (restoredAfterBoot) {
+            val snap = BitaidState.snapshot
+            val why = if (snap.status == ServiceStatus.FAULT) snap.statusDetail.removePrefix("FATAL: ") else "Bitaid stopped after restart."
+            runCatching {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    17,
+                    Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
+                    .setContentTitle("Bitaid is not running")
+                    .setContentText(why)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(why))
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID + 7, notif)
+            }
+            restoredAfterBoot = false
         }
         releaseWakeLock()
         stopSelf()
