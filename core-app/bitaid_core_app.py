@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""
+Bitaid Core Desktop App — local PC control plane for Bitaid-prototype.
+
+Runs on Windows (talking to WSL for scripts/net_pc.sh) or directly on Linux/WSL.
+Binds strictly to 127.0.0.1 and opens a standalone desktop window (Edge/Chrome --app)
+or default browser. Zero external Python dependencies (stdlib only).
+"""
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+IS_WINDOWS = platform.system() == "Windows"
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_DIR = SCRIPT_DIR.parent
+DEFAULT_PORT = 8787
+
+ALLOWED_CHAINS = {"signet", "regtest", "public"}
+ALLOWED_LOG_ROLES = {
+    "core": "core.log",
+    "caller": "caller.log",
+    "pool1": "pool1.log",
+    "pool2": "pool2.log",
+    "pool3": "pool3.log",
+    "pool4": "pool4.log",
+    "archivist": "archivist.log",
+    "arb1": "arb1.log",
+    "arb2": "arb2.log",
+    "arb3": "arb3.log",
+    "block_producer": "block_producer.log",
+}
+
+MILESTONE_RE = re.compile(
+    r"ALERT case|sealed location|accepted by|declined|ROSTER|co-signed|"
+    r"incident transaction|evidence|ballot|vote|attest|broadcast|settled|PASS|FAIL",
+    re.IGNORECASE,
+)
+
+
+def win_to_wsl_path(path: Path) -> str:
+    resolved = str(path.resolve())
+    if not IS_WINDOWS:
+        return resolved
+    # Convert C:\Users\... -> /mnt/c/Users/...
+    if len(resolved) >= 2 and resolved[1] == ":":
+        drive = resolved[0].lower()
+        rest = resolved[2:].replace("\\", "/")
+        return f"/mnt/{drive}{rest}"
+    return resolved.replace("\\", "/")
+
+
+def safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def safe_stat_mtime(path: Path) -> int:
+    try:
+        return int(path.stat().st_mtime) if path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def find_win_dir(explicit: Optional[str]) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    env_dir = os.environ.get("BITAID_WIN_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    # Default sibling folder used by net_pc.sh: ../Files for Claude (next to Files for Neon)
+    candidate = REPO_DIR.parent.parent / "Files for Claude"
+    try:
+        if candidate.exists():
+            return candidate
+    except OSError:
+        pass
+    fallback = SCRIPT_DIR / "runtime"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+class CoreController:
+    def __init__(self, repo_dir: Path, win_dir: Path, wsl_repo: Optional[str] = None):
+        self.repo_dir = repo_dir
+        self.win_dir = win_dir
+        self.wsl_repo = wsl_repo or os.environ.get("BITAID_WSL_REPO", "").strip()
+        self.log_dir = win_dir / "pc_logs"
+        self.lock = threading.Lock()
+        self.action_state = "idle"
+        self.action_name = ""
+        self.action_lines: List[str] = []
+        self.action_started_at: float = 0.0
+        self.action_exit_code: Optional[int] = None
+        self.active_proc: Optional[subprocess.Popen] = None
+        self.last_chain = "signet"
+        self.last_block = 20
+
+    def _wrap_repo_cmd(self, cmd: str) -> str:
+        fallback_wsl = win_to_wsl_path(self.repo_dir)
+        if self.wsl_repo:
+            return f'cd "{self.wsl_repo}" && {cmd}'
+        # Prefer ~/Bitaid-prototype if it holds the compiled release binary (matches PC_20.bat)
+        return (
+            f'if [ -x "$HOME/Bitaid-prototype/target/release/bitaid-node" ]; then '
+            f'cd "$HOME/Bitaid-prototype"; else cd "{fallback_wsl}"; fi && {cmd}'
+        )
+
+    def _run_sh(self, cmd: str, timeout: int = 12) -> Tuple[int, str]:
+        full_cmd = self._wrap_repo_cmd(cmd)
+        if IS_WINDOWS:
+            argv = ["wsl.exe", "bash", "-lc", full_cmd]
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            argv = ["bash", "-lc", full_cmd]
+            creationflags = 0
+        try:
+            res = subprocess.run(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=creationflags,
+            )
+            return res.returncode, res.stdout
+        except subprocess.TimeoutExpired:
+            return 124, "Timed out waiting for shell command"
+        except FileNotFoundError as exc:
+            return 127, f"Shell runtime not found: {exc}"
+        except Exception as exc:
+            return 1, f"Command error: {exc}"
+
+    def start_async_action(self, name: str, cmd: str) -> Tuple[bool, str]:
+        with self.lock:
+            if self.action_state == "running":
+                return False, f"Another action ({self.action_name}) is already running"
+            self.action_state = "running"
+            self.action_name = name
+            self.action_lines = [f"$ {name}", ""]
+            self.action_started_at = time.time()
+            self.action_exit_code = None
+
+        def worker() -> None:
+            full_cmd = self._wrap_repo_cmd(cmd)
+            if IS_WINDOWS:
+                argv = ["wsl.exe", "bash", "-lc", full_cmd]
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                argv = ["bash", "-lc", full_cmd]
+                creationflags = 0
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=creationflags,
+                )
+                with self.lock:
+                    self.active_proc = proc
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    cleaned = line.rstrip("\r\n")
+                    with self.lock:
+                        self.action_lines.append(cleaned)
+                        if len(self.action_lines) > 600:
+                            self.action_lines = self.action_lines[-500:]
+                rc = proc.wait()
+                with self.lock:
+                    self.action_exit_code = rc
+                    self.action_state = "done" if rc == 0 else "error"
+                    self.active_proc = None
+                    self.action_lines.append(f"\n[exit code {rc}]")
+            except Exception as exc:
+                with self.lock:
+                    self.action_lines.append(f"[error: {exc}]")
+                    self.action_exit_code = 1
+                    self.action_state = "error"
+                    self.active_proc = None
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True, f"Started {name}"
+
+    def read_app_light_txt(self) -> Dict[str, str]:
+        info: Dict[str, str] = {}
+        txt_path = self.win_dir / "app_light.txt"
+        if not safe_is_file(txt_path):
+            return info
+        try:
+            for raw in txt_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ":" in raw:
+                    k, v = raw.split(":", 1)
+                    info[k.strip().lower().replace(" ", "_")] = v.strip()
+        except OSError:
+            pass
+        return info
+
+    def probe_wsl_runtime(self) -> Dict[str, Any]:
+        # Single fast shell probe for running processes, paired keys, pending tokens, and block height.
+        probe_script = r"""
+echo "===PROCS==="
+ps -eo args 2>/dev/null | grep -E 'bitaid-node|bitcoind|tor -f|block_producer\.sh' | grep -v grep || true
+echo "===OWNKEYS==="
+cat "$HOME/bitaid-light/own.keys" 2>/dev/null || true
+echo "===PENDING==="
+wc -l < "$HOME/bitaid-light/pending_pair.tok" 2>/dev/null || echo 0
+echo "===CHAIN==="
+B="$HOME/bitcoin-31.1/bin/bitcoin-cli"
+if [ -x "$B" ]; then
+  if H=$("$B" -signet -signetchallenge=51 -datadir="$HOME/bitaid-signet" -rpcuser=bitaid -rpcpassword=regtest -rpcport=18443 getblockcount 2>/dev/null); then
+    echo "signet:$H"
+  elif H=$("$B" -regtest -datadir="$HOME/bitaid-regtest" -rpcuser=bitaid -rpcpassword=regtest -rpcport=18443 getblockcount 2>/dev/null); then
+    echo "regtest:$H"
+  else
+    echo "offline:0"
+  fi
+else
+  echo "offline:0"
+fi
+"""
+        rc, out = self._run_sh(probe_script, timeout=8)
+        result: Dict[str, Any] = {
+            "wsl_ok": rc == 0,
+            "services": {
+                "bitcoind": False,
+                "tor": False,
+                "core": False,
+                "pool1": False,
+                "pool2": False,
+                "pool3": False,
+                "pool4": False,
+                "archivist": False,
+                "arb1": False,
+                "arb2": False,
+                "arb3": False,
+                "block_producer": False,
+                "caller": False,
+            },
+            "paired_keys": [],
+            "pending_tokens": 0,
+            "chain": "offline",
+            "block_height": 0,
+        }
+        if rc != 0:
+            result["probe_error"] = out.strip()[:240]
+            return result
+
+        section = ""
+        for line in out.splitlines():
+            s = line.strip()
+            if s in ("===PROCS===", "===OWNKEYS===", "===PENDING===", "===CHAIN==="):
+                section = s
+                continue
+            if not s:
+                continue
+            if section == "===PROCS===":
+                if "bitcoind" in s:
+                    result["services"]["bitcoind"] = True
+                if "tor -f" in s:
+                    result["services"]["tor"] = True
+                if "block_producer.sh" in s:
+                    result["services"]["block_producer"] = True
+                if "--name core-pc" in s or "--role core" in s:
+                    result["services"]["core"] = True
+                for i in (1, 2, 3, 4):
+                    if f"--name pool{i}-pc" in s:
+                        result["services"][f"pool{i}"] = True
+                if "--role archivist" in s:
+                    result["services"]["archivist"] = True
+                for i in (1, 2, 3):
+                    if f"--name arb{i}-pc" in s:
+                        result["services"][f"arb{i}"] = True
+                if "--role caller" in s:
+                    result["services"]["caller"] = True
+            elif section == "===OWNKEYS===":
+                if re.fullmatch(r"[0-9a-fA-F]{64}", s):
+                    result["paired_keys"].append(s.lower())
+            elif section == "===PENDING===":
+                try:
+                    result["pending_tokens"] = int(s)
+                except ValueError:
+                    pass
+            elif section == "===CHAIN===":
+                if ":" in s:
+                    ch, h = s.split(":", 1)
+                    result["chain"] = ch
+                    try:
+                        result["block_height"] = int(h)
+                    except ValueError:
+                        pass
+        return result
+
+    def get_status(self) -> Dict[str, Any]:
+        probe = self.probe_wsl_runtime()
+        light = self.read_app_light_txt()
+        qr_path = self.win_dir / "app_light_qr.png"
+        qr_available = safe_is_file(qr_path)
+        qr_mtime = safe_stat_mtime(qr_path)
+        onion = ""
+        onion_file = self.log_dir / "onion.txt"
+        if safe_is_file(onion_file):
+            try:
+                onion = onion_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+        if not onion and light.get("core_peer"):
+            onion = light["core_peer"].split(":")[0]
+
+        with self.lock:
+            action = {
+                "state": self.action_state,
+                "name": self.action_name,
+                "exit_code": self.action_exit_code,
+                "tail": self.action_lines[-40:],
+            }
+
+        svcs = probe["services"]
+        online = bool(svcs["core"] and svcs["bitcoind"])
+        return {
+            "online": online,
+            "platform": platform.system(),
+            "repo_dir": str(self.repo_dir),
+            "win_dir": str(self.win_dir),
+            "chain": probe["chain"],
+            "block_height": probe["block_height"],
+            "onion": onion,
+            "light": light,
+            "qr_available": qr_available,
+            "qr_mtime": qr_mtime,
+            "services": svcs,
+            "paired_keys": probe["paired_keys"],
+            "pending_tokens": probe["pending_tokens"],
+            "wsl_ok": probe["wsl_ok"],
+            "probe_error": probe.get("probe_error", ""),
+            "action": action,
+            "timestamp": int(time.time()),
+        }
+
+    def read_log(self, role: str, max_lines: int = 200) -> Dict[str, Any]:
+        max_lines = max(20, min(max_lines, 1000))
+        if role == "action":
+            with self.lock:
+                lines = self.action_lines[-max_lines:]
+            return {"role": "action", "lines": lines, "milestones": []}
+
+        fname = ALLOWED_LOG_ROLES.get(role)
+        if not fname:
+            return {"role": role, "lines": [f"Unknown log role: {role}"], "milestones": []}
+        path = self.log_dir / fname
+        if not safe_is_file(path):
+            return {"role": role, "lines": [f"(no log file yet: {path.name})"], "milestones": []}
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            all_lines = text.splitlines()
+            tail = all_lines[-max_lines:]
+            milestones = [ln for ln in all_lines if MILESTONE_RE.search(ln)][-80:] if role == "caller" else []
+            return {"role": role, "lines": tail, "milestones": milestones}
+        except OSError as exc:
+            return {"role": role, "lines": [f"Could not read {path.name}: {exc}"], "milestones": []}
+
+
+def make_handler(ctrl: CoreController):
+    ui_path = SCRIPT_DIR / "ui.html"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Keep terminal quiet unless debugging
+            pass
+
+        def _send_json(self, payload: Any, code: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0 or length > 65536:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path in ("/", "/index.html"):
+                if not ui_path.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND, "ui.html missing")
+                    return
+                body = ui_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/api/status":
+                self._send_json(ctrl.get_status())
+                return
+
+            if path == "/api/logs":
+                role = (qs.get("role") or ["core"])[0]
+                try:
+                    lines = int((qs.get("lines") or ["200"])[0])
+                except ValueError:
+                    lines = 200
+                self._send_json(ctrl.read_log(role, lines))
+                return
+
+            if path == "/api/qr.png":
+                qr_path = ctrl.win_dir / "app_light_qr.png"
+                if not safe_is_file(qr_path):
+                    self.send_error(HTTPStatus.NOT_FOUND, "QR not generated yet")
+                    return
+                body = qr_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            body = self._read_json_body()
+
+            if path == "/api/action/start":
+                chain = str(body.get("chain", "signet")).strip().lower()
+                if chain not in ALLOWED_CHAINS:
+                    self._send_json({"ok": False, "message": "Invalid chain"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    block_secs = max(5, min(int(body.get("block_secs", 20)), 600))
+                except (TypeError, ValueError):
+                    block_secs = 20
+                pool = re.sub(r"[^a-zA-Z0-9_-]", "", str(body.get("pool", "bitaid"))) or "bitaid"
+                ctrl.last_chain = chain
+                ctrl.last_block = block_secs
+                cmd = f"APP=1 CHAIN={chain} BLOCK={block_secs} POOL={pool} sh scripts/net_pc.sh start"
+                ok, msg = ctrl.start_async_action(f"Start Core ({chain}, {block_secs}s blocks)", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/action/stop":
+                chain = str(body.get("chain", ctrl.last_chain)).strip().lower()
+                if chain not in ALLOWED_CHAINS:
+                    chain = "signet"
+                cmd = f"CHAIN={chain} sh scripts/net_pc.sh stop"
+                ok, msg = ctrl.start_async_action("Stop Core", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/action/newpair":
+                chain = str(body.get("chain", ctrl.last_chain)).strip().lower()
+                if chain not in ALLOWED_CHAINS:
+                    chain = "signet"
+                cmd = f"APP=1 CHAIN={chain} sh scripts/net_pc.sh newpair"
+                ok, msg = ctrl.start_async_action("Mint new phone pairing QR", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/action/pair":
+                key = str(body.get("key", "")).strip().lower()
+                if not re.fullmatch(r"[0-9a-f]{64}", key):
+                    self._send_json(
+                        {"ok": False, "message": "Expected a 64-character hex phone identity key"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                cmd = f"sh scripts/net_pc.sh pair {key}"
+                ok, msg = ctrl.start_async_action(f"Pair key {key[:8]}...", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/action/alert":
+                chain = str(body.get("chain", ctrl.last_chain)).strip().lower()
+                if chain not in ALLOWED_CHAINS:
+                    chain = "signet"
+                try:
+                    lat = float(body.get("lat", 13.6929))
+                    lon = float(body.get("lon", -89.2182))
+                    window = max(20, min(int(body.get("window", 120)), 600))
+                except (TypeError, ValueError):
+                    self._send_json({"ok": False, "message": "Invalid coordinates or window"}, HTTPStatus.BAD_REQUEST)
+                    return
+                pool = re.sub(r"[^a-zA-Z0-9_-]", "", str(body.get("pool", "bitaid"))) or "bitaid"
+                cmd = (
+                    f"APP=1 CHAIN={chain} BLOCK={ctrl.last_block} POOL={pool} "
+                    f"APP_LAT={lat:.6f} APP_LON={lon:.6f} WINDOW={window} "
+                    f"sh scripts/net_pc.sh alert"
+                )
+                ok, msg = ctrl.start_async_action(f"Caller Alert ({lat:.4f}, {lon:.4f})", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/action/audit":
+                chain = str(body.get("chain", ctrl.last_chain)).strip().lower()
+                if chain not in ALLOWED_CHAINS:
+                    chain = "signet"
+                cmd = f"APP=1 CHAIN={chain} sh scripts/net_pc.sh audit"
+                ok, msg = ctrl.start_async_action("Run Chain/Archive Audit", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/action/balances":
+                chain = str(body.get("chain", ctrl.last_chain)).strip().lower()
+                if chain not in ALLOWED_CHAINS:
+                    chain = "signet"
+                cmd = f"CHAIN={chain} sh scripts/net_pc.sh balances"
+                ok, msg = ctrl.start_async_action("Check Test Wallet Balances", cmd)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    return Handler
+
+
+def open_desktop_window(url: str) -> None:
+    # Prefer standalone Edge/Chrome --app window so it feels like a native PC app.
+    candidates: List[str] = []
+    if IS_WINDOWS:
+        candidates = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ]
+    else:
+        for exe in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+            found = shutil.which(exe)
+            if found:
+                candidates.append(found)
+
+    for exe in candidates:
+        if os.path.isfile(exe):
+            try:
+                subprocess.Popen([exe, f"--app={url}", "--window-size=1140,820"])
+                return
+            except OSError:
+                continue
+    webbrowser.open(url)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Bitaid Core PC App")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--win-dir", default=None, help="Path to Files for Claude (app_light_qr.png & pc_logs)")
+    parser.add_argument("--wsl-repo", default=None, help="Explicit WSL path to Bitaid-prototype (default: ~/Bitaid-prototype if built)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not launch desktop window automatically")
+    args = parser.parse_args()
+
+    win_dir = find_win_dir(args.win_dir)
+    ctrl = CoreController(REPO_DIR, win_dir, wsl_repo=args.wsl_repo)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(ctrl))
+    url = f"http://127.0.0.1:{args.port}/"
+    print(f"Bitaid Core App listening at {url}")
+    print(f"  Repo: {REPO_DIR}")
+    print(f"  Logs/QR dir: {win_dir}")
+    print("  Press Ctrl+C to quit.")
+
+    if not args.no_browser:
+        threading.Timer(0.4, lambda: open_desktop_window(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Bitaid Core App.")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

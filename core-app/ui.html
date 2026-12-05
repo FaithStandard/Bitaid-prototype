@@ -1,0 +1,746 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Bitaid Core</title>
+<style>
+  :root {
+    --orange: #F7931A;
+    --always-dark: #19191C;
+    --red: #C62828;
+    --green: #18D65A;
+    --bg: #F5F4F1;
+    --card: #FFFFFF;
+    --border: #E2DFD8;
+    --subtle: #F0EFEA;
+    --text: #19191C;
+    --muted: #5C5A55;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  [data-theme="dark"] {
+    --bg: #19191C;
+    --card: #232327;
+    --border: #34343A;
+    --subtle: #2C2C32;
+    --text: #F5F4F1;
+    --muted: #B4B1A9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-title {
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+  .brand-sub {
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    background: var(--subtle);
+    border: 1px solid var(--border);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(24,214,90,0.55); }
+  .dot.warn { background: var(--orange); }
+  .dot.err { background: var(--red); }
+
+  nav {
+    display: flex;
+    gap: 6px;
+    padding: 10px 20px 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+  }
+  .tab {
+    background: transparent;
+    border: none;
+    border-bottom: 2.5px solid transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    padding: 10px 14px;
+    cursor: pointer;
+    transition: color 0.12s, border-color 0.12s;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active {
+    color: var(--orange);
+    border-bottom-color: var(--orange);
+  }
+
+  main {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 18px 20px 36px;
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px;
+  }
+  .card h2 {
+    margin: 0 0 4px;
+    font-size: 15px;
+    font-weight: 800;
+  }
+  .card .sub {
+    margin: 0 0 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+    min-width: 110px;
+  }
+  label {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  input, select {
+    background: var(--subtle);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-family: inherit;
+    font-size: 13px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--orange); }
+
+  .btn {
+    border: none;
+    border-radius: 12px;
+    padding: 10px 16px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: opacity 0.12s, transform 0.06s;
+  }
+  .btn:active { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--orange);
+    color: var(--always-dark);
+  }
+  .btn-outline {
+    background: transparent;
+    color: var(--text);
+    border: 1.5px solid var(--border);
+  }
+  .btn-outline:hover { border-color: var(--orange); }
+  .btn-danger {
+    background: rgba(198,40,40,0.14);
+    color: #ef5350;
+    border: 1.5px solid rgba(198,40,40,0.45);
+  }
+  .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+
+  .svc-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
+    gap: 8px;
+  }
+  .svc {
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .kv {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    margin-bottom: 8px;
+  }
+  .kv-k { font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; }
+  .kv-v { font-family: var(--mono); font-size: 12px; word-break: break-all; flex: 1; }
+
+  .qr-box {
+    background: #FFFFFF;
+    border-radius: 14px;
+    padding: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid var(--orange);
+    min-width: 240px;
+    min-height: 240px;
+  }
+  .qr-box img {
+    display: block;
+    width: 240px;
+    height: 240px;
+    image-rendering: pixelated;
+  }
+
+  .terminal {
+    background: #111114;
+    color: #E8E6E1;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.45;
+    height: 360px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .role-bar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .role-chip {
+    background: var(--subtle);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .role-chip.active {
+    background: rgba(247,147,26,0.16);
+    border-color: var(--orange);
+    color: var(--orange);
+  }
+  .banner {
+    background: rgba(247,147,26,0.12);
+    border: 1px solid var(--orange);
+    border-radius: 12px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    font-size: 12px;
+    display: none;
+  }
+  .banner.show { display: block; }
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    background: var(--card);
+    border: 1.5px solid var(--orange);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    opacity: 0;
+    transform: translateY(10px);
+    transition: opacity 0.16s, transform 0.16s;
+    pointer-events: none;
+    z-index: 50;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="32" height="32" viewBox="0 0 64 64" aria-hidden="true">
+      <polygon points="32,4 57,18 57,46 32,60 7,46 7,18" fill="none" stroke="#F7931A" stroke-width="5"/>
+      <polygon points="32,16 46,24 46,40 32,48 18,40 18,24" fill="#F7931A" opacity="0.22" stroke="#F7931A" stroke-width="3"/>
+      <circle cx="32" cy="32" r="6" fill="#F7931A"/>
+    </svg>
+    <div>
+      <div class="brand-title">Bitaid Core</div>
+      <div class="brand-sub">PC Node &amp; Test Control Plane</div>
+    </div>
+  </div>
+  <div class="header-right">
+    <div class="pill"><span id="statusDot" class="dot"></span><span id="statusLabel">Checking...</span></div>
+    <div class="pill" id="chainPill">chain: —</div>
+    <div class="pill" id="pairedPill">0 phones paired</div>
+    <button class="btn btn-outline btn-sm" id="themeBtn" onclick="toggleTheme()">Light</button>
+  </div>
+</header>
+
+<nav>
+  <button class="tab active" data-tab="overview" onclick="switchTab('overview')">Overview</button>
+  <button class="tab" data-tab="pair" onclick="switchTab('pair')">Pair Phones (QR)</button>
+  <button class="tab" data-tab="testcase" onclick="switchTab('testcase')">Test Case (Caller)</button>
+  <button class="tab" data-tab="logs" onclick="switchTab('logs')">Logs &amp; Diagnostics</button>
+</nav>
+
+<main>
+  <div id="actionBanner" class="banner"></div>
+
+  <!-- OVERVIEW TAB -->
+  <section id="tab-overview" class="panel active">
+    <div class="grid">
+      <div class="card">
+        <h2>Core Session (PC_20 Compatible)</h2>
+        <p class="sub">Start/stop directly here, or attach live to a running <code>PC_20.bat</code> session.</p>
+        <div class="row" style="margin-bottom:12px;">
+          <div class="field">
+            <label for="chainSel">Chain</label>
+            <select id="chainSel">
+              <option value="signet" selected>signet (local PoW)</option>
+              <option value="regtest">regtest (fast)</option>
+              <option value="public">public signet</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="blockInput">Block (s)</label>
+            <input id="blockInput" type="number" min="5" max="600" value="20" />
+          </div>
+          <div class="field">
+            <label for="poolInput">Pool</label>
+            <input id="poolInput" type="text" value="bitaid" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" id="startBtn" onclick="runStart()">Start Core (APP=1)</button>
+          <button class="btn btn-danger" id="stopBtn" onclick="runStop()">Stop Core</button>
+          <button class="btn btn-outline" onclick="refreshAll()">Refresh</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Node &amp; Services Health</h2>
+        <p class="sub">Live WSL process probe — green means process is running.</p>
+        <div class="svc-grid" id="svcGrid"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Core Connection &amp; Anchor Details</h2>
+      <p class="sub">Read from <code>app_light.txt</code> and Tor hidden service (no secrets displayed).</p>
+      <div class="kv">
+        <div><div class="kv-k">Tor Onion Peer</div><div class="kv-v" id="kvPeer">—</div></div>
+        <button class="btn btn-outline btn-sm" onclick="copyText('kvPeer')">Copy</button>
+      </div>
+      <div class="kv">
+        <div><div class="kv-k">Core Pubkey</div><div class="kv-v" id="kvPubkey">—</div></div>
+        <button class="btn btn-outline btn-sm" onclick="copyText('kvPubkey')">Copy</button>
+      </div>
+      <div class="kv">
+        <div><div class="kv-k">Tip Sources (Pool 1 &amp; 2)</div><div class="kv-v" id="kvTips">—</div></div>
+        <button class="btn btn-outline btn-sm" onclick="copyText('kvTips')">Copy</button>
+      </div>
+      <div class="kv">
+        <div><div class="kv-k">Chain Anchor</div><div class="kv-v" id="kvAnchor">—</div></div>
+        <button class="btn btn-outline btn-sm" onclick="copyText('kvAnchor')">Copy</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- PAIR PHONES TAB -->
+  <section id="tab-pair" class="panel">
+    <div class="grid">
+      <div class="card" style="text-align:center;">
+        <h2>Phone Pairing QR</h2>
+        <p class="sub">Scan in Android app: <strong>Settings → Scan Core QR</strong>. Each QR pairs one phone.</p>
+        <div class="qr-box" id="qrBox">
+          <span style="color:#555;font-size:12px;">No QR yet — start Core first</span>
+        </div>
+        <div style="margin-top:14px;" class="row">
+          <button class="btn btn-primary" style="flex:1;" onclick="runNewPair()">Mint New Phone QR (no restart)</button>
+        </div>
+        <p class="sub" style="margin-top:10px;margin-bottom:0;" id="qrMeta">Pending one-time tokens: 0</p>
+      </div>
+
+      <div class="card">
+        <h2>Paired Phones (<code>own.keys</code>)</h2>
+        <p class="sub">Devices authorised to query this Core at the owner's budget.</p>
+        <div id="pairedList" style="margin-bottom:14px;"></div>
+        <div class="field" style="margin-bottom:10px;">
+          <label for="manualKeyInput">Manual Pair (64-hex phone identity key)</label>
+          <input id="manualKeyInput" type="text" placeholder="paste 64-char hex key from Settings > This phone's key" />
+        </div>
+        <button class="btn btn-outline" onclick="runManualPair()">Pair Key Manually</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TEST CASE TAB -->
+  <section id="tab-testcase" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>Send Test Caller Alert</h2>
+        <p class="sub">Runs <code>scripts/net_pc.sh alert</code> from the PC caller wallet so your on-duty Android responder receives it.</p>
+        <div class="row" style="margin-bottom:12px;">
+          <div class="field">
+            <label for="latInput">Latitude</label>
+            <input id="latInput" type="number" step="0.0001" value="13.6929" />
+          </div>
+          <div class="field">
+            <label for="lonInput">Longitude</label>
+            <input id="lonInput" type="number" step="0.0001" value="-89.2182" />
+          </div>
+          <div class="field">
+            <label for="winInput">Window (s)</label>
+            <input id="winInput" type="number" min="20" max="600" value="120" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" onclick="runAlert()">Send Caller Alert</button>
+          <button class="btn btn-outline" onclick="runAudit()">Run Audit</button>
+          <button class="btn btn-outline" onclick="runBalances()">Wallet Balances</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live Case Milestones</h2>
+        <p class="sub">Filtered real-time events from <code>caller.log</code>.</p>
+        <div id="milestoneBox" class="terminal" style="height:210px;">(no caller milestones yet)</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- LOGS TAB -->
+  <section id="tab-logs" class="panel">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <div>
+          <h2 style="margin:0;">Live Node Logs</h2>
+          <p class="sub" style="margin:2px 0 0;">Auto-refreshes every 3 seconds.</p>
+        </div>
+        <div class="row">
+          <input id="logFilter" type="text" placeholder="Filter text..." style="width:180px;padding:6px 10px;" oninput="renderLogs()" />
+          <button class="btn btn-outline btn-sm" onclick="copyLogs()">Copy</button>
+        </div>
+      </div>
+      <div class="role-bar" id="roleBar"></div>
+      <div id="logTerminal" class="terminal">(loading...)</div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const ROLES = [
+  ['action', 'Action Console'],
+  ['core', 'Core'],
+  ['caller', 'Caller'],
+  ['pool1', 'Pool 1'],
+  ['pool2', 'Pool 2'],
+  ['pool3', 'Pool 3'],
+  ['pool4', 'Pool 4'],
+  ['archivist', 'Archivist'],
+  ['arb1', 'Arb 1'],
+  ['arb2', 'Arb 2'],
+  ['arb3', 'Arb 3'],
+  ['block_producer', 'Blocks'],
+];
+const SVC_LABELS = [
+  ['bitcoind', 'bitcoind'],
+  ['tor', 'Tor (.onion)'],
+  ['core', 'Core Gossip'],
+  ['block_producer', 'Block Prod'],
+  ['pool1', 'Pool 1'],
+  ['pool2', 'Pool 2'],
+  ['pool3', 'Pool 3'],
+  ['pool4', 'Pool 4'],
+  ['archivist', 'Archivist'],
+  ['arb1', 'Arb 1'],
+  ['arb2', 'Arb 2'],
+  ['arb3', 'Arb 3'],
+  ['caller', 'PC Caller'],
+];
+
+let activeRole = 'action';
+let lastLogLines = [];
+let lastQrMtime = 0;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function toggleTheme() {
+  const html = document.documentElement;
+  const dark = html.getAttribute('data-theme') === 'dark';
+  html.setAttribute('data-theme', dark ? 'light' : 'dark');
+  document.getElementById('themeBtn').textContent = dark ? 'Dark' : 'Light';
+}
+
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'logs') fetchLogs();
+  if (name === 'testcase') fetchCallerMilestones();
+}
+
+function buildRoleBar() {
+  const bar = document.getElementById('roleBar');
+  bar.innerHTML = ROLES.map(([id, lbl]) =>
+    `<button class="role-chip ${id === activeRole ? 'active' : ''}" onclick="selectRole('${id}')">${lbl}</button>`
+  ).join('');
+}
+
+function selectRole(role) {
+  activeRole = role;
+  buildRoleBar();
+  fetchLogs();
+}
+
+function copyText(id) {
+  const txt = document.getElementById(id).textContent.trim();
+  if (!txt || txt === '—') return;
+  navigator.clipboard.writeText(txt).then(() => showToast('Copied to clipboard'));
+}
+
+function copyLogs() {
+  navigator.clipboard.writeText(lastLogLines.join('\n')).then(() => showToast('Logs copied'));
+}
+
+async function apiPost(url, payload) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await res.json().catch(() => ({ ok: false, message: 'Bad response' }));
+  showToast(data.message || (res.ok ? 'Done' : 'Error'));
+  activeRole = 'action';
+  buildRoleBar();
+  refreshAll();
+}
+
+function runStart() {
+  apiPost('/api/action/start', {
+    chain: document.getElementById('chainSel').value,
+    block_secs: parseInt(document.getElementById('blockInput').value, 10) || 20,
+    pool: document.getElementById('poolInput').value.trim() || 'bitaid',
+  });
+}
+function runStop() {
+  apiPost('/api/action/stop', { chain: document.getElementById('chainSel').value });
+}
+function runNewPair() {
+  apiPost('/api/action/newpair', { chain: document.getElementById('chainSel').value });
+}
+function runManualPair() {
+  const key = document.getElementById('manualKeyInput').value.trim();
+  apiPost('/api/action/pair', { key });
+}
+function runAlert() {
+  apiPost('/api/action/alert', {
+    chain: document.getElementById('chainSel').value,
+    lat: parseFloat(document.getElementById('latInput').value),
+    lon: parseFloat(document.getElementById('lonInput').value),
+    window: parseInt(document.getElementById('winInput').value, 10) || 120,
+    pool: document.getElementById('poolInput').value.trim() || 'bitaid',
+  });
+}
+function runAudit() {
+  apiPost('/api/action/audit', { chain: document.getElementById('chainSel').value });
+}
+function runBalances() {
+  apiPost('/api/action/balances', { chain: document.getElementById('chainSel').value });
+}
+
+function renderLogs() {
+  const filt = document.getElementById('logFilter').value.trim().toLowerCase();
+  const lines = filt ? lastLogLines.filter(l => l.toLowerCase().includes(filt)) : lastLogLines;
+  const term = document.getElementById('logTerminal');
+  const atBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 40;
+  term.textContent = lines.length ? lines.join('\n') : '(no matching lines)';
+  if (atBottom) term.scrollTop = term.scrollHeight;
+}
+
+async function fetchLogs() {
+  try {
+    const res = await fetch('/api/logs?role=' + encodeURIComponent(activeRole) + '&lines=250');
+    const data = await res.json();
+    lastLogLines = data.lines || [];
+    renderLogs();
+  } catch (_) {}
+}
+
+async function fetchCallerMilestones() {
+  try {
+    const res = await fetch('/api/logs?role=caller&lines=200');
+    const data = await res.json();
+    const box = document.getElementById('milestoneBox');
+    const ms = data.milestones || [];
+    box.textContent = ms.length ? ms.join('\n') : '(no caller milestones yet)';
+    box.scrollTop = box.scrollHeight;
+  } catch (_) {}
+}
+
+async function fetchStatus() {
+  try {
+    const res = await fetch('/api/status');
+    const s = await res.json();
+
+    const dot = document.getElementById('statusDot');
+    const lbl = document.getElementById('statusLabel');
+    if (s.action && s.action.state === 'running') {
+      dot.className = 'dot warn';
+      lbl.textContent = 'Running: ' + s.action.name;
+    } else if (s.online) {
+      dot.className = 'dot on';
+      lbl.textContent = 'Core Online';
+    } else {
+      dot.className = 'dot';
+      lbl.textContent = s.wsl_ok ? 'Core Offline' : 'WSL Probe Error';
+    }
+
+    document.getElementById('chainPill').textContent =
+      s.chain && s.chain !== 'offline' ? `${s.chain} · #${s.block_height}` : 'chain: offline';
+    const pkCount = (s.paired_keys || []).length;
+    document.getElementById('pairedPill').textContent = `${pkCount} phone${pkCount === 1 ? '' : 's'} paired`;
+
+    // Action banner
+    const banner = document.getElementById('actionBanner');
+    if (s.action && s.action.state === 'running') {
+      const lastLine = (s.action.tail || []).slice(-1)[0] || '';
+      banner.textContent = `Running: ${s.action.name} — ${lastLine}`;
+      banner.classList.add('show');
+    } else if (!s.wsl_ok && s.probe_error) {
+      banner.textContent = `WSL/shell probe note: ${s.probe_error}`;
+      banner.classList.add('show');
+    } else {
+      banner.classList.remove('show');
+    }
+
+    // Services grid
+    const grid = document.getElementById('svcGrid');
+    grid.innerHTML = SVC_LABELS.map(([k, title]) => {
+      const up = Boolean(s.services && s.services[k]);
+      return `<div class="svc"><span>${title}</span><span class="dot ${up ? 'on' : ''}"></span></div>`;
+    }).join('');
+
+    // Connection details
+    const light = s.light || {};
+    document.getElementById('kvPeer').textContent = light.core_peer || (s.onion ? s.onion + ':7700' : '—');
+    document.getElementById('kvPubkey').textContent = light.core_pubkey || '—';
+    document.getElementById('kvTips').textContent = light.tip_sources || '—';
+    document.getElementById('kvAnchor').textContent = light.anchor || '—';
+
+    // QR refresh when file mtime changes
+    if (s.qr_available && s.qr_mtime !== lastQrMtime) {
+      lastQrMtime = s.qr_mtime;
+      document.getElementById('qrBox').innerHTML =
+        `<img src="/api/qr.png?t=${s.qr_mtime}" alt="Bitaid Core Pairing QR" />`;
+    } else if (!s.qr_available) {
+      document.getElementById('qrBox').innerHTML =
+        `<span style="color:#555;font-size:12px;">No QR yet — start Core first</span>`;
+    }
+    document.getElementById('qrMeta').textContent =
+      `Pending one-time tokens: ${s.pending_tokens || 0}` +
+      (s.qr_mtime ? ` · Updated ${new Date(s.qr_mtime * 1000).toLocaleTimeString()}` : '');
+
+    // Paired keys list
+    const plist = document.getElementById('pairedList');
+    if (pkCount === 0) {
+      plist.innerHTML = `<div class="kv"><div class="kv-v" style="color:var(--muted);">No phones paired yet.</div></div>`;
+    } else {
+      plist.innerHTML = s.paired_keys.map((k, idx) =>
+        `<div class="kv"><div><div class="kv-k">Phone ${idx + 1}</div><div class="kv-v">${k}</div></div></div>`
+      ).join('');
+    }
+  } catch (_) {}
+}
+
+function refreshAll() {
+  fetchStatus();
+  fetchLogs();
+  fetchCallerMilestones();
+}
+
+buildRoleBar();
+refreshAll();
+setInterval(refreshAll, 3000);
+</script>
+</body>
+</html>
