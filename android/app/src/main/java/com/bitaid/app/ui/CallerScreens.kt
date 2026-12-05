@@ -1677,8 +1677,8 @@ fun CallerActiveBody(
                     .height(56.dp),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (pttRecording) BitaidRed else BitaidDark,
-                    contentColor = Color.White,
+                    containerColor = if (pttRecording) BitaidRed else BitaidOrange,
+                    contentColor = if (pttRecording) Color.White else BitaidAlwaysDark,
                 ),
             ) {
                 Text(

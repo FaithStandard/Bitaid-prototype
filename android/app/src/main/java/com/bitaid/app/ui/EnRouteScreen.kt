@@ -524,8 +524,10 @@ internal fun EnRouteTakeoverScreen(
                     .height(50.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (onSceneNow) BitaidGreen else BitaidDark,
-                    contentColor = Color.White,
+                    // Fixed colours: BitaidDark is the theme's TEXT colour (near-white in dark mode),
+                    // so it made a white button with white text.
+                    containerColor = if (onSceneNow) BitaidGreen else BitaidOrange,
+                    contentColor = if (onSceneNow) Color.White else BitaidAlwaysDark,
                     disabledContainerColor = if (onSceneNow) BitaidGreen.copy(alpha = 0.85f) else BitaidBorder,
                     disabledContentColor = if (onSceneNow) Color.White else BitaidMuted,
                 ),
@@ -912,8 +914,8 @@ internal fun SceneVoiceBar(
                 },
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (recording) BitaidRed else BitaidDark,
-                    contentColor = Color.White,
+                    containerColor = if (recording) BitaidRed else BitaidOrange,
+                    contentColor = if (recording) Color.White else BitaidAlwaysDark,
                 ),
             ) {
                 Text(
