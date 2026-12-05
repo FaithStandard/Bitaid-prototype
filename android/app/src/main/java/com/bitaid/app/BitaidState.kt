@@ -432,7 +432,13 @@ object BitaidState {
                         live && !cur.homeNodeLive && cur.status == ServiceStatus.ON_DUTY -> "On duty — listening on ${cur.listeningCells} cells (${cur.listeningHome})"
                         else -> cur.statusDetail
                     }
-                    val refusedNote = if (text.contains("I'm here refused")) "No GPS fix yet" else cur.onSceneRefusedNote
+                    val refusedNote = if (text.contains("I'm here refused")) {
+                        text.substringAfter("I'm here refused: ").let { r ->
+                            if (r.startsWith("no GPS fix")) "No GPS fix yet" else r.replaceFirstChar { it.uppercase() }
+                        }
+                    } else {
+                        cur.onSceneRefusedNote
+                    }
                     cur.copy(
                         lastProgress = text,
                         homeNodeLive = live,

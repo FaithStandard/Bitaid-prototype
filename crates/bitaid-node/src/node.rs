@@ -1839,10 +1839,28 @@ impl Node {
                 self.log("I'm here refused: no GPS fix yet (a claim must carry a real position)");
                 continue;
             }
+            // The manual claim follows the same Q5 rule as the automatic check (not gameable from
+            // afar): a fix at most MAX_POS_ACCURACY_M wide, within 150 m of a point the caller reported.
+            let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 { accuracy_m } else { 999.0 };
+            if acc > crate::scene::MAX_POS_ACCURACY_M {
+                self.log(&format!(
+                    "I'm here refused: GPS too rough (±{acc:.0} m, needs ±{:.0} m or better)",
+                    crate::scene::MAX_POS_ACCURACY_M
+                ));
+                continue;
+            }
+            if let Some((alat, alon)) = ch.arrival_anchor(lat, lon) {
+                let d = crate::scene::haversine_m(lat, lon, alat, alon);
+                if d > 150.0 {
+                    self.log(&format!(
+                        "I'm here refused: {d:.0} m from the caller (must be within 150 m)"
+                    ));
+                    continue;
+                }
+            }
             if ch.seats.contains(&ch.me) && !ch.sent_on_scene {
                 ch.sent_on_scene = true;
                 let (la, lo) = (lat, lon);
-                let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 { accuracy_m } else { 999.0 };
                 let at_ts = if at > 0 { at } else { now_ts };
                 if ch.resolved.mark_on_scene(&ch.me) {
                     let cnt = ch.resolved.on_scene_count();
