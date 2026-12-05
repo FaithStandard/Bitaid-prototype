@@ -270,7 +270,7 @@ internal fun EnRouteTakeoverScreen(
 
                 // Side "Navigate" button overlaid at bottom-left on the map
                 Button(
-                    onClick = { onNavigate() },
+                    onClick = { onNavigate(location.lat, location.lon) },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(10.dp),
