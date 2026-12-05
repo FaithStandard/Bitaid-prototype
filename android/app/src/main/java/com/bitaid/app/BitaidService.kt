@@ -87,6 +87,8 @@ class BitaidService : Service() {
     private var livenessTask: ScheduledFuture<*>? = null
     @Volatile
     private var ballotReminderSentForCase: String? = null
+    @Volatile
+    private var restoredAfterBoot: Boolean = false
     private var volumeFlipDetector: VolumeFlipSosDetector? = null
 
     data class RoleLaunchConfig(
@@ -183,10 +185,16 @@ class BitaidService : Service() {
                 )
                 consecutiveQuickFails = 0
                 wantOnDuty.set(true)
+                val fromBoot = intent.getBooleanExtra(EXTRA_RESTORED_AFTER_BOOT, false)
+                restoredAfterBoot = fromBoot
+                saveBootResumeConfig(cfg)
                 BitaidState.markT1(role)
                 BitaidState.update { it.copy(warning = null) }
                 val manualLoc = intent.getBooleanExtra(EXTRA_MANUAL_LOC, false)
-                promoteForeground("Starting Tor ($role)...")
+                promoteForeground(
+                    if (fromBoot) "Restoring Bitaid after restart ($role)..." else "Starting Tor ($role)...",
+                    fromBoot = fromBoot,
+                )
                 acquireWakeLock()
                 if (role == "responder" && !manualLoc) {
                     startDutyLocationUpdates()
@@ -223,6 +231,8 @@ class BitaidService : Service() {
             ACTION_STOP -> {
                 wantOnDuty.set(false)
                 pendingRelaunch = null
+                restoredAfterBoot = false
+                clearBootResumeConfig()
                 cancelIdleKeepaliveAlarm()
                 stopVolumeFlipDetector()
                 stopDutyLocationUpdates()
@@ -418,7 +428,10 @@ class BitaidService : Service() {
                             // Release continuous wakelock once idle; AlarmManager wakes briefly every 4 min.
                             releaseWakeLock()
                             scheduleIdleKeepaliveAlarm()
-                            updateNotification("On duty — listening for alerts")
+                            updateNotification(
+                                if (restoredAfterBoot) "Bitaid restored after restart — on duty"
+                                else "On duty — listening for alerts",
+                            )
                         }
                         "ReadyToAlert" -> {
                             BitaidState.markT3Ready("caller")
@@ -426,7 +439,10 @@ class BitaidService : Service() {
                             startCallerWarmLocationUpdates()
                             releaseWakeLock()
                             scheduleIdleKeepaliveAlarm()
-                            updateNotification("Caller ready — SOS armed")
+                            updateNotification(
+                                if (restoredAfterBoot) "Bitaid restored after restart — SOS ready"
+                                else "Caller ready — SOS armed",
+                            )
                         }
                         "CallerActive" -> {
                             BitaidState.markT4Event("caller_active")
@@ -609,11 +625,14 @@ class BitaidService : Service() {
         cm.registerDefaultNetworkCallback(cb)
     }
 
-    private fun promoteForeground(text: String) {
+    private fun promoteForeground(text: String, fromBoot: Boolean = false) {
         val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasBgLoc = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val canUseLocFgs = (hasFine || hasCoarse) && (!fromBoot || hasBgLoc)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (hasFine || hasCoarse) {
+            if (canUseLocFgs) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -621,7 +640,59 @@ class BitaidService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), fgsType)
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), fgsType)
+        } catch (_: SecurityException) {
+            // Android 14/15 boot fallback: start as specialUse only if location FGS is restricted.
+            val fallbackType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), fallbackType)
+        }
+    }
+
+    private fun saveBootResumeConfig(cfg: RoleLaunchConfig) {
+        val obj = JSONObject().apply {
+            put("role", cfg.role)
+            put("name", cfg.nodeName)
+            put("peer", cfg.peerOnion)
+            put("core_key", cfg.coreKey)
+            put("tip_sources", cfg.tipSources)
+            put("anchor", cfg.anchor)
+            put("wallet", cfg.wallet)
+            put("pool", cfg.pool)
+            put("sat_scale", cfg.satScale)
+            put("time_scale", cfg.timeScale)
+            put("has_loc", cfg.lat != null && cfg.lon != null)
+            if (cfg.lat != null && cfg.lon != null) {
+                put("lat", cfg.lat)
+                put("lon", cfg.lon)
+            }
+            put("auto_accept", cfg.autoAccept)
+            put("reach_m", cfg.reachM)
+            put("travel_mode", cfg.travelMode)
+            put("max_distance_m", cfg.maxDistanceM)
+            put("min_deposit", cfg.minDeposit)
+            put("min_reward", cfg.minReward)
+            put("min_bounty", cfg.minBounty)
+            put("caller_deposit", cfg.callerDeposit)
+            put("caller_bounty", cfg.callerBounty)
+            put("caller_intervener_pct", cfg.callerIntervenerPct)
+            put("caller_reward", cfg.callerReward)
+        }
+        getSharedPreferences("bitaid_ui_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_BOOT_RESUME_CONFIG, obj.toString())
+            .apply()
+    }
+
+    private fun clearBootResumeConfig() {
+        getSharedPreferences("bitaid_ui_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .remove(PREF_BOOT_RESUME_CONFIG)
+            .apply()
     }
 
     private fun updateNotification(text: String) {
@@ -1229,6 +1300,8 @@ class BitaidService : Service() {
 
         const val EXTRA_TRIGGER_KIND = "trigger_kind"
         const val EXTRA_SILENT_DURESS = "silent_duress"
+        const val EXTRA_RESTORED_AFTER_BOOT = "restored_after_boot"
+        const val PREF_BOOT_RESUME_CONFIG = "boot_resume_config"
 
         const val EXTRA_NAME = "name"
         const val EXTRA_PEER = "peer"
