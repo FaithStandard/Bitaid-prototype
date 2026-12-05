@@ -106,6 +106,12 @@ object NativeBridge {
     external fun fetchFiatPrices(currency: String): String
     external fun reachCellPolygons(lat: Double, lon: Double, reachM: Long): String
     external fun derivePubkeyHex(secretHex: String): String
+    external fun pairWithCore(
+        peerOnion: String,
+        corePubkey: String,
+        phoneSecretHex: String,
+        pairTokenHex: String,
+    ): String
     external fun downloadOfflineMap(
         url: String,
         destPath: String,

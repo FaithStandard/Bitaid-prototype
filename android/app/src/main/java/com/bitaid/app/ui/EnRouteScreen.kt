@@ -466,7 +466,12 @@ internal fun EnRouteTakeoverScreen(
             // even if indoor/network accuracy failed the automatic Q5 threshold.
             var claimedOnScene by remember(location.caseId) { mutableStateOf(false) }
             var confirmFarClaim by remember(location.caseId) { mutableStateOf(false) }
-            val onSceneNow = claimedOnScene || snap.callerOnSceneCount > 0
+            LaunchedEffect(snap.onSceneRefusedNote) {
+                if (snap.onSceneRefusedNote != null) {
+                    claimedOnScene = false
+                }
+            }
+            val onSceneNow = (claimedOnScene && snap.onSceneRefusedNote == null) || snap.callerOnSceneCount > 0
             val hasRealFix = com.bitaid.app.BitaidState.lastFixAtSecs > 0L &&
                 com.bitaid.app.BitaidState.lastFixLat.isFinite() &&
                 com.bitaid.app.BitaidState.lastFixLon.isFinite() &&
@@ -532,6 +537,14 @@ internal fun EnRouteTakeoverScreen(
                     },
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
+                )
+            }
+            if (!snap.onSceneRefusedNote.isNullOrBlank() && !onSceneNow) {
+                Text(
+                    text = snap.onSceneRefusedNote,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = BitaidRed,
                 )
             }
 

@@ -1791,6 +1791,79 @@ impl ChainSource for CoreLight {
     }
 }
 
+/// Performs a single link-local automatic phone pairing exchange with the home Core over Tor
+/// (or direct TCP on localhost): seals `pair_token_hex` to `core_pubkey_hex` (`b"bitaid/pair"`),
+/// signs with `phone_secret_hex`, sends `Msg::PairRequest`, and verifies the Core's signed
+/// `Msg::PairReply`. Never logs the token or secret key.
+pub fn pair_with_core(
+    peer: &str,
+    core_pubkey_hex: &str,
+    phone_secret_hex: &str,
+    pair_token_hex: &str,
+    socks: Option<&str>,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let core_pk = core_pubkey_hex.trim().to_ascii_lowercase();
+    let core_xo = wire::xonly(&core_pk).ok_or_else(|| "invalid core pubkey".to_string())?;
+    let sec_bytes = hex::decode(phone_secret_hex.trim()).map_err(|_| "invalid phone secret".to_string())?;
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let sk = bitcoin::secp256k1::SecretKey::from_slice(&sec_bytes)
+        .map_err(|_| "invalid phone secret key".to_string())?;
+    let phone_kp = bitcoin::key::Keypair::from_secret_key(&secp, &sk);
+    let tok = pair_token_hex.trim().to_ascii_lowercase();
+    if tok.len() < 16 || tok.len() > 128 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid pair token".into());
+    }
+
+    let mut stream = crate::gossip::dial(peer.trim(), socks)
+        .map_err(|e| format!("cannot reach home node: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone stream: {e}"))?);
+
+    // Read the Core's opening challenge line (confirms home node is reachable).
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("home node did not answer: {e}"))?;
+    if n == 0 {
+        return Err("home node closed connection".into());
+    }
+
+    let sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", tok.as_bytes()));
+    let signed = wire::sign(&phone_kp, 0, Msg::PairRequest { sealed });
+    let frame = format!("{{\"local\":\"{}\"}}\n", wire::b64(&signed));
+    stream
+        .write_all(frame.as_bytes())
+        .map_err(|e| format!("send pair request failed: {e}"))?;
+    let _ = stream.flush();
+
+    // Wait for the Core's signed PairReply.
+    line.clear();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("no pair reply from home node: {e}"))?;
+    if n == 0 {
+        return Err("home node closed connection before replying".into());
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&line).map_err(|_| "malformed reply from home node".to_string())?;
+    let b64 = v
+        .get("local")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "unexpected reply format from home node".to_string())?;
+    let raw = wire::unb64(b64).ok_or_else(|| "bad base64 in pair reply".to_string())?;
+    let env = wire::verify(&raw).map_err(|e| format!("invalid pair reply signature: {e}"))?;
+    if !env.sender.eq_ignore_ascii_case(&core_pk) {
+        return Err("pair reply signed by wrong node".into());
+    }
+    match env.msg {
+        Msg::PairReply { ok: true, detail } => Ok(detail),
+        Msg::PairReply { ok: false, detail } => Err(detail),
+        _ => Err("unexpected message in pair reply".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

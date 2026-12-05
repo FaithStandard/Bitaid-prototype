@@ -965,6 +965,29 @@ fn run_link(
                 }
                 Err(e) => break format!(": {e}"),
             }
+            if buf.starts_with(b"{\"local\"") {
+                // Allow a single unbonded PairRequest during phone onboarding: forward to
+                // light_server, wait briefly for the signed PairReply to flush, then close
+                // the link immediately (never granting gossip access without a bond proof).
+                if let Ok(env) = parse_local_frame(&buf) {
+                    if matches!(env.msg, crate::wire::Msg::PairRequest { .. }) {
+                        let before = written.load(std::sync::atomic::Ordering::Relaxed);
+                        let _ = ask_tx.send((id, env));
+                        let wait_end = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < wait_end
+                            && written.load(std::sync::atomic::Ordering::Relaxed) == before
+                        {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        break String::new();
+                    }
+                }
+                junk += 1;
+                if junk > MAX_JUNK {
+                    break ": too many lines before a proof".into();
+                }
+                continue;
+            }
             if !buf.starts_with(b"{\"proof\"") {
                 // anything else before the proof is dropped unread
                 junk += 1;
@@ -1028,10 +1051,12 @@ fn run_link(
                 }
                 match parse_local_frame(&buf) {
                     Ok(env) => match env.msg {
-                        crate::wire::Msg::LightAsk { .. } => {
+                        crate::wire::Msg::LightAsk { .. }
+                        | crate::wire::Msg::PairRequest { .. } => {
                             let _ = ask_tx.send((id, env));
                         }
-                        crate::wire::Msg::LightAnswer { .. } => {
+                        crate::wire::Msg::LightAnswer { .. }
+                        | crate::wire::Msg::PairReply { .. } => {
                             let _ = answer_tx.send((id, env));
                         }
                         _ => {

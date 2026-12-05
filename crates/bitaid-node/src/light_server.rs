@@ -565,6 +565,108 @@ impl LightBackend for Arc<Rpc> {
     }
 }
 
+/// One-time pairing tokens expire after 24 hours.
+pub const PAIR_TOKEN_TTL_SECS: u64 = 86_400;
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validates a phone's sealed `PairRequest` against `token_file`, burns the matching token
+/// atomically (single-use, 24 h TTL), and appends the phone's 64-hex pubkey (`sender_hex`) to
+/// `own_keys_file`. Never logs the token value.
+pub fn handle_pair_request(
+    keys: &Keypair,
+    sender_hex: &str,
+    sealed_hex: &str,
+    token_file: &std::path::Path,
+    own_keys_file: &std::path::Path,
+    now_secs: u64,
+) -> Result<(), String> {
+    let phone_key = sender_hex.trim().to_ascii_lowercase();
+    if phone_key.len() != 64 || !phone_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid phone key".into());
+    }
+    let sender_xo = wire::xonly(&phone_key).ok_or_else(|| "invalid phone pubkey".to_string())?;
+    let ct = hex::decode(sealed_hex.trim()).map_err(|_| "malformed sealed payload".to_string())?;
+    let pt = wire::unseal(keys, &sender_xo, b"bitaid/pair", &ct)
+        .ok_or_else(|| "cannot unseal pair token".to_string())?;
+    let submitted = String::from_utf8(pt)
+        .map_err(|_| "invalid pair token encoding".to_string())?
+        .trim()
+        .to_ascii_lowercase();
+    if submitted.len() < 16 || submitted.len() > 128 || !submitted.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid pair token".into());
+    }
+    let raw = std::fs::read_to_string(token_file)
+        .map_err(|_| "no pending pair token".to_string())?;
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut matched = false;
+    let mut expired_match = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let tok = parts.next().unwrap_or("").to_ascii_lowercase();
+        let created = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let is_expired = created == 0 || now_secs.saturating_sub(created) > PAIR_TOKEN_TTL_SECS;
+        if !matched && ct_eq_bytes(tok.as_bytes(), submitted.as_bytes()) {
+            if is_expired {
+                expired_match = true;
+            } else {
+                matched = true;
+            }
+            // Drop matched (or expired matched) token from the pending file.
+            continue;
+        }
+        if !is_expired {
+            kept_lines.push(trimmed.to_string());
+        }
+    }
+    if !matched {
+        return Err(if expired_match {
+            "pair token expired".into()
+        } else {
+            "pair token invalid or already used".into()
+        });
+    }
+    // Burn the token atomically before adding the phone key.
+    let mut new_tok_body = kept_lines.join("\n");
+    if !new_tok_body.is_empty() {
+        new_tok_body.push('\n');
+    }
+    let tmp_tok = token_file.with_extension("tok.tmp");
+    std::fs::write(&tmp_tok, new_tok_body.as_bytes())
+        .map_err(|e| format!("write pending token file: {e}"))?;
+    std::fs::rename(&tmp_tok, token_file)
+        .map_err(|e| format!("replace pending token file: {e}"))?;
+
+    // Append phone key to own_keys_file (deduped).
+    if let Some(parent) = own_keys_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(own_keys_file).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim().eq_ignore_ascii_case(&phone_key)) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(own_keys_file)
+            .map_err(|e| format!("open own keys file: {e}"))?;
+        writeln!(f, "{phone_key}").map_err(|e| format!("append own key: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Spawns a background thread that answers incoming link-local `LightAsk` messages from `rpc`
 /// (wrapped in `ProofCache` when `BITAID_PROOF_CACHE_DIR` is set) and returns each signed
 /// `LightAnswer` on the originating link, enforcing the per-link ask budget and prioritizing
@@ -611,6 +713,53 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                 let Some((link_id, env)) = sched.pop_next() else {
                     continue;
                 };
+                if let Msg::PairRequest { sealed } = &env.msg {
+                    let tok_path = crate::config::var("BITAID_PAIR_TOKEN_FILE")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(std::path::PathBuf::from);
+                    let own_path = crate::config::var("BITAID_OWN_KEYS_FILE")
+                        .ok()
+                        .and_then(|s| s.split(',').next().map(|p| p.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let (ok, detail) = match (tok_path, own_path) {
+                        (Some(tp), Some(op)) => {
+                            match handle_pair_request(&keys, &env.sender, sealed, &tp, &op, now_secs) {
+                                Ok(()) => {
+                                    crate::say!(
+                                        "light-server: paired phone {} via one-time token",
+                                        crate::pre(&env.sender, 8)
+                                    );
+                                    (true, "paired".to_string())
+                                }
+                                Err(e) => {
+                                    crate::say!(
+                                        "light-server: pair request refused from {} ({e})",
+                                        crate::pre(&env.sender, 8)
+                                    );
+                                    (false, e)
+                                }
+                            }
+                        }
+                        _ => {
+                            crate::say!(
+                                "light-server: pair request refused from {} (pairing not configured)",
+                                crate::pre(&env.sender, 8)
+                            );
+                            (false, "pairing not configured on core".to_string())
+                        }
+                    };
+                    let reply = wire::sign(&keys, 0, Msg::PairReply { ok, detail });
+                    if let Err(e) = link.send_to(link_id, &reply) {
+                        crate::say!("light-server: pair reply send to link {link_id} failed ({e})");
+                    }
+                    continue;
+                }
                 let t0 = Instant::now();
                 let res = match &cached {
                     Some(cb) => answer_ask(cb, &keys, &env.msg),
@@ -1296,5 +1445,53 @@ mod tests {
         cl.apply_headers_at(&post_anchor, base_time + 20 * 60)
             .expect("post-anchor headers must verify cleanly");
         assert_eq!(cl.verified_tip(), (14, tip_hash));
+    }
+
+    #[test]
+    fn pair_request_burns_token_once_and_rejects_reuse_wrong_or_expired() {
+        let secp = Secp256k1::new();
+        let core_kp = Keypair::from_secret_key(
+            &secp,
+            &bitcoin::secp256k1::SecretKey::from_slice(&[0x33u8; 32]).unwrap(),
+        );
+        let phone_kp = Keypair::from_secret_key(
+            &secp,
+            &bitcoin::secp256k1::SecretKey::from_slice(&[0x44u8; 32]).unwrap(),
+        );
+        let core_xo = core_kp.x_only_public_key().0;
+        let phone_hex = hex::encode(phone_kp.x_only_public_key().0.serialize());
+
+        let dir = std::env::temp_dir().join(format!("bitaid_pair_test_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_file = dir.join("pending_pair.tok");
+        let own_file = dir.join("own.keys");
+        let tok_valid = "0123456789abcdef0123456789abcdef";
+        let tok_expired = "fedcba9876543210fedcba9876543210";
+        let now = 1_800_000_000u64;
+        std::fs::write(
+            &tok_file,
+            format!("{tok_valid} {}\n{tok_expired} {}\n", now - 60, now - PAIR_TOKEN_TTL_SECS - 10),
+        )
+        .unwrap();
+
+        // Wrong token refused
+        let bad_sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(handle_pair_request(&core_kp, &phone_hex, &bad_sealed, &tok_file, &own_file, now).is_err());
+
+        // Expired token refused
+        let exp_sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", tok_expired.as_bytes()));
+        assert!(handle_pair_request(&core_kp, &phone_hex, &exp_sealed, &tok_file, &own_file, now).is_err());
+
+        // Valid token succeeds once and appends phone key to own.keys
+        let ok_sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", tok_valid.as_bytes()));
+        handle_pair_request(&core_kp, &phone_hex, &ok_sealed, &tok_file, &own_file, now)
+            .expect("valid one-time token must pair");
+        let own_txt = std::fs::read_to_string(&own_file).unwrap();
+        assert!(own_txt.lines().any(|l| l.trim() == phone_hex));
+
+        // Reusing the same token a second time is refused (burned on first use)
+        assert!(handle_pair_request(&core_kp, &phone_hex, &ok_sealed, &tok_file, &own_file, now).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

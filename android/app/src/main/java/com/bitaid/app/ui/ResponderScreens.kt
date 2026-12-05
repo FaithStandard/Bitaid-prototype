@@ -1,5 +1,7 @@
 package com.bitaid.app.ui
 
+import android.provider.Settings as AndroidSettings
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -42,11 +44,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -367,6 +374,16 @@ fun ResponderHomeBody(
                         modifier = Modifier
                             .fillMaxSize()
                             .clipToBounds(),
+                    )
+                }
+
+                // On-duty radar sweep: Compose overlay clipped strictly to the white dashed reach
+                // circle, active only while ON_DUTY + connected + Home visible (zero screen-off cost).
+                if (isListening && snap.homeNodeLive) {
+                    ReachRadarSweepOverlay(
+                        centerLat = mapCenter?.first ?: 42.6,
+                        reachM = reachM,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
 
@@ -982,6 +999,97 @@ internal fun pickZoomForReach(lat: Double, reachM: Long): Int {
         if (radiusDp <= 112.0) return z
     }
     return 9
+}
+
+/**
+ * On-duty radar sweep overlay (Batch I): draws a bright 2 dp "Connected" green scan line sweeping
+ * top → bottom strictly inside the responder's dashed reach circle over 4 s (+ 1 s pause), with
+ * a 35 % → 0 % trailing halo above the line (25 % of circle height) and nothing below it.
+ * When system animations are off, renders a faint static green edge glow instead.
+ */
+@Composable
+private fun ReachRadarSweepOverlay(
+    centerLat: Double,
+    reachM: Long,
+    modifier: Modifier = Modifier,
+) {
+    val ctx = LocalContext.current
+    val animationsOff = remember(ctx) {
+        runCatching {
+            AndroidSettings.Global.getFloat(
+                ctx.contentResolver,
+                AndroidSettings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+    val zoom = remember(centerLat, reachM) { pickZoomForReach(centerLat, reachM) }
+    val cosLat = cos(Math.toRadians(centerLat)).coerceAtLeast(0.1)
+    val metresPerTile = (40_075_016.686 * cosLat) / (1 shl zoom).toDouble()
+    val reachRadiusDp = ((reachM.toDouble() / metresPerTile) * 256.0).toFloat()
+
+    if (animationsOff) {
+        Canvas(modifier = modifier) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val r = reachRadiusDp.dp.toPx().coerceIn(48.dp.toPx(), minOf(size.width, size.height) * 0.48f)
+            drawCircle(
+                color = BitaidStatusGreen.copy(alpha = 0.22f),
+                radius = r,
+                center = Offset(cx, cy),
+                style = Stroke(width = 4.dp.toPx()),
+            )
+        }
+        return
+    }
+
+    val infinite = rememberInfiniteTransition(label = "radar_sweep")
+    // 0.0..0.8 = 4 s active sweep top → bottom; 0.8..1.0 = 1 s pause before repeating.
+    val phase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 5_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "radar_phase",
+    )
+
+    Canvas(modifier = modifier) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val r = reachRadiusDp.dp.toPx().coerceIn(48.dp.toPx(), minOf(size.width, size.height) * 0.48f)
+        if (phase > 0.8f) return@Canvas
+        val t = (phase / 0.8f).coerceIn(0f, 1f)
+        val topY = cy - r
+        val diameter = r * 2f
+        val scanY = topY + diameter * t
+        val haloH = diameter * 0.25f
+        val haloTop = scanY - haloH
+
+        val circlePath = Path().apply {
+            addOval(Rect(cx - r, cy - r, cx + r, cy + r))
+        }
+        clipPath(circlePath) {
+            // Trailing halo strictly above the scan line (0 % at top -> 35 % at line)
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color.Transparent, BitaidStatusGreen.copy(alpha = 0.35f)),
+                    startY = haloTop,
+                    endY = scanY,
+                ),
+                topLeft = Offset(cx - r, haloTop),
+                size = Size(diameter, haloH),
+            )
+            // Bright 2 dp scan line
+            drawLine(
+                color = BitaidStatusGreen,
+                start = Offset(cx - r, scanY),
+                end = Offset(cx + r, scanY),
+                strokeWidth = 2.dp.toPx(),
+            )
+        }
+    }
 }
 
 private fun latLonToTileCoords(lat: Double, lon: Double, zoom: Int): Pair<Double, Double> {

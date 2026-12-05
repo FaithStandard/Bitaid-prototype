@@ -68,6 +68,9 @@ class MainActivity : AppCompatActivity() {
     private var formState by mutableStateOf(AppFormState())
     private var rpcStoredState by mutableStateOf(false)
     private var phonePubkeyHex by mutableStateOf("")
+    private var phonePaired by mutableStateOf(false)
+    private var pairingInProgress by mutableStateOf(false)
+    private var pairingError by mutableStateOf<String?>(null)
     private var onboardingStep by mutableStateOf(STEP_MAIN)
     private var selectedRole by mutableStateOf(MODE_RESPONDER)
     private var activeTab by mutableStateOf(MODE_RESPONDER)
@@ -235,14 +238,33 @@ class MainActivity : AppCompatActivity() {
                         hasTipSources = formState.tipSources.isNotBlank(),
                         hasAnchor = formState.anchor.isNotBlank(),
                         hasWallet = rpcStoredState,
+                        phonePaired = phonePaired,
+                        pairingInProgress = pairingInProgress,
+                        pairingError = pairingError,
+                        phonePubkeyHex = phonePubkeyHex,
+                        form = formState,
+                        onFormChange = { formState = it },
+                        onCopyPhonePubkey = { copyPhonePubkeyToClipboard() },
                         onBack = { onboardingStep = STEP_ROLE },
                         onRequestCameraPermission = { requestCameraPermission() },
                         onQrScanned = { raw -> applyLightConfigText(raw) },
                         onPasteClipboard = { pasteLightConfigFromClipboard() },
-                        onEnterByHand = {
-                            completeOnboarding(goToTab = "settings")
+                        onManualSaveAndPair = { walletUrl, pairTok ->
+                            if (walletUrl.isNotBlank()) {
+                                secretStore?.putRpcUrl(walletUrl)
+                                refreshRpcStatus()
+                            }
+                            savePrefs()
+                            if (formState.peer.isNotBlank() && formState.coreKey.isNotBlank() && pairTok.isNotBlank()) {
+                                startAutoPairing(formState.peer.trim(), formState.coreKey.trim(), pairTok.trim())
+                            } else {
+                                Toast.makeText(this, "Saved home-node details", Toast.LENGTH_SHORT).show()
+                            }
                         },
                         onContinue = {
+                            onboardingStep = STEP_PERMS
+                        },
+                        onSkipPairingContinue = {
                             onboardingStep = STEP_PERMS
                         },
                     )
@@ -370,6 +392,8 @@ class MainActivity : AppCompatActivity() {
                         mapCenter = mapCenter,
                         onLocate = { locateMapOnce(forceFresh = true) },
                         phonePubkeyHex = phonePubkeyHex,
+                        phonePaired = phonePaired,
+                        onOpenPairing = { onboardingStep = STEP_PAIR },
                         onCopyPhonePubkey = { copyPhonePubkeyToClipboard() },
                         onDownloadRegionMap = { id, name, url, sha ->
                             OfflineMapStore.startDownload(this, id, name, url, sha)
@@ -728,6 +752,7 @@ class MainActivity : AppCompatActivity() {
         var anchor = ""
         var corePeer = ""
         var walletUrl = ""
+        var pairToken = ""
 
         val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.size == 1 && raw.contains('|')) {
@@ -737,6 +762,7 @@ class MainActivity : AppCompatActivity() {
             if (parts.size > 2) anchor = parts[2]
             if (parts.size > 3) corePeer = parts[3]
             if (parts.size > 4) walletUrl = parts[4]
+            if (parts.size > 5) pairToken = parts[5]
         } else {
             for (line in lines) {
                 val lower = line.lowercase()
@@ -746,6 +772,8 @@ class MainActivity : AppCompatActivity() {
                     lower.startsWith("anchor:") -> anchor = line.substringAfter(':').trim()
                     lower.startsWith("core peer:") -> corePeer = line.substringAfter(':').trim()
                     lower.startsWith("wallet:") -> walletUrl = line.substringAfter(':').trim()
+                    lower.startsWith("pair:") -> pairToken = line.substringAfter(':').trim()
+                    lower.startsWith("pair=") -> pairToken = line.substringAfter('=').trim()
                 }
             }
         }
@@ -784,6 +812,46 @@ class MainActivity : AppCompatActivity() {
         formState = next
         savePrefs()
         Toast.makeText(this, "Loaded $filled connection field(s)", Toast.LENGTH_SHORT).show()
+        if (next.peer.isNotBlank() && next.coreKey.isNotBlank() && pairToken.isNotBlank()) {
+            startAutoPairing(next.peer.trim(), next.coreKey.trim(), pairToken.trim())
+        }
+    }
+
+    private fun startAutoPairing(peer: String, coreKey: String, pairToken: String) {
+        if (pairingInProgress) return
+        val store = secretStore
+        val secretHex = runCatching { store?.getOrCreateIdentityHex(formState.name.trim().ifEmpty { "phone1" }) }.getOrNull()
+        if (secretHex.isNullOrBlank()) {
+            pairingError = "Identity key unavailable"
+            return
+        }
+        pairingInProgress = true
+        pairingError = null
+        val stateDir = java.io.File(noBackupFilesDir, "arti/state").absolutePath
+        val cacheDirPath = java.io.File(cacheDir, "arti/cache").absolutePath
+        Thread {
+            var err = NativeBridge.pairWithCore(peer, coreKey, secretHex, pairToken)
+            if (err == "tor_not_running") {
+                val torErr = NativeBridge.startTor(stateDir, cacheDirPath)
+                if (torErr.isEmpty()) {
+                    NativeBridge.setTorDormant(false)
+                    err = NativeBridge.pairWithCore(peer, coreKey, secretHex, pairToken)
+                } else {
+                    err = "Tor failed: $torErr"
+                }
+            }
+            runOnUiThread {
+                pairingInProgress = false
+                if (err.isEmpty()) {
+                    phonePaired = true
+                    pairingError = null
+                    savePrefs()
+                    Toast.makeText(this, "Phone registered with your home node ✓", Toast.LENGTH_SHORT).show()
+                } else {
+                    pairingError = err
+                }
+            }
+        }.start()
     }
 
     private fun copyLogsToClipboard() {
@@ -1256,6 +1324,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadPrefs() {
         val p = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        phonePaired = p.getBoolean("phone_paired", false)
         val ack = p.getBoolean("auto_accept_ack", false)
         formState = AppFormState(
             name = p.getString("name", "phone1").orEmpty(),
@@ -1329,6 +1398,7 @@ class MainActivity : AppCompatActivity() {
     private fun savePrefs() {
         val f = formState
         getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("phone_paired", phonePaired)
             .putString("ui_mode", selectedRole)
             .putString("name", f.name.trim())
             .putString("peer", f.peer.trim())

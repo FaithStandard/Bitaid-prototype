@@ -727,6 +727,16 @@ pub enum Msg {
         records_through: (u32, u32),
         covers: Vec<LightCover>,
     },
+    /// Link-local automatic phone pairing request: carries a 16-byte one-time token sealed to the
+    /// Core's pubkey (`b"bitaid/pair"` AAD), signed by the phone's identity key (`env.sender`).
+    PairRequest {
+        sealed: String,
+    },
+    /// Signed link-local reply from the Core to `PairRequest`.
+    PairReply {
+        ok: bool,
+        detail: String,
+    },
 }
 
 /// Hard bounds on `LightAsk` / `LightAnswer` payloads so a hostile peer cannot exhaust memory or
@@ -806,7 +816,13 @@ pub fn is_light_b64(content: &str) -> bool {
     } else {
         return false;
     };
-    matches!(env.msg, Msg::LightAsk { .. } | Msg::LightAnswer { .. })
+    matches!(
+        env.msg,
+        Msg::LightAsk { .. }
+            | Msg::LightAnswer { .. }
+            | Msg::PairRequest { .. }
+            | Msg::PairReply { .. }
+    )
 }
 
 impl Msg {
@@ -876,6 +892,18 @@ impl Msg {
                 let max_covers = LIGHT_MAX_TXS + LIGHT_MAX_OUTPUTS + LIGHT_MAX_RECORDS;
                 if covers.len() > max_covers {
                     return Err(format!("too many covers: {} > {max_covers}", covers.len()));
+                }
+                Ok(())
+            }
+            Msg::PairRequest { sealed } => {
+                if sealed.is_empty() || sealed.len() > 512 {
+                    return Err("pair request payload out of bounds".into());
+                }
+                Ok(())
+            }
+            Msg::PairReply { detail, .. } => {
+                if detail.len() > 256 {
+                    return Err("pair reply detail too long".into());
                 }
                 Ok(())
             }
@@ -974,6 +1002,8 @@ impl Msg {
             Msg::SeizureSig { .. } => "seizure-sig",
             Msg::LightAsk { .. } => "light-ask",
             Msg::LightAnswer { .. } => "light-answer",
+            Msg::PairRequest { .. } => "pair-request",
+            Msg::PairReply { .. } => "pair-reply",
         }
     }
     pub fn case_id(&self) -> Option<&str> {
@@ -990,7 +1020,9 @@ impl Msg {
             | Msg::PoolNonceReveal { .. }
             | Msg::PoolReady { .. }
             | Msg::LightAsk { .. }
-            | Msg::LightAnswer { .. } => None,
+            | Msg::LightAnswer { .. }
+            | Msg::PairRequest { .. }
+            | Msg::PairReply { .. } => None,
             Msg::Alert { case_id, .. }
             | Msg::LocationRequest { case_id, .. }
             | Msg::Accept { case_id, .. }

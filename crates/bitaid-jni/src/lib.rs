@@ -1135,6 +1135,43 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_derivePubkeyHex(
     .unwrap_or_else(|_| to_jstring(&mut env, ""))
 }
 
+/// Automatically registers this phone's identity key with the home Core using the one-time
+/// pairing token from `app_light_qr.png`, over in-process Arti Tor (`q-pair` circuit).
+/// Returns `""` on success (`"paired"`), `"tor_not_running"` if Tor isn't started yet, or an error.
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_pairWithCore(
+    mut env: JNIEnv,
+    _class: JClass,
+    peer_onion: JString,
+    core_pubkey: JString,
+    phone_secret_hex: JString,
+    pair_token_hex: JString,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(peer) = get_string(&mut env, &peer_onion) else {
+            return to_jstring(&mut env, "invalid peer");
+        };
+        let Some(core_pk) = get_string(&mut env, &core_pubkey) else {
+            return to_jstring(&mut env, "invalid core pubkey");
+        };
+        let Some(sec) = get_string(&mut env, &phone_secret_hex) else {
+            return to_jstring(&mut env, "invalid phone secret");
+        };
+        let Some(tok) = get_string(&mut env, &pair_token_hex) else {
+            return to_jstring(&mut env, "invalid pair token");
+        };
+        let Some(tor) = TOR.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return to_jstring(&mut env, "tor_not_running");
+        };
+        let socks = tor.listener.socks("q-pair");
+        match bitaid_node::light_client::pair_with_core(&peer, &core_pk, &sec, &tok, Some(&socks)) {
+            Ok(_) => to_jstring(&mut env, ""),
+            Err(e) => to_jstring(&mut env, &e),
+        }
+    }))
+    .unwrap_or_else(|_| to_jstring(&mut env, "internal error pairing with core"))
+}
+
 /// Downloads a regional offline Mapsforge `.map` file over in-process Arti Tor (`q-map` circuit),
 /// verifies its Mapsforge header and SHA-256, and reports progress to `cb.onProgress(done, total)`.
 /// Returns `""` on success or an error message on failure (deleting any corrupted file).

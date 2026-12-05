@@ -137,6 +137,7 @@ data class AppSnapshot(
     val callerSentAtMs: Long = 0L,
     val callerResponders: Int = 0,
     val callerOnSceneCount: Int = 0,
+    val onSceneRefusedNote: String? = null,
     val callerResolved: Boolean = false,
     val callerCancelling: Boolean = false,
     /** SOS pressed, alert not out yet (GPS wait, sending). Blocks a second press and the auto re-arm. */
@@ -431,12 +432,14 @@ object BitaidState {
                         live && !cur.homeNodeLive && cur.status == ServiceStatus.ON_DUTY -> "On duty — listening on ${cur.listeningCells} cells (${cur.listeningHome})"
                         else -> cur.statusDetail
                     }
+                    val refusedNote = if (text.contains("I'm here refused")) "No GPS fix yet" else cur.onSceneRefusedNote
                     cur.copy(
                         lastProgress = text,
                         homeNodeLive = live,
                         lastHomeNodeOkMs = lastOk,
                         statusDetail = nextDetail,
                         callerWaitingNote = nextWait,
+                        onSceneRefusedNote = refusedNote,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
@@ -660,6 +663,7 @@ object BitaidState {
                         callerActiveCase = null,
                         callerResponders = 0,
                         callerOnSceneCount = 0,
+                        onSceneRefusedNote = null,
                         seatPositions = emptyMap(),
                         callerResolved = false,
                     )
@@ -845,6 +849,7 @@ object BitaidState {
                         callerActiveCase = null,
                         callerResponders = 0,
                         callerOnSceneCount = 0,
+                        onSceneRefusedNote = null,
                         seatPositions = emptyMap(),
                         callerResolved = false,
                         callerCancelling = false,
