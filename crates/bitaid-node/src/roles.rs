@@ -10446,6 +10446,9 @@ fn responder(mut n: Node) -> i32 {
                 false,
             );
             n.check("sent pre-confirmation Release on v0", true, &format!("height {h}"));
+            // Keep the links up briefly so the Release is actually flushed before this process exits
+            // (returning at once could drop it, and the caller then never promotes the standby).
+            n.pull(Duration::from_secs(3));
             return n.summary();
         }
         // If the incident tx is still unconfirmed (confirmations == 0) and replacement revisions
