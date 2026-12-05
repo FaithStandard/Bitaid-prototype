@@ -1304,13 +1304,19 @@ internal fun BallotDueCard(
     val conductScanList = remember(prompt.caseId, prompt.seats) {
         val raw = prefs.getString("conduct_scan_${prompt.caseId}", null)
         val parts = raw?.split(",")
+        val valid = listOf(
+            "NONE",
+            "JUSTIFIABLE_HOMICIDE",
+            "PUNISHMENT",
+            "HUMILIATION",
+            "TORTURE",
+            "MANSLAUGHTER",
+            "MURDER",
+        )
         mutableStateListOf<String>().apply {
             for (i in 0 until prompt.seats) {
                 val saved = parts?.getOrNull(i)
-                add(
-                    if (saved in listOf("NONE", "PUNISHMENT", "HUMILIATION", "TORTURE", "MURDER")) saved!!
-                    else "NONE",
-                )
+                add(if (saved in valid) saved!! else "NONE")
             }
         }
     }
@@ -1356,10 +1362,15 @@ internal fun BallotDueCard(
         }
     }
 
+    fun isConductMisconduct(code: String): Boolean =
+        code != "NONE" && code != "JUSTIFIABLE_HOMICIDE"
+
     fun conductLabel(code: String): String = when (code) {
+        "JUSTIFIABLE_HOMICIDE" -> "Justifiable homicide (within aid bounds)"
         "PUNISHMENT" -> "Punishment / Revenge"
         "HUMILIATION" -> "Humiliation"
         "TORTURE" -> "Torture / Coerced info"
+        "MANSLAUGHTER" -> "Manslaughter"
         "MURDER" -> "Murder / Abuse of subdued"
         else -> "Within aid bounds"
     }
@@ -1378,7 +1389,11 @@ internal fun BallotDueCard(
             else -> "Present only (P) — on scene, no pay & no penalty"
         }
         val conduct = conductScanList.getOrNull(seatIdx) ?: "NONE"
-        return if (conduct != "NONE") "$base · FLAG: ${conductLabel(conduct)}" else base
+        return when {
+            isConductMisconduct(conduct) -> "$base · FLAG: ${conductLabel(conduct)}"
+            conduct == "JUSTIFIABLE_HOMICIDE" -> "$base · ${conductLabel(conduct)}"
+            else -> base
+        }
     }
 
     fun saveDraft() {
@@ -1636,6 +1651,11 @@ internal fun BallotDueCard(
                                 "Any force used served effective aid: protecting victims, stopping an active threat, recovering taken property, or holding an aggressor for handover (§11.6).",
                             ),
                             Triple(
+                                "JUSTIFIABLE_HOMICIDE",
+                                "Justifiable homicide (within aid bounds)",
+                                "Lethal force against an active lethal threat while that threat lasted to protect victims or responders. Permitted as aid under §11.6 — not a misconduct flag.",
+                            ),
+                            Triple(
                                 "PUNISHMENT",
                                 "Punishment / Revenge",
                                 "Retaliatory strikes or force applied after the threat was already stopped, or beyond what was needed to protect victims or hold an aggressor for handover.",
@@ -1651,9 +1671,14 @@ internal fun BallotDueCard(
                                 "Inflicting pain, threats, or physical duress to extract a confession, names, passwords, or other information.",
                             ),
                             Triple(
+                                "MANSLAUGHTER",
+                                "Manslaughter (reckless / negligent killing)",
+                                "Unintended killing caused by reckless or negligent force off the aid path — e.g. firing blindly, obvious disregard for bystander safety, or lethal force against someone who was no lethal threat.",
+                            ),
+                            Triple(
                                 "MURDER",
                                 "Murder / Abuse of subdued person",
-                                "Lethal force or severe physical abuse against someone already subdued, unconscious, or no longer posing an active threat.",
+                                "Deliberate lethal force or severe physical abuse against someone already subdued, unconscious, or no longer posing an active threat (§11.6).",
                             ),
                         )
                         options.forEach { (key, title, def) ->
@@ -1662,7 +1687,7 @@ internal fun BallotDueCard(
                                 definition = def,
                                 selected = selectedKey == key,
                                 armed = pendingChoice == key,
-                                danger = key != "NONE",
+                                danger = isConductMisconduct(key),
                                 onClick = {
                                     if (pendingChoice == key) {
                                         conductScanList[seatIdx] = key
@@ -1769,18 +1794,26 @@ internal fun BallotDueCard(
                         for (i in 0 until prompt.seats) {
                             val seatTitle = if (i == prompt.mySeat) "Seat ${i + 1} (you)" else "Seat ${i + 1}"
                             val conduct = conductScanList.getOrNull(i) ?: "NONE"
+                            val misconduct = isConductMisconduct(conduct)
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp),
                                 color = BitaidBg,
-                                border = BorderStroke(1.dp, if (conduct != "NONE") BitaidRed else BitaidBorder),
+                                border = BorderStroke(
+                                    1.dp,
+                                    when {
+                                        misconduct -> BitaidRed
+                                        conduct == "JUSTIFIABLE_HOMICIDE" -> BitaidOrange
+                                        else -> BitaidBorder
+                                    },
+                                ),
                             ) {
                                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(seatTitle, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
                                     Text(
                                         text = derivedLabelFor(i),
                                         fontSize = 12.sp,
-                                        color = if (conduct != "NONE") BitaidRed else BitaidMuted,
+                                        color = if (misconduct) BitaidRed else BitaidMuted,
                                     )
                                 }
                             }
