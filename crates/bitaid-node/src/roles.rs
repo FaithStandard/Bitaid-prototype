@@ -8417,6 +8417,9 @@ fn caller(mut n: Node) -> i32 {
     let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut loc_recipients: Vec<String> = Vec::new();
     let mut latest_caller_pos: (f64, f64) = (lat, lon);
+    // Every point pushed to responders (anchor first): carried into the scene channel so arrival
+    // counts against any point the responders were actually sent.
+    let mut caller_trail: Vec<(f64, f64)> = vec![(lat, lon)];
     let mut last_caller_pos_push: Option<Instant> = None;
     let mut checked_bonds: std::collections::HashSet<(String, String, String, u32)> =
         std::collections::HashSet::new();
@@ -8587,6 +8590,10 @@ fn caller(mut n: Node) -> i32 {
             });
             if due {
                 latest_caller_pos = (nlat, nlon);
+                if caller_trail.len() >= 64 {
+                    caller_trail.remove(1);
+                }
+                caller_trail.push((nlat, nlon));
                 last_caller_pos_push = Some(Instant::now());
                 let at_ts = if raw_at > 0 { raw_at } else { crate::nostr::now() };
                 let body = serde_json::json!({
@@ -9376,6 +9383,7 @@ fn caller(mut n: Node) -> i32 {
         reg: crate::scene::UnitMemberRegistry::default(),
         resolved: crate::scene::ResolvedTracker::default(),
         alert_point: Some(latest_caller_pos),
+        caller_trail: caller_trail.clone(),
         seen_hist: 0,
         sent_on_scene: false,
         sent_resolve: false,
@@ -10089,6 +10097,16 @@ fn responder(mut n: Node) -> i32 {
                 lon: lo,
             });
         }
+        n.location_open.insert(c.clone());
+        // The caller may have streamed a newer fix while we were confirming acceptance.
+        if let Some(&(la, lo)) = n.caller_live_pos.get(c.as_str()) {
+            crate::events::emit(crate::events::Event::Location {
+                node: n.name.clone(),
+                case: c.clone(),
+                lat: la,
+                lon: lo,
+            });
+        }
     }
     n.subscribe(
         "case",
@@ -10579,7 +10597,11 @@ fn responder(mut n: Node) -> i32 {
         rl: crate::scene::ChannelRateLimiter::default(),
         reg: crate::scene::UnitMemberRegistry::default(),
         resolved: crate::scene::ResolvedTracker::default(),
-        alert_point: sealed_point,
+        alert_point: n.caller_live_pos.get(c.as_str()).copied().or(sealed_point),
+        caller_trail: sealed_point
+            .into_iter()
+            .chain(n.caller_live_pos.get(c.as_str()).copied())
+            .collect(),
         seen_hist: 0,
         sent_on_scene: false,
         sent_resolve: false,

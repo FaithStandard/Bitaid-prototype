@@ -122,6 +122,38 @@ pub struct ActiveChannelPump {
     pub last_pos_sent: Option<(f64, f64, Instant)>,
     pub last_pos_log: Option<Instant>,
     pub last_pos_rx_log: Option<Instant>,
+    /// Every point the caller has reported for this case (the alert anchor first, then live
+    /// `"pos"` updates; capped, the anchor is never dropped). A seat counts as on scene when it is
+    /// within 150 m of ANY of them, so a caller cannot deny arrival by moving the point away.
+    pub caller_trail: Vec<(f64, f64)>,
+}
+
+impl ActiveChannelPump {
+    /// Records a caller-reported point: it becomes the live `alert_point` and joins the trail.
+    pub fn note_caller_point(&mut self, la: f64, lo: f64) {
+        if self.caller_trail.is_empty() {
+            if let Some(p) = self.alert_point {
+                self.caller_trail.push(p);
+            }
+        }
+        if self.caller_trail.len() >= 64 {
+            self.caller_trail.remove(1.min(self.caller_trail.len() - 1));
+        }
+        self.caller_trail.push((la, lo));
+        self.alert_point = Some((la, lo));
+    }
+
+    /// The caller-reported point nearest to `(la, lo)` (the arrival anchor for Q5 checks).
+    pub fn arrival_anchor(&self, la: f64, lo: f64) -> Option<(f64, f64)> {
+        self.caller_trail
+            .iter()
+            .copied()
+            .chain(self.alert_point)
+            .min_by(|a, b| {
+                crate::scene::haversine_m(la, lo, a.0, a.1)
+                    .total_cmp(&crate::scene::haversine_m(la, lo, b.0, b.1))
+            })
+    }
 }
 
 /// Blocks a sender's claimed height may run ahead of this node's chain.
@@ -151,6 +183,10 @@ pub struct Node {
     /// sends it and the commitment the alert made to it. Only a location that matches both is shown
     /// to an app (`Event::Location`)
     pub place_expect: HashMap<String, (String, String)>,
+    /// Latest live caller position per case, from sealed `CallerUpdate` `"pos"` (joining window).
+    pub caller_live_pos: HashMap<String, (f64, f64)>,
+    /// Cases whose acceptance this responder confirmed; only these emit `Event::Location`.
+    pub location_open: std::collections::HashSet<String>,
     /// when the node itself read each case's location (it may have arrived earlier, while busy)
     pub places_read: HashMap<String, Instant>,
     /// When the node last read its links: a long gap means the role was busy elsewhere while
@@ -530,6 +566,8 @@ impl Node {
             backlog: VecDeque::new(),
             places: HashMap::new(),
             place_expect: HashMap::new(),
+            caller_live_pos: HashMap::new(),
+            location_open: std::collections::HashSet::new(),
             places_read: HashMap::new(),
             last_pull: Instant::now(),
             history: vec![],
@@ -1572,7 +1610,7 @@ impl Node {
                                                         && (-90.0..=90.0).contains(&la)
                                                         && (-180.0..=180.0).contains(&lo)
                                                     {
-                                                        ch.alert_point = Some((la, lo));
+                                                        ch.note_caller_point(la, lo);
                                                         let acc = v["accuracy_m"].as_f64().unwrap_or(25.0);
                                                         self.log(&format!(
                                                             "caller live pos update ({la:.5}, {lo:.5}, ±{acc:.0} m)"
@@ -1591,13 +1629,14 @@ impl Node {
                                         // updates (never from self-declared clear/contact calls; §11.5, PR #50).
                                         if ch.seats.contains(&env.sender) {
                                             if kind == "pos" {
-                                                if let (Some((alat, alon)), Ok(v)) = (
-                                                    ch.alert_point,
-                                                    serde_json::from_str::<serde_json::Value>(&body),
-                                                ) {
-                                                    if let (Some(la), Some(lo)) =
-                                                        (v["lat"].as_f64(), v["lon"].as_f64())
-                                                    {
+                                                if let Ok(v) =
+                                                    serde_json::from_str::<serde_json::Value>(&body)
+                                                {
+                                                    if let (Some(la), Some(lo), Some((alat, alon))) = (
+                                                        v["lat"].as_f64(),
+                                                        v["lon"].as_f64(),
+                                                        v["lat"].as_f64().zip(v["lon"].as_f64()).and_then(|(a, b)| ch.arrival_anchor(a, b)),
+                                                    ) {
                                                         let acc = v["accuracy_m"]
                                                             .as_f64()
                                                             .unwrap_or(25.0)
@@ -1860,10 +1899,10 @@ impl Node {
             if let Some((la, lo, acc, raw_at)) = latest_fix {
                 let at_ts = if raw_at > 0 { raw_at } else { now_ts };
                 if is_caller_me {
-                    ch.alert_point = Some((la, lo));
+                    ch.note_caller_point(la, lo);
                 }
                 if is_seated_me {
-                if let Some((alat, alon)) = ch.alert_point {
+                if let Some((alat, alon)) = ch.arrival_anchor(la, lo) {
                     let was_on = ch.resolved.is_on_scene(&ch.me);
                     let now_on = ch.resolved.record_position(
                         &ch.me,
@@ -2378,16 +2417,22 @@ impl Node {
                                         {
                                             if let Some(ch) = self.active_channel.as_mut() {
                                                 if ch.case_id == *case_id {
-                                                    ch.alert_point = Some((la, lo));
+                                                    ch.note_caller_point(la, lo);
                                                 }
                                             }
+                                            self.caller_live_pos.insert(case_id.to_string(), (la, lo));
                                             crate::say!("[{}] caller live pos update ({la:.5}, {lo:.5})", self.name);
-                                            crate::events::emit(crate::events::Event::Location {
-                                                node: self.name.clone(),
-                                                case: case_id.clone(),
-                                                lat: la,
-                                                lon: lo,
-                                            });
+                                            // Only a responder whose acceptance is confirmed gets the
+                                            // map/ACTIVE_CASE update; a requester that has not accepted
+                                            // keeps the point for later but the app is not switched over.
+                                            if self.location_open.contains(case_id.as_str()) {
+                                                crate::events::emit(crate::events::Event::Location {
+                                                    node: self.name.clone(),
+                                                    case: case_id.clone(),
+                                                    lat: la,
+                                                    lon: lo,
+                                                });
+                                            }
                                         }
                                     }
                                 }

@@ -643,12 +643,16 @@ class BitaidService : Service() {
             .setOngoing(true)
             .setContentIntent(pi)
         if (BitaidState.snapshot.status == ServiceStatus.CALLER_READY) {
-            val sosIntent = Intent(this, BitaidService::class.java).apply {
-                action = ACTION_TRIGGER_SOS
-                putExtra(EXTRA_TRIGGER_KIND, "lockscreen_notif")
-                putExtra(EXTRA_SILENT_DURESS, false)
+            // Open MainActivity directly (its visible 3 s Cancel countdown). A service PendingIntent
+            // that then calls startActivity is a notification "trampoline", which Android 12+
+            // (targetSdk 31+) blocks silently, so the tap would do nothing.
+            val sosIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(MainActivity.EXTRA_LOCKSCREEN_SOS, true)
+                putExtra(MainActivity.EXTRA_SOS_TRIGGER_KIND, "lockscreen_notif")
+                putExtra(MainActivity.EXTRA_SOS_TOKEN, MainActivity.SOS_TOKEN)
             }
-            val sosPi = PendingIntent.getService(
+            val sosPi = PendingIntent.getActivity(
                 this,
                 15,
                 sosIntent,
