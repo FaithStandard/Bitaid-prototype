@@ -77,11 +77,37 @@ private fun openMapDataStore(mapFilePaths: List<String>): MapDataStore {
 }
 
 /**
- * Translucent dark-grey scrim (`#19191C` at ~40% alpha) rendered strictly between
- * `TileRendererLayer` (index 0) and the H3/reach/route overlays (index 2+) so bright street
- * tiles never wash out the orange cells, reach ring, or position markers in either theme.
+ * Night tint over the map tiles, in place of a flat black scrim (which washed the bright map into
+ * greys and cut contrast). Same recipe FaithStandard built in Photoshop, fitted to his sample:
+ *   1. dark blue #0A1455 at 20 % Color Burn (deepens mid-tones, keeps roads/water saturated)
+ *   2. dark blue #0A1455 at 35 % Overlay   (lowers the bright floor, keeps contrast)
+ *   3. Bitaid orange #F7931A at 15 % Color (a warm cast that ties the map to the UI)
+ * Mapsforge draws layers into a software frame buffer, so these blend with the tiles below.
+ * Android 8–9 have no Color Burn / Color blend: Multiply + Overlay approximate it there.
  */
-private class ScrimLayer(private val argbColor: Int) : Layer() {
+private class MapTintLayer(private val strength: Float = 1f) : Layer() {
+    private val burn = android.graphics.Paint()
+    private val overlay = android.graphics.Paint()
+    private val warm = android.graphics.Paint()
+
+    init {
+        fun a(x: Float) = (x * strength * 255f).toInt().coerceIn(0, 255)
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            burn.color = AndroidColor.argb(a(0.20f), 0x0A, 0x14, 0x55)
+            burn.blendMode = android.graphics.BlendMode.COLOR_BURN
+            overlay.color = AndroidColor.argb(a(0.35f), 0x0A, 0x14, 0x55)
+            overlay.blendMode = android.graphics.BlendMode.OVERLAY
+            warm.color = AndroidColor.argb(a(0.15f), 0xF7, 0x93, 0x1A)
+            warm.blendMode = android.graphics.BlendMode.COLOR
+        } else {
+            burn.color = AndroidColor.argb(a(0.30f), 0x2A, 0x34, 0x75)
+            burn.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.MULTIPLY)
+            overlay.color = AndroidColor.argb(a(0.35f), 0x0A, 0x14, 0x55)
+            overlay.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.OVERLAY)
+            warm.color = AndroidColor.TRANSPARENT
+        }
+    }
+
     override fun draw(
         boundingBox: BoundingBox,
         zoomLevel: Byte,
@@ -89,7 +115,62 @@ private class ScrimLayer(private val argbColor: Int) : Layer() {
         topLeftPoint: Point,
         rotation: Rotation,
     ) {
-        canvas.fillColor(argbColor)
+        val c = AndroidGraphicFactory.getCanvas(canvas)
+        c.drawPaint(burn)
+        c.drawPaint(overlay)
+        if (warm.color != AndroidColor.TRANSPARENT) c.drawPaint(warm)
+    }
+}
+
+/**
+ * On-duty radar sweep drawn INSIDE the map, anchored to the responder's position and clipped to
+ * the true-scale reach circle, so it stays on the location when the map is panned or zoomed.
+ * A 2 px-dp green line moves top → bottom over 4 s, then a 1 s pause; a halo fades above it.
+ */
+private class ReachSweepLayer(
+    private val center: LatLong,
+    private val reachM: Long,
+    private val density: Float,
+) : Layer() {
+    private val linePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.rgb(0x18, 0xD6, 0x5A)
+        style = android.graphics.Paint.Style.STROKE
+        strokeWidth = 2f * density
+    }
+    private val haloPaint = android.graphics.Paint()
+    private val clip = android.graphics.Path()
+    private val t0 = android.os.SystemClock.uptimeMillis()
+
+    override fun draw(
+        boundingBox: BoundingBox,
+        zoomLevel: Byte,
+        canvas: Canvas,
+        topLeftPoint: Point,
+        rotation: Rotation,
+    ) {
+        val phase = ((android.os.SystemClock.uptimeMillis() - t0) % 5_000L).toFloat()
+        if (phase >= 4_000f) return // pause between sweeps
+        val mapSize = org.mapsforge.core.util.MercatorProjection.getMapSize(zoomLevel, displayModel.tileSize)
+        val cx = (org.mapsforge.core.util.MercatorProjection.longitudeToPixelX(center.longitude, mapSize) - topLeftPoint.x).toFloat()
+        val cy = (org.mapsforge.core.util.MercatorProjection.latitudeToPixelY(center.latitude, mapSize) - topLeftPoint.y).toFloat()
+        val r = org.mapsforge.core.util.MercatorProjection.metersToPixels(reachM.toFloat(), center.latitude, mapSize).toFloat()
+        if (r < 4f) return
+        val lineY = cy - r + 2f * r * (phase / 4_000f)
+        val haloTop = lineY - 0.5f * r // 25 % of the circle's height (2r)
+        val c = AndroidGraphicFactory.getCanvas(canvas)
+        c.save()
+        clip.reset()
+        clip.addCircle(cx, cy, r, android.graphics.Path.Direction.CW)
+        c.clipPath(clip)
+        haloPaint.shader = android.graphics.LinearGradient(
+            0f, haloTop, 0f, lineY,
+            AndroidColor.argb(0, 0x18, 0xD6, 0x5A),
+            AndroidColor.argb(89, 0x18, 0xD6, 0x5A),
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+        c.drawRect(cx - r, haloTop, cx + r, lineY, haloPaint)
+        c.drawLine(cx - r, lineY, cx + r, lineY, linePaint)
+        c.restore()
     }
 }
 
@@ -109,6 +190,7 @@ internal fun OfflineMapsforgeReachView(
     cells: List<H3CellPoly>,
     onDuty: Boolean,
     modifier: Modifier = Modifier,
+    sweeping: Boolean = false,
 ) {
     val context = LocalContext.current
     if (mapsforgeInit.compareAndSet(false, true)) {
@@ -117,11 +199,41 @@ internal fun OfflineMapsforgeReachView(
 
     key(mapFilePaths) {
         var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+        // The current sweep layer (rebuilt with the overlays); the ticker below redraws it.
+        val sweepRef = remember { arrayOfNulls<ReachSweepLayer>(1) }
 
         DisposableEffect(mapFilePaths) {
             onDispose {
                 runCatching { mapViewRef?.destroyAll() }
                 mapViewRef = null
+            }
+        }
+
+        // ~25 fps ticker on the view's vsync: runs only while the map is attached and drawing
+        // (no frames with the screen off or another tab shown), and only while a sweep exists.
+        val animationsOff = remember(context) {
+            runCatching {
+                android.provider.Settings.Global.getFloat(
+                    context.contentResolver,
+                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f,
+                ) == 0f
+            }.getOrDefault(false)
+        }
+        DisposableEffect(mapViewRef, sweeping) {
+            val mv = mapViewRef
+            var alive = true
+            val tick = object : Runnable {
+                override fun run() {
+                    if (!alive || mv == null) return
+                    sweepRef[0]?.requestRedraw()
+                    mv.postOnAnimationDelayed(this, 40L)
+                }
+            }
+            if (sweeping && !animationsOff && mv != null) mv.postOnAnimation(tick)
+            onDispose {
+                alive = false
+                mv?.removeCallbacks(tick)
             }
         }
 
@@ -149,8 +261,8 @@ internal fun OfflineMapsforgeReachView(
                         setXmlRenderTheme(MapsforgeThemes.DEFAULT)
                     }
                     layerManager.layers.add(tileLayer)
-                    // Index 1: pure black transparent scrim (no grey floor lift, preserves map contrast)
-                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(82, 0, 0, 0)))
+                    // Index 1: night tint (blend modes, keeps colour and contrast; see MapTintLayer)
+                    layerManager.layers.add(MapTintLayer())
                     mapViewRef = this
                 }
             },
@@ -160,7 +272,7 @@ internal fun OfflineMapsforgeReachView(
             mv.setCenter(center)
             mv.setZoomLevel(zoom)
 
-            // Keep index 0 (TileRendererLayer) and index 1 (ScrimLayer); rebuild overlays cleanly.
+            // Keep index 0 (TileRendererLayer) and index 1 (MapTintLayer); rebuild overlays cleanly.
             val layers = mv.layerManager.layers
             while (layers.size() > 2) {
                 layers.remove(layers.size() - 1)
@@ -225,6 +337,13 @@ internal fun OfflineMapsforgeReachView(
                 setStyle(Style.STROKE)
             }
             layers.add(Circle(center, reachM.toFloat(), null, reachStroke))
+
+            // 4b. Radar sweep anchored to this position (on duty + connected only)
+            sweepRef[0] = if (sweeping && !animationsOff) {
+                ReachSweepLayer(center, reachM, mv.resources.displayMetrics.density).also { layers.add(it) }
+            } else {
+                null
+            }
 
             // 5. Responder position dot
             val dotFill = gf.createPaint().apply {
@@ -296,7 +415,7 @@ internal fun OfflineMapsforgeEnRouteView(
                         setXmlRenderTheme(MapsforgeThemes.DEFAULT)
                     }
                     layerManager.layers.add(tileLayer)
-                    layerManager.layers.add(ScrimLayer(AndroidColor.argb(72, 0, 0, 0)))
+                    layerManager.layers.add(MapTintLayer())
                     mapViewRef = this
                 }
             },
