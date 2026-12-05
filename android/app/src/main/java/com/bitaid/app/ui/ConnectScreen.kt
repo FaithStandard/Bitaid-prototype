@@ -431,8 +431,8 @@ internal fun ConnectScreenBody(
                             },
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (recordingVoice) BitaidRed else BitaidDark,
-                                contentColor = Color.White,
+                                containerColor = if (recordingVoice) BitaidRed else BitaidOrange,
+                                contentColor = if (recordingVoice) Color.White else BitaidAlwaysDark,
                             ),
                         ) {
                             Text(if (recordingVoice) "⏹" else "🎙", fontSize = 14.sp)

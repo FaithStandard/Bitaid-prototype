@@ -426,7 +426,10 @@ internal fun OfflineMapsforgeEnRouteView(
             } else {
                 callerPt
             }
-            val spanM = (distanceM ?: 1000L).coerceIn(300L, 30_000L)
+            // Fit both points: centred on the midpoint, each point is half the distance away, so
+            // a radius of ~0.6 × distance keeps both in view with a margin (the whole distance as
+            // the radius zoomed out ~2 levels too far). Close in: 150 m minimum radius.
+            val spanM = ((distanceM ?: 1000L) * 6L / 10L).coerceIn(150L, 30_000L)
             mv.setCenter(centerPt)
             mv.setZoomLevel(pickZoomForReach(centerPt.latitude, spanM).toByte())
 
