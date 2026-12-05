@@ -506,7 +506,13 @@ class MainActivity : AppCompatActivity() {
         if (triggerKind.isNotBlank() && tokenOk) {
             val snap = BitaidState.snapshot
             if (snap.status == ServiceStatus.CALLER_READY && !snap.callerSending) {
-                dispatchCallerAlert(triggerKind, 0L)
+                if (triggerKind == "lockscreen_notif") {
+                    // One-tap lock-screen notification opens the visible 3 s Cancel countdown
+                    // so pocket/child taps cannot silently raise a paid alert.
+                    beginSos(triggerKind, 0L)
+                } else {
+                    dispatchCallerAlert(triggerKind, 0L)
+                }
             }
         }
     }
@@ -607,17 +613,25 @@ class MainActivity : AppCompatActivity() {
         val line = "[telemetry] sos_trigger=$triggerKind touch_to_fire_ms=$touchToFireMs abandoned_before=$abandonedSosAttempts"
         // 1. Start local dual-camera recording immediately while Activity is in foreground (Android 11+ FGS rule).
         RecordingService.start(this, BitaidState.snapshot.callerActiveCase.orEmpty())
+        // 1b. Kick off continuous high-accuracy GPS in BitaidService so refined fixes stream live.
+        runCatching {
+            startService(Intent(this, BitaidService::class.java).apply {
+                action = BitaidService.ACTION_CALLER_HIGH_RATE_GPS
+            })
+        }
         // 2. If user opted into calling state emergency services, open the dialer right away (never block on GPS wait).
         if (formState.stateEmergencyEnabled && formState.stateEmergencyNumber.isNotBlank()) {
             dialStateEmergencyNumber()
         }
         BitaidState.update {
             it.copy(
-                statusDetail = "Getting your GPS location (up to 10 s)...",
+                statusDetail = "Sending alert and locking live GPS...",
                 logs = (it.logs + line).takeLast(200),
             )
         }
-        // A live fix from the caller-ready GPS watch goes out at once; only without one do we wait.
+        // Speed first: send immediately with the best fix available (fresh live fix or warm
+        // network/passive fix), explicitly tagging age/accuracy if stale or rough so responders
+        // know it is updating live. Never silently send a stale role-start position.
         val live = liveCallerFix()
         if (live != null) {
             val ageS = ((SystemClock.elapsedRealtimeNanos() - live.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000_000L
@@ -625,20 +639,43 @@ class MainActivity : AppCompatActivity() {
                 it.copy(logs = (it.logs + "[app] using live fix (${ageS}s old, ±${live.accuracy.toInt()} m)").takeLast(200))
             }
             NativeBridge.sendRaiseAlert(true, live.latitude, live.longitude)
+            if (ageS > 120L || live.accuracy > 100f) {
+                val ageLabel = if (ageS >= 3600L) "${ageS / 3600L}h" else if (ageS >= 60L) "${ageS / 60L}m" else "${ageS}s"
+                NativeBridge.sendCallerUpdate(
+                    "note",
+                    "Approximate location (±${live.accuracy.toInt()} m, $ageLabel old) — GPS updating live…",
+                )
+            }
             return
         }
-        requestFreshFix { fix ->
-            if (fix != null) {
-                NativeBridge.sendRaiseAlert(true, fix.first, fix.second)
-            } else {
-                val manual = manualCoords()
-                if (manual != null) {
-                    NativeBridge.sendRaiseAlert(true, manual.first, manual.second)
-                } else {
-                    NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
-                }
+        val warmAt = BitaidState.lastFixAtSecs
+        val warmLat = BitaidState.lastFixLat
+        val warmLon = BitaidState.lastFixLon
+        val warmAcc = BitaidState.lastFixAccuracyM
+        if (warmAt > 0L && warmLat.isFinite() && warmLon.isFinite() && !(warmLat == 0.0 && warmLon == 0.0)) {
+            val ageS = ((System.currentTimeMillis() / 1000L) - warmAt).coerceAtLeast(0L)
+            val ageLabel = if (ageS >= 3600L) "${ageS / 3600L}h" else if (ageS >= 60L) "${ageS / 60L}m" else "${ageS}s"
+            BitaidState.update {
+                it.copy(logs = (it.logs + "[app] using warm fix ($ageLabel old, ±${warmAcc.toInt()} m) — GPS refining live").takeLast(200))
             }
+            NativeBridge.sendRaiseAlert(true, warmLat, warmLon)
+            if (ageS > 120L || warmAcc > 100f) {
+                NativeBridge.sendCallerUpdate(
+                    "note",
+                    "Approximate location (±${warmAcc.toInt()} m, $ageLabel old) — GPS updating live…",
+                )
+            }
+            return
         }
+        val manual = manualCoords()
+        if (manual != null) {
+            NativeBridge.sendRaiseAlert(true, manual.first, manual.second)
+            NativeBridge.sendCallerUpdate("note", "Manual location — GPS updating live…")
+            return
+        }
+        // No fix at all yet: raise with cell only and stream live GPS as soon as it locks.
+        NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
+        NativeBridge.sendCallerUpdate("note", "No GPS fix yet — updating live as soon as GPS locks…")
     }
 
     private fun pickEmergencyContact() {

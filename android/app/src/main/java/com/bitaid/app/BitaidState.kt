@@ -96,6 +96,14 @@ data class SceneVoiceMsg(
     val atMs: Long = System.currentTimeMillis(),
 )
 
+data class SeatPosMsg(
+    val sender: String,
+    val lat: Double,
+    val lon: Double,
+    val accuracyM: Float,
+    val atSecs: Long,
+)
+
 data class CloserStandbyOffer(
     val caseId: String,
     val standbyPubkey: String,
@@ -146,6 +154,7 @@ data class AppSnapshot(
     val sceneMessages: List<SceneCallMsg> = emptyList(),
     val sceneStills: List<SceneStillMsg> = emptyList(),
     val sceneVoices: List<SceneVoiceMsg> = emptyList(),
+    val seatPositions: Map<String, SeatPosMsg> = emptyMap(),
     val sceneCallbackNumber: String? = null,
     val unitMembers: List<String> = emptyList(),
     val closerStandby: CloserStandbyOffer? = null,
@@ -651,6 +660,7 @@ object BitaidState {
                         callerActiveCase = null,
                         callerResponders = 0,
                         callerOnSceneCount = 0,
+                        seatPositions = emptyMap(),
                         callerResolved = false,
                     )
                 }
@@ -730,6 +740,20 @@ object BitaidState {
                             cur.copy(
                                 sceneVoices = (cur.sceneVoices + voice).takeLast(20),
                                 logs = (cur.logs + line).takeLast(MAX_LOGS),
+                            )
+                        } else {
+                            cur
+                        }
+                    } else if (kind == "pos") {
+                        val parsed = runCatching { JSONObject(body) }.getOrNull()
+                        val la = parsed?.optDouble("lat", Double.NaN) ?: Double.NaN
+                        val lo = parsed?.optDouble("lon", Double.NaN) ?: Double.NaN
+                        val acc = parsed?.optDouble("accuracy_m", 25.0)?.toFloat() ?: 25f
+                        val at = parsed?.optLong("at", System.currentTimeMillis() / 1000L)
+                            ?: (System.currentTimeMillis() / 1000L)
+                        if (la.isFinite() && lo.isFinite() && la in -90.0..90.0 && lo in -180.0..180.0) {
+                            cur.copy(
+                                seatPositions = cur.seatPositions + (sender to SeatPosMsg(sender, la, lo, acc, at)),
                             )
                         } else {
                             cur
@@ -821,6 +845,7 @@ object BitaidState {
                         callerActiveCase = null,
                         callerResponders = 0,
                         callerOnSceneCount = 0,
+                        seatPositions = emptyMap(),
                         callerResolved = false,
                         callerCancelling = false,
                         callerSending = false,

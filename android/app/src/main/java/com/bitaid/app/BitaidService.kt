@@ -1,6 +1,7 @@
 package com.bitaid.app
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.hardware.TriggerEvent
+import android.hardware.TriggerEventListener
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -62,6 +67,9 @@ class BitaidService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var locationManager: LocationManager? = null
     private var dutyLocationListener: LocationListener? = null
+    private var motionSensorManager: SensorManager? = null
+    private var motionTriggerListener: TriggerEventListener? = null
+    private var motionBurstStopTask: ScheduledFuture<*>? = null
     private var roleStartedAtMs: Long = 0L
     private var consecutiveQuickFails: Int = 0
 
@@ -79,6 +87,8 @@ class BitaidService : Service() {
     private var livenessTask: ScheduledFuture<*>? = null
     @Volatile
     private var ballotReminderSentForCase: String? = null
+    @Volatile
+    private var restoredAfterBoot: Boolean = false
     private var volumeFlipDetector: VolumeFlipSosDetector? = null
 
     data class RoleLaunchConfig(
@@ -175,10 +185,16 @@ class BitaidService : Service() {
                 )
                 consecutiveQuickFails = 0
                 wantOnDuty.set(true)
+                val fromBoot = intent.getBooleanExtra(EXTRA_RESTORED_AFTER_BOOT, false)
+                restoredAfterBoot = fromBoot
+                saveBootResumeConfig(cfg)
                 BitaidState.markT1(role)
                 BitaidState.update { it.copy(warning = null) }
                 val manualLoc = intent.getBooleanExtra(EXTRA_MANUAL_LOC, false)
-                promoteForeground("Starting Tor ($role)...")
+                promoteForeground(
+                    if (fromBoot) "Restoring Bitaid after restart ($role)..." else "Starting Tor ($role)...",
+                    fromBoot = fromBoot,
+                )
                 acquireWakeLock()
                 if (role == "responder" && !manualLoc) {
                     startDutyLocationUpdates()
@@ -199,9 +215,25 @@ class BitaidService : Service() {
                 val silent = intent.getBooleanExtra(EXTRA_SILENT_DURESS, false)
                 handleSosTrigger(kind, silentDuress = silent)
             }
+            ACTION_CALLER_HIGH_RATE_GPS -> {
+                acquireWakeLock(30 * 60 * 1000L)
+                cancelIdleKeepaliveAlarm()
+                startDutyLocationUpdates(highRate = true)
+            }
+            ACTION_IDLE_KEEPALIVE -> {
+                val st = BitaidState.snapshot.status
+                if (wantOnDuty.get() && (st == ServiceStatus.ON_DUTY || st == ServiceStatus.CALLER_READY)) {
+                    // Brief 5 s wake so Tor/gossip can flush its 4-min keepalive ping during deep Doze.
+                    acquireWakeLock(5_000L)
+                    scheduleIdleKeepaliveAlarm()
+                }
+            }
             ACTION_STOP -> {
                 wantOnDuty.set(false)
                 pendingRelaunch = null
+                restoredAfterBoot = false
+                clearBootResumeConfig()
+                cancelIdleKeepaliveAlarm()
                 stopVolumeFlipDetector()
                 stopDutyLocationUpdates()
                 stopBatteryDutySession("off_duty")
@@ -291,6 +323,8 @@ class BitaidService : Service() {
             put("BITAID_RPC", rpcUrl)
             put("BITAID_WALLET", cfg.wallet)
             put("BITAID_REPLY_MIN", "900")
+            // Boot auto-resume may reuse the saved escrow but never funds a new one (paid action).
+            if (restoredAfterBoot) put("BITAID_NO_AUTO_FUND", "1")
             put("BITAID_SAT_SCALE", cfg.satScale.ifBlank { "1" })
             put("BITAID_TIME_SCALE", cfg.timeScale.ifBlank { "1" })
             if (cfg.coreKey.isNotBlank()) {
@@ -393,20 +427,39 @@ class BitaidService : Service() {
                         "Listening" -> {
                             BitaidState.markT3Ready("responder")
                             startBatteryDutySession()
-                            updateNotification("On duty — listening for alerts")
+                            // Release continuous wakelock once idle; AlarmManager wakes briefly every 4 min.
+                            releaseWakeLock()
+                            scheduleIdleKeepaliveAlarm()
+                            updateNotification(
+                                if (restoredAfterBoot) "Bitaid restored after restart — on duty"
+                                else "On duty — listening for alerts",
+                            )
                         }
                         "ReadyToAlert" -> {
                             BitaidState.markT3Ready("caller")
                             startVolumeFlipDetector()
-                            updateNotification("Caller ready — SOS armed")
+                            startCallerWarmLocationUpdates()
+                            releaseWakeLock()
+                            scheduleIdleKeepaliveAlarm()
+                            updateNotification(
+                                if (restoredAfterBoot) "Bitaid restored after restart — SOS ready"
+                                else "Caller ready — SOS armed",
+                            )
                         }
                         "CallerActive" -> {
                             BitaidState.markT4Event("caller_active")
+                            cancelIdleKeepaliveAlarm()
+                            acquireWakeLock(30 * 60 * 1000L)
                             stopVolumeFlipDetector()
+                            startDutyLocationUpdates(highRate = true)
                             updateNotification("Emergency active — help requested")
                         }
                         "Alert" -> {
                             BitaidState.markT4Event("alert_received")
+                            cancelIdleKeepaliveAlarm()
+                            acquireWakeLock(10 * 60 * 1000L)
+                            // Grab a fresh high-accuracy GPS fix right away while responder reviews alert.
+                            startDutyLocationUpdates(highRate = true)
                             val offSince = screenOffSinceMs
                             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                             val screenOff = !pm.isInteractive || offSince != null
@@ -543,13 +596,40 @@ class BitaidService : Service() {
     }
 
     private fun finishOffDuty() {
+        cancelIdleKeepaliveAlarm()
         stopVolumeFlipDetector()
+        stopDutyLocationUpdates()
         stopBatteryDutySession("off_duty")
         RecordingService.stop(applicationContext)
         NativeBridge.setTorDormant(true)
         BitaidState.update {
             if (it.status == ServiceStatus.FAULT) it
             else it.copy(status = ServiceStatus.OFF_DUTY, statusDetail = "Off duty", alert = null, ballotDue = null)
+        }
+        // A role restored after a restart that then stopped must not look armed: the foreground
+        // notification goes with stopSelf(), so leave a visible one saying it is not running.
+        if (restoredAfterBoot) {
+            val snap = BitaidState.snapshot
+            val why = if (snap.status == ServiceStatus.FAULT) snap.statusDetail.removePrefix("FATAL: ") else "Bitaid stopped after restart."
+            runCatching {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    17,
+                    Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                val notif = NotificationCompat.Builder(this, CHANNEL_ALERT)
+                    .setContentTitle("Bitaid is not running")
+                    .setContentText(why)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(why))
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID + 7, notif)
+            }
+            restoredAfterBoot = false
         }
         releaseWakeLock()
         stopSelf()
@@ -572,11 +652,14 @@ class BitaidService : Service() {
         cm.registerDefaultNetworkCallback(cb)
     }
 
-    private fun promoteForeground(text: String) {
+    private fun promoteForeground(text: String, fromBoot: Boolean = false) {
         val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasBgLoc = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val canUseLocFgs = (hasFine || hasCoarse) && (!fromBoot || hasBgLoc)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (hasFine || hasCoarse) {
+            if (canUseLocFgs) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -584,7 +667,59 @@ class BitaidService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), fgsType)
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), fgsType)
+        } catch (_: SecurityException) {
+            // Android 14/15 boot fallback: start as specialUse only if location FGS is restricted.
+            val fallbackType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), fallbackType)
+        }
+    }
+
+    private fun saveBootResumeConfig(cfg: RoleLaunchConfig) {
+        val obj = JSONObject().apply {
+            put("role", cfg.role)
+            put("name", cfg.nodeName)
+            put("peer", cfg.peerOnion)
+            put("core_key", cfg.coreKey)
+            put("tip_sources", cfg.tipSources)
+            put("anchor", cfg.anchor)
+            put("wallet", cfg.wallet)
+            put("pool", cfg.pool)
+            put("sat_scale", cfg.satScale)
+            put("time_scale", cfg.timeScale)
+            put("has_loc", cfg.lat != null && cfg.lon != null)
+            if (cfg.lat != null && cfg.lon != null) {
+                put("lat", cfg.lat)
+                put("lon", cfg.lon)
+            }
+            put("auto_accept", cfg.autoAccept)
+            put("reach_m", cfg.reachM)
+            put("travel_mode", cfg.travelMode)
+            put("max_distance_m", cfg.maxDistanceM)
+            put("min_deposit", cfg.minDeposit)
+            put("min_reward", cfg.minReward)
+            put("min_bounty", cfg.minBounty)
+            put("caller_deposit", cfg.callerDeposit)
+            put("caller_bounty", cfg.callerBounty)
+            put("caller_intervener_pct", cfg.callerIntervenerPct)
+            put("caller_reward", cfg.callerReward)
+        }
+        getSharedPreferences("bitaid_ui_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_BOOT_RESUME_CONFIG, obj.toString())
+            .apply()
+    }
+
+    private fun clearBootResumeConfig() {
+        getSharedPreferences("bitaid_ui_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .remove(PREF_BOOT_RESUME_CONFIG)
+            .apply()
     }
 
     private fun updateNotification(text: String) {
@@ -606,12 +741,16 @@ class BitaidService : Service() {
             .setOngoing(true)
             .setContentIntent(pi)
         if (BitaidState.snapshot.status == ServiceStatus.CALLER_READY) {
-            val sosIntent = Intent(this, BitaidService::class.java).apply {
-                action = ACTION_TRIGGER_SOS
-                putExtra(EXTRA_TRIGGER_KIND, "lockscreen_notif")
-                putExtra(EXTRA_SILENT_DURESS, false)
+            // Open MainActivity directly (its visible 3 s Cancel countdown). A service PendingIntent
+            // that then calls startActivity is a notification "trampoline", which Android 12+
+            // (targetSdk 31+) blocks silently, so the tap would do nothing.
+            val sosIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(MainActivity.EXTRA_LOCKSCREEN_SOS, true)
+                putExtra(MainActivity.EXTRA_SOS_TRIGGER_KIND, "lockscreen_notif")
+                putExtra(MainActivity.EXTRA_SOS_TOKEN, MainActivity.SOS_TOKEN)
             }
-            val sosPi = PendingIntent.getService(
+            val sosPi = PendingIntent.getActivity(
                 this,
                 15,
                 sosIntent,
@@ -662,25 +801,41 @@ class BitaidService : Service() {
                 )
             }
             RecordingService.start(applicationContext, snap.callerActiveCase.orEmpty())
+            startDutyLocationUpdates(highRate = true)
             val loc = bestLastKnownLocation()
             if (loc != null) {
+                val ageS = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000_000L
                 NativeBridge.sendRaiseAlert(true, loc.latitude, loc.longitude)
+                if (ageS > 120L || loc.accuracy > 100f) {
+                    val ageLabel = if (ageS >= 3600L) "${ageS / 3600L}h" else if (ageS >= 60L) "${ageS / 60L}m" else "${ageS}s"
+                    NativeBridge.sendCallerUpdate(
+                        "note",
+                        "Approximate location (±${loc.accuracy.toInt()} m, $ageLabel old) — GPS updating live…",
+                    )
+                }
             } else {
                 NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
+                NativeBridge.sendCallerUpdate(
+                    "note",
+                    "No GPS fix yet — updating live as soon as GPS locks…",
+                )
             }
             return
         }
-        // Visible lock-screen / volume-flip trigger (4a / 4b): open MainActivity over lock screen
-        // so the standard dispatchCallerAlert path runs (recording + live GPS + optional dialer).
+        // Visible lock-screen / volume-flip trigger (4a / 4b): open MainActivity over lock screen.
+        // - lockscreen_notif opens the visible 3 s Cancel countdown (never fires silently on a pocket tap).
+        // - vol_up_double_flip dispatches immediately, with a 3 s direct fallback if Android 10+/MIUI
+        //   silently drops the background activity start.
         val uiIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_LOCKSCREEN_SOS, true)
             putExtra(MainActivity.EXTRA_SOS_TRIGGER_KIND, kind)
             putExtra(MainActivity.EXTRA_SOS_TOKEN, MainActivity.SOS_TOKEN)
         }
-        // Android 10+ (and MIUI) usually block a background activity start *silently*: no exception.
-        // So check a few seconds later whether the alert actually started, and dispatch it directly if not.
         val started = runCatching { startActivity(uiIntent) }.isSuccess
+        if (kind == "lockscreen_notif") {
+            return
+        }
         if (!started) {
             handleSosTrigger(kind, silentDuress = true)
             return
@@ -831,18 +986,91 @@ class BitaidService : Service() {
         )
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+    private fun acquireWakeLock(timeoutMs: Long = 120_000L) {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bitaid:duty").apply {
+        val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bitaid:duty").apply {
             setReferenceCounted(false)
-            acquire(12 * 60 * 60 * 1000L)
-        }
+        }.also { wakeLock = it }
+        runCatching { wl.acquire(timeoutMs) }
     }
 
     private fun releaseWakeLock() {
-        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
         wakeLock = null
+    }
+
+    private fun idleKeepalivePendingIntent(): PendingIntent = PendingIntent.getService(
+        this,
+        16,
+        Intent(this, BitaidService::class.java).apply { action = ACTION_IDLE_KEEPALIVE },
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun scheduleIdleKeepaliveAlarm() {
+        val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val triggerAt = SystemClock.elapsedRealtime() + 4 * 60 * 1000L
+        val pi = idleKeepalivePendingIntent()
+        runCatching {
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        }
+    }
+
+    private fun cancelIdleKeepaliveAlarm() {
+        val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        runCatching { am.cancel(idleKeepalivePendingIntent()) }
+    }
+
+    /**
+     * Low-power warm location watch while CALLER_READY: network + passive only (no GPS radio),
+     * every 3 min, so SOS always has a recent rough fix without overnight GPS drain.
+     */
+    private fun startCallerWarmLocationUpdates() {
+        stopDutyLocationUpdates()
+        val hasFine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val listener = object : LocationListener {
+            override fun onLocationChanged(loc: Location) {
+                val ageMs = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000L
+                val atSecs = ((System.currentTimeMillis() - ageMs).coerceAtLeast(0L)) / 1000L
+                BitaidState.recordFix(loc.latitude, loc.longitude, loc.accuracy, atSecs)
+            }
+        }
+        try {
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    180_000L,
+                    50f,
+                    listener,
+                    Looper.getMainLooper(),
+                )
+            }
+            if (hasFine && lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.PASSIVE_PROVIDER,
+                    120_000L,
+                    25f,
+                    listener,
+                    Looper.getMainLooper(),
+                )
+            }
+            locationManager = lm
+            dutyLocationListener = listener
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun startDutyLocationUpdates(highRate: Boolean = false) {
@@ -865,39 +1093,60 @@ class BitaidService : Service() {
                 NativeBridge.sendPosition(loc.latitude, loc.longitude, loc.accuracy, atSecs)
             }
         }
-        val gpsIntervalMs = if (highRate) 5_000L else 30_000L
-        val netIntervalMs = if (highRate) 15_000L else 45_000L
         try {
-            // minDistance = 0f so a stationary responder on duty keeps receiving fresh fixes
-            // (<= 30-45 s old; 5 s GPS while en route) instead of aging past auto-accept/Q5 limits.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
-            ) {
-                lm.requestLocationUpdates(
-                    LocationManager.FUSED_PROVIDER,
-                    gpsIntervalMs,
-                    0f,
-                    listener,
-                    Looper.getMainLooper(),
-                )
-            }
-            if (hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    gpsIntervalMs,
-                    0f,
-                    listener,
-                    Looper.getMainLooper(),
-                )
-            }
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.NETWORK_PROVIDER,
-                    netIntervalMs,
-                    0f,
-                    listener,
-                    Looper.getMainLooper(),
-                )
+            if (highRate) {
+                // High-rate GPS while reviewing an alert, en route, or active caller (5 s fused/GPS).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
+                ) {
+                    lm.requestLocationUpdates(
+                        LocationManager.FUSED_PROVIDER,
+                        5_000L,
+                        0f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                if (hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER,
+                        5_000L,
+                        0f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER,
+                        15_000L,
+                        0f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+            } else {
+                // Idle responder on duty: low-power network + passive only (no continuous GPS radio),
+                // plus hardware significant-motion trigger to wake GPS briefly when moving.
+                if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER,
+                        180_000L,
+                        50f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                if (hasFine && lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.PASSIVE_PROVIDER,
+                        120_000L,
+                        25f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                armSignificantMotionGpsBurst()
             }
             locationManager = lm
             dutyLocationListener = listener
@@ -905,7 +1154,50 @@ class BitaidService : Service() {
         }
     }
 
+    private fun armSignificantMotionGpsBurst() {
+        cancelSignificantMotion()
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        val sig = sm.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION) ?: return
+        val listener = object : TriggerEventListener() {
+            override fun onTrigger(event: TriggerEvent?) {
+                motionTriggerListener = null
+                if (!wantOnDuty.get() || BitaidState.snapshot.status != ServiceStatus.ON_DUTY) return
+                // User started moving while on duty: run a 45 s high-accuracy GPS burst to refresh
+                // position & H3 cells, then return to low-power idle + re-arm significant motion.
+                acquireWakeLock(50_000L)
+                startDutyLocationUpdates(highRate = true)
+                motionBurstStopTask?.cancel(false)
+                motionBurstStopTask = worker.schedule(
+                    {
+                        if (wantOnDuty.get() && BitaidState.snapshot.status == ServiceStatus.ON_DUTY) {
+                            startDutyLocationUpdates(highRate = false)
+                            releaseWakeLock()
+                        }
+                    },
+                    45L,
+                    TimeUnit.SECONDS,
+                )
+            }
+        }
+        motionSensorManager = sm
+        motionTriggerListener = listener
+        runCatching { sm.requestTriggerSensor(listener, sig) }
+    }
+
+    private fun cancelSignificantMotion() {
+        motionBurstStopTask?.cancel(false)
+        motionBurstStopTask = null
+        val l = motionTriggerListener ?: return
+        val sm = motionSensorManager
+        val sig = sm?.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
+        if (sm != null && sig != null) {
+            runCatching { sm.cancelTriggerSensor(l, sig) }
+        }
+        motionTriggerListener = null
+    }
+
     private fun stopDutyLocationUpdates() {
+        cancelSignificantMotion()
         dutyLocationListener?.let { l ->
             try {
                 locationManager?.removeUpdates(l)
@@ -1006,6 +1298,7 @@ class BitaidService : Service() {
     }
 
     override fun onDestroy() {
+        cancelIdleKeepaliveAlarm()
         stopVolumeFlipDetector()
         stopBatteryDutySession("destroy")
         screenReceiver?.let { runCatching { unregisterReceiver(it) } }
@@ -1029,9 +1322,13 @@ class BitaidService : Service() {
         const val ACTION_START_CALLER = "com.bitaid.app.START_CALLER"
         const val ACTION_STOP = "com.bitaid.app.STOP"
         const val ACTION_TRIGGER_SOS = "com.bitaid.app.TRIGGER_SOS"
+        const val ACTION_CALLER_HIGH_RATE_GPS = "com.bitaid.app.CALLER_HIGH_RATE_GPS"
+        const val ACTION_IDLE_KEEPALIVE = "com.bitaid.app.IDLE_KEEPALIVE"
 
         const val EXTRA_TRIGGER_KIND = "trigger_kind"
         const val EXTRA_SILENT_DURESS = "silent_duress"
+        const val EXTRA_RESTORED_AFTER_BOOT = "restored_after_boot"
+        const val PREF_BOOT_RESUME_CONFIG = "boot_resume_config"
 
         const val EXTRA_NAME = "name"
         const val EXTRA_PEER = "peer"

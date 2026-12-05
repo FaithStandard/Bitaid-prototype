@@ -8065,44 +8065,87 @@ fn caller(mut n: Node) -> i32 {
     });
     let reg_secret_path = format!("{reg_secret_dir}/{reg_secret_name}");
     let reused: Option<(Scalar, Scalar, bitcoin::bip32::Xpriv, OutPoint, u32)> = if flag("--ask-alert") {
-        crate::secrets::read(&reg_secret_name, &reg_secret_path)
-            .ok()
-            .flatten()
-            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
-            .and_then(|v| {
-                let saved_oracle = v["oracle"].as_str()?;
-                let saved_total = v["total"].as_u64()?;
-                let saved_fb = v["fallback"].as_u64()? as u32;
-                if saved_oracle != okey
-                    || saved_total != total
-                    || saved_fb < tip_now.saturating_add(funding_margin()).saturating_add(144)
-                {
-                    return None;
-                }
-                let wb: [u8; 32] = hex::decode(v["w"].as_str()?).ok()?.try_into().ok()?;
-                let kb: [u8; 32] = hex::decode(v["k"].as_str()?).ok()?.try_into().ok()?;
-                let sw = Scalar::from_slice(&wb).ok()?;
-                let sk = Scalar::from_slice(&kb).ok()?;
-                let sxpriv = bitcoin::bip32::Xpriv::from_str(v["xpriv"].as_str()?).ok()?;
-                let sfop = OutPoint::from_str(v["fop"].as_str()?).ok()?;
-                let stree = outputs::funding(
-                    &secp,
-                    &xo(&sw),
-                    &xo(&sk),
-                    &wire::xonly(&okey)?,
-                    saved_fb,
-                );
-                let live = match light.as_deref() {
-                    Some(cl) => light_chain_view(cl)(&sfop),
-                    None => chain_view(&n.rpc)(&sfop),
-                };
-                match live {
-                    Some((val, spk)) if val == total && spk == stree.script_pubkey() => {
-                        Some((sw, sk, sxpriv, sfop, saved_fb))
+        let mut out = None;
+        if let Some(txt) = crate::secrets::read(&reg_secret_name, &reg_secret_path).ok().flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                let saved_oracle = v["oracle"].as_str().unwrap_or("");
+                let saved_total = v["total"].as_u64().unwrap_or(0);
+                let saved_fb = v["fallback"].as_u64().unwrap_or(0) as u32;
+                if saved_oracle != okey {
+                    n.log("escrow not reused: oracle changed");
+                } else if saved_total != total {
+                    n.log(&format!("escrow not reused: total changed ({saved_total} != {total})"));
+                } else if saved_fb < tip_now.saturating_add(funding_margin()).saturating_add(144) {
+                    n.log(&format!("escrow not reused: fallback too close ({saved_fb} vs tip {tip_now})"));
+                } else if let (Some(wb), Some(kb), Ok(sxpriv), Ok(sfop), Some(oxo)) = (
+                    v["w"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                    v["k"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                    v["xpriv"].as_str().ok_or(()).and_then(|s| bitcoin::bip32::Xpriv::from_str(s).map_err(|_| ())),
+                    v["fop"].as_str().ok_or(()).and_then(|s| OutPoint::from_str(s).map_err(|_| ())),
+                    wire::xonly(&okey),
+                ) {
+                    if let (Ok(sw), Ok(sk)) = (Scalar::from_slice(&wb), Scalar::from_slice(&kb)) {
+                        let stree = outputs::funding(&secp, &xo(&sw), &xo(&sk), &oxo, saved_fb);
+                        let mut live = None;
+                        let mut confirmed_spent = false;
+                        if let Some(cl) = light.as_deref() {
+                            // Explicitly sync the saved outpoint (up to 30 s) before deciding it is
+                            // missing, since after a reboot the light client may not have synced yet.
+                            let deadline = Instant::now() + Duration::from_secs(30);
+                            loop {
+                                let now_ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs() as u32;
+                                let _ = cl.sync_once_at(
+                                    vec![],
+                                    vec![sfop.to_string()],
+                                    None,
+                                    0,
+                                    Duration::from_secs(10),
+                                    now_ts,
+                                );
+                                if let Some(u) = light_chain_view(cl)(&sfop) {
+                                    live = Some(u);
+                                    break;
+                                }
+                                // If the light client already knows the outpoint was spent, stop immediately.
+                                if cl.output_status(&sfop).is_some_and(|(spent, _, _, _)| spent) {
+                                    confirmed_spent = true;
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                n.pull(Duration::from_secs(2));
+                            }
+                        } else {
+                            live = chain_view(&n.rpc)(&sfop);
+                            if live.is_none() {
+                                confirmed_spent = true;
+                            }
+                        }
+                        match live {
+                            Some((val, spk)) if val == total && spk == stree.script_pubkey() => {
+                                n.log(&format!("escrow reused ({sfop})"));
+                                out = Some((sw, sk, sxpriv, sfop, saved_fb));
+                            }
+                            Some(_) => {
+                                n.log("escrow not reused: total or script mismatch");
+                            }
+                            None if confirmed_spent => {
+                                n.log("escrow not reused: spent");
+                                n.log("Previous escrow was used by your last alert — funding a new one");
+                            }
+                            None => {
+                                n.log("escrow not reused: not visible after 30 s");
+                            }
+                        }
                     }
-                    _ => None,
                 }
-            })
+            }
+        }
+        out
     } else {
         None
     };
@@ -8113,6 +8156,14 @@ fn caller(mut n: Node) -> i32 {
         ));
         (rw, rk, rxpriv, rfop, rfb)
     } else {
+        // Auto-resumed after a phone restart: never fund a new escrow (a paid action) without the
+        // person there. They re-arm from the app.
+        if std::env::var("BITAID_NO_AUTO_FUND").is_ok_and(|v| v == "1") {
+            let text = "Restored after restart, but the previous escrow can't be reused. Open Bitaid and start Caller to fund a new one.";
+            n.log(text);
+            crate::events::emit(crate::events::Event::Fatal { node: n.name.clone(), text: text.to_string() });
+            return 3;
+        }
         let (nw, nk) = (random_scalar(), even(random_scalar()));
         let nxpriv = bitcoin::bip32::Xpriv::new_master(
             bitcoin::Network::Regtest,
@@ -8276,6 +8327,8 @@ fn caller(mut n: Node) -> i32 {
                 if let Some((la, lo)) = at.filter(|(la, lo)| la.is_finite() && lo.is_finite() && la.abs() <= 90.0 && lo.abs() <= 180.0) {
                     (lat, lon) = (la, lo);
                     cell = cell_of(lat, lon).to_string();
+                } else {
+                    n.log("alert raised without fresh fix — using last cell and streaming live GPS updates as soon as locked");
                 }
             }
             _ => {
@@ -8370,6 +8423,12 @@ fn caller(mut n: Node) -> i32 {
     // confirmed bond UTXO checks (never cache negative misses, so a bond that confirms a moment
     // later is accepted on retry; use a short 4 s light timeout so a miss never stalls the loop).
     let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut loc_recipients: Vec<String> = Vec::new();
+    let mut latest_caller_pos: (f64, f64) = (lat, lon);
+    // Every point pushed to responders (anchor first): carried into the scene channel so arrival
+    // counts against any point the responders were actually sent.
+    let mut caller_trail: Vec<(f64, f64)> = vec![(lat, lon)];
+    let mut last_caller_pos_push: Option<Instant> = None;
     let mut checked_bonds: std::collections::HashSet<(String, String, String, u32)> =
         std::collections::HashSet::new();
     let mut last_bond_miss: std::collections::HashMap<String, Instant> =
@@ -8511,6 +8570,60 @@ fn caller(mut n: Node) -> i32 {
                 send_update_to(&mut n, r_hex, &kind, &body);
             }
         }
+        // Drain live caller GPS fixes while joining: push precise updates immediately to every
+        // responder who requested location or accepted so maps & ETA follow the newest fix.
+        let mut newest_caller_fix: Option<(f64, f64, f32, u64)> = None;
+        while let Some(crate::commands::Command::Position {
+            lat: nlat,
+            lon: nlon,
+            accuracy_m,
+            at,
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::Position { .. })
+        }) {
+            if nlat.is_finite()
+                && nlon.is_finite()
+                && (-90.0..=90.0).contains(&nlat)
+                && (-180.0..=180.0).contains(&nlon)
+                && accuracy_m.is_finite()
+                && accuracy_m >= 0.0
+            {
+                newest_caller_fix = Some((nlat, nlon, accuracy_m, at));
+            }
+        }
+        if let Some((nlat, nlon, acc, raw_at)) = newest_caller_fix {
+            let moved_m = crate::scene::haversine_m(nlat, nlon, latest_caller_pos.0, latest_caller_pos.1);
+            let due = last_caller_pos_push.map_or(true, |t| {
+                t.elapsed() >= Duration::from_secs(10) || (moved_m > 10.0 && t.elapsed() >= Duration::from_secs(5))
+            });
+            if due {
+                latest_caller_pos = (nlat, nlon);
+                if caller_trail.len() >= 64 {
+                    caller_trail.remove(1);
+                }
+                caller_trail.push((nlat, nlon));
+                last_caller_pos_push = Some(Instant::now());
+                let at_ts = if raw_at > 0 { raw_at } else { crate::nostr::now() };
+                let body = serde_json::json!({
+                    "lat": nlat,
+                    "lon": nlon,
+                    "accuracy_m": acc,
+                    "at": at_ts,
+                })
+                .to_string();
+                pending_updates.retain(|(k, _)| k != "pos");
+                pending_updates.push(("pos".to_string(), body.clone()));
+                for r_hex in &loc_recipients {
+                    send_update_to(&mut n, r_hex, "pos", &body);
+                }
+                for (r_hex, _, _) in &accepts {
+                    if !loc_recipients.contains(r_hex) {
+                        send_update_to(&mut n, r_hex, "pos", &body);
+                    }
+                }
+                n.log(&format!("caller live pos streamed ({nlat:.5}, {nlon:.5}, ±{acc:.0} m)"));
+            }
+        }
         // Normal-PIN cancellation (§11.5, PR #50):
         // - With 0 accepts: free cancel, nothing owed.
         // - With >=1 accept: close roster immediately, co-sign incident, and settle via decide_cancel
@@ -8621,6 +8734,15 @@ fn caller(mut n: Node) -> i32 {
                     let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
                     let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
                     n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                    if !loc_recipients.contains(&who) {
+                        loc_recipients.push(who.clone());
+                    }
+                    // If we already have a newer/refined fix or accuracy note, push it right behind Place.
+                    for (uk, ub) in &pending_updates {
+                        if uk == "pos" || uk == "note" {
+                            send_update_to(&mut n, &who, uk, ub);
+                        }
+                    }
                     n.log(&format!(
                         "sealed location to {} on request (bond {})",
                         crate::pre(&who, 8),
@@ -9268,11 +9390,16 @@ fn caller(mut n: Node) -> i32 {
         rl: crate::scene::ChannelRateLimiter::default(),
         reg: crate::scene::UnitMemberRegistry::default(),
         resolved: crate::scene::ResolvedTracker::default(),
-        alert_point: Some((lat, lon)),
+        alert_point: Some(latest_caller_pos),
+        caller_trail: caller_trail.clone(),
         seen_hist: 0,
         sent_on_scene: false,
         sent_resolve: false,
         cancelled: false,
+        initial_pos: None,
+        last_pos_sent: None,
+        last_pos_log: None,
+        last_pos_rx_log: None,
     });
     n.pump_active_channel();
 
@@ -9978,6 +10105,16 @@ fn responder(mut n: Node) -> i32 {
                 lon: lo,
             });
         }
+        n.location_open.insert(c.clone());
+        // The caller may have streamed a newer fix while we were confirming acceptance.
+        if let Some(&(la, lo)) = n.caller_live_pos.get(c.as_str()) {
+            crate::events::emit(crate::events::Event::Location {
+                node: n.name.clone(),
+                case: c.clone(),
+                lat: la,
+                lon: lo,
+            });
+        }
     }
     n.subscribe(
         "case",
@@ -10309,6 +10446,9 @@ fn responder(mut n: Node) -> i32 {
                 false,
             );
             n.check("sent pre-confirmation Release on v0", true, &format!("height {h}"));
+            // Keep the links up briefly so the Release is actually flushed before this process exits
+            // (returning at once could drop it, and the caller then never promotes the standby).
+            n.pull(Duration::from_secs(3));
             return n.summary();
         }
         // If the incident tx is still unconfirmed (confirmations == 0) and replacement revisions
@@ -10468,11 +10608,19 @@ fn responder(mut n: Node) -> i32 {
         rl: crate::scene::ChannelRateLimiter::default(),
         reg: crate::scene::UnitMemberRegistry::default(),
         resolved: crate::scene::ResolvedTracker::default(),
-        alert_point: sealed_point,
+        alert_point: n.caller_live_pos.get(c.as_str()).copied().or(sealed_point),
+        caller_trail: sealed_point
+            .into_iter()
+            .chain(n.caller_live_pos.get(c.as_str()).copied())
+            .collect(),
         seen_hist: 0,
         sent_on_scene: false,
         sent_resolve: false,
         cancelled: false,
+        initial_pos: (pos_at_secs > 0).then_some((lat, lon, pos_accuracy_m as f32, pos_at_secs)),
+        last_pos_sent: None,
+        last_pos_log: None,
+        last_pos_rx_log: None,
     });
     n.pump_active_channel();
 

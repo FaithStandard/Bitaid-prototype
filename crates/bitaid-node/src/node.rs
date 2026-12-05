@@ -116,6 +116,44 @@ pub struct ActiveChannelPump {
     pub sent_on_scene: bool,
     pub sent_resolve: bool,
     pub cancelled: bool,
+    /// Optional initial responder fix `(lat, lon, accuracy_m, at_secs)` carried into seating so
+    /// stationary responders already near the caller publish `"pos"` and verify on-scene at once.
+    pub initial_pos: Option<(f64, f64, f32, u64)>,
+    pub last_pos_sent: Option<(f64, f64, Instant)>,
+    pub last_pos_log: Option<Instant>,
+    pub last_pos_rx_log: Option<Instant>,
+    /// Every point the caller has reported for this case (the alert anchor first, then live
+    /// `"pos"` updates; capped, the anchor is never dropped). A seat counts as on scene when it is
+    /// within 150 m of ANY of them, so a caller cannot deny arrival by moving the point away.
+    pub caller_trail: Vec<(f64, f64)>,
+}
+
+impl ActiveChannelPump {
+    /// Records a caller-reported point: it becomes the live `alert_point` and joins the trail.
+    pub fn note_caller_point(&mut self, la: f64, lo: f64) {
+        if self.caller_trail.is_empty() {
+            if let Some(p) = self.alert_point {
+                self.caller_trail.push(p);
+            }
+        }
+        if self.caller_trail.len() >= 64 {
+            self.caller_trail.remove(1.min(self.caller_trail.len() - 1));
+        }
+        self.caller_trail.push((la, lo));
+        self.alert_point = Some((la, lo));
+    }
+
+    /// The caller-reported point nearest to `(la, lo)` (the arrival anchor for Q5 checks).
+    pub fn arrival_anchor(&self, la: f64, lo: f64) -> Option<(f64, f64)> {
+        self.caller_trail
+            .iter()
+            .copied()
+            .chain(self.alert_point)
+            .min_by(|a, b| {
+                crate::scene::haversine_m(la, lo, a.0, a.1)
+                    .total_cmp(&crate::scene::haversine_m(la, lo, b.0, b.1))
+            })
+    }
 }
 
 /// Blocks a sender's claimed height may run ahead of this node's chain.
@@ -145,6 +183,10 @@ pub struct Node {
     /// sends it and the commitment the alert made to it. Only a location that matches both is shown
     /// to an app (`Event::Location`)
     pub place_expect: HashMap<String, (String, String)>,
+    /// Latest live caller position per case, from sealed `CallerUpdate` `"pos"` (joining window).
+    pub caller_live_pos: HashMap<String, (f64, f64)>,
+    /// Cases whose acceptance this responder confirmed; only these emit `Event::Location`.
+    pub location_open: std::collections::HashSet<String>,
     /// when the node itself read each case's location (it may have arrived earlier, while busy)
     pub places_read: HashMap<String, Instant>,
     /// When the node last read its links: a long gap means the role was busy elsewhere while
@@ -524,6 +566,8 @@ impl Node {
             backlog: VecDeque::new(),
             places: HashMap::new(),
             place_expect: HashMap::new(),
+            caller_live_pos: HashMap::new(),
+            location_open: std::collections::HashSet::new(),
             places_read: HashMap::new(),
             last_pull: Instant::now(),
             history: vec![],
@@ -1554,17 +1598,45 @@ impl Node {
                                                 ));
                                             }
                                         }
+                                        // Live caller GPS updates on the tactical scene channel: update alert_point
+                                        // and emit Event::Location so responders' maps and ETA follow the caller.
+                                        if env.sender == ch.caller_id && kind == "pos" {
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                                if let (Some(la), Some(lo)) =
+                                                    (v["lat"].as_f64(), v["lon"].as_f64())
+                                                {
+                                                    if la.is_finite()
+                                                        && lo.is_finite()
+                                                        && (-90.0..=90.0).contains(&la)
+                                                        && (-180.0..=180.0).contains(&lo)
+                                                    {
+                                                        ch.note_caller_point(la, lo);
+                                                        let acc = v["accuracy_m"].as_f64().unwrap_or(25.0);
+                                                        self.log(&format!(
+                                                            "caller live pos update ({la:.5}, {lo:.5}, ±{acc:.0} m)"
+                                                        ));
+                                                        crate::events::emit(crate::events::Event::Location {
+                                                            node: self.name.clone(),
+                                                            case: ch.case_id.clone(),
+                                                            lat: la,
+                                                            lon: lo,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
                                         // Derive on-scene status strictly from Q5-verified signed position
                                         // updates (never from self-declared clear/contact calls; §11.5, PR #50).
                                         if ch.seats.contains(&env.sender) {
                                             if kind == "pos" {
-                                                if let (Some((alat, alon)), Ok(v)) = (
-                                                    ch.alert_point,
-                                                    serde_json::from_str::<serde_json::Value>(&body),
-                                                ) {
-                                                    if let (Some(la), Some(lo)) =
-                                                        (v["lat"].as_f64(), v["lon"].as_f64())
-                                                    {
+                                                if let Ok(v) =
+                                                    serde_json::from_str::<serde_json::Value>(&body)
+                                                {
+                                                    if let (Some(la), Some(lo), Some((alat, alon))) = (
+                                                        v["lat"].as_f64(),
+                                                        v["lon"].as_f64(),
+                                                        v["lat"].as_f64().zip(v["lon"].as_f64()).and_then(|(a, b)| ch.arrival_anchor(a, b)),
+                                                    ) {
                                                         let acc = v["accuracy_m"]
                                                             .as_f64()
                                                             .unwrap_or(25.0)
@@ -1587,6 +1659,10 @@ impl Node {
                                                         );
                                                         if now_on && !was_on {
                                                             let cnt = ch.resolved.on_scene_count();
+                                                            self.log(&format!(
+                                                                "seat {} verified on scene (Q5, ±{acc:.0} m)",
+                                                                crate::pre(&env.sender, 12)
+                                                            ));
                                                             crate::events::emit(
                                                                 crate::events::Event::SeatOnScene {
                                                                     node: self.name.clone(),
@@ -1595,6 +1671,19 @@ impl Node {
                                                                     on_scene_count: cnt,
                                                                 },
                                                             );
+                                                        }
+                                                        if env.sender != ch.me {
+                                                            let now_inst = Instant::now();
+                                                            if ch.last_pos_rx_log.map_or(true, |t| {
+                                                                now_inst.duration_since(t)
+                                                                    >= Duration::from_secs(30)
+                                                            }) {
+                                                                ch.last_pos_rx_log = Some(now_inst);
+                                                                self.log(&format!(
+                                                                    "scene pos received from {} ({la:.5}, {lo:.5}, ±{acc:.0} m)",
+                                                                    crate::pre(&env.sender, 12)
+                                                                ));
+                                                            }
                                                         }
                                                         if now_on
                                                             && env.sender == ch.me
@@ -1741,10 +1830,18 @@ impl Node {
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::ClaimOnScene { case, .. } if case == &ch.case_id)
         }) {
+            let has_fix = lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+                && !(lat == 0.0 && lon == 0.0);
+            if !has_fix {
+                self.log("I'm here refused: no GPS fix yet (a claim must carry a real position)");
+                continue;
+            }
             if ch.seats.contains(&ch.me) && !ch.sent_on_scene {
                 ch.sent_on_scene = true;
-                let la = if lat.is_finite() { lat } else { 0.0 };
-                let lo = if lon.is_finite() { lon } else { 0.0 };
+                let (la, lo) = (lat, lon);
                 let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 { accuracy_m } else { 999.0 };
                 let at_ts = if at > 0 { at } else { now_ts };
                 if ch.resolved.mark_on_scene(&ch.me) {
@@ -1771,6 +1868,153 @@ impl Node {
                 self.log(&format!(
                     "sent anchored OnScene claim (manual I'm here, ±{acc:.0} m)"
                 ));
+            }
+        }
+
+        // 4b. Drain live GPS fixes while seated (responder) or active (caller):
+        // - Seated responders: verify Q5 on-scene locally and publish throttled `"pos"` scene events.
+        // - Caller: update `alert_point` and publish throttled `"pos"` scene events so responders'
+        //   maps, ETA, and Q5 arrival follow a moving caller or a refining GPS lock.
+        let is_seated_me = ch.seats.contains(&ch.me);
+        let is_caller_me = ch.me == ch.caller_id;
+        if is_seated_me || is_caller_me {
+            let mut latest_fix: Option<(f64, f64, f32, u64)> = ch.initial_pos.take().filter(|(la, lo, acc, _)| {
+                la.is_finite()
+                    && lo.is_finite()
+                    && (-90.0..=90.0).contains(la)
+                    && (-180.0..=180.0).contains(lo)
+                    && acc.is_finite()
+                    && *acc >= 0.0
+            });
+            while let Some(crate::commands::Command::Position {
+                lat,
+                lon,
+                accuracy_m,
+                at,
+            }) = crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::Position { .. })
+            }) {
+                if lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                    && accuracy_m.is_finite()
+                    && accuracy_m >= 0.0
+                {
+                    latest_fix = Some((lat, lon, accuracy_m, at));
+                }
+            }
+            if let Some((la, lo, acc, raw_at)) = latest_fix {
+                let at_ts = if raw_at > 0 { raw_at } else { now_ts };
+                if is_caller_me {
+                    ch.note_caller_point(la, lo);
+                }
+                if is_seated_me {
+                if let Some((alat, alon)) = ch.arrival_anchor(la, lo) {
+                    let was_on = ch.resolved.is_on_scene(&ch.me);
+                    let now_on = ch.resolved.record_position(
+                        &ch.me,
+                        crate::scene::SignedPos {
+                            lat: la,
+                            lon: lo,
+                            accuracy_m: acc,
+                            at_secs: at_ts,
+                        },
+                        now_ts,
+                        alat,
+                        alon,
+                    );
+                    if now_on && !was_on {
+                        let cnt = ch.resolved.on_scene_count();
+                        self.log(&format!(
+                            "seat {} verified on scene (local Q5, ±{acc:.0} m)",
+                            crate::pre(&ch.me, 12)
+                        ));
+                        crate::events::emit(crate::events::Event::SeatOnScene {
+                            node: self.name.clone(),
+                            case: ch.case_id.clone(),
+                            seat: ch.me.clone(),
+                            on_scene_count: cnt,
+                        });
+                    }
+                    if now_on && !ch.sent_on_scene {
+                        ch.sent_on_scene = true;
+                        self.send_case(
+                            &ch.case_id,
+                            &[],
+                            Msg::OnScene {
+                                case_id: ch.case_id.clone(),
+                                lat: la,
+                                lon: lo,
+                                accuracy_m: acc,
+                                at_secs: at_ts,
+                            },
+                            false,
+                        );
+                        self.log(&format!(
+                            "sent anchored OnScene attestation (Q5 within 150 m, ±{acc:.0} m)"
+                        ));
+                    }
+                }
+                }
+                if let Some(sk) = ch.scene_key.as_ref() {
+                    let now_inst = Instant::now();
+                    let on_scene = ch.resolved.is_on_scene(&ch.me);
+                    let should_send = match ch.last_pos_sent {
+                        None => true,
+                        Some((prev_la, prev_lo, prev_t)) => {
+                            let elapsed = now_inst.duration_since(prev_t);
+                            let moved_m = crate::scene::haversine_m(la, lo, prev_la, prev_lo);
+                            if elapsed < Duration::from_secs(crate::scene::POS_MIN_INTERVAL_SECS) {
+                                false
+                            } else if moved_m > 10.0 {
+                                true
+                            } else if !on_scene {
+                                elapsed >= Duration::from_secs(10)
+                            } else {
+                                elapsed >= Duration::from_secs(30)
+                            }
+                        }
+                    };
+                    if should_send {
+                        let payload = serde_json::json!({
+                            "lat": la,
+                            "lon": lo,
+                            "accuracy_m": acc,
+                            "at": at_ts,
+                        })
+                        .to_string();
+                        if payload.len() <= crate::scene::COORD_TEXT_MAX_BYTES {
+                            let sealed = crate::scene::seal_channel(
+                                sk,
+                                &ch.case_id,
+                                "scene",
+                                payload.as_bytes(),
+                            );
+                            self.send_case(
+                                &ch.case_id,
+                                &[],
+                                Msg::SceneEvent {
+                                    case_id: ch.case_id.clone(),
+                                    kind: "pos".into(),
+                                    sealed,
+                                    byte_len: payload.len() as u16,
+                                    voice_secs: 0,
+                                },
+                                false,
+                            );
+                            ch.last_pos_sent = Some((la, lo, now_inst));
+                            if ch.last_pos_log.map_or(true, |t| {
+                                now_inst.duration_since(t) >= Duration::from_secs(30)
+                            }) {
+                                ch.last_pos_log = Some(now_inst);
+                                self.log(&format!(
+                                    "scene pos sent ({la:.5}, {lo:.5}, ±{acc:.0} m)"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2171,13 +2415,44 @@ impl Node {
                         &ct,
                     ) {
                         if let Ok(body) = String::from_utf8(pt) {
-                            crate::say!("[{}] caller update ({kind}): {body}", self.name);
-                            crate::events::emit(crate::events::Event::CallerUpdate {
-                                node: self.name.clone(),
-                                case: case_id.clone(),
-                                kind: kind.clone(),
-                                body,
-                            });
+                            if kind == "pos" {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                    if let (Some(la), Some(lo)) = (v["lat"].as_f64(), v["lon"].as_f64()) {
+                                        if la.is_finite()
+                                            && lo.is_finite()
+                                            && (-90.0..=90.0).contains(&la)
+                                            && (-180.0..=180.0).contains(&lo)
+                                        {
+                                            if let Some(ch) = self.active_channel.as_mut() {
+                                                if ch.case_id == *case_id {
+                                                    ch.note_caller_point(la, lo);
+                                                }
+                                            }
+                                            self.caller_live_pos.insert(case_id.to_string(), (la, lo));
+                                            crate::say!("[{}] caller live pos update ({la:.5}, {lo:.5})", self.name);
+                                            // Only a responder whose acceptance is confirmed gets the
+                                            // map/ACTIVE_CASE update; a requester that has not accepted
+                                            // keeps the point for later but the app is not switched over.
+                                            if self.location_open.contains(case_id.as_str()) {
+                                                crate::events::emit(crate::events::Event::Location {
+                                                    node: self.name.clone(),
+                                                    case: case_id.clone(),
+                                                    lat: la,
+                                                    lon: lo,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                crate::say!("[{}] caller update ({kind}): {body}", self.name);
+                                crate::events::emit(crate::events::Event::CallerUpdate {
+                                    node: self.name.clone(),
+                                    case: case_id.clone(),
+                                    kind: kind.clone(),
+                                    body,
+                                });
+                            }
                         }
                     }
                 }

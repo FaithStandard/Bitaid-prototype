@@ -1169,12 +1169,48 @@ fun CallerActiveBody(
                 }
             }
             if (!snap.callerCancelling) {
-                Text(
-                    text = "I'm safe now",
-                    color = Color(0xFFA85A00),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                val onSceneCount = snap.callerOnSceneCount
+                if (onSceneCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = BitaidStatusGreen.copy(alpha = 0.16f),
+                    ) {
+                        Text(
+                            text = "$onSceneCount responder${if (onSceneCount == 1) "" else "s"} on scene",
+                            color = BitaidStatusGreen,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!snap.callerCancelling) {
+            val onSceneCount = snap.callerOnSceneCount
+            val actionTitle = if (onSceneCount > 0) {
+                "I'm safe — end the case"
+            } else {
+                "Cancel — I'm safe (no responder here yet)"
+            }
+            val actionHint = when {
+                onSceneCount > 0 -> "$onSceneCount responder${if (onSceneCount == 1) "" else "s"} on scene — ending opens the incident report and vote."
+                snap.callerResponders > 0 -> "Pays the arrival bounty to ${snap.callerResponders} responder(s) who set out."
+                else -> "Cancels before any responder accepts."
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = BitaidCard,
+                border = BorderStroke(
+                    1.dp,
+                    if (onSceneCount > 0) BitaidStatusGreen.copy(alpha = 0.55f) else BitaidOrange.copy(alpha = 0.45f),
+                ),
+            ) {
+                Column(
                     modifier = Modifier
+                        .fillMaxWidth()
                         .clickable {
                             if (normalPin.isEmpty() && duressPin.isEmpty()) {
                                 onStopRecording()
@@ -1198,8 +1234,57 @@ fun CallerActiveBody(
                                 showPinDialog = true
                             }
                         }
-                        .padding(6.dp),
-                )
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = actionTitle,
+                        color = if (onSceneCount > 0) BitaidStatusGreen else Color(0xFFA85A00),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = actionHint,
+                        color = BitaidMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+
+        if (snap.seatPositions.isNotEmpty()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        "Live responder positions",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidDark,
+                    )
+                    val callerFix = snap.location
+                    snap.seatPositions.values.forEachIndexed { idx, sp ->
+                        val distLabel = if (callerFix != null) {
+                            val d = haversineMeters(callerFix.lat, callerFix.lon, sp.lat, sp.lon).toInt()
+                            val mins = (d / 85.0).toInt().coerceAtLeast(1)
+                            if (d <= 150) "On scene (~$d m)" else "$d m · ~$mins min"
+                        } else {
+                            "%.4f, %.4f (±%.0f m)".format(sp.lat, sp.lon, sp.accuracyM)
+                        }
+                        Text(
+                            text = "Seat ${idx + 1} (${sp.sender.take(6)}…) · $distLabel",
+                            fontSize = 12.sp,
+                            color = BitaidMuted,
+                        )
+                    }
+                }
             }
         }
 
