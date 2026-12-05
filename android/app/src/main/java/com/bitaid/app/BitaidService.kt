@@ -504,7 +504,7 @@ class BitaidService : Service() {
                         }
                         "AlertWithdrawn" -> {
                             ringingCaseId = null
-                            EmergencyAlarm.stop(this)
+                            EmergencyAlarm.stop(this@BitaidService)
                             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                             nm.cancel(ALERT_NOTIF_ID)
                         }

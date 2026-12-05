@@ -9051,16 +9051,50 @@ fn caller(mut n: Node) -> i32 {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as u32;
-            let _ = cl.sync_once_at(
-                vec![],
-                vec![fop.to_string()],
-                None,
-                0,
-                Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
-                now_ts,
-            );
-            if let Err(e) = cl.sign_gate(&[], &[fop]) {
+            // A responder is already seated and on the way: a transient tip-source timeout must not
+            // end the case. Retry the gate (refreshing each time) before giving up, and if it still
+            // fails, tell the seats so they are released instead of waiting for an incident.
+            let mut gate_err = None;
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    n.log(&format!("sign gate attempt {} failed; retrying", attempt));
+                    n.pull(Duration::from_secs(5));
+                }
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as u32;
+                let _ = cl.sync_once_at(
+                    vec![],
+                    vec![fop.to_string()],
+                    None,
+                    0,
+                    Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+                    now_ts,
+                );
+                match cl.sign_gate(&[], &[fop]) {
+                    Ok(_) => {
+                        gate_err = None;
+                        break;
+                    }
+                    Err(e) => gate_err = Some(e),
+                }
+            }
+            let _ = now_ts;
+            if let Some(e) = gate_err {
                 n.check("light client sign gate verified before pre-signing", false, &e);
+                let h = crate::light_client::ChainSource::height(cl);
+                n.send_case(
+                    &c,
+                    &[],
+                    Msg::Cancel {
+                        case_id: c.clone(),
+                        at_height: h,
+                        reason: "caller aborted before pre-signing (chain check failed)".into(),
+                    },
+                    true,
+                );
+                n.pull(Duration::from_secs(3));
                 return n.summary();
             }
         }
@@ -10526,6 +10560,7 @@ fn responder(mut n: Node) -> i32 {
         enum IncOrReplace {
             Incident(String),
             Replace(Rostered),
+            Aborted(String),
         }
         let got_inc = n.wait(secs(1800), |env, _| {
             if env.sender != cid {
@@ -10534,6 +10569,11 @@ fn responder(mut n: Node) -> i32 {
             match &env.msg {
                 Msg::Incident { case_id, txid } if *case_id == c && *txid == expected_txid => {
                     Some(IncOrReplace::Incident(txid.clone()))
+                }
+                // The caller gave up before the incident existed (nothing is pre-signed or paid
+                // yet): release the seat at once instead of waiting 30 minutes.
+                Msg::Cancel { case_id, reason, .. } if *case_id == c => {
+                    Some(IncOrReplace::Aborted(reason.clone()))
                 }
                 Msg::Roster { case_id, set_version, .. }
                     if *case_id == c && *set_version > cur_v =>
@@ -10553,6 +10593,17 @@ fn responder(mut n: Node) -> i32 {
                 continue;
             }
             Some(IncOrReplace::Incident(txid)) => Some(txid),
+            Some(IncOrReplace::Aborted(reason)) => {
+                n.log(&format!("caller ended the case before the incident: {reason}; seat released"));
+                crate::events::emit(crate::events::Event::SeatStatus {
+                    node: n.name.clone(),
+                    case: c.clone(),
+                    status: "released".into(),
+                    detail: format!("The caller ended the case before it started ({reason})"),
+                });
+                n.active_channel = None;
+                return n.summary();
+            }
             None => None,
         };
         if flag("--release-on-v0") && r.set_version == 0 {
