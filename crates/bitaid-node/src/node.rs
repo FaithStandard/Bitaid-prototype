@@ -1560,6 +1560,33 @@ impl Node {
                                                 ));
                                             }
                                         }
+                                        // Live caller GPS updates on the tactical scene channel: update alert_point
+                                        // and emit Event::Location so responders' maps and ETA follow the caller.
+                                        if env.sender == ch.caller_id && kind == "pos" {
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                                if let (Some(la), Some(lo)) =
+                                                    (v["lat"].as_f64(), v["lon"].as_f64())
+                                                {
+                                                    if la.is_finite()
+                                                        && lo.is_finite()
+                                                        && (-90.0..=90.0).contains(&la)
+                                                        && (-180.0..=180.0).contains(&lo)
+                                                    {
+                                                        ch.alert_point = Some((la, lo));
+                                                        let acc = v["accuracy_m"].as_f64().unwrap_or(25.0);
+                                                        self.log(&format!(
+                                                            "caller live pos update ({la:.5}, {lo:.5}, ±{acc:.0} m)"
+                                                        ));
+                                                        crate::events::emit(crate::events::Event::Location {
+                                                            node: self.name.clone(),
+                                                            case: ch.case_id.clone(),
+                                                            lat: la,
+                                                            lon: lo,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
                                         // Derive on-scene status strictly from Q5-verified signed position
                                         // updates (never from self-declared clear/contact calls; §11.5, PR #50).
                                         if ch.seats.contains(&env.sender) {
@@ -1797,10 +1824,13 @@ impl Node {
             }
         }
 
-        // 4b. Drain live responder GPS fixes while seated: verify Q5 on-scene locally (without
-        // waiting for our own gossip echo) and publish throttled signed `"pos"` scene events so
-        // the caller and other seats verify arrival and see live responder positions (§11.5).
-        if ch.seats.contains(&ch.me) {
+        // 4b. Drain live GPS fixes while seated (responder) or active (caller):
+        // - Seated responders: verify Q5 on-scene locally and publish throttled `"pos"` scene events.
+        // - Caller: update `alert_point` and publish throttled `"pos"` scene events so responders'
+        //   maps, ETA, and Q5 arrival follow a moving caller or a refining GPS lock.
+        let is_seated_me = ch.seats.contains(&ch.me);
+        let is_caller_me = ch.me == ch.caller_id;
+        if is_seated_me || is_caller_me {
             let mut latest_fix: Option<(f64, f64, f32, u64)> = ch.initial_pos.take().filter(|(la, lo, acc, _)| {
                 la.is_finite()
                     && lo.is_finite()
@@ -1829,6 +1859,10 @@ impl Node {
             }
             if let Some((la, lo, acc, raw_at)) = latest_fix {
                 let at_ts = if raw_at > 0 { raw_at } else { now_ts };
+                if is_caller_me {
+                    ch.alert_point = Some((la, lo));
+                }
+                if is_seated_me {
                 if let Some((alat, alon)) = ch.alert_point {
                     let was_on = ch.resolved.is_on_scene(&ch.me);
                     let now_on = ch.resolved.record_position(
@@ -1874,6 +1908,7 @@ impl Node {
                             "sent anchored OnScene attestation (Q5 within 150 m, ±{acc:.0} m)"
                         ));
                     }
+                }
                 }
                 if let Some(sk) = ch.scene_key.as_ref() {
                     let now_inst = Instant::now();
@@ -2333,13 +2368,38 @@ impl Node {
                         &ct,
                     ) {
                         if let Ok(body) = String::from_utf8(pt) {
-                            crate::say!("[{}] caller update ({kind}): {body}", self.name);
-                            crate::events::emit(crate::events::Event::CallerUpdate {
-                                node: self.name.clone(),
-                                case: case_id.clone(),
-                                kind: kind.clone(),
-                                body,
-                            });
+                            if kind == "pos" {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                    if let (Some(la), Some(lo)) = (v["lat"].as_f64(), v["lon"].as_f64()) {
+                                        if la.is_finite()
+                                            && lo.is_finite()
+                                            && (-90.0..=90.0).contains(&la)
+                                            && (-180.0..=180.0).contains(&lo)
+                                        {
+                                            if let Some(ch) = self.active_channel.as_mut() {
+                                                if ch.case_id == *case_id {
+                                                    ch.alert_point = Some((la, lo));
+                                                }
+                                            }
+                                            crate::say!("[{}] caller live pos update ({la:.5}, {lo:.5})", self.name);
+                                            crate::events::emit(crate::events::Event::Location {
+                                                node: self.name.clone(),
+                                                case: case_id.clone(),
+                                                lat: la,
+                                                lon: lo,
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                crate::say!("[{}] caller update ({kind}): {body}", self.name);
+                                crate::events::emit(crate::events::Event::CallerUpdate {
+                                    node: self.name.clone(),
+                                    case: case_id.clone(),
+                                    kind: kind.clone(),
+                                    body,
+                                });
+                            }
                         }
                     }
                 }

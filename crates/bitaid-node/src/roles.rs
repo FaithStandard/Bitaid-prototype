@@ -8276,6 +8276,8 @@ fn caller(mut n: Node) -> i32 {
                 if let Some((la, lo)) = at.filter(|(la, lo)| la.is_finite() && lo.is_finite() && la.abs() <= 90.0 && lo.abs() <= 180.0) {
                     (lat, lon) = (la, lo);
                     cell = cell_of(lat, lon).to_string();
+                } else {
+                    n.log("alert raised without fresh fix — using last cell and streaming live GPS updates as soon as locked");
                 }
             }
             _ => {
@@ -8370,6 +8372,9 @@ fn caller(mut n: Node) -> i32 {
     // confirmed bond UTXO checks (never cache negative misses, so a bond that confirms a moment
     // later is accepted on retry; use a short 4 s light timeout so a miss never stalls the loop).
     let mut sealed_bonds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut loc_recipients: Vec<String> = Vec::new();
+    let mut latest_caller_pos: (f64, f64) = (lat, lon);
+    let mut last_caller_pos_push: Option<Instant> = None;
     let mut checked_bonds: std::collections::HashSet<(String, String, String, u32)> =
         std::collections::HashSet::new();
     let mut last_bond_miss: std::collections::HashMap<String, Instant> =
@@ -8511,6 +8516,56 @@ fn caller(mut n: Node) -> i32 {
                 send_update_to(&mut n, r_hex, &kind, &body);
             }
         }
+        // Drain live caller GPS fixes while joining: push precise updates immediately to every
+        // responder who requested location or accepted so maps & ETA follow the newest fix.
+        let mut newest_caller_fix: Option<(f64, f64, f32, u64)> = None;
+        while let Some(crate::commands::Command::Position {
+            lat: nlat,
+            lon: nlon,
+            accuracy_m,
+            at,
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::Position { .. })
+        }) {
+            if nlat.is_finite()
+                && nlon.is_finite()
+                && (-90.0..=90.0).contains(&nlat)
+                && (-180.0..=180.0).contains(&nlon)
+                && accuracy_m.is_finite()
+                && accuracy_m >= 0.0
+            {
+                newest_caller_fix = Some((nlat, nlon, accuracy_m, at));
+            }
+        }
+        if let Some((nlat, nlon, acc, raw_at)) = newest_caller_fix {
+            let moved_m = crate::scene::haversine_m(nlat, nlon, latest_caller_pos.0, latest_caller_pos.1);
+            let due = last_caller_pos_push.map_or(true, |t| {
+                t.elapsed() >= Duration::from_secs(10) || (moved_m > 10.0 && t.elapsed() >= Duration::from_secs(5))
+            });
+            if due {
+                latest_caller_pos = (nlat, nlon);
+                last_caller_pos_push = Some(Instant::now());
+                let at_ts = if raw_at > 0 { raw_at } else { crate::nostr::now() };
+                let body = serde_json::json!({
+                    "lat": nlat,
+                    "lon": nlon,
+                    "accuracy_m": acc,
+                    "at": at_ts,
+                })
+                .to_string();
+                pending_updates.retain(|(k, _)| k != "pos");
+                pending_updates.push(("pos".to_string(), body.clone()));
+                for r_hex in &loc_recipients {
+                    send_update_to(&mut n, r_hex, "pos", &body);
+                }
+                for (r_hex, _, _) in &accepts {
+                    if !loc_recipients.contains(r_hex) {
+                        send_update_to(&mut n, r_hex, "pos", &body);
+                    }
+                }
+                n.log(&format!("caller live pos streamed ({nlat:.5}, {nlon:.5}, ±{acc:.0} m)"));
+            }
+        }
         // Normal-PIN cancellation (§11.5, PR #50):
         // - With 0 accepts: free cancel, nothing owed.
         // - With >=1 accept: close roster immediately, co-sign incident, and settle via decide_cancel
@@ -8621,6 +8676,15 @@ fn caller(mut n: Node) -> i32 {
                     let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
                     let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
                     n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                    if !loc_recipients.contains(&who) {
+                        loc_recipients.push(who.clone());
+                    }
+                    // If we already have a newer/refined fix or accuracy note, push it right behind Place.
+                    for (uk, ub) in &pending_updates {
+                        if uk == "pos" || uk == "note" {
+                            send_update_to(&mut n, &who, uk, ub);
+                        }
+                    }
                     n.log(&format!(
                         "sealed location to {} on request (bond {})",
                         crate::pre(&who, 8),
@@ -9268,7 +9332,7 @@ fn caller(mut n: Node) -> i32 {
         rl: crate::scene::ChannelRateLimiter::default(),
         reg: crate::scene::UnitMemberRegistry::default(),
         resolved: crate::scene::ResolvedTracker::default(),
-        alert_point: Some((lat, lon)),
+        alert_point: Some(latest_caller_pos),
         seen_hist: 0,
         sent_on_scene: false,
         sent_resolve: false,

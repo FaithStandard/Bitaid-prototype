@@ -29,6 +29,7 @@ class VolumeFlipSosDetector(
     private val onTrigger: () -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var audioManager: AudioManager? = null
     private var session: MediaSession? = null
     private var sensorManager: SensorManager? = null
     private var sensorListener: SensorEventListener? = null
@@ -43,6 +44,7 @@ class VolumeFlipSosDetector(
 
     fun start() {
         if (session != null) return
+        audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         sensorManager = sm
         try {
@@ -55,6 +57,22 @@ class VolumeFlipSosDetector(
             ms.setPlaybackToRemote(
                 object : VolumeProvider(VOLUME_CONTROL_RELATIVE, 100, 50) {
                     override fun onAdjustVolume(direction: Int) {
+                        val am = audioManager
+                        // Always forward normal volume key presses to the system stream so
+                        // ringer/media volume keeps working normally while caller-ready.
+                        if (direction == AudioManager.ADJUST_RAISE || direction == AudioManager.ADJUST_LOWER) {
+                            runCatching {
+                                am?.adjustSuggestedStreamVolume(
+                                    direction,
+                                    AudioManager.USE_DEFAULT_STREAM_TYPE,
+                                    AudioManager.FLAG_SHOW_UI,
+                                )
+                            }
+                        }
+                        // Do not arm flip detection while real media is actively playing.
+                        if (am?.isMusicActive == true) {
+                            return
+                        }
                         if (direction == AudioManager.ADJUST_RAISE) {
                             mainHandler.post { onVolumeUpDetected() }
                         }

@@ -199,6 +199,9 @@ class BitaidService : Service() {
                 val silent = intent.getBooleanExtra(EXTRA_SILENT_DURESS, false)
                 handleSosTrigger(kind, silentDuress = silent)
             }
+            ACTION_CALLER_HIGH_RATE_GPS -> {
+                startDutyLocationUpdates(highRate = true)
+            }
             ACTION_STOP -> {
                 wantOnDuty.set(false)
                 pendingRelaunch = null
@@ -398,11 +401,13 @@ class BitaidService : Service() {
                         "ReadyToAlert" -> {
                             BitaidState.markT3Ready("caller")
                             startVolumeFlipDetector()
+                            startCallerWarmLocationUpdates()
                             updateNotification("Caller ready — SOS armed")
                         }
                         "CallerActive" -> {
                             BitaidState.markT4Event("caller_active")
                             stopVolumeFlipDetector()
+                            startDutyLocationUpdates(highRate = true)
                             updateNotification("Emergency active — help requested")
                         }
                         "Alert" -> {
@@ -662,25 +667,41 @@ class BitaidService : Service() {
                 )
             }
             RecordingService.start(applicationContext, snap.callerActiveCase.orEmpty())
+            startDutyLocationUpdates(highRate = true)
             val loc = bestLastKnownLocation()
             if (loc != null) {
+                val ageS = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000_000L
                 NativeBridge.sendRaiseAlert(true, loc.latitude, loc.longitude)
+                if (ageS > 120L || loc.accuracy > 100f) {
+                    val ageLabel = if (ageS >= 3600L) "${ageS / 3600L}h" else if (ageS >= 60L) "${ageS / 60L}m" else "${ageS}s"
+                    NativeBridge.sendCallerUpdate(
+                        "note",
+                        "Approximate location (±${loc.accuracy.toInt()} m, $ageLabel old) — GPS updating live…",
+                    )
+                }
             } else {
                 NativeBridge.sendRaiseAlert(false, 0.0, 0.0)
+                NativeBridge.sendCallerUpdate(
+                    "note",
+                    "No GPS fix yet — updating live as soon as GPS locks…",
+                )
             }
             return
         }
-        // Visible lock-screen / volume-flip trigger (4a / 4b): open MainActivity over lock screen
-        // so the standard dispatchCallerAlert path runs (recording + live GPS + optional dialer).
+        // Visible lock-screen / volume-flip trigger (4a / 4b): open MainActivity over lock screen.
+        // - lockscreen_notif opens the visible 3 s Cancel countdown (never fires silently on a pocket tap).
+        // - vol_up_double_flip dispatches immediately, with a 3 s direct fallback if Android 10+/MIUI
+        //   silently drops the background activity start.
         val uiIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_LOCKSCREEN_SOS, true)
             putExtra(MainActivity.EXTRA_SOS_TRIGGER_KIND, kind)
             putExtra(MainActivity.EXTRA_SOS_TOKEN, MainActivity.SOS_TOKEN)
         }
-        // Android 10+ (and MIUI) usually block a background activity start *silently*: no exception.
-        // So check a few seconds later whether the alert actually started, and dispatch it directly if not.
         val started = runCatching { startActivity(uiIntent) }.isSuccess
+        if (kind == "lockscreen_notif") {
+            return
+        }
         if (!started) {
             handleSosTrigger(kind, silentDuress = true)
             return
@@ -843,6 +864,54 @@ class BitaidService : Service() {
     private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+    }
+
+    /**
+     * Low-power warm location watch while CALLER_READY: network + passive only (no GPS radio),
+     * every 3 min, so SOS always has a recent rough fix without overnight GPS drain.
+     */
+    private fun startCallerWarmLocationUpdates() {
+        stopDutyLocationUpdates()
+        val hasFine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val listener = object : LocationListener {
+            override fun onLocationChanged(loc: Location) {
+                val ageMs = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000L
+                val atSecs = ((System.currentTimeMillis() - ageMs).coerceAtLeast(0L)) / 1000L
+                BitaidState.recordFix(loc.latitude, loc.longitude, loc.accuracy, atSecs)
+            }
+        }
+        try {
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    180_000L,
+                    50f,
+                    listener,
+                    Looper.getMainLooper(),
+                )
+            }
+            if (hasFine && lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
+                lm.requestLocationUpdates(
+                    LocationManager.PASSIVE_PROVIDER,
+                    120_000L,
+                    25f,
+                    listener,
+                    Looper.getMainLooper(),
+                )
+            }
+            locationManager = lm
+            dutyLocationListener = listener
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun startDutyLocationUpdates(highRate: Boolean = false) {
@@ -1029,6 +1098,7 @@ class BitaidService : Service() {
         const val ACTION_START_CALLER = "com.bitaid.app.START_CALLER"
         const val ACTION_STOP = "com.bitaid.app.STOP"
         const val ACTION_TRIGGER_SOS = "com.bitaid.app.TRIGGER_SOS"
+        const val ACTION_CALLER_HIGH_RATE_GPS = "com.bitaid.app.CALLER_HIGH_RATE_GPS"
 
         const val EXTRA_TRIGGER_KIND = "trigger_kind"
         const val EXTRA_SILENT_DURESS = "silent_duress"
