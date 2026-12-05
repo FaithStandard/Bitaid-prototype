@@ -8065,44 +8065,87 @@ fn caller(mut n: Node) -> i32 {
     });
     let reg_secret_path = format!("{reg_secret_dir}/{reg_secret_name}");
     let reused: Option<(Scalar, Scalar, bitcoin::bip32::Xpriv, OutPoint, u32)> = if flag("--ask-alert") {
-        crate::secrets::read(&reg_secret_name, &reg_secret_path)
-            .ok()
-            .flatten()
-            .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
-            .and_then(|v| {
-                let saved_oracle = v["oracle"].as_str()?;
-                let saved_total = v["total"].as_u64()?;
-                let saved_fb = v["fallback"].as_u64()? as u32;
-                if saved_oracle != okey
-                    || saved_total != total
-                    || saved_fb < tip_now.saturating_add(funding_margin()).saturating_add(144)
-                {
-                    return None;
-                }
-                let wb: [u8; 32] = hex::decode(v["w"].as_str()?).ok()?.try_into().ok()?;
-                let kb: [u8; 32] = hex::decode(v["k"].as_str()?).ok()?.try_into().ok()?;
-                let sw = Scalar::from_slice(&wb).ok()?;
-                let sk = Scalar::from_slice(&kb).ok()?;
-                let sxpriv = bitcoin::bip32::Xpriv::from_str(v["xpriv"].as_str()?).ok()?;
-                let sfop = OutPoint::from_str(v["fop"].as_str()?).ok()?;
-                let stree = outputs::funding(
-                    &secp,
-                    &xo(&sw),
-                    &xo(&sk),
-                    &wire::xonly(&okey)?,
-                    saved_fb,
-                );
-                let live = match light.as_deref() {
-                    Some(cl) => light_chain_view(cl)(&sfop),
-                    None => chain_view(&n.rpc)(&sfop),
-                };
-                match live {
-                    Some((val, spk)) if val == total && spk == stree.script_pubkey() => {
-                        Some((sw, sk, sxpriv, sfop, saved_fb))
+        let mut out = None;
+        if let Some(txt) = crate::secrets::read(&reg_secret_name, &reg_secret_path).ok().flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                let saved_oracle = v["oracle"].as_str().unwrap_or("");
+                let saved_total = v["total"].as_u64().unwrap_or(0);
+                let saved_fb = v["fallback"].as_u64().unwrap_or(0) as u32;
+                if saved_oracle != okey {
+                    n.log("escrow not reused: oracle changed");
+                } else if saved_total != total {
+                    n.log(&format!("escrow not reused: total changed ({saved_total} != {total})"));
+                } else if saved_fb < tip_now.saturating_add(funding_margin()).saturating_add(144) {
+                    n.log(&format!("escrow not reused: fallback too close ({saved_fb} vs tip {tip_now})"));
+                } else if let (Some(wb), Some(kb), Ok(sxpriv), Ok(sfop), Some(oxo)) = (
+                    v["w"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                    v["k"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                    v["xpriv"].as_str().ok_or(()).and_then(|s| bitcoin::bip32::Xpriv::from_str(s).map_err(|_| ())),
+                    v["fop"].as_str().ok_or(()).and_then(|s| OutPoint::from_str(s).map_err(|_| ())),
+                    wire::xonly(&okey),
+                ) {
+                    if let (Ok(sw), Ok(sk)) = (Scalar::from_slice(&wb), Scalar::from_slice(&kb)) {
+                        let stree = outputs::funding(&secp, &xo(&sw), &xo(&sk), &oxo, saved_fb);
+                        let mut live = None;
+                        let mut confirmed_spent = false;
+                        if let Some(cl) = light.as_deref() {
+                            // Explicitly sync the saved outpoint (up to 30 s) before deciding it is
+                            // missing, since after a reboot the light client may not have synced yet.
+                            let deadline = Instant::now() + Duration::from_secs(30);
+                            loop {
+                                let now_ts = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs() as u32;
+                                let _ = cl.sync_once_at(
+                                    vec![],
+                                    vec![sfop.to_string()],
+                                    None,
+                                    0,
+                                    Duration::from_secs(10),
+                                    now_ts,
+                                );
+                                if let Some(u) = light_chain_view(cl)(&sfop) {
+                                    live = Some(u);
+                                    break;
+                                }
+                                // If the light client already knows the outpoint was spent, stop immediately.
+                                if cl.output_status(&sfop).is_some_and(|(spent, _, _, _)| spent) {
+                                    confirmed_spent = true;
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                n.pull(Duration::from_secs(2));
+                            }
+                        } else {
+                            live = chain_view(&n.rpc)(&sfop);
+                            if live.is_none() {
+                                confirmed_spent = true;
+                            }
+                        }
+                        match live {
+                            Some((val, spk)) if val == total && spk == stree.script_pubkey() => {
+                                n.log(&format!("escrow reused ({sfop})"));
+                                out = Some((sw, sk, sxpriv, sfop, saved_fb));
+                            }
+                            Some(_) => {
+                                n.log("escrow not reused: total or script mismatch");
+                            }
+                            None if confirmed_spent => {
+                                n.log("escrow not reused: spent");
+                                n.log("Previous escrow was used by your last alert — funding a new one");
+                            }
+                            None => {
+                                n.log("escrow not reused: not visible after 30 s");
+                            }
+                        }
                     }
-                    _ => None,
                 }
-            })
+            }
+        }
+        out
     } else {
         None
     };

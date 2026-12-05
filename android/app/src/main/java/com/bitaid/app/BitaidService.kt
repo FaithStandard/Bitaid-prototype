@@ -1,6 +1,7 @@
 package com.bitaid.app
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.hardware.TriggerEvent
+import android.hardware.TriggerEventListener
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -62,6 +67,9 @@ class BitaidService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var locationManager: LocationManager? = null
     private var dutyLocationListener: LocationListener? = null
+    private var motionSensorManager: SensorManager? = null
+    private var motionTriggerListener: TriggerEventListener? = null
+    private var motionBurstStopTask: ScheduledFuture<*>? = null
     private var roleStartedAtMs: Long = 0L
     private var consecutiveQuickFails: Int = 0
 
@@ -200,11 +208,22 @@ class BitaidService : Service() {
                 handleSosTrigger(kind, silentDuress = silent)
             }
             ACTION_CALLER_HIGH_RATE_GPS -> {
+                acquireWakeLock(30 * 60 * 1000L)
+                cancelIdleKeepaliveAlarm()
                 startDutyLocationUpdates(highRate = true)
+            }
+            ACTION_IDLE_KEEPALIVE -> {
+                val st = BitaidState.snapshot.status
+                if (wantOnDuty.get() && (st == ServiceStatus.ON_DUTY || st == ServiceStatus.CALLER_READY)) {
+                    // Brief 5 s wake so Tor/gossip can flush its 4-min keepalive ping during deep Doze.
+                    acquireWakeLock(5_000L)
+                    scheduleIdleKeepaliveAlarm()
+                }
             }
             ACTION_STOP -> {
                 wantOnDuty.set(false)
                 pendingRelaunch = null
+                cancelIdleKeepaliveAlarm()
                 stopVolumeFlipDetector()
                 stopDutyLocationUpdates()
                 stopBatteryDutySession("off_duty")
@@ -396,22 +415,33 @@ class BitaidService : Service() {
                         "Listening" -> {
                             BitaidState.markT3Ready("responder")
                             startBatteryDutySession()
+                            // Release continuous wakelock once idle; AlarmManager wakes briefly every 4 min.
+                            releaseWakeLock()
+                            scheduleIdleKeepaliveAlarm()
                             updateNotification("On duty — listening for alerts")
                         }
                         "ReadyToAlert" -> {
                             BitaidState.markT3Ready("caller")
                             startVolumeFlipDetector()
                             startCallerWarmLocationUpdates()
+                            releaseWakeLock()
+                            scheduleIdleKeepaliveAlarm()
                             updateNotification("Caller ready — SOS armed")
                         }
                         "CallerActive" -> {
                             BitaidState.markT4Event("caller_active")
+                            cancelIdleKeepaliveAlarm()
+                            acquireWakeLock(30 * 60 * 1000L)
                             stopVolumeFlipDetector()
                             startDutyLocationUpdates(highRate = true)
                             updateNotification("Emergency active — help requested")
                         }
                         "Alert" -> {
                             BitaidState.markT4Event("alert_received")
+                            cancelIdleKeepaliveAlarm()
+                            acquireWakeLock(10 * 60 * 1000L)
+                            // Grab a fresh high-accuracy GPS fix right away while responder reviews alert.
+                            startDutyLocationUpdates(highRate = true)
                             val offSince = screenOffSinceMs
                             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                             val screenOff = !pm.isInteractive || offSince != null
@@ -548,7 +578,9 @@ class BitaidService : Service() {
     }
 
     private fun finishOffDuty() {
+        cancelIdleKeepaliveAlarm()
         stopVolumeFlipDetector()
+        stopDutyLocationUpdates()
         stopBatteryDutySession("off_duty")
         RecordingService.stop(applicationContext)
         NativeBridge.setTorDormant(true)
@@ -852,18 +884,43 @@ class BitaidService : Service() {
         )
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+    private fun acquireWakeLock(timeoutMs: Long = 120_000L) {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bitaid:duty").apply {
+        val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bitaid:duty").apply {
             setReferenceCounted(false)
-            acquire(12 * 60 * 60 * 1000L)
-        }
+        }.also { wakeLock = it }
+        runCatching { wl.acquire(timeoutMs) }
     }
 
     private fun releaseWakeLock() {
-        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
         wakeLock = null
+    }
+
+    private fun idleKeepalivePendingIntent(): PendingIntent = PendingIntent.getService(
+        this,
+        16,
+        Intent(this, BitaidService::class.java).apply { action = ACTION_IDLE_KEEPALIVE },
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun scheduleIdleKeepaliveAlarm() {
+        val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val triggerAt = SystemClock.elapsedRealtime() + 4 * 60 * 1000L
+        val pi = idleKeepalivePendingIntent()
+        runCatching {
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+        }
+    }
+
+    private fun cancelIdleKeepaliveAlarm() {
+        val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        runCatching { am.cancel(idleKeepalivePendingIntent()) }
     }
 
     /**
@@ -934,39 +991,60 @@ class BitaidService : Service() {
                 NativeBridge.sendPosition(loc.latitude, loc.longitude, loc.accuracy, atSecs)
             }
         }
-        val gpsIntervalMs = if (highRate) 5_000L else 30_000L
-        val netIntervalMs = if (highRate) 15_000L else 45_000L
         try {
-            // minDistance = 0f so a stationary responder on duty keeps receiving fresh fixes
-            // (<= 30-45 s old; 5 s GPS while en route) instead of aging past auto-accept/Q5 limits.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
-            ) {
-                lm.requestLocationUpdates(
-                    LocationManager.FUSED_PROVIDER,
-                    gpsIntervalMs,
-                    0f,
-                    listener,
-                    Looper.getMainLooper(),
-                )
-            }
-            if (hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    gpsIntervalMs,
-                    0f,
-                    listener,
-                    Looper.getMainLooper(),
-                )
-            }
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.NETWORK_PROVIDER,
-                    netIntervalMs,
-                    0f,
-                    listener,
-                    Looper.getMainLooper(),
-                )
+            if (highRate) {
+                // High-rate GPS while reviewing an alert, en route, or active caller (5 s fused/GPS).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
+                ) {
+                    lm.requestLocationUpdates(
+                        LocationManager.FUSED_PROVIDER,
+                        5_000L,
+                        0f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                if (hasFine && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER,
+                        5_000L,
+                        0f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER,
+                        15_000L,
+                        0f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+            } else {
+                // Idle responder on duty: low-power network + passive only (no continuous GPS radio),
+                // plus hardware significant-motion trigger to wake GPS briefly when moving.
+                if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER,
+                        180_000L,
+                        50f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                if (hasFine && lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.PASSIVE_PROVIDER,
+                        120_000L,
+                        25f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }
+                armSignificantMotionGpsBurst()
             }
             locationManager = lm
             dutyLocationListener = listener
@@ -974,7 +1052,50 @@ class BitaidService : Service() {
         }
     }
 
+    private fun armSignificantMotionGpsBurst() {
+        cancelSignificantMotion()
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        val sig = sm.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION) ?: return
+        val listener = object : TriggerEventListener() {
+            override fun onTrigger(event: TriggerEvent?) {
+                motionTriggerListener = null
+                if (!wantOnDuty.get() || BitaidState.snapshot.status != ServiceStatus.ON_DUTY) return
+                // User started moving while on duty: run a 45 s high-accuracy GPS burst to refresh
+                // position & H3 cells, then return to low-power idle + re-arm significant motion.
+                acquireWakeLock(50_000L)
+                startDutyLocationUpdates(highRate = true)
+                motionBurstStopTask?.cancel(false)
+                motionBurstStopTask = worker.schedule(
+                    {
+                        if (wantOnDuty.get() && BitaidState.snapshot.status == ServiceStatus.ON_DUTY) {
+                            startDutyLocationUpdates(highRate = false)
+                            releaseWakeLock()
+                        }
+                    },
+                    45L,
+                    TimeUnit.SECONDS,
+                )
+            }
+        }
+        motionSensorManager = sm
+        motionTriggerListener = listener
+        runCatching { sm.requestTriggerSensor(listener, sig) }
+    }
+
+    private fun cancelSignificantMotion() {
+        motionBurstStopTask?.cancel(false)
+        motionBurstStopTask = null
+        val l = motionTriggerListener ?: return
+        val sm = motionSensorManager
+        val sig = sm?.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
+        if (sm != null && sig != null) {
+            runCatching { sm.cancelTriggerSensor(l, sig) }
+        }
+        motionTriggerListener = null
+    }
+
     private fun stopDutyLocationUpdates() {
+        cancelSignificantMotion()
         dutyLocationListener?.let { l ->
             try {
                 locationManager?.removeUpdates(l)
@@ -1075,6 +1196,7 @@ class BitaidService : Service() {
     }
 
     override fun onDestroy() {
+        cancelIdleKeepaliveAlarm()
         stopVolumeFlipDetector()
         stopBatteryDutySession("destroy")
         screenReceiver?.let { runCatching { unregisterReceiver(it) } }
@@ -1099,6 +1221,7 @@ class BitaidService : Service() {
         const val ACTION_STOP = "com.bitaid.app.STOP"
         const val ACTION_TRIGGER_SOS = "com.bitaid.app.TRIGGER_SOS"
         const val ACTION_CALLER_HIGH_RATE_GPS = "com.bitaid.app.CALLER_HIGH_RATE_GPS"
+        const val ACTION_IDLE_KEEPALIVE = "com.bitaid.app.IDLE_KEEPALIVE"
 
         const val EXTRA_TRIGGER_KIND = "trigger_kind"
         const val EXTRA_SILENT_DURESS = "silent_duress"
