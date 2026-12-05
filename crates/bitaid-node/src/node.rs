@@ -1830,10 +1830,18 @@ impl Node {
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::ClaimOnScene { case, .. } if case == &ch.case_id)
         }) {
+            let has_fix = lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+                && !(lat == 0.0 && lon == 0.0);
+            if !has_fix {
+                self.log("I'm here refused: no GPS fix yet (a claim must carry a real position)");
+                continue;
+            }
             if ch.seats.contains(&ch.me) && !ch.sent_on_scene {
                 ch.sent_on_scene = true;
-                let la = if lat.is_finite() { lat } else { 0.0 };
-                let lo = if lon.is_finite() { lon } else { 0.0 };
+                let (la, lo) = (lat, lon);
                 let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 { accuracy_m } else { 999.0 };
                 let at_ts = if at > 0 { at } else { now_ts };
                 if ch.resolved.mark_on_scene(&ch.me) {
