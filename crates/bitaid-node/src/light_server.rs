@@ -596,6 +596,16 @@ pub fn handle_pair_request(
     }
     let sender_xo = wire::xonly(&phone_key).ok_or_else(|| "invalid phone pubkey".to_string())?;
     let ct = hex::decode(sealed_hex.trim()).map_err(|_| "malformed sealed payload".to_string())?;
+    // The token must still unseal from this phone's key (proves it holds a pairing QR), but a phone
+    // already in own_keys gets "paired" again: a retry after a lost reply must not fail on the burnt
+    // token. The envelope signature already proves the sender owns this key.
+    if wire::unseal(keys, &sender_xo, b"bitaid/pair", &ct).is_some() {
+        let existing = std::fs::read_to_string(own_keys_file).unwrap_or_default();
+        if existing.lines().any(|l| l.trim().eq_ignore_ascii_case(&phone_key)) {
+            return Ok(());
+        }
+    }
+    let ct = hex::decode(sealed_hex.trim()).map_err(|_| "malformed sealed payload".to_string())?;
     let pt = wire::unseal(keys, &sender_xo, b"bitaid/pair", &ct)
         .ok_or_else(|| "cannot unseal pair token".to_string())?;
     let submitted = String::from_utf8(pt)
@@ -755,7 +765,7 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                         }
                     };
                     let reply = wire::sign(&keys, 0, Msg::PairReply { ok, detail });
-                    if let Err(e) = link.send_to(link_id, &reply) {
+                    if let Err(e) = link.send_pair_reply(link_id, &reply) {
                         crate::say!("light-server: pair reply send to link {link_id} failed ({e})");
                     }
                     continue;
@@ -1489,8 +1499,20 @@ mod tests {
         let own_txt = std::fs::read_to_string(&own_file).unwrap();
         assert!(own_txt.lines().any(|l| l.trim() == phone_hex));
 
-        // Reusing the same token a second time is refused (burned on first use)
-        assert!(handle_pair_request(&core_kp, &phone_hex, &ok_sealed, &tok_file, &own_file, now).is_err());
+        // A retry from the same phone (lost reply) is answered "paired" again, without a token
+        handle_pair_request(&core_kp, &phone_hex, &ok_sealed, &tok_file, &own_file, now)
+            .expect("retry from an already-paired phone must succeed");
+        assert_eq!(std::fs::read_to_string(&own_file).unwrap().lines().filter(|l| l.trim() == phone_hex).count(), 1);
+
+        // The burnt token cannot pair a second, different phone
+        let other_kp = Keypair::from_secret_key(
+            &secp,
+            &bitcoin::secp256k1::SecretKey::from_slice(&[0x55u8; 32]).unwrap(),
+        );
+        let other_hex = hex::encode(other_kp.x_only_public_key().0.serialize());
+        let other_sealed = hex::encode(wire::seal(&other_kp, &core_xo, b"bitaid/pair", tok_valid.as_bytes()));
+        assert!(handle_pair_request(&core_kp, &other_hex, &other_sealed, &tok_file, &own_file, now).is_err());
+        assert!(!std::fs::read_to_string(&own_file).unwrap().contains(&other_hex));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

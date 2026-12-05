@@ -22,9 +22,32 @@ if [ -n "$RELAY_STANDIN" ]; then
   $BIN/bitaid-relay 127.0.0.1:7447 2>m3logs/relay.log & PIDS="$!"
 else
   R=--peer; RELAY=127.0.0.1:7700
-  BITAID_OWN_KEYS_FILE=m3logs/r1.pub,m3logs/caller.pub BITAID_PUBKEY_FILE=m3logs/core.pub BITAID_WALLET=w $BIN/bitaid-node --role core --name core --listen-gossip 127.0.0.1:7700 2>m3logs/core.log & PIDS="$!"
+  OWNK=m3logs/r1.pub,m3logs/caller.pub
+  # PAIR_PROBE=1: the Core gets a one-time pairing token and a fresh own-keys file first in its list
+  if [ -n "${PAIR_PROBE:-}" ]; then
+    PTOK=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n'); printf '%s %s\n' "$PTOK" "$(date +%s)" > m3logs/pair.tok
+    : > m3logs/own_pair.keys; OWNK=m3logs/own_pair.keys,$OWNK
+  fi
+  BITAID_PAIR_TOKEN_FILE=m3logs/pair.tok BITAID_OWN_KEYS_FILE=$OWNK BITAID_PUBKEY_FILE=m3logs/core.pub BITAID_WALLET=w $BIN/bitaid-node --role core --name core --listen-gossip 127.0.0.1:7700 2>m3logs/core.log & PIDS="$!"
 fi
 sleep 0.5
+# PAIR_PROBE=1: the phone side of automatic pairing end to end through the Core's gossip port, then exit
+if [ -n "${PAIR_PROBE:-}" ]; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s m3logs/core.pub ] && break; sleep 0.5; done
+  CPK=$(tr -d ' \r\n' < m3logs/core.pub); P=$BIN/examples/pair_probe; F=0
+  S1=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n'); S2=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+  WRONG=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+  chk() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (got: $2)"; F=$((F+1)); fi; }
+  R=$($P 127.0.0.1:7700 "$CPK" "$S1" "$WRONG"); chk "wrong token refused" "${R%% *}" ERR
+  R=$($P 127.0.0.1:7700 "$CPK" "$S1" "$PTOK"); chk "valid token pairs the phone" "${R%% *}" OK
+  chk "phone key written once" "$(grep -c . m3logs/own_pair.keys)" 1
+  R=$($P 127.0.0.1:7700 "$CPK" "$S1" "$PTOK"); chk "retry from the same phone is paired" "${R%% *}" OK
+  R=$($P 127.0.0.1:7700 "$CPK" "$S2" "$PTOK"); chk "burnt token refused for another phone" "${R%% *}" ERR
+  chk "other phone not added" "$(grep -c . m3logs/own_pair.keys)" 1
+  if grep -q "$PTOK" m3logs/core.log; then echo "FAIL token appears in core log"; F=$((F+1)); else echo "PASS token never logged"; fi
+  echo "[pair] $((7-F)) passed, $F failed"
+  kill $PIDS 2>/dev/null; exit $F
+fi
 # protocol deadlines are block heights: on regtest a block clock makes a block every BLOCK seconds
 # (default 2, or 10 in RELEASE_PROMOTE=1 so v0 stays unconfirmed during pre-conf replacement)
 [ -n "${RELEASE_PROMOTE:-}" ] && BLOCK=${BLOCK:-10}
