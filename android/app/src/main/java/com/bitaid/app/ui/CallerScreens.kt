@@ -1300,6 +1300,7 @@ fun CallerActiveBody(
                     when {
                         snap.callerResolved -> "Responders are on scene: they'll record what happened."
                         snap.callerCancelling -> "Cancelled — settling"
+                        snap.callerOnSceneCount > 0 -> "Help is here"
                         else -> "Help is coming"
                     },
                     fontSize = 22.sp,
@@ -1313,13 +1314,17 @@ fun CallerActiveBody(
                         } else {
                             "Cancelling alert before any responder accepted..."
                         }
+                    } else if (snap.callerOnSceneCount > 0) {
+                        val away = (snap.callerResponders - snap.callerOnSceneCount).coerceAtLeast(0)
+                        "${snap.callerOnSceneCount} responder(s) on scene" +
+                            (if (away > 0) ", $away on the way" else "")
                     } else if (snap.callerResponders > 0) {
                         "${snap.callerResponders} responder(s) confirmed and on the way"
                     } else {
                         "Alert broadcast — waiting for responders to confirm"
                     },
                     fontSize = 14.sp,
-                    color = Color(0xFF3D3B37),
+                    color = BitaidMuted,
                 )
                 val rec = snap.recording
                 Row(

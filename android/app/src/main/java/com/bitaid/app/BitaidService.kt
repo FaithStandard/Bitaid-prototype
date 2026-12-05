@@ -429,6 +429,10 @@ class BitaidService : Service() {
                             startBatteryDutySession()
                             // Release continuous wakelock once idle; AlarmManager wakes briefly every 4 min.
                             releaseWakeLock()
+                            // Back to low-power duty location: after a case the role restarts into
+                            // Listening, but GPS stayed at the 5 s high rate from the alert (field test
+                            // 2026-12-05: the tablet drained ~4 %/h idle after a case).
+                            startDutyLocationUpdates(highRate = false)
                             scheduleIdleKeepaliveAlarm()
                             updateNotification(
                                 if (restoredAfterBoot) "Bitaid restored after restart — on duty"
