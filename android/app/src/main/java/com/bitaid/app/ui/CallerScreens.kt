@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -1192,62 +1193,174 @@ fun CallerActiveBody(
             val actionTitle = if (onSceneCount > 0) {
                 "I'm safe — end the case"
             } else {
-                "Cancel — I'm safe (no responder here yet)"
+                "I'm safe / stop"
             }
             val actionHint = when {
                 onSceneCount > 0 -> "$onSceneCount responder${if (onSceneCount == 1) "" else "s"} on scene — ending opens the incident report and vote."
-                snap.callerResponders > 0 -> "Pays the arrival bounty to ${snap.callerResponders} responder(s) who set out."
-                else -> "Cancels before any responder accepts."
+                snap.callerResponders > 0 -> "No responder here yet — pays the arrival bounty to ${snap.callerResponders} responder(s) who set out."
+                else -> "Cancels the alert before any responder accepts."
             }
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = BitaidCard,
-                border = BorderStroke(
-                    1.dp,
-                    if (onSceneCount > 0) BitaidStatusGreen.copy(alpha = 0.55f) else BitaidOrange.copy(alpha = 0.45f),
-                ),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Column(
+                OutlinedButton(
+                    onClick = {
+                        if (normalPin.isEmpty() && duressPin.isEmpty()) {
+                            onStopRecording()
+                            snap.callerActiveCase?.let { cid ->
+                                com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
+                            }
+                            com.bitaid.app.BitaidState.update { cur ->
+                                val onScene = cur.callerOnSceneCount > 0
+                                cur.copy(
+                                    callerCancelling = true,
+                                    callerResolved = onScene || cur.callerResolved,
+                                    statusDetail = when {
+                                        onScene -> "Responders are on scene: they'll record what happened."
+                                        cur.callerResponders > 0 -> "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
+                                        else -> "Cancelling alert..."
+                                    },
+                                )
+                            }
+                        } else {
+                            pinDialogMode = "cancel"
+                            showPinDialog = true
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
-                            if (normalPin.isEmpty() && duressPin.isEmpty()) {
-                                onStopRecording()
-                                snap.callerActiveCase?.let { cid ->
-                                    com.bitaid.app.NativeBridge.sendCancelAlert(cid, "caller safe")
-                                }
-                                com.bitaid.app.BitaidState.update { cur ->
-                                    val onScene = cur.callerOnSceneCount > 0
-                                    cur.copy(
-                                        callerCancelling = true,
-                                        callerResolved = onScene || cur.callerResolved,
-                                        statusDetail = when {
-                                            onScene -> "Responders are on scene: they'll record what happened."
-                                            cur.callerResponders > 0 -> "Cancelled — paying arrival bounty to ${cur.callerResponders} responder(s)"
-                                            else -> "Cancelling alert..."
-                                        },
-                                    )
-                                }
-                            } else {
-                                pinDialogMode = "cancel"
-                                showPinDialog = true
-                            }
-                        }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                        .height(52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(2.dp, if (onSceneCount > 0) BitaidStatusGreen else BitaidRed),
                 ) {
                     Text(
                         text = actionTitle,
-                        color = if (onSceneCount > 0) BitaidStatusGreen else Color(0xFFA85A00),
-                        fontSize = 13.sp,
+                        color = if (onSceneCount > 0) BitaidStatusGreen else BitaidRed,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                    Text(
-                        text = actionHint,
-                        color = BitaidMuted,
-                        fontSize = 11.sp,
-                    )
+                }
+                Text(
+                    text = actionHint,
+                    color = BitaidMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+        }
+
+        // Two-way tactical scene chat for the caller (same scene key as seated responders):
+        // quick replies, free-text send, incoming responder messages & callback number.
+        val activeCaseId = snap.callerActiveCase
+        if (!activeCaseId.isNullOrBlank()) {
+            var callerChatDraft by remember(activeCaseId) { mutableStateOf("") }
+            val callerCtx = LocalContext.current
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = BitaidCard,
+                border = BorderStroke(1.dp, BitaidBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Scene chat with responders", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                    if (!snap.sceneCallbackNumber.isNullOrBlank()) {
+                        val cbNum = snap.sceneCallbackNumber
+                        OutlinedButton(
+                            onClick = {
+                                val dial = android.content.Intent(
+                                    android.content.Intent.ACTION_DIAL,
+                                    android.net.Uri.parse("tel:${android.net.Uri.encode(cbNum)}"),
+                                )
+                                runCatching { callerCtx.startActivity(dial) }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.5.dp, BitaidStatusGreen),
+                        ) {
+                            Text("Call responder ($cbNum)", color = BitaidStatusGreen, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("I'm inside", "Door is open").forEach { quick ->
+                            OutlinedButton(
+                                onClick = {
+                                    com.bitaid.app.NativeBridge.sendSceneCall(activeCaseId, "note", quick)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, BitaidBorder),
+                            ) {
+                                Text(quick, fontSize = 12.sp, color = BitaidDark)
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("They left", "I'm hurt").forEach { quick ->
+                            OutlinedButton(
+                                onClick = {
+                                    com.bitaid.app.NativeBridge.sendSceneCall(activeCaseId, "note", quick)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, BitaidBorder),
+                            ) {
+                                Text(quick, fontSize = 12.sp, color = BitaidDark)
+                            }
+                        }
+                    }
+                    val visibleMsgs = snap.sceneMessages.filterNot { it.kind == "pos" }.takeLast(12)
+                    if (visibleMsgs.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            visibleMsgs.forEach { m ->
+                                Text(
+                                    text = "${m.sender.take(6)}… (${m.kind}): ${m.body}",
+                                    fontSize = 12.sp,
+                                    color = BitaidDark,
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = callerChatDraft,
+                            onValueChange = { callerChatDraft = it },
+                            placeholder = { Text("Message seated responders…", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                val msg = callerChatDraft.trim()
+                                if (msg.isNotEmpty()) {
+                                    com.bitaid.app.NativeBridge.sendSceneCall(activeCaseId, "note", msg)
+                                    callerChatDraft = ""
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = BitaidOrange,
+                                contentColor = BitaidAlwaysDark,
+                            ),
+                        ) {
+                            Text("Send", fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }

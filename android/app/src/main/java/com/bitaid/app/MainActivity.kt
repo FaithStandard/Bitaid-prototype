@@ -345,12 +345,23 @@ class MainActivity : AppCompatActivity() {
                         onFormChange = { next ->
                             val curChanged = !next.fiatCurrency.equals(formState.fiatCurrency, ignoreCase = true)
                             val nameChanged = next.name.trim() != formState.name.trim()
+                            val peerOrKeyChanged = next.peer.trim() != formState.peer.trim() ||
+                                next.coreKey.trim() != formState.coreKey.trim() ||
+                                nameChanged
                             val autoChanged = next.autoAccept != formState.autoAccept ||
                                 next.maxDistanceM != formState.maxDistanceM ||
                                 next.minDeposit != formState.minDeposit ||
                                 next.minReward != formState.minReward ||
                                 next.minBounty != formState.minBounty
                             formState = next
+                            if (peerOrKeyChanged && phonePaired) {
+                                phonePaired = false
+                                Toast.makeText(
+                                    this,
+                                    "Home node or phone name changed — please re-pair this phone",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
                             savePrefs()
                             if (autoChanged && (snap.status == ServiceStatus.ON_DUTY || snap.status == ServiceStatus.CONNECTING || snap.status == ServiceStatus.BOOTSTRAPPING_TOR)) {
                                 NativeBridge.setAutoAccept(
@@ -512,6 +523,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleSosIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_EMERGENCY, false)) {
+            intent.removeExtra(EXTRA_OPEN_EMERGENCY)
+            activeTab = "emergency"
+            onboardingStep = STEP_MAIN
+        }
         val lockSos = intent.getBooleanExtra(EXTRA_LOCKSCREEN_SOS, false)
         val triggerKind = intent.getStringExtra(EXTRA_SOS_TRIGGER_KIND).orEmpty()
         if (!lockSos && triggerKind.isBlank()) return
@@ -1562,6 +1578,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_LOCKSCREEN_SOS = "lockscreen_sos"
         const val EXTRA_SOS_TRIGGER_KIND = "sos_trigger_kind"
         const val EXTRA_SOS_TOKEN = "sos_token"
+        const val EXTRA_OPEN_EMERGENCY = "open_emergency"
         /** Random per process; never leaves it. Proves an SOS intent came from BitaidService. */
         internal val SOS_TOKEN: String = java.util.UUID.randomUUID().toString()
 

@@ -524,10 +524,9 @@ class BitaidService : Service() {
                             startDutyLocationUpdates(highRate = true)
                         }
                         "BallotDue" -> {
-                            // Incident report is available to draft any time after seating; do not
-                            // alarm while the responder is still en route — notify on resolution
-                            // and again a few hours before the 24 h cutoff (§9, PR #52).
-                            updateNotification("Seated — Incident report draft available")
+                            val bp = BitaidState.snapshot.ballotDue
+                            postBallotNotification(bp?.remainingSecs ?: 0L, reminder = false)
+                            updateNotification("Incident report open: tap to file it")
                         }
                         "SceneResolved" -> {
                             val bp = BitaidState.snapshot.ballotDue
@@ -993,6 +992,7 @@ class BitaidService : Service() {
             2,
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(MainActivity.EXTRA_OPEN_EMERGENCY, true)
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )

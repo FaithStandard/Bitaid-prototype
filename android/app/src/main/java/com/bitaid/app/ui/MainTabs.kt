@@ -189,9 +189,14 @@ fun MainAppScaffold(
     }
 
     val activeLoc = snap.location
-    // Auto-jump to the Emergency tab when a new case's verified location arrives in Responder mode.
+    // Auto-jump to the Emergency tab when a new case's verified location or ballot opens in Responder mode.
     LaunchedEffect(activeLoc?.caseId) {
         if (activeLoc != null && selectedRole == "responder") {
+            onSelectTab("emergency")
+        }
+    }
+    LaunchedEffect(snap.ballotDue?.caseId) {
+        if (snap.ballotDue != null && selectedRole == "responder") {
             onSelectTab("emergency")
         }
     }

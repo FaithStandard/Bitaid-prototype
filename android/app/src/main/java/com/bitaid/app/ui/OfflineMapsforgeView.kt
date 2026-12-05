@@ -375,6 +375,8 @@ internal fun OfflineMapsforgeEnRouteView(
     distanceM: Long?,
     modifier: Modifier = Modifier,
     otherSeats: List<Pair<Double, Double>> = emptyList(),
+    userPanned: Boolean = false,
+    onUserPan: () -> Unit = {},
 ) {
     val context = LocalContext.current
     if (mapsforgeInit.compareAndSet(false, true)) {
@@ -416,22 +418,30 @@ internal fun OfflineMapsforgeEnRouteView(
                     }
                     layerManager.layers.add(tileLayer)
                     layerManager.layers.add(MapTintLayer())
+                    setOnTouchListener { _, ev ->
+                        if (ev.actionMasked == android.view.MotionEvent.ACTION_MOVE) {
+                            onUserPan()
+                        }
+                        false
+                    }
                     mapViewRef = this
                 }
             },
         update = { mv ->
             val callerPt = LatLong(callerLat, callerLon)
-            val centerPt = if (responderPos != null) {
-                LatLong((callerLat + responderPos.first) / 2.0, (callerLon + responderPos.second) / 2.0)
-            } else {
-                callerPt
+            if (!userPanned) {
+                val centerPt = if (responderPos != null) {
+                    LatLong((callerLat + responderPos.first) / 2.0, (callerLon + responderPos.second) / 2.0)
+                } else {
+                    callerPt
+                }
+                // Fit both points: centred on the midpoint, each point is half the distance away, so
+                // a radius of ~0.6 × distance keeps both in view with a margin (the whole distance as
+                // the radius zoomed out ~2 levels too far). Close in: 150 m minimum radius.
+                val spanM = ((distanceM ?: 1000L) * 6L / 10L).coerceIn(150L, 30_000L)
+                mv.setCenter(centerPt)
+                mv.setZoomLevel(pickZoomForReach(centerPt.latitude, spanM).toByte())
             }
-            // Fit both points: centred on the midpoint, each point is half the distance away, so
-            // a radius of ~0.6 × distance keeps both in view with a margin (the whole distance as
-            // the radius zoomed out ~2 levels too far). Close in: 150 m minimum radius.
-            val spanM = ((distanceM ?: 1000L) * 6L / 10L).coerceIn(150L, 30_000L)
-            mv.setCenter(centerPt)
-            mv.setZoomLevel(pickZoomForReach(centerPt.latitude, spanM).toByte())
 
             val layers = mv.layerManager.layers
             while (layers.size() > 2) {

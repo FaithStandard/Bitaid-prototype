@@ -197,7 +197,8 @@ internal fun EnRouteTakeoverScreen(
             }
         }
 
-        // Offline map hero centered on caller + responder + straight connecting line
+        // Map-only top hero with overlaid distance pill, pan-lock Re-centre pill & Navigate button
+        var userPanned by remember(location.caseId) { mutableStateOf(false) }
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -207,7 +208,7 @@ internal fun EnRouteTakeoverScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(310.dp)
+                    .height(330.dp)
                     .clip(RoundedCornerShape(20.dp)),
             ) {
                 val installedPaths = snap.offlineMap.installedMapPaths
@@ -221,6 +222,8 @@ internal fun EnRouteTakeoverScreen(
                         distanceM = distM,
                         modifier = Modifier.fillMaxSize(),
                         otherSeats = snap.seatPositions.values.map { it.lat to it.lon },
+                        userPanned = userPanned,
+                        onUserPan = { userPanned = true },
                     )
                     Text(
                         text = "© OpenStreetMap contributors",
@@ -240,19 +243,67 @@ internal fun EnRouteTakeoverScreen(
                     )
                 }
 
-                // Exact coordinates badge
-                Text(
-                    text = "%.5f, %.5f".format(location.lat, location.lon),
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = BitaidDark,
+                // Compact distance + coordinates overlay pill (top-left)
+                Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(10.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BitaidCard.copy(alpha = 0.90f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BitaidCard.copy(alpha = 0.92f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    if (distLabel != null && etaLabel != null) {
+                        Text(
+                            text = "$distLabel · $etaLabel",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidOrange,
+                        )
+                    }
+                    Text(
+                        text = "%.5f, %.5f".format(location.lat, location.lon),
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = BitaidDark,
+                    )
+                }
+
+                // Side "Navigate" button overlaid at bottom-left on the map
+                Button(
+                    onClick = { onNavigate() },
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(10.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BitaidOrange,
+                        contentColor = BitaidAlwaysDark,
+                    ),
+                ) {
+                    Text("Navigate", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+
+                // Re-centre pill appears once the user pans the map manually
+                if (userPanned) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .clickable { userPanned = false },
+                        shape = RoundedCornerShape(99.dp),
+                        color = BitaidCard.copy(alpha = 0.94f),
+                        border = BorderStroke(1.5.dp, BitaidOrange),
+                    ) {
+                        Text(
+                            text = "Re-centre",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BitaidDark,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
 
                 // Expand map to full-screen button (top-right)
                 Surface(

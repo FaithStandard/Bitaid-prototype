@@ -216,8 +216,8 @@ class RecordingService : LifecycleService() {
 
     private fun makeVideoCapture(): VideoCapture<Recorder> {
         val qualitySelector = QualitySelector.from(
-            Quality.SD,
-            FallbackStrategy.lowerQualityOrHigherThan(Quality.LOWEST),
+            Quality.LOWEST,
+            FallbackStrategy.higherQualityOrLowerThan(Quality.SD),
         )
         val rec = Recorder.Builder()
             .setQualitySelector(qualitySelector)
@@ -1002,7 +1002,8 @@ class RecordingService : LifecycleService() {
         private const val NOTIF_ID = 4202
         private const val SEGMENT_DURATION_MS = 60_000L
         // 500 kbps (~3.75 MB / 15 chunks per 60 s segment): keeps pace with Tor upload bandwidth.
-        private const val TARGET_BITRATE_BPS = 500_000
+        // 360p/lowest at ~300 kbps (~2.2 MB / 9 chunks per 60 s segment) so Tor upload keeps up.
+        private const val TARGET_BITRATE_BPS = 300_000
         private const val MIN_FREE_MB = 500L
         private const val FINALIZE_WAIT_MS = 5_000L
         private const val QUICK_STILL_TIMEOUT_MS = 2_500L
