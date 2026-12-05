@@ -345,6 +345,7 @@ fun ResponderHomeBody(
                         cells = overlayData.cells,
                         onDuty = isListening,
                         modifier = Modifier.fillMaxSize(),
+                        sweeping = isListening && snap.homeNodeLive,
                     )
                     Text(
                         text = "© OpenStreetMap contributors",
@@ -379,7 +380,9 @@ fun ResponderHomeBody(
 
                 // On-duty radar sweep: Compose overlay clipped strictly to the white dashed reach
                 // circle, active only while ON_DUTY + connected + Home visible (zero screen-off cost).
-                if (isListening && snap.homeNodeLive) {
+                // The offline map draws its own sweep anchored to the position (pans/zooms with it);
+                // this overlay is only for the fallback canvases without a map.
+                if (isListening && snap.homeNodeLive && !(inMapBounds && mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty())) {
                     ReachRadarSweepOverlay(
                         centerLat = mapCenter?.first ?: 42.6,
                         reachM = reachM,
@@ -578,6 +581,7 @@ fun ResponderHomeBody(
                                 cells = overlayData.cells,
                                 onDuty = isListening,
                                 modifier = Modifier.fillMaxSize(),
+                                sweeping = isListening && snap.homeNodeLive,
                             )
                         } else if (mapCenter != null && overlayData != null && overlayData.cells.isNotEmpty()) {
                             ReachMapCanvas(

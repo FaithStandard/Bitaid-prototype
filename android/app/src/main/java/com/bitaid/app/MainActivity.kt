@@ -393,7 +393,11 @@ class MainActivity : AppCompatActivity() {
                         onLocate = { locateMapOnce(forceFresh = true) },
                         phonePubkeyHex = phonePubkeyHex,
                         phonePaired = phonePaired,
-                        onOpenPairing = { onboardingStep = STEP_PAIR },
+                        onOpenPairing = {
+                            lastPairCheckMs = 0L
+                            checkPairingStatus()
+                            onboardingStep = STEP_PAIR
+                        },
                         onCopyPhonePubkey = { copyPhonePubkeyToClipboard() },
                         onDownloadRegionMap = { id, name, url, sha ->
                             OfflineMapStore.startDownload(this, id, name, url, sha)
@@ -546,6 +550,7 @@ class MainActivity : AppCompatActivity() {
         permTick++
         resumeTick++
         BitaidState.checkHomeNodeStaleness()
+        checkPairingStatus()
         FiatPriceStore.maybeRefreshForeground(
             context = this,
             currency = formState.fiatCurrency,
@@ -815,6 +820,35 @@ class MainActivity : AppCompatActivity() {
         if (next.peer.isNotBlank() && next.coreKey.isNotBlank() && pairToken.isNotBlank()) {
             startAutoPairing(next.peer.trim(), next.coreKey.trim(), pairToken.trim())
         }
+    }
+
+    /**
+     * Asks the home node whether this phone is already paired (e.g. by hand with PC_24). The Core
+     * answers "paired" to a phone already in its own-keys list whatever token it sends, so a dummy
+     * token is enough; an unpaired phone just gets a refusal and nothing changes. Runs only while
+     * Tor is already up (never starts Tor for this) and at most once a minute.
+     */
+    private var lastPairCheckMs = 0L
+    private fun checkPairingStatus() {
+        if (phonePaired || pairingInProgress) return
+        val peer = formState.peer.trim()
+        val coreKey = formState.coreKey.trim()
+        if (peer.isEmpty() || coreKey.isEmpty()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastPairCheckMs < 60_000L) return
+        lastPairCheckMs = now
+        val secretHex = runCatching {
+            secretStore?.getOrCreateIdentityHex(formState.name.trim().ifEmpty { "phone1" })
+        }.getOrNull() ?: return
+        Thread {
+            val err = NativeBridge.pairWithCore(peer, coreKey, secretHex, "0".repeat(32))
+            if (err.isEmpty()) {
+                runOnUiThread {
+                    phonePaired = true
+                    savePrefs()
+                }
+            }
+        }.start()
     }
 
     private fun startAutoPairing(peer: String, coreKey: String, pairToken: String) {
