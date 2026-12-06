@@ -149,34 +149,34 @@ fun RoleChoiceScreen(
                         color = BitaidOrange,
                     )
                 }
-                Text(
-                    text = if (isCallerRole) {
-                        "Callers can start with just this phone + the Oracle (low-barrier 1-device setup), or add a Home Node / delegates (2-of-3) so a lost phone never stalls an emergency."
-                    } else {
-                        "Responders pair this phone with a Home Node running Bitcoin Core (2-of-2) so neither device alone can move your bond and your PC audits the chain trustlessly."
-                    },
-                    fontSize = 12.sp,
-                    color = BitaidMuted,
-                    lineHeight = 17.sp,
-                )
-                if (showHowItWorks) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = if (isCallerRole) "1. Your key options (1+Oracle or 2-of-3)" else "1. Why two devices for responders?",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = BitaidDark,
-                    )
                     Text(
                         text = if (isCallerRole) {
-                            "You do not need to run a PC node to ask for help. The simplest setup is a single device key on this phone + the Oracle. For stronger protection (recommended for larger escrows), use 2-of-3 across your phone, a Home Node, and/or bonded delegates — never 2-of-2, so losing your phone in an emergency still leaves two signers."
+                            "Callers can start with just this phone + the Oracle (1-device), pair with a Home Node (2-of-2), or add a friend/family node or backup delegate (2-of-3) so even a smashed phone mid-alert still locks your escrow."
                         } else {
-                            "Your phone goes into the street; your Home Node stays safely at home running Bitcoin Core. Together they form a 2-of-2 key pair: a stolen phone alone cannot spend your bond, and a hacked PC alone cannot spend it either."
+                            "Responders pair this phone with a Home Node running Bitcoin Core (2-of-2) so neither device alone can move your bond and your PC audits the chain trustlessly."
                         },
                         fontSize = 12.sp,
                         color = BitaidMuted,
                         lineHeight = 17.sp,
                     )
+                    if (showHowItWorks) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = if (isCallerRole) "1. Your key options (1+Oracle, 2-of-2, or 2-of-3)" else "1. Why two devices for responders?",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            text = if (isCallerRole) {
+                                "You do not need a PC to ask for help: a single phone key + Oracle works out of the box. You can also pair Phone + Home Node (2-of-2; funds stay recoverable via backup/cold wallet), or add a 3rd backup device — a friend/family Bitaid node or a bonded delegate (2-of-3, recommended) — so losing your phone mid-emergency still lets the other two lock your escrow."
+                            } else {
+                                "Your phone goes into the street; your Home Node stays safely at home running Bitcoin Core. Together they form a 2-of-2 key pair: a stolen phone alone cannot spend your bond, and a hacked PC alone cannot spend it either."
+                            },
+                            fontSize = 12.sp,
+                            color = BitaidMuted,
+                            lineHeight = 17.sp,
+                        )
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = "2. Semi-custody — you control the rules",
