@@ -719,7 +719,7 @@
             </div>
             <div id="wPayoutCur" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:8px;">No descriptor saved yet (account #0)</div>
             <div class="row" style="gap:6px;margin-bottom:6px;">
-              <input id="wPayoutDescIn" type="text" placeholder="tr([fingerprint/86'/0'/1']xpub.../0/*) — watch-only xpub/tpub, never xprv" style="flex:1;font-family:var(--mono);font-size:11px;" />
+              <input id="wPayoutDescIn" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" placeholder="tr([fingerprint/86'/0'/1']xpub.../0/*) — watch-only xpub/tpub, never xprv" style="flex:1;font-family:var(--mono);font-size:11px;" />
               <button class="btn btn-primary btn-sm" onclick="saveHomePayout()">Save</button>
               <button class="btn btn-outline btn-sm" onclick="rotateHomePayout()" title="Move to account N+1 if a device was compromised">Rotate (N+1)</button>
             </div>
@@ -1247,7 +1247,12 @@ function saveHomePayout() {
   const inp = document.getElementById('wPayoutDescIn');
   if (!inp) return;
   apiPost('/api/home/payout', { action: 'save', descriptor: inp.value.trim() }, (d) => {
-    if (d && d.ok) { inp.value = ''; loadHomePayout(); }
+    if (d && d.ok) {
+      inp.value = '';
+      // Best effort: don't leave the descriptor on the clipboard after pasting it.
+      try { if (navigator.clipboard) navigator.clipboard.writeText('').catch(() => {}); } catch (e) {}
+      loadHomePayout();
+    }
   });
 }
 
