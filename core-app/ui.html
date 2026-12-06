@@ -1163,31 +1163,66 @@ async function refreshHomePrereqs() {
     const res = await fetch('/api/home/prereqs');
     const p = await res.json();
     if (!p.wsl_ok) {
-      el.innerHTML = `<div style="color:#ef5350;">WSL / Linux shell not available: ${p.error || 'Install WSL (wsl --install) in Windows PowerShell first.'}</div>`;
+      el.innerHTML = `<div style="color:#ef5350;">WSL / Linux shell not available: ${p.error || 'Run <code>wsl --install</code> in Windows PowerShell first.'}</div>`;
       return;
     }
     const items = [
-      ['bitcoind', 'Bitcoin Core 31.1', p.bitcoind],
-      ['tor', 'Tor (private .onion)', p.tor],
-      ['qrencode', 'QR Generator (qrencode)', p.qrencode],
-      ['bitaid_node', 'Bitaid Node binary', p.bitaid_node],
+      {
+        id: 'bitcoind',
+        label: 'Bitcoin Core 31.1',
+        info: p.bitcoind,
+        url: 'https://bitcoincore.org/en/download/',
+        linkText: 'bitcoincore.org',
+        verifyTip: 'Verify SHA-256 against SHA256SUMS + GPG signature (auto-installer checks SHA256SUMS).',
+      },
+      {
+        id: 'tor',
+        label: 'Tor (private .onion)',
+        info: p.tor,
+        url: 'https://community.torproject.org/onion-services/setup/install/',
+        linkText: 'torproject.org',
+        verifyTip: 'Install via signed distro repo: sudo apt-get install -y tor',
+        aptCmd: 'sudo apt-get update && sudo apt-get install -y tor',
+      },
+      {
+        id: 'qrencode',
+        label: 'QR Generator (qrencode)',
+        info: p.qrencode,
+        url: 'https://fukuchi.org/works/qrencode/',
+        linkText: 'qrencode',
+        verifyTip: 'Install via signed distro repo: sudo apt-get install -y qrencode',
+        aptCmd: 'sudo apt-get install -y qrencode',
+      },
+      {
+        id: 'bitaid_node',
+        label: 'Bitaid Node binary',
+        info: p.bitaid_node,
+        url: 'https://github.com/FaithStandard/Bitaid-prototype',
+        linkText: 'GitHub source',
+        verifyTip: 'Verify git commit and build from source: cargo build --release -p bitaid-node',
+      },
     ];
-    const allOk = items.every(([, , x]) => x && x.ok);
-    if (allOk) {
-      el.innerHTML = `<div style="color:var(--green);font-weight:700;">All 4 requirements installed and ready ✓</div>`;
-      return;
-    }
-    el.innerHTML = items.map(([id, label, info]) => {
-      const ok = Boolean(info && info.ok);
+    el.innerHTML = items.map(item => {
+      const ok = Boolean(item.info && item.info.ok);
       let actionHtml = '';
-      if (!ok && info && info.can_install) {
-        const btnLbl = id === 'bitcoind' ? 'Install Bitcoin Core' : 'Build Node';
-        actionHtml = `<button class="btn btn-primary btn-sm" onclick="installHomePrereq('${id}')">${btnLbl}</button>`;
+      if (!ok && item.info && item.info.can_install) {
+        const btnLbl = item.id === 'bitcoind' ? 'Auto-Install' : 'Build';
+        actionHtml = `<button class="btn btn-primary btn-sm" onclick="installHomePrereq('${item.id}')">${btnLbl}</button>`;
+      } else if (!ok && item.aptCmd) {
+        actionHtml = `<button class="btn btn-outline btn-sm" onclick="navigator.clipboard.writeText('${item.aptCmd}').then(()=>showToast('Copied apt command'))">Copy cmd</button>`;
       }
-      return `<div class="check-item" style="margin-bottom:6px;background:var(--card);">
-        <div><div>${label}</div><div style="font-size:11px;color:var(--muted);font-weight:400;">${(info && info.detail) || ''}</div></div>
-        <div class="row" style="gap:6px;">
-          <span style="color:${ok ? 'var(--green)' : 'var(--orange)'};">${ok ? 'Ready ✓' : 'Missing'}</span>
+      return `<div class="check-item" style="margin-bottom:6px;background:var(--card);align-items:flex-start;">
+        <div style="flex:1;padding-right:10px;">
+          <div>
+            <strong>${item.label}</strong>
+            · <a href="${item.url}" target="_blank" rel="noopener noreferrer" style="color:var(--orange);text-decoration:none;font-weight:600;">${item.linkText} ↗</a>
+          </div>
+          <div style="font-size:11px;color:var(--muted);font-weight:400;margin-top:2px;">
+            ${ok ? ((item.info && item.info.detail) || 'Installed') : item.verifyTip}
+          </div>
+        </div>
+        <div class="row" style="gap:6px;flex-shrink:0;">
+          <span style="color:${ok ? 'var(--green)' : 'var(--orange)'};font-weight:700;">${ok ? '✓ Ready' : '○ Missing'}</span>
           ${actionHtml}
         </div>
       </div>`;

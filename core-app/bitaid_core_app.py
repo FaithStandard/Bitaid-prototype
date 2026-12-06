@@ -125,8 +125,8 @@ class CoreController:
         )
 
     def _run_sh(self, cmd: str, timeout: int = 12) -> Tuple[int, str]:
-        # Pass the script via stdin (`bash -l -s`) so Windows `wsl.exe` never mangles quotes or $VARS.
-        full_cmd = "set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n"
+        # Pass UTF-8 LF-only bytes via stdin (`bash -l -s`) so Windows never injects CR (\r) or mangles quotes.
+        full_bytes = ("set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n").replace("\r\n", "\n").encode("utf-8")
         if IS_WINDOWS:
             argv = ["wsl.exe", "bash", "-l", "-s"]
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -136,16 +136,13 @@ class CoreController:
         try:
             res = subprocess.run(
                 argv,
-                input=full_cmd,
+                input=full_bytes,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=timeout,
                 creationflags=creationflags,
             )
-            return res.returncode, res.stdout
+            return res.returncode, res.stdout.decode("utf-8", errors="replace")
         except subprocess.TimeoutExpired:
             return 124, "Timed out waiting for shell command"
         except FileNotFoundError as exc:
@@ -164,7 +161,7 @@ class CoreController:
             self.action_exit_code = None
 
         def worker() -> None:
-            full_cmd = "set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n"
+            full_bytes = ("set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n").replace("\r\n", "\n").encode("utf-8")
             if IS_WINDOWS:
                 argv = ["wsl.exe", "bash", "-l", "-s"]
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -177,20 +174,16 @@ class CoreController:
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
                     creationflags=creationflags,
                 )
                 assert proc.stdin is not None
-                proc.stdin.write(full_cmd)
+                proc.stdin.write(full_bytes)
                 proc.stdin.close()
                 with self.lock:
                     self.active_proc = proc
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    cleaned = line.rstrip("\r\n")
+                for raw_line in proc.stdout:
+                    cleaned = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                     with self.lock:
                         self.action_lines.append(cleaned)
                         if len(self.action_lines) > 600:
