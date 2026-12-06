@@ -645,19 +645,25 @@
         <!-- STEP 5: SAFETY LIMITS (2-OF-2 GUARDRAILS) -->
         <div class="wiz-step" id="wiz-5">
           <h2 class="wiz-title">Set Your Safety Limits</h2>
-          <p class="wiz-lead">Your Home Node will only auto-co-sign requests from your phone that match the Bitcoin log <strong>and</strong> stay within these limits.</p>
+          <p class="wiz-lead" id="wLimLead">Your Home Node will only auto-co-sign requests from your phone that match the Bitcoin log <strong>and</strong> stay within these limits.</p>
 
           <div class="row" style="margin-bottom:10px;">
-            <div class="field">
-              <label for="wMaxSats">Max Amount per Case (sats)</label>
-              <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
+            <div class="field" id="wMinOfferField">
+              <label for="wMinOfferSats">Min Caller Offer / Deposit Floor (sats)</label>
+              <input id="wMinOfferSats" type="number" min="0" step="10000" value="0" />
+              <span style="font-size:11px;color:var(--muted);">Minimum caller deposit/bounty to accept (floor → anything higher is welcome).</span>
             </div>
+            <div class="field">
+              <label for="wMaxSats" id="wMaxSatsLbl">Max Own Bond at Risk per Case (sats)</label>
+              <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
+              <span style="font-size:11px;color:var(--muted);" id="wMaxSatsHint">Caps how much of <strong>your own bond</strong> a stolen phone can commit on one case.</span>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:10px;">
             <div class="field">
               <label for="wRadiusKm">Max Operating Radius (km)</label>
               <input id="wRadiusKm" type="number" min="0.5" max="250" step="0.5" value="15" />
             </div>
-          </div>
-          <div class="row" style="margin-bottom:10px;">
             <div class="field"><label for="wHoursStart">Active From</label><input id="wHoursStart" type="text" value="00:00" /></div>
             <div class="field"><label for="wHoursEnd">Active Until</label><input id="wHoursEnd" type="text" value="23:59" /></div>
           </div>
@@ -1134,6 +1140,14 @@ function selectWizRole(role, silent) {
   document.getElementById('wRoleResp').classList.toggle('selected', role === 'responder');
   document.getElementById('wRoleCall').classList.toggle('selected', role === 'caller');
   const isCall = role === 'caller';
+  const minField = document.getElementById('wMinOfferField');
+  if (minField) minField.style.display = isCall ? 'none' : 'flex';
+  const maxLbl = document.getElementById('wMaxSatsLbl');
+  if (maxLbl) maxLbl.textContent = isCall ? 'Max Escrow Locked per Alert (sats)' : 'Max Own Bond at Risk per Case (sats)';
+  const maxHint = document.getElementById('wMaxSatsHint');
+  if (maxHint) maxHint.innerHTML = isCall
+    ? 'Caps how much of <strong>your own funds</strong> a stolen phone can lock into one alert.'
+    : 'Caps how much of <strong>your own bond</strong> a stolen phone can commit on one case.';
   document.getElementById('wFundTitle').textContent = isCall
     ? 'Fund Your Caller Escrow Address'
     : 'Fund Your Responder Bond';
@@ -1147,7 +1161,17 @@ function saveWizardLimitsAndNext() {
   document.getElementById('pRadiusKm').value = document.getElementById('wRadiusKm').value;
   document.getElementById('pStart').value = document.getElementById('wHoursStart').value;
   document.getElementById('pEnd').value = document.getElementById('wHoursEnd').value;
-  saveHomePolicy();
+  apiPost('/api/home/policy', {
+    cosign_mode: document.getElementById('pModeSel').value,
+    min_offer_sats: parseInt(document.getElementById('wMinOfferSats').value, 10) || 0,
+    max_amount_sats: parseInt(document.getElementById('wMaxSats').value, 10) || 1000000,
+    area_radius_km: parseFloat(document.getElementById('wRadiusKm').value) || 15,
+    area_lat: parseFloat(document.getElementById('pLat').value) || 13.6929,
+    area_lon: parseFloat(document.getElementById('pLon').value) || -89.2182,
+    hours_start: document.getElementById('wHoursStart').value.trim() || '00:00',
+    hours_end: document.getElementById('wHoursEnd').value.trim() || '23:59',
+    require_log_match: true,
+  });
   goWizard(6);
 }
 

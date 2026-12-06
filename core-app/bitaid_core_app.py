@@ -628,6 +628,7 @@ echo "BITAID_NODE_BUILT"
     def get_home_policy(self) -> Dict[str, Any]:
         default_policy = {
             "cosign_mode": "auto_within_limits",
+            "min_offer_sats": 0,
             "max_amount_sats": 1000000,
             "area_lat": 13.6929,
             "area_lon": -89.2182,
@@ -653,6 +654,7 @@ echo "BITAID_NODE_BUILT"
                 mode = "auto_within_limits"
             policy = {
                 "cosign_mode": mode,
+                "min_offer_sats": max(0, min(int(body.get("min_offer_sats", 0)), 100_000_000)),
                 "max_amount_sats": max(1000, min(int(body.get("max_amount_sats", 1000000)), 100_000_000)),
                 "area_lat": max(-90.0, min(float(body.get("area_lat", 13.6929)), 90.0)),
                 "area_lon": max(-180.0, min(float(body.get("area_lon", -89.2182)), 180.0)),
