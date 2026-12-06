@@ -733,7 +733,10 @@ echo "BITAID_NODE_BUILT"
         if not desc:
             return False, "Paste a dedicated Bitaid account descriptor (e.g. tr([fp/86'/0'/1']xpub.../0/*))", {}
         # Accept standard Taproot/SegWit descriptor or extended pubkey (xpub/tpub/vpub/zpub); reject private keys (xprv/tprv)!
-        if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv")):
+        # Extended private keys, and bare WIF private keys inside a descriptor (5/K/L mainnet, 9/c testnet).
+        if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv", "yprv")) or re.search(
+            r"(?<![1-9A-HJ-NP-Za-km-z])[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])", desc
+        ):
             return False, "Refused: never enter a private key (xprv/tprv) — use a watch-only xpub/tpub descriptor.", {}
         if not re.match(r"^[a-zA-Z0-9\[\]/'()*#,_-]{20,260}$", desc):
             return False, "Invalid descriptor format", {}
