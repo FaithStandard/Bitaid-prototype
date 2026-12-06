@@ -720,11 +720,15 @@
             <div id="wPayoutCur" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:8px;">No descriptor saved yet (account #0)</div>
             <div class="row" style="gap:6px;margin-bottom:6px;">
               <input id="wPayoutDescIn" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" placeholder="tr([fingerprint/86'/0'/1']xpub.../0/*) — watch-only xpub/tpub, never xprv" style="flex:1;font-family:var(--mono);font-size:11px;" />
-              <button class="btn btn-primary btn-sm" onclick="saveHomePayout()">Save</button>
+            </div>
+            <div class="row" style="gap:6px;margin-bottom:6px;">
+              <input id="wPayoutPassIn" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" placeholder="Encryption passphrase (≥8 chars; Trezor SLIP-0011 / FIDO2 coming next)" style="flex:1;font-size:12px;" />
+              <button class="btn btn-primary btn-sm" onclick="saveHomePayout()">Encrypt &amp; Save</button>
+              <button class="btn btn-outline btn-sm" onclick="unlockHomePayout()" title="Verify passphrase in memory">Verify</button>
               <button class="btn btn-outline btn-sm" onclick="rotateHomePayout()" title="Move to account N+1 if a device was compromised">Rotate (N+1)</button>
             </div>
             <div style="font-size:11px;color:var(--muted);line-height:1.4;">
-              Index advances only after an address receives funds (keeps within the 20-address gap limit). Payouts are visibly Bitaid escrow spends on chain; fresh addresses stop them being linked to each other — CoinJoin / mix before merging into main savings.
+              Encrypted directly in memory with <code>scrypt</code> before touching disk (<code>payout.enc</code>, zero plaintext written). Index advances only after an address receives funds (keeps within the 20-address gap limit). Fresh addresses stop payouts being linked to each other — CoinJoin / mix before merging into main savings.
             </div>
           </div>
 
@@ -1233,7 +1237,7 @@ async function loadHomePayout() {
     const badge = document.getElementById('wQuickExitBadge');
     if (cur) {
       cur.textContent = po.has_descriptor
-        ? `Account #${po.account_index} · next index ${po.next_index} · ${po.descriptor_preview}`
+        ? `Account #${po.account_index} · next index ${po.next_index} · 🔒 Encrypted at rest (${po.kdf || 'scrypt'})`
         : `No descriptor saved yet (account #${po.account_index || 0})`;
     }
     if (badge) {
@@ -1245,14 +1249,24 @@ async function loadHomePayout() {
 
 function saveHomePayout() {
   const inp = document.getElementById('wPayoutDescIn');
-  if (!inp) return;
-  apiPost('/api/home/payout', { action: 'save', descriptor: inp.value.trim() }, (d) => {
+  const pass = document.getElementById('wPayoutPassIn');
+  if (!inp || !pass) return;
+  apiPost('/api/home/payout', { action: 'save', descriptor: inp.value.trim(), passphrase: pass.value }, (d) => {
     if (d && d.ok) {
       inp.value = '';
+      pass.value = '';
       // Best effort: don't leave the descriptor on the clipboard after pasting it.
       try { if (navigator.clipboard) navigator.clipboard.writeText('').catch(() => {}); } catch (e) {}
       loadHomePayout();
     }
+  });
+}
+
+function unlockHomePayout() {
+  const pass = document.getElementById('wPayoutPassIn');
+  if (!pass) return;
+  apiPost('/api/home/payout', { action: 'unlock', passphrase: pass.value }, (d) => {
+    pass.value = '';
   });
 }
 

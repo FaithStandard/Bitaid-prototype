@@ -9,6 +9,8 @@ or default browser. Zero external Python dependencies (stdlib only).
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import platform
@@ -52,6 +54,58 @@ MILESTONE_RE = re.compile(
     r"incident transaction|evidence|ballot|vote|attest|broadcast|settled|PASS|FAIL",
     re.IGNORECASE,
 )
+
+
+def _xor_keystream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
+    out = bytearray(len(data))
+    counter = 0
+    pos = 0
+    while pos < len(data):
+        block = hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        chunk = data[pos : pos + 32]
+        for i, b in enumerate(chunk):
+            out[pos + i] = b ^ block[i]
+        pos += len(chunk)
+        counter += 1
+    return bytes(out)
+
+
+def encrypt_payout_blob(descriptor: str, passphrase: str) -> Dict[str, Any]:
+    # Memory-hard scrypt (N=32768, r=8, p=1) + Encrypt-then-MAC (HMAC-SHA256 CTR + HMAC-SHA256 tag).
+    # Zero plaintext ever touches disk; future hardware-2FA path swaps scrypt for SLIP-0011 / FIDO2 hmac-secret.
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(16)
+    dk = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=32768, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=64)
+    enc_key, mac_key = dk[:32], dk[32:]
+    ct = _xor_keystream(enc_key, nonce, descriptor.encode("utf-8"))
+    tag = hmac.new(mac_key, b"bitaid-payout-v1" + salt + nonce + ct, hashlib.sha256).digest()
+    return {
+        "version": 1,
+        "kdf": "scrypt-32768-8-1",
+        "salt_b64": base64.b64encode(salt).decode("ascii"),
+        "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+        "ct_b64": base64.b64encode(ct).decode("ascii"),
+        "tag_b64": base64.b64encode(tag).decode("ascii"),
+    }
+
+
+def decrypt_payout_blob(env: Dict[str, Any], passphrase: str) -> Optional[str]:
+    try:
+        salt = base64.b64decode(env["salt_b64"])
+        nonce = base64.b64decode(env["nonce_b64"])
+        ct = base64.b64decode(env["ct_b64"])
+        tag = base64.b64decode(env["tag_b64"])
+    except Exception:
+        return None
+    dk = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=32768, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=64)
+    enc_key, mac_key = dk[:32], dk[32:]
+    expected = hmac.new(mac_key, b"bitaid-payout-v1" + salt + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        return None
+    try:
+        return _xor_keystream(enc_key, nonce, ct).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def win_to_wsl_path(path: Path) -> str:
@@ -685,28 +739,30 @@ echo "BITAID_NODE_BUILT"
         return False, out.strip()[:200] or "Failed to save policy", policy
 
     def get_home_payout(self) -> Dict[str, Any]:
-        # Reads ~/.bitaid-home/payout.json (stored local-only, umask 077, never logged or sent to peers).
+        # Reads ~/.bitaid-home/payout.enc metadata ONLY (ciphertext stored local-only, umask 077;
+        # zero plaintext descriptor ever written to disk or sent to peers/logs).
         default_data: Dict[str, Any] = {
             "has_descriptor": False,
-            "descriptor_preview": "",
+            "encrypted": False,
+            "kdf": "",
             "account_index": 0,
             "next_index": 0,
             "quick_exit_armed": False,
             "updated_at": 0,
         }
-        rc, out = self._run_sh('cat "$HOME/.bitaid-home/payout.json" 2>/dev/null || true', timeout=6)
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/payout.enc" 2>/dev/null || true', timeout=6)
         if rc == 0 and out.strip():
             try:
                 loaded = json.loads(out.strip())
                 if isinstance(loaded, dict):
-                    desc = str(loaded.get("descriptor", "")).strip()
-                    preview = (desc[:22] + "…" + desc[-10:]) if len(desc) > 36 else desc
+                    has_ct = bool(loaded.get("ct_b64") and loaded.get("tag_b64"))
                     default_data.update({
-                        "has_descriptor": bool(desc),
-                        "descriptor_preview": preview,
+                        "has_descriptor": has_ct,
+                        "encrypted": has_ct,
+                        "kdf": str(loaded.get("kdf", "")),
                         "account_index": int(loaded.get("account_index", 0)),
                         "next_index": int(loaded.get("next_index", 0)),
-                        "quick_exit_armed": bool(desc),
+                        "quick_exit_armed": has_ct,
                         "updated_at": int(loaded.get("updated_at", 0)),
                     })
             except Exception:
@@ -716,45 +772,68 @@ echo "BITAID_NODE_BUILT"
     def save_home_payout(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
         action = str(body.get("action", "save")).strip().lower()
         if action == "rotate":
-            # Clears current descriptor and increments account_index (N+1) so the user supplies the fresh account descriptor.
+            # Clears encrypted descriptor and increments account_index (N+1) so the user supplies the fresh account descriptor.
             cur = self.get_home_payout()
             next_acc = int(cur.get("account_index", 0)) + 1
-            data = {"descriptor": "", "account_index": next_acc, "next_index": 0, "updated_at": int(time.time())}
+            data = {"version": 1, "account_index": next_acc, "next_index": 0, "updated_at": int(time.time())}
             b64 = base64.b64encode(json.dumps(data, indent=2).encode("utf-8")).decode("ascii")
             rc, _ = self._run_sh(
-                f'mkdir -p "$HOME/.bitaid-home" && (umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.json")',
+                f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
+                f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc")',
                 timeout=6,
             )
             if rc == 0:
-                return True, f"Rotated to payout account #{next_acc} — paste its fresh descriptor below (and CoinJoin past receipts before merging into savings).", self.get_home_payout()
+                return True, f"Rotated to payout account #{next_acc} — paste its fresh descriptor + passphrase below (and CoinJoin past receipts before merging into savings).", self.get_home_payout()
             return False, "Failed to rotate payout account", cur
 
+        if action == "unlock":
+            passphrase = str(body.get("passphrase", ""))
+            if not passphrase:
+                return False, "Enter your passphrase to unlock", {}
+            rc, out = self._run_sh('cat "$HOME/.bitaid-home/payout.enc" 2>/dev/null || true', timeout=6)
+            if rc != 0 or not out.strip():
+                return False, "No encrypted descriptor stored yet", {}
+            try:
+                env = json.loads(out.strip())
+            except json.JSONDecodeError:
+                return False, "Corrupt payout.enc envelope", {}
+            plain = decrypt_payout_blob(env, passphrase)
+            if plain is None:
+                return False, "Wrong passphrase (authentication failed)", {}
+            preview = (plain[:18] + "…" + plain[-8:]) if len(plain) > 30 else plain
+            res = self.get_home_payout()
+            res["unlocked_preview"] = preview
+            return True, f"Unlocked in memory: {preview}", res
+
         desc = str(body.get("descriptor", "")).strip()
+        passphrase = str(body.get("passphrase", ""))
         if not desc:
             return False, "Paste a dedicated Bitaid account descriptor (e.g. tr([fp/86'/0'/1']xpub.../0/*))", {}
-        # Accept standard Taproot/SegWit descriptor or extended pubkey (xpub/tpub/vpub/zpub); reject private keys (xprv/tprv)!
-        # Extended private keys, and bare WIF private keys inside a descriptor (5/K/L mainnet, 9/c testnet).
+        if len(passphrase) < 8:
+            return False, "Passphrase must be at least 8 characters (avoid short 4–6 digit PINs against offline brute force).", {}
+        # Accept standard Taproot/SegWit descriptor or extended pubkey (xpub/tpub/vpub/zpub); reject private keys (xprv/tprv/WIF)!
         if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv", "yprv")) or re.search(
             r"(?<![1-9A-HJ-NP-Za-km-z])[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])", desc
         ):
-            return False, "Refused: never enter a private key (xprv/tprv) — use a watch-only xpub/tpub descriptor.", {}
+            return False, "Refused: never enter a private key (xprv/tprv/WIF) — use a watch-only xpub/tpub descriptor.", {}
         if not re.match(r"^[a-zA-Z0-9\[\]/'()*#,_-]{20,260}$", desc):
             return False, "Invalid descriptor format", {}
+
         cur = self.get_home_payout()
-        data = {
-            "descriptor": desc,
-            "account_index": int(body.get("account_index", cur.get("account_index", 0))),
-            "next_index": 0,
-            "updated_at": int(time.time()),
-        }
-        b64 = base64.b64encode(json.dumps(data, indent=2).encode("utf-8")).decode("ascii")
+        # Encrypt directly in Python memory; ONLY ciphertext ever crosses to WSL/disk (never write plaintext first!).
+        envelope = encrypt_payout_blob(desc, passphrase)
+        envelope["account_index"] = int(body.get("account_index", cur.get("account_index", 0)))
+        envelope["next_index"] = 0
+        envelope["updated_at"] = int(time.time())
+        b64 = base64.b64encode(json.dumps(envelope, indent=2).encode("utf-8")).decode("ascii")
         rc, _ = self._run_sh(
-            f'mkdir -p "$HOME/.bitaid-home" && (umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.json")',
+            f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
+            f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc")',
             timeout=6,
         )
         if rc == 0:
-            return True, "Saved dedicated payout descriptor locally (never sent to network or logs).", self.get_home_payout()
-        return False, "Failed to save payout descriptor", {}
+            return True, "Encrypted & saved locally (~/.bitaid-home/payout.enc) — zero plaintext written to disk.", self.get_home_payout()
+        return False, "Failed to save encrypted payout descriptor", {}
 
 
 def make_handler(ctrl: CoreController, port: int):
