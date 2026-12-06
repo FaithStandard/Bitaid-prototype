@@ -245,7 +245,7 @@ fun RoleChoiceScreen(
 
 @Composable
 private fun EscrowChestDiagram() {
-    // Same drawing as core-app/ui.html (viewBox 360 x 112, labels below in Compose).
+    // Same drawing as core-app/ui.html (viewBox 0 -16 360 128, labels below in Compose).
     // Ink follows the theme (BitaidDark is the text colour); the user's key, glow and keyholes are orange.
     val ink = BitaidDark
     val glow = BitaidOrange
@@ -257,7 +257,7 @@ private fun EscrowChestDiagram() {
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(360f / 112f),
+                .aspectRatio(360f / 128f),
         ) {
             val s = size.width / 360f
             drawOval(
@@ -265,16 +265,21 @@ private fun EscrowChestDiagram() {
                     0f to glow.copy(alpha = 0.55f),
                     0.55f to glow.copy(alpha = 0.16f),
                     1f to glow.copy(alpha = 0f),
-                    center = Offset(180f * s, 66f * s),
+                    center = Offset(180f * s, 82f * s),
                     radius = 70f * s,
                 ),
-                topLeft = Offset(110f * s, 22f * s),
+                topLeft = Offset(110f * s, 38f * s),
                 size = androidx.compose.ui.geometry.Size(140f * s, 88f * s),
             )
-            withTransform({ scale(s, s, pivot = Offset.Zero) }) {
+            withTransform({
+                scale(s, s, pivot = Offset.Zero)
+                translate(0f, 16f)
+            }) {
                 val st = Stroke(width = 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 val rs = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 drawPath(p.rays, glow.copy(alpha = 0.9f), style = rs)
+                // The timeout runs one way: back to the user
+                drawPath(p.timeoutArrow, glow, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 drawPath(p.hourglass, ink, style = st)
                 drawPath(p.sandBottom, glow)
                 drawPath(p.sandTop, glow.copy(alpha = 0.55f))
@@ -282,9 +287,17 @@ private fun EscrowChestDiagram() {
                 drawLine(glow, Offset(138f, 59f), Offset(222f, 59f), strokeWidth = 3.2f, cap = StrokeCap.Round)
                 drawPath(p.body, ink, style = st)
                 drawPath(p.keyholes, glow)
-                drawPath(p.hand, ink, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                drawPath(p.key, glow, style = st)
-                withTransform({ scale(-1f, 1f, pivot = Offset(180f, 0f)) }) {
+                // Your key, at the chest: first to sign
+                withTransform({ translate(8f, 0f) }) {
+                    drawPath(p.hand, ink, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(p.key, glow, style = st)
+                }
+                // The oracle's key, raised and on watch: always second to sign
+                withTransform({
+                    translate(360f, -4f)
+                    scale(-1f, 1f, pivot = Offset.Zero)
+                    rotate(-26f, pivot = Offset(30f, 96f))
+                }) {
                     drawPath(p.hand, ink, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
                     drawPath(p.key, ink, style = st)
                 }
@@ -310,6 +323,7 @@ private class EscrowChestPaths {
             "M169 6 V9 C169 17 179 20 179.5 23 C179 26 169 29 169 37 V40 " +
             "M191 6 V9 C191 17 181 20 180.5 23 C181 26 191 29 191 37 V40",
     )
+    val timeoutArrow = p("M206 -2 C196 -11 164 -11 154 -2 M154 -2 L155 -9 M154 -2 L161 -3")
     val sandBottom = p("M173 38 C174 33 178 31 180 30 C182 31 186 33 187 38 Z")
     val sandTop = p("M175.5 12 H184.5 C183 15 181 16.5 180 17.5 C179 16.5 177 15 175.5 12 Z")
     val lid = p("M136 56 C136 45 150 41 180 41 C210 41 224 45 224 56 Z M156 42.5 V56 M204 42.5 V56")
