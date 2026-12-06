@@ -41,11 +41,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -114,7 +119,7 @@ fun RoleChoiceScreen(
 
         Spacer(Modifier.height(16.dp))
 
-        // Plain-English companion guideline + expandable semi-custody explainer (role-aware per §7.2 & B.4)
+        // Plain-English companion guideline + expandable non-custodial escrow explainer (role-aware per §7.2 & B.4)
         var showHowItWorks by remember { mutableStateOf(false) }
         val isCallerRole = selectedRole == "caller"
         Surface(
@@ -160,7 +165,9 @@ fun RoleChoiceScreen(
                         lineHeight = 17.sp,
                     )
                     if (showHowItWorks) {
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(6.dp))
+                        EscrowChestDiagram()
+                        Spacer(Modifier.height(6.dp))
                         Text(
                             text = if (isCallerRole) "1. Your key options (1+Oracle, 2-of-2, or 2-of-3)" else "1. Why two devices for responders?",
                             fontSize = 12.sp,
@@ -169,7 +176,7 @@ fun RoleChoiceScreen(
                         )
                         Text(
                             text = if (isCallerRole) {
-                                "You do not need a PC to ask for help: a single phone key + Oracle works out of the box. You can also pair Phone + Home Node (2-of-2; funds stay recoverable via backup/cold wallet), or add a 3rd backup device — a friend/family Bitaid node or a bonded delegate (2-of-3, recommended) — so losing your phone mid-emergency still lets the other two lock your escrow."
+                                "You do not need a PC to ask for help: a single phone key + Oracle works out of the box. You can also pair Phone + Home Node (2-of-2; funds stay recoverable via backup/cold wallet), or add a 3rd backup device — another device of your own, a friend/family Bitaid node, or a bonded delegate (2-of-3, recommended) — so losing your phone mid-emergency still lets the other two lock your escrow."
                             } else {
                                 "Your phone goes into the street; your Home Node stays safely at home running Bitcoin Core. Together they form a 2-of-2 key pair: a stolen phone alone cannot spend your bond, and a hacked PC alone cannot spend it either."
                             },
@@ -177,19 +184,19 @@ fun RoleChoiceScreen(
                             color = BitaidMuted,
                             lineHeight = 17.sp,
                         )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = "2. Semi-custody — you control the rules",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = BitaidDark,
-                    )
-                    Text(
-                        text = "You never hand your Bitcoin to a company or an oracle. Your keys and the Oracle coordinate a unique escrow address, and your device pre-signs the allowed payouts. The Oracle cannot steal or redirect your funds — it can only add its final signature to complete an outcome you already pre-signed, or let you withdraw whenever no alert is open.",
-                        fontSize = 12.sp,
-                        color = BitaidMuted,
-                        lineHeight = 17.sp,
-                    )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "2. Non-custodial escrow (pre-signed Bitcoin contract)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            text = "No third party can unilaterally steal or redirect your Bitcoin: every spend path is pre-signed by your keys, and a timelock (hourglass) always lets your cold wallet recover idle funds if the Oracle vanishes. Trade-off while locked: you cannot withdraw unilaterally during an active case until it settles or the timelock expires, and in a dispute the Oracle's attestation picks which pre-signed payout executes.",
+                            fontSize = 12.sp,
+                            color = BitaidMuted,
+                            lineHeight = 17.sp,
+                        )
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = "3. Next steps",
@@ -232,6 +239,136 @@ fun RoleChoiceScreen(
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+@Composable
+private fun EscrowChestDiagram() {
+    val ink = BitaidDark
+    val glow = BitaidOrange
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(104.dp),
+        ) {
+            val w = size.width
+            val h = size.height
+            val cx = w * 0.5f
+            val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+            val thin = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+            // Warm glow inside cracked-open chest
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(glow.copy(alpha = 0.42f), glow.copy(alpha = 0.0f)),
+                    center = Offset(cx, h * 0.52f),
+                    radius = h * 0.42f,
+                ),
+                radius = h * 0.42f,
+                center = Offset(cx, h * 0.52f),
+            )
+
+            // Light rays shining upward from the cracked lid
+            val rays = listOf(-0.18f to 0.24f, -0.09f to 0.16f, 0.09f to 0.16f, 0.18f to 0.24f)
+            rays.forEach { (dx, topY) ->
+                drawLine(
+                    color = glow,
+                    start = Offset(cx + w * dx * 0.45f, h * 0.46f),
+                    end = Offset(cx + w * dx * 0.85f, h * topY),
+                    strokeWidth = 1.6.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
+
+            // Hourglass (timelock) on top of chest
+            val hgTop = h * 0.08f
+            val hgBot = h * 0.34f
+            val hgMid = (hgTop + hgBot) * 0.5f
+            val hgHalf = h * 0.095f
+            drawLine(ink, Offset(cx - hgHalf, hgTop), Offset(cx + hgHalf, hgTop), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(ink, Offset(cx - hgHalf, hgBot), Offset(cx + hgHalf, hgBot), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            val hgPath = Path().apply {
+                moveTo(cx - hgHalf * 0.85f, hgTop)
+                lineTo(cx + hgHalf * 0.85f, hgTop)
+                lineTo(cx, hgMid)
+                close()
+                moveTo(cx, hgMid)
+                lineTo(cx + hgHalf * 0.85f, hgBot)
+                lineTo(cx - hgHalf * 0.85f, hgBot)
+                close()
+            }
+            drawPath(hgPath, color = ink, style = thin)
+            // Sand inside bottom bulb
+            val sandPath = Path().apply {
+                moveTo(cx, hgMid + (hgBot - hgMid) * 0.38f)
+                lineTo(cx + hgHalf * 0.55f, hgBot - 1.dp.toPx())
+                lineTo(cx - hgHalf * 0.55f, hgBot - 1.dp.toPx())
+                close()
+            }
+            drawPath(sandPath, color = glow)
+
+            // Chest base + semi-open lid
+            val chestW = h * 0.72f
+            val chestL = cx - chestW * 0.5f
+            val chestTop = h * 0.54f
+            val chestH = h * 0.36f
+            // Slightly tilted open lid
+            val lidPath = Path().apply {
+                moveTo(chestL, chestTop - h * 0.04f)
+                lineTo(chestL + chestW * 0.08f, chestTop - h * 0.16f)
+                lineTo(chestL + chestW * 0.92f, chestTop - h * 0.16f)
+                lineTo(chestL + chestW, chestTop - h * 0.04f)
+                close()
+            }
+            drawPath(lidPath, color = ink, style = stroke)
+            // Glowing crack between lid and base
+            drawLine(glow, Offset(chestL + 3.dp.toPx(), chestTop - h * 0.015f), Offset(chestL + chestW - 3.dp.toPx(), chestTop - h * 0.015f), strokeWidth = 2.5.dp.toPx(), cap = StrokeCap.Round)
+            // Chest body
+            drawRoundRect(
+                color = ink,
+                topLeft = Offset(chestL, chestTop),
+                size = Size(chestW, chestH),
+                cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
+                style = stroke,
+            )
+
+            // Two keyholes on front of chest
+            listOf(cx - chestW * 0.22f, cx + chestW * 0.22f).forEach { kx ->
+                drawCircle(color = glow, radius = 3.2.dp.toPx(), center = Offset(kx, chestTop + chestH * 0.42f))
+                drawLine(glow, Offset(kx, chestTop + chestH * 0.46f), Offset(kx, chestTop + chestH * 0.70f), strokeWidth = 2.2.dp.toPx(), cap = StrokeCap.Round)
+            }
+
+            // Left hand + key (Your Key(s))
+            val lBowX = chestL - h * 0.48f
+            val keyY = chestTop + chestH * 0.48f
+            // Minimalist hand grip arc behind left key
+            drawCircle(color = ink, radius = 7.dp.toPx(), center = Offset(lBowX - 9.dp.toPx(), keyY), style = thin)
+            // Key bow + shaft + teeth pointing right
+            drawCircle(color = glow, radius = 5.5.dp.toPx(), center = Offset(lBowX, keyY), style = stroke)
+            drawLine(glow, Offset(lBowX + 5.5.dp.toPx(), keyY), Offset(chestL - 9.dp.toPx(), keyY), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(glow, Offset(chestL - 15.dp.toPx(), keyY), Offset(chestL - 15.dp.toPx(), keyY + 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(glow, Offset(chestL - 10.dp.toPx(), keyY), Offset(chestL - 10.dp.toPx(), keyY + 4.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+
+            // Right hand + key (Oracle Key)
+            val rBowX = chestL + chestW + h * 0.48f
+            drawCircle(color = ink, radius = 7.dp.toPx(), center = Offset(rBowX + 9.dp.toPx(), keyY), style = thin)
+            drawCircle(color = ink, radius = 5.5.dp.toPx(), center = Offset(rBowX, keyY), style = stroke)
+            drawLine(ink, Offset(rBowX - 5.5.dp.toPx(), keyY), Offset(chestL + chestW + 9.dp.toPx(), keyY), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(ink, Offset(chestL + chestW + 15.dp.toPx(), keyY), Offset(chestL + chestW + 15.dp.toPx(), keyY + 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(ink, Offset(chestL + chestW + 10.dp.toPx(), keyY), Offset(chestL + chestW + 10.dp.toPx(), keyY + 4.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Your key(s)", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = BitaidOrange)
+            Text("Timelock + 2-key escrow", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = BitaidMuted)
+            Text("Oracle key", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        }
     }
 }
 
