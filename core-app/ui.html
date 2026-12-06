@@ -645,28 +645,34 @@
         <!-- STEP 5: SAFETY LIMITS (2-OF-2 GUARDRAILS) -->
         <div class="wiz-step" id="wiz-5">
           <h2 class="wiz-title">Set Your Safety Limits</h2>
-          <p class="wiz-lead" id="wLimLead">Your Home Node will only auto-co-sign requests from your phone that match the Bitcoin log <strong>and</strong> stay within these limits.</p>
+          <p class="wiz-lead" id="wLimLead">Your Home Node auto-co-signs requests from your phone only when they match the Bitcoin log <strong>and</strong> stay within your area and hours.</p>
 
           <div class="row" style="margin-bottom:10px;">
             <div class="field" id="wMinOfferField">
               <label for="wMinOfferSats">Min Caller Offer / Deposit Floor (sats)</label>
               <input id="wMinOfferSats" type="number" min="0" step="10000" value="0" />
-              <span style="font-size:11px;color:var(--muted);">Minimum caller deposit/bounty to accept (floor → anything higher is welcome).</span>
+              <span style="font-size:11px;color:var(--muted);">Minimum caller deposit/bounty to accept (floor → anything higher is welcome; 0 = any).</span>
             </div>
-            <div class="field">
-              <label for="wMaxSats" id="wMaxSatsLbl">Max Own Bond at Risk per Case (sats)</label>
-              <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
-              <span style="font-size:11px;color:var(--muted);" id="wMaxSatsHint">Caps how much of <strong>your own bond</strong> a stolen phone can commit on one case.</span>
-            </div>
-          </div>
-          <div class="row" style="margin-bottom:10px;">
             <div class="field">
               <label for="wRadiusKm">Max Operating Radius (km)</label>
               <input id="wRadiusKm" type="number" min="0.5" max="250" step="0.5" value="15" />
             </div>
+          </div>
+          <div class="row" style="margin-bottom:10px;">
             <div class="field"><label for="wHoursStart">Active From</label><input id="wHoursStart" type="text" value="00:00" /></div>
             <div class="field"><label for="wHoursEnd">Active Until</label><input id="wHoursEnd" type="text" value="23:59" /></div>
           </div>
+
+          <details class="explainer" style="margin-top:4px;">
+            <summary>Advanced: auto-co-sign exposure gate (optional — for multi-bond / large setups) ▾</summary>
+            <div class="exp-body">
+              <div class="field" style="margin-bottom:4px;">
+                <label for="wMaxSats" id="wMaxSatsLbl">Auto-Co-Sign Bond Limit (sats)</label>
+                <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
+                <span style="font-size:11px;color:var(--muted);" id="wMaxSatsHint">Does <strong>not</strong> lower protocol forfeiture tiers — it only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.</span>
+              </div>
+            </div>
+          </details>
 
           <div class="wiz-foot">
             <button class="btn btn-outline" onclick="goWizard(4)">‹ Back</button>
@@ -1143,11 +1149,11 @@ function selectWizRole(role, silent) {
   const minField = document.getElementById('wMinOfferField');
   if (minField) minField.style.display = isCall ? 'none' : 'flex';
   const maxLbl = document.getElementById('wMaxSatsLbl');
-  if (maxLbl) maxLbl.textContent = isCall ? 'Max Escrow Locked per Alert (sats)' : 'Max Own Bond at Risk per Case (sats)';
+  if (maxLbl) maxLbl.textContent = isCall ? 'Auto-Co-Sign Escrow Limit (sats)' : 'Auto-Co-Sign Bond Limit (sats)';
   const maxHint = document.getElementById('wMaxSatsHint');
   if (maxHint) maxHint.innerHTML = isCall
-    ? 'Caps how much of <strong>your own funds</strong> a stolen phone can lock into one alert.'
-    : 'Caps how much of <strong>your own bond</strong> a stolen phone can commit on one case.';
+    ? 'Does <strong>not</strong> change escrow rules — only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.'
+    : 'Does <strong>not</strong> lower protocol forfeiture tiers — only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.';
   document.getElementById('wFundTitle').textContent = isCall
     ? 'Fund Your Caller Escrow Address'
     : 'Fund Your Responder Bond';
