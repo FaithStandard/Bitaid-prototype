@@ -373,6 +373,7 @@
 
 <!-- HOME NODE NAV -->
 <nav id="nav-home">
+  <button class="tab" onclick="openWizard(1)">Setup Guide</button>
   <button class="tab active" data-htab="h-overview" onclick="switchHomeTab('h-overview')">Node &amp; Chain Audit</button>
   <button class="tab" data-htab="h-pair" onclick="switchHomeTab('h-pair')">Paired Device (Key-Pair)</button>
   <button class="tab" data-htab="h-wallet" onclick="switchHomeTab('h-wallet')">Wallet &amp; Funding</button>
@@ -403,7 +404,7 @@
             <span id="wizStepLabel" style="font-size:12px;font-weight:700;color:var(--orange);text-transform:uppercase;letter-spacing:0.05em;">Step 1 of 6</span>
             <div class="wiz-dots" id="wizDots" style="margin-top:6px;"></div>
           </div>
-          <button class="btn btn-outline btn-sm" onclick="closeWizard(true)">Skip to Full Dashboard</button>
+          <button class="btn btn-outline btn-sm" onclick="closeWizard(false)">Skip to Full Dashboard</button>
         </div>
 
         <!-- STEP 1: HOW IT WORKS (TWO DEVICES + NON-CUSTODIAL ESCROW) -->
@@ -1067,9 +1068,10 @@ function renderWizard() {
 }
 
 function openWizard(step) {
-  switchMode('home');
+  localStorage.removeItem('bitaid_setup_done');
   wizardOpen = true;
   wizStep = step || 1;
+  switchMode('home');
   renderWizard();
 }
 
