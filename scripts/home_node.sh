@@ -178,7 +178,7 @@ start)
   if [ "$CHAIN" != public ] && [ "$CHAIN" != mainnet ]; then
     TOR_PORTS="7700 18443:$RPC_PORT"
   fi
-  OUT=$(sh scripts/tor_up.sh $TOR_PORTS) || { echo "$OUT"; exit 1; }
+  OUT=$(tr -d '\r' < scripts/tor_up.sh | sh -s -- $TOR_PORTS) || { echo "$OUT"; exit 1; }
   ONION=$(echo "$OUT" | sed -n 's/^ONION=//p')
   [ -n "$ONION" ] || { echo "TOR_FAILED: no onion address returned"; exit 1; }
   echo "$ONION" > "$HOME_DIR/onion.txt"

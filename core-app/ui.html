@@ -567,7 +567,7 @@
         <!-- STEP 3: CHECK BITCOIN CORE & START HOME NODE -->
         <div class="wiz-step" id="wiz-3">
           <h2 class="wiz-title">Connect Bitcoin Core &amp; Start</h2>
-          <p class="wiz-lead">Bitcoin Core is the only external software you bring — so you verify the blockchain yourself (or connect to an existing node). Bitaid Node, Tor, and QR tools ship inside Bitaid.</p>
+          <p class="wiz-lead">Bitcoin Core is the only external software you bring — so you verify the blockchain yourself (or connect to an existing node). Everything else is built into Bitaid.</p>
 
           <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:14px;">
             <div class="row" style="justify-content:space-between;margin-bottom:8px;">
@@ -1281,10 +1281,10 @@ async function refreshHomePrereqs() {
     const btcItem = items[0];
     const bundledItems = items.slice(1);
     const bundledOk = bundledItems.every(x => x.info && x.info.ok);
-    const bundledHtml = `
-      <details style="margin-top:6px;" ${bundledOk ? '' : 'open'}>
-        <summary style="cursor:pointer;font-size:11px;font-weight:700;color:${bundledOk ? 'var(--green)' : 'var(--orange)'};">
-          ${bundledOk ? '✓ Bitaid internals ready (Bitaid Node, Tor, QR — bundled in single-file release) ▾' : '⚠ Dev source-repo check: bundled Bitaid internals missing ▾'}
+    const bundledHtml = bundledOk ? '' : `
+      <details style="margin-top:6px;" open>
+        <summary style="cursor:pointer;font-size:11px;font-weight:700;color:var(--orange);">
+          ⚠ Dev source-repo check: missing local runtime component ▾
         </summary>
         <div style="margin-top:8px;">
           ${bundledItems.map(renderPrereqRow).join('')}
