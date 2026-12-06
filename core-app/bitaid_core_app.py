@@ -387,6 +387,7 @@ fi
     def _home_script_cmd(self, subcmd: str, env_vars: Optional[Dict[str, str]] = None) -> str:
         # Use local repo's home_node.sh if ~/Bitaid-prototype hasn't pulled it yet,
         # while preferring the compiled release binary from ~/Bitaid-prototype.
+        # Strip CR (\r) via `tr -d '\r'` so Windows CRLF checkouts never break WSL sh.
         local_script_wsl = win_to_wsl_path(self.repo_dir / "scripts" / "home_node.sh")
         env_prefix = ""
         if env_vars:
@@ -394,10 +395,10 @@ fi
             if parts:
                 env_prefix = " ".join(parts) + " "
         return (
-            f'HS="scripts/home_node.sh"; [ -f "$HS" ] || HS={shlex.quote(local_script_wsl)}; '
+            f'HS={shlex.quote(local_script_wsl)}; [ -f "$HS" ] || HS="scripts/home_node.sh"; '
             f'NB="target/release/bitaid-node"; '
             f'[ -x "$HOME/Bitaid-prototype/target/release/bitaid-node" ] && NB="$HOME/Bitaid-prototype/target/release/bitaid-node"; '
-            f'BITAID_NODE_BIN="$NB" {env_prefix}sh "$HS" {subcmd}'
+            f'tr -d "\\r" < "$HS" | BITAID_NODE_BIN="$NB" {env_prefix}sh -s -- {subcmd}'
         )
 
     def get_home_status(self) -> Dict[str, Any]:

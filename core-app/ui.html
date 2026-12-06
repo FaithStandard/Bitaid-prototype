@@ -526,40 +526,45 @@
         <!-- STEP 3: CONNECT BITCOIN NODE & START CORE -->
         <div class="wiz-step" id="wiz-3">
           <h2 class="wiz-title">Start Your Home Node</h2>
-          <p class="wiz-lead">Connect to Bitcoin Core so this PC can audit the chain trustlessly and open a private Tor address for your phone.</p>
+          <p class="wiz-lead">Starts your own Bitcoin Core node (or connects to one you already run) and opens a private Tor address for your phone.</p>
 
           <div class="row" style="margin-bottom:12px;">
             <div class="field">
               <label for="wChainSel">Bitcoin Network</label>
               <select id="wChainSel" onchange="document.getElementById('hChainSel').value=this.value">
-                <option value="public" selected>Public Signet (realistic test network)</option>
-                <option value="signet">Local Signet (PC test chain)</option>
-                <option value="regtest">Regtest (local dev)</option>
+                <option value="regtest" selected>Regtest — fastest for testing (auto-starts local bitcoind)</option>
+                <option value="signet">Local Signet — 20s PoW test chain (auto-starts local bitcoind)</option>
+                <option value="public">Public Signet — connects to your running Windows bitcoind</option>
               </select>
             </div>
           </div>
 
           <details class="explainer" style="margin-top:0;">
-            <summary>Advanced Bitcoin Core settings (optional) ▾</summary>
+            <summary>Advanced Bitcoin Core settings (optional — leave defaults for testing) ▾</summary>
             <div class="exp-body">
-              <div class="field" style="margin-bottom:8px;">
-                <label for="wWalletIn">Wallet name</label>
+              <div class="field" style="margin-bottom:10px;">
+                <label for="wWalletIn">Wallet name (created automatically if missing)</label>
                 <input id="wWalletIn" type="text" value="bitaid" oninput="document.getElementById('hWalletInput').value=this.value" />
+                <span style="font-size:11px;color:var(--muted);">Just the name of the Bitcoin Core wallet holding your node's test coins. Default <code>bitaid</code> works fine.</span>
               </div>
               <div class="field" style="margin-bottom:8px;">
-                <label for="wRpcIn">Custom RPC URL (leave blank to auto-detect)</label>
-                <input id="wRpcIn" type="text" placeholder="http://user:pass@127.0.0.1:38332" oninput="document.getElementById('hRpcInput').value=this.value" />
+                <label for="wRpcIn">Custom RPC URL (leave blank unless connecting to another machine)</label>
+                <input id="wRpcIn" type="text" placeholder="Leave blank — auto-started for Regtest / Local Signet" oninput="document.getElementById('hRpcInput').value=this.value" />
+                <span style="font-size:11px;color:var(--muted);">For Regtest &amp; Local Signet, Home Node auto-starts its own local <code>bitcoind</code> (separate from PC_20). For Public Signet, it reads <code>bitaid-signet/bitcoin.conf</code> automatically.</span>
               </div>
             </div>
           </details>
 
-          <div style="margin-bottom:12px;">
-            <button class="btn btn-primary" style="width:100%;" onclick="homeStart()">Start Home Node</button>
+          <div style="margin-bottom:12px;" class="row">
+            <button class="btn btn-primary" id="wStartBtn" style="flex:1;" onclick="homeStartFromWizard()">Start Home Node</button>
+            <button class="btn btn-outline" onclick="homeStop()">Stop</button>
           </div>
 
           <div class="check-item"><span>Bitcoin Core Full Node</span><span id="wChkBtc" style="color:var(--muted);">Checking…</span></div>
           <div class="check-item"><span>Private Tor Address (.onion)</span><span id="wChkTor" style="color:var(--muted);">Waiting…</span></div>
           <div class="check-item"><span>Bitaid Home Core Daemon</span><span id="wChkCore" style="color:var(--muted);">Waiting…</span></div>
+
+          <div id="wStartLog" class="terminal" style="height:115px;margin-top:10px;display:none;"></div>
 
           <div class="wiz-foot">
             <button class="btn btn-outline" onclick="goWizard(2)">‹ Back</button>
@@ -1146,6 +1151,18 @@ async function apiPost(url, payload, onDone) {
 }
 
 // ==================== HOME NODE ====================
+function homeStartFromWizard() {
+  document.getElementById('hChainSel').value = document.getElementById('wChainSel').value;
+  document.getElementById('hWalletInput').value = document.getElementById('wWalletIn').value.trim() || 'bitaid';
+  document.getElementById('hRpcInput').value = document.getElementById('wRpcIn').value.trim();
+  const box = document.getElementById('wStartLog');
+  if (box) {
+    box.style.display = 'block';
+    box.style.borderColor = 'var(--orange)';
+    box.textContent = 'Starting Home Node (' + document.getElementById('hChainSel').value + ')…';
+  }
+  homeStart();
+}
 function homeStart() {
   apiPost('/api/home/start', {
     chain: document.getElementById('hChainSel').value,
@@ -1289,8 +1306,29 @@ async function fetchHomeStatus() {
         const last = (s.action.tail || []).slice(-1)[0] || '';
         banner.textContent = `Running: ${s.action.name} — ${last}`;
         banner.classList.add('show');
+      } else if (s.action && s.action.state === 'error') {
+        const last = (s.action.tail || []).filter(l => l.trim() && !l.startsWith('[exit')).slice(-1)[0] || 'Check logs';
+        banner.textContent = `Failed (${s.action.name}): ${last}`;
+        banner.classList.add('show');
       } else {
         banner.classList.remove('show');
+      }
+      // Mirror live startup progress or error right inside Step 3 of the wizard
+      const wLog = document.getElementById('wStartLog');
+      if (wLog && s.action && s.action.tail && s.action.tail.length) {
+        wLog.style.display = 'block';
+        wLog.textContent = s.action.tail.join('\n');
+        wLog.scrollTop = wLog.scrollHeight;
+        wLog.style.borderColor = s.action.state === 'error'
+          ? 'var(--red)'
+          : (s.action.state === 'done' && s.core_running ? 'var(--green)' : 'var(--orange)');
+      }
+      const wBtn = document.getElementById('wStartBtn');
+      if (wBtn) {
+        wBtn.disabled = Boolean(s.action && s.action.state === 'running');
+        wBtn.textContent = (s.action && s.action.state === 'running')
+          ? 'Starting…'
+          : (s.core_running ? 'Restart Home Node' : 'Start Home Node');
       }
     }
 
