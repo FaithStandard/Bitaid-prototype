@@ -10,18 +10,23 @@
 #   CHAIN=public|signet|regtest RPC_URL=http://user:pass@127.0.0.1:38332 WALLET=bitaid sh scripts/home_node.sh start
 #   sh scripts/home_node.sh status | stop | newpair | pair <64-hex> | unpair <64-hex> | wallet | newaddress
 set -u
-cd "$(dirname "$0")/.."
+[ -f "$0" ] && cd "$(dirname "$0")/.."
 . "$HOME/.cargo/env" 2>/dev/null || true
 
 HOME_DIR="${BITAID_HOME_DIR:-$HOME/.bitaid-home}"
 mkdir -p "$HOME_DIR"
 CONF_FILE="$HOME_DIR/config.env"
+# Keep explicit caller env vars ahead of persisted config.env
+REQ_CHAIN="${CHAIN:-}"
+REQ_WALLET="${WALLET:-}"
+REQ_TIP_SOURCES="${TIP_SOURCES:-}"
+REQ_RPC_URL="${RPC_URL:-}"
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
 
-CHAIN="${CHAIN:-public}"
-WALLET="${WALLET:-bitaid}"
-TIP_SOURCES="${TIP_SOURCES:-}"
-RPC_URL="${RPC_URL:-}"
+CHAIN="${REQ_CHAIN:-${CHAIN:-regtest}}"
+WALLET="${REQ_WALLET:-${WALLET:-bitaid}}"
+TIP_SOURCES="${REQ_TIP_SOURCES:-${TIP_SOURCES:-}}"
+RPC_URL="${REQ_RPC_URL:-${RPC_URL:-}}"
 V=31.1
 B="${BITCOIN_BIN:-$HOME/bitcoin-$V/bin}"
 NODE_BIN="${BITAID_NODE_BIN:-target/release/bitaid-node}"
@@ -106,10 +111,40 @@ case "${1:-status}" in
 start)
   [ -x "$NODE_BIN" ] || { echo "NODE_BINARY_MISSING: build bitaid-node first (cargo build --release -p bitaid-node)"; exit 1; }
   resolve_rpc || exit 1
+
+  # Auto-start local bitcoind for regtest / local signet when no external RPC_URL was provided
+  if [ -z "$REQ_RPC_URL" ] && { [ "$CHAIN" = regtest ] || [ "$CHAIN" = signet ]; }; then
+    [ -x "$B/bitcoind" ] || { echo "BITCOIND_MISSING: expected $B/bitcoind (run PC_20 once or install Bitcoin Core $V)"; exit 1; }
+    if [ "$CHAIN" = signet ]; then
+      NET="-signet -signetchallenge=51"; D="${SIGNET_DIR:-$HOME/bitaid-signet}"; P2P=38333; WANT="signet"
+    else
+      NET="-regtest"; D="${REGTEST_DIR:-$HOME/bitaid-regtest}"; P2P=18444; WANT="regtest"
+    fi
+    mkdir -p "$D"
+    GOT=$(cli_cmd getblockchaininfo 2>/dev/null | sed -n 's/.*"chain": "\([a-z]*\)".*/\1/p')
+    if [ -n "$GOT" ] && [ "$GOT" != "$WANT" ]; then
+      echo "Stopping existing $GOT bitcoind to switch to $WANT..."
+      cli_cmd stop >/dev/null 2>&1 || true
+      sleep 5
+    fi
+    if ! cli_cmd getblockcount >/dev/null 2>&1; then
+      echo "Starting local Bitcoin Core ($CHAIN)..."
+      "$B/bitcoind" $NET -datadir="$D" -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" -rpcport="$RPC_PORT" \
+        -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -port="$P2P" -listen=0 -fallbackfee=0.0001 -txindex=1 -daemon
+      for _ in $(seq 1 40); do
+        cli_cmd getblockcount >/dev/null 2>&1 && break
+        sleep 1
+      done
+    fi
+  fi
+
   if ! cli_cmd getblockchaininfo >/dev/null 2>&1; then
-    echo "BITCOIN_RPC_UNREACHABLE: cannot reach bitcoind at $RPC_HOST:$RPC_PORT ($CHAIN)"
+    echo "BITCOIN_RPC_UNREACHABLE: cannot reach bitcoind at $RPC_HOST:$RPC_PORT ($CHAIN)."
+    [ "$CHAIN" = public ] && echo "Start your Windows Bitcoin Core signet node first, or switch Network to Regtest to auto-start locally."
     exit 1
   fi
+  echo "Bitcoin Core connected ($CHAIN, height $(cli_cmd getblockcount))"
+
   # Persist non-secret config for subsequent commands (wallet/newpair/status)
   {
     printf 'CHAIN=%s\n' "$CHAIN"
@@ -119,14 +154,23 @@ start)
 
   # Ensure wallet is loaded (create if missing on test chains)
   cli_cmd loadwallet "$WALLET" >/dev/null 2>&1 || cli_cmd createwallet "$WALLET" >/dev/null 2>&1 || true
+  # On a brand-new regtest chain, mine 101 blocks so the wallet has spendable test coins right away
+  if [ "$CHAIN" = regtest ]; then
+    H_NOW=$(cli_cmd getblockcount)
+    if [ "$H_NOW" -lt 101 ]; then
+      echo "Mining initial regtest blocks (to height 101) so your test wallet has coins..."
+      ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
+      cli_cmd -rpcwallet="$WALLET" generatetoaddress $(( 101 - H_NOW )) "$ADDR" >/dev/null
+    fi
+  fi
 
-  # Stop any prior home-core process cleanly
+  # Stop any prior Core process holding port 7700 (including an old core-pc from PC_20)
   if [ -f "$HOME_DIR/core.pid" ]; then
     OLD_PID=$(cat "$HOME_DIR/core.pid" 2>/dev/null || true)
     [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null || true
     rm -f "$HOME_DIR/core.pid"
   fi
-  pkill -f "bitaid-node --role core --name home-core" 2>/dev/null || true
+  pkill -f "bitaid-node --role core" 2>/dev/null || true
   sleep 1
 
   # Bring up Tor hidden service ONLY for this Home Core (7700) and optional test-chain wallet RPC
@@ -134,7 +178,7 @@ start)
   if [ "$CHAIN" != public ] && [ "$CHAIN" != mainnet ]; then
     TOR_PORTS="7700 18443:$RPC_PORT"
   fi
-  OUT=$(sh scripts/tor_up.sh $TOR_PORTS) || { echo "$OUT"; exit 1; }
+  OUT=$(tr -d '\r' < scripts/tor_up.sh | sh -s -- $TOR_PORTS) || { echo "$OUT"; exit 1; }
   ONION=$(echo "$OUT" | sed -n 's/^ONION=//p')
   [ -n "$ONION" ] || { echo "TOR_FAILED: no onion address returned"; exit 1; }
   echo "$ONION" > "$HOME_DIR/onion.txt"
@@ -167,12 +211,15 @@ start)
   rm -f "$HOME_DIR/core.pub"
   nohup "$NODE_BIN" --role core --name home-core --listen-gossip 127.0.0.1:7700 \
     >/dev/null 2>"$HOME_DIR/home_core.log" </dev/null &
-  echo $! > "$HOME_DIR/core.pid"
+  CORE_PID=$!
+  echo "$CORE_PID" > "$HOME_DIR/core.pid"
 
   for _ in $(seq 1 20); do
+    kill -0 "$CORE_PID" 2>/dev/null || { echo "HOME_CORE_EXITED:"; tail -10 "$HOME_DIR/home_core.log"; exit 1; }
     [ -s "$HOME_DIR/core.pub" ] && break
     sleep 1
   done
+  kill -0 "$CORE_PID" 2>/dev/null || { echo "HOME_CORE_EXITED:"; tail -10 "$HOME_DIR/home_core.log"; exit 1; }
   write_pair_qr "$PAIR_TOK"
   echo "HOME_NODE_READY chain=$CHAIN height=$H onion=$ONION wallet=$WALLET"
   ;;

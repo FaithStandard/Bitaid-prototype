@@ -344,6 +344,46 @@
     border-top: 1px solid var(--border);
     gap: 10px;
   }
+  .warn-link {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--orange);
+    text-decoration: none;
+    font-weight: 700;
+  }
+  .warn-link .warn-tip {
+    display: none;
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + 8px);
+    width: 280px;
+    background: var(--card);
+    color: var(--text);
+    border: 1.5px solid var(--orange);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.42);
+    z-index: 60;
+    pointer-events: none;
+  }
+  .warn-link:hover .warn-tip, .warn-link:focus .warn-tip { display: block; }
+  .warn-badge {
+    display: inline-block;
+    background: rgba(247,147,26,0.18);
+    color: var(--orange);
+    border: 1px solid var(--orange);
+    border-radius: 5px;
+    padding: 0 5px;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 800;
+    margin-right: 5px;
+  }
 </style>
 </head>
 <body>
@@ -373,6 +413,7 @@
 
 <!-- HOME NODE NAV -->
 <nav id="nav-home">
+  <button class="tab" onclick="openWizard(1)">Setup Guide</button>
   <button class="tab active" data-htab="h-overview" onclick="switchHomeTab('h-overview')">Node &amp; Chain Audit</button>
   <button class="tab" data-htab="h-pair" onclick="switchHomeTab('h-pair')">Paired Device (Key-Pair)</button>
   <button class="tab" data-htab="h-wallet" onclick="switchHomeTab('h-wallet')">Wallet &amp; Funding</button>
@@ -403,7 +444,7 @@
             <span id="wizStepLabel" style="font-size:12px;font-weight:700;color:var(--orange);text-transform:uppercase;letter-spacing:0.05em;">Step 1 of 6</span>
             <div class="wiz-dots" id="wizDots" style="margin-top:6px;"></div>
           </div>
-          <button class="btn btn-outline btn-sm" onclick="closeWizard(true)">Skip to Full Dashboard</button>
+          <button class="btn btn-outline btn-sm" onclick="closeWizard(false)">Skip to Full Dashboard</button>
         </div>
 
         <!-- STEP 1: HOW IT WORKS (TWO DEVICES + NON-CUSTODIAL ESCROW) -->
@@ -523,43 +564,52 @@
           </div>
         </div>
 
-        <!-- STEP 3: CONNECT BITCOIN NODE & START CORE -->
+        <!-- STEP 3: CHECK BITCOIN CORE & START HOME NODE -->
         <div class="wiz-step" id="wiz-3">
-          <h2 class="wiz-title">Start Your Home Node</h2>
-          <p class="wiz-lead">Connect to Bitcoin Core so this PC can audit the chain trustlessly and open a private Tor address for your phone.</p>
+          <h2 class="wiz-title">Connect Bitcoin Core &amp; Start</h2>
+          <p class="wiz-lead">Bitcoin Core is the only external software you bring — so you verify the blockchain yourself (or connect to an existing node). Everything else is built into Bitaid.</p>
 
+          <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:14px;">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong style="font-size:13px;">1. Bitcoin Full Node (External Requirement)</strong>
+              <button class="btn btn-outline btn-sm" onclick="refreshHomePrereqs()">Re-check</button>
+            </div>
+            <div id="wPrereqList" style="font-size:12px;color:var(--muted);">Checking Bitcoin Core…</div>
+          </div>
+
+          <strong style="font-size:13px;display:block;margin-bottom:8px;">2. Choose Network &amp; Start</strong>
           <div class="row" style="margin-bottom:12px;">
             <div class="field">
               <label for="wChainSel">Bitcoin Network</label>
               <select id="wChainSel" onchange="document.getElementById('hChainSel').value=this.value">
-                <option value="public" selected>Public Signet (realistic test network)</option>
-                <option value="signet">Local Signet (PC test chain)</option>
-                <option value="regtest">Regtest (local dev)</option>
+                <option value="regtest" selected>Regtest — fastest for testing (auto-starts local bitcoind)</option>
+                <option value="signet">Local Signet — 20s PoW test chain (auto-starts local bitcoind)</option>
+                <option value="public">Public Signet — connects to your running Windows bitcoind</option>
               </select>
             </div>
           </div>
 
           <details class="explainer" style="margin-top:0;">
-            <summary>Advanced Bitcoin Core settings (optional) ▾</summary>
+            <summary>Advanced: connect to an existing Bitcoin Core node (optional) ▾</summary>
             <div class="exp-body">
               <div class="field" style="margin-bottom:8px;">
-                <label for="wWalletIn">Wallet name</label>
-                <input id="wWalletIn" type="text" value="bitaid" oninput="document.getElementById('hWalletInput').value=this.value" />
-              </div>
-              <div class="field" style="margin-bottom:8px;">
-                <label for="wRpcIn">Custom RPC URL (leave blank to auto-detect)</label>
-                <input id="wRpcIn" type="text" placeholder="http://user:pass@127.0.0.1:38332" oninput="document.getElementById('hRpcInput').value=this.value" />
+                <label for="wRpcIn">Custom Bitcoin Core RPC URL (leave blank to auto-detect)</label>
+                <input id="wRpcIn" type="text" placeholder="Leave blank — auto-started for Regtest / Local Signet" oninput="document.getElementById('hRpcInput').value=this.value" />
+                <span style="font-size:11px;color:var(--muted);">Your Home Node uses Bitcoin Core <strong>only to audit the blockchain trustlessly</strong> — it never asks for or imports your cold-storage wallet keys (Spec §7.1).</span>
               </div>
             </div>
           </details>
 
-          <div style="margin-bottom:12px;">
-            <button class="btn btn-primary" style="width:100%;" onclick="homeStart()">Start Home Node</button>
+          <div style="margin-bottom:12px;" class="row">
+            <button class="btn btn-primary" id="wStartBtn" style="flex:1;" onclick="homeStartFromWizard()">Start Home Node</button>
+            <button class="btn btn-outline" onclick="homeStop()">Stop</button>
           </div>
 
           <div class="check-item"><span>Bitcoin Core Full Node</span><span id="wChkBtc" style="color:var(--muted);">Checking…</span></div>
           <div class="check-item"><span>Private Tor Address (.onion)</span><span id="wChkTor" style="color:var(--muted);">Waiting…</span></div>
           <div class="check-item"><span>Bitaid Home Core Daemon</span><span id="wChkCore" style="color:var(--muted);">Waiting…</span></div>
+
+          <div id="wStartLog" class="terminal" style="height:115px;margin-top:10px;display:none;"></div>
 
           <div class="wiz-foot">
             <button class="btn btn-outline" onclick="goWizard(2)">‹ Back</button>
@@ -595,12 +645,13 @@
         <!-- STEP 5: SAFETY LIMITS (2-OF-2 GUARDRAILS) -->
         <div class="wiz-step" id="wiz-5">
           <h2 class="wiz-title">Set Your Safety Limits</h2>
-          <p class="wiz-lead">Your Home Node will only auto-co-sign requests from your phone that match the Bitcoin log <strong>and</strong> stay within these limits.</p>
+          <p class="wiz-lead" id="wLimLead">Your Home Node auto-co-signs requests from your phone only when they match the Bitcoin log <strong>and</strong> stay within your area and hours.</p>
 
           <div class="row" style="margin-bottom:10px;">
-            <div class="field">
-              <label for="wMaxSats">Max Amount per Case (sats)</label>
-              <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
+            <div class="field" id="wMinOfferField">
+              <label for="wMinOfferSats">Min Caller Offer / Deposit Floor (sats)</label>
+              <input id="wMinOfferSats" type="number" min="0" step="10000" value="0" />
+              <span style="font-size:11px;color:var(--muted);">Minimum caller deposit/bounty to accept (floor → anything higher is welcome; 0 = any).</span>
             </div>
             <div class="field">
               <label for="wRadiusKm">Max Operating Radius (km)</label>
@@ -612,6 +663,17 @@
             <div class="field"><label for="wHoursEnd">Active Until</label><input id="wHoursEnd" type="text" value="23:59" /></div>
           </div>
 
+          <details class="explainer" style="margin-top:4px;">
+            <summary>Advanced: auto-co-sign exposure gate (optional — for multi-bond / large setups) ▾</summary>
+            <div class="exp-body">
+              <div class="field" style="margin-bottom:4px;">
+                <label for="wMaxSats" id="wMaxSatsLbl">Auto-Co-Sign Bond Limit (sats)</label>
+                <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
+                <span style="font-size:11px;color:var(--muted);" id="wMaxSatsHint">Does <strong>not</strong> lower protocol forfeiture tiers — it only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.</span>
+              </div>
+            </div>
+          </details>
+
           <div class="wiz-foot">
             <button class="btn btn-outline" onclick="goWizard(4)">‹ Back</button>
             <button class="btn btn-primary" onclick="saveWizardLimitsAndNext()">Save Limits &amp; Continue →</button>
@@ -621,15 +683,15 @@
         <!-- STEP 6: FUND BOND / ESCROW ADDRESS -->
         <div class="wiz-step" id="wiz-6">
           <h2 class="wiz-title" id="wFundTitle">Fund Your Bond / Escrow</h2>
-          <p class="wiz-lead" id="wFundLead">Your Phone key + this Home Node key + the Oracle's threshold key coordinate a unique address for your bond or escrow. Your coins stay under your pre-signed rules and can be withdrawn whenever no case is open.</p>
+          <p class="wiz-lead" id="wFundLead">Your Phone key + this Home Node key + the Oracle's threshold key coordinate a unique non-custodial escrow address. You fund it directly from <strong>your own external wallet or cold storage</strong> — this Home Node never imports your cold wallet keys.</p>
 
           <div class="stat-row">
-            <div class="stat"><div class="stat-k">Wallet Confirmed</div><div class="stat-v" id="wWizBal">—</div></div>
+            <div class="stat"><div class="stat-k">Prototype Test Balance</div><div class="stat-v" id="wWizBal">—</div></div>
             <div class="stat"><div class="stat-k">Bond-Ready Coins</div><div class="stat-v" id="wWizUtxos">—</div></div>
           </div>
 
           <div class="row" style="margin-bottom:12px;">
-            <button class="btn btn-primary" onclick="wizardNewAddress()">Show Deposit Address &amp; QR</button>
+            <button class="btn btn-primary" onclick="wizardNewAddress()">Show Test Deposit Address &amp; QR</button>
             <button class="btn btn-outline" onclick="refreshHomeWallet()">Refresh Balance</button>
           </div>
 
@@ -644,7 +706,7 @@
           </div>
 
           <p style="font-size:12px;color:var(--muted);margin:8px 0 0;">
-            <em>Note:</em> Once funded with test coins, your node uses them automatically for bonds/escrows. Interactive step-by-step manual transaction co-signing for each funding output is on the roadmap next.
+            <em>Prototype note:</em> On test chains, a local test wallet on <code>bitcoind</code> handles funding automatically so you can test end-to-end quickly. In production, this step outputs the coordinated 2-of-2 / 2-of-3 + Oracle Taproot address for you to fund directly from your own cold storage / external wallet.
           </p>
 
           <div class="wiz-foot">
@@ -1048,6 +1110,7 @@ function renderWizard() {
       document.getElementById('wiz-' + i).classList.toggle('active', i === wizStep);
     }
     selectWizRole(wizRole, true);
+    if (wizStep === 3) refreshHomePrereqs();
     if (wizStep === 6) refreshHomeWallet();
   } else {
     wizEl.style.display = 'none';
@@ -1057,9 +1120,10 @@ function renderWizard() {
 }
 
 function openWizard(step) {
-  switchMode('home');
+  localStorage.removeItem('bitaid_setup_done');
   wizardOpen = true;
   wizStep = step || 1;
+  switchMode('home');
   renderWizard();
 }
 
@@ -1082,6 +1146,14 @@ function selectWizRole(role, silent) {
   document.getElementById('wRoleResp').classList.toggle('selected', role === 'responder');
   document.getElementById('wRoleCall').classList.toggle('selected', role === 'caller');
   const isCall = role === 'caller';
+  const minField = document.getElementById('wMinOfferField');
+  if (minField) minField.style.display = isCall ? 'none' : 'flex';
+  const maxLbl = document.getElementById('wMaxSatsLbl');
+  if (maxLbl) maxLbl.textContent = isCall ? 'Auto-Co-Sign Escrow Limit (sats)' : 'Auto-Co-Sign Bond Limit (sats)';
+  const maxHint = document.getElementById('wMaxSatsHint');
+  if (maxHint) maxHint.innerHTML = isCall
+    ? 'Does <strong>not</strong> change escrow rules — only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.'
+    : 'Does <strong>not</strong> lower protocol forfeiture tiers — only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.';
   document.getElementById('wFundTitle').textContent = isCall
     ? 'Fund Your Caller Escrow Address'
     : 'Fund Your Responder Bond';
@@ -1095,7 +1167,17 @@ function saveWizardLimitsAndNext() {
   document.getElementById('pRadiusKm').value = document.getElementById('wRadiusKm').value;
   document.getElementById('pStart').value = document.getElementById('wHoursStart').value;
   document.getElementById('pEnd').value = document.getElementById('wHoursEnd').value;
-  saveHomePolicy();
+  apiPost('/api/home/policy', {
+    cosign_mode: document.getElementById('pModeSel').value,
+    min_offer_sats: parseInt(document.getElementById('wMinOfferSats').value, 10) || 0,
+    max_amount_sats: parseInt(document.getElementById('wMaxSats').value, 10) || 1000000,
+    area_radius_km: parseFloat(document.getElementById('wRadiusKm').value) || 15,
+    area_lat: parseFloat(document.getElementById('pLat').value) || 13.6929,
+    area_lon: parseFloat(document.getElementById('pLon').value) || -89.2182,
+    hours_start: document.getElementById('wHoursStart').value.trim() || '00:00',
+    hours_end: document.getElementById('wHoursEnd').value.trim() || '23:59',
+    require_log_match: true,
+  });
   goWizard(6);
 }
 
@@ -1146,6 +1228,132 @@ async function apiPost(url, payload, onDone) {
 }
 
 // ==================== HOME NODE ====================
+async function refreshHomePrereqs() {
+  const el = document.getElementById('wPrereqList');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/home/prereqs');
+    const p = await res.json();
+    if (!p.wsl_ok) {
+      el.innerHTML = `<div style="color:#ef5350;">WSL / Linux shell not available: ${p.error || 'Run <code>wsl --install</code> in Windows PowerShell first.'}</div>`;
+      return;
+    }
+    const items = [
+      {
+        id: 'bitcoind',
+        label: 'Bitcoin Core 31.1',
+        info: p.bitcoind,
+        url: 'https://bitcoincore.org/en/download/',
+        linkText: 'bitcoincore.org',
+        verifyTip: 'Verify SHA-256 against SHA256SUMS + GPG signature (auto-installer checks SHA256SUMS).',
+      },
+      {
+        id: 'tor',
+        label: 'Tor (private .onion)',
+        info: p.tor,
+        url: 'https://community.torproject.org/onion-services/setup/install/',
+        linkText: 'torproject.org',
+        verifyTip: 'Install via signed distro repo: sudo apt-get install -y tor',
+        aptCmd: 'sudo apt-get update && sudo apt-get install -y tor',
+      },
+      {
+        id: 'qrencode',
+        label: 'QR Generator (qrencode)',
+        info: p.qrencode,
+        url: 'https://fukuchi.org/works/qrencode/',
+        linkText: 'qrencode',
+        verifyTip: 'Install via signed distro repo: sudo apt-get install -y qrencode',
+        aptCmd: 'sudo apt-get install -y qrencode',
+      },
+      {
+        id: 'bitaid_node',
+        label: 'Bitaid Node binary',
+        info: p.bitaid_node,
+        url: 'https://github.com/FaithStandard/Bitaid-prototype',
+        linkText: 'GitHub source',
+        verifyTip: 'Verify git commit and build from source: cargo build --release -p bitaid-node',
+      },
+    ];
+    const renderPrereqRow = (item) => {
+      const ok = Boolean(item.info && item.info.ok);
+      const curPath = (item.info && (item.info.path || item.info.override)) || '';
+      let actionHtml = '';
+      if (!ok && item.info && item.info.can_install) {
+        const btnLbl = item.id === 'bitcoind' ? 'Auto-Install' : 'Build';
+        actionHtml = `<button class="btn btn-primary btn-sm" onclick="installHomePrereq('${item.id}')">${btnLbl}</button>`;
+      } else if (!ok && item.aptCmd) {
+        actionHtml = `<button class="btn btn-outline btn-sm" onclick="navigator.clipboard.writeText('${item.aptCmd}').then(()=>showToast('Copied apt command'))">Copy cmd</button>`;
+      }
+      const safePath = curPath.replace(/"/g, '&quot;');
+      return `<div class="check-item" style="margin-bottom:8px;background:var(--card);flex-direction:column;align-items:stretch;gap:6px;">
+        <div class="row" style="justify-content:space-between;align-items:flex-start;width:100%;">
+          <div style="flex:1;padding-right:10px;">
+            <div>
+              <strong>${item.label}</strong>
+              · <a href="${item.url}" target="_blank" rel="noopener noreferrer" class="warn-link">${item.linkText} ↗<span class="warn-tip"><span class="warn-badge">/!\\</span><strong>Double-check link source &amp; verify checksums</strong><br/>${item.verifyTip}</span></a>
+            </div>
+            <div style="font-size:11px;color:var(--muted);font-weight:400;margin-top:2px;">
+              ${ok ? ((item.info && item.info.detail) || 'Installed') : item.verifyTip}
+            </div>
+          </div>
+          <div class="row" style="gap:6px;flex-shrink:0;">
+            <span style="color:${ok ? 'var(--green)' : 'var(--orange)'};font-weight:700;">${ok ? '✓ Ready' : '○ Missing'}</span>
+            ${actionHtml}
+          </div>
+        </div>
+        <div class="row" style="gap:6px;width:100%;">
+          <input id="pPath_${item.id}" type="text" value="${safePath}" placeholder="Folder or binary path if installed elsewhere (paste &amp; click Locate)" style="flex:1;font-family:var(--mono);font-size:11px;padding:5px 8px;" />
+          <button class="btn btn-outline btn-sm" onclick="savePrereqPath('${item.id}')">Locate</button>
+        </div>
+      </div>`;
+    };
+
+    const btcItem = items[0];
+    const bundledItems = items.slice(1);
+    const bundledOk = bundledItems.every(x => x.info && x.info.ok);
+    const bundledHtml = bundledOk ? '' : `
+      <details style="margin-top:6px;" open>
+        <summary style="cursor:pointer;font-size:11px;font-weight:700;color:var(--orange);">
+          ⚠ Dev source-repo check: missing local runtime component ▾
+        </summary>
+        <div style="margin-top:8px;">
+          ${bundledItems.map(renderPrereqRow).join('')}
+        </div>
+      </details>
+    `;
+    el.innerHTML = renderPrereqRow(btcItem) + bundledHtml;
+  } catch (_) {
+    el.textContent = 'Could not check requirements.';
+  }
+}
+
+function savePrereqPath(id) {
+  const inp = document.getElementById('pPath_' + id);
+  if (!inp) return;
+  apiPost('/api/home/prereq-path', { id, path: inp.value.trim() }, () => { refreshHomePrereqs(); });
+}
+
+function installHomePrereq(target) {
+  const box = document.getElementById('wStartLog');
+  if (box) {
+    box.style.display = 'block';
+    box.style.borderColor = 'var(--orange)';
+    box.textContent = 'Installing ' + target + '…';
+  }
+  apiPost('/api/home/install', { target }, () => { refreshHome(); });
+}
+
+function homeStartFromWizard() {
+  document.getElementById('hChainSel').value = document.getElementById('wChainSel').value;
+  document.getElementById('hRpcInput').value = document.getElementById('wRpcIn').value.trim();
+  const box = document.getElementById('wStartLog');
+  if (box) {
+    box.style.display = 'block';
+    box.style.borderColor = 'var(--orange)';
+    box.textContent = 'Starting Home Node (' + document.getElementById('hChainSel').value + ')…';
+  }
+  homeStart();
+}
 function homeStart() {
   apiPost('/api/home/start', {
     chain: document.getElementById('hChainSel').value,
@@ -1289,8 +1497,29 @@ async function fetchHomeStatus() {
         const last = (s.action.tail || []).slice(-1)[0] || '';
         banner.textContent = `Running: ${s.action.name} — ${last}`;
         banner.classList.add('show');
+      } else if (s.action && s.action.state === 'error') {
+        const last = (s.action.tail || []).filter(l => l.trim() && !l.startsWith('[exit')).slice(-1)[0] || 'Check logs';
+        banner.textContent = `Failed (${s.action.name}): ${last}`;
+        banner.classList.add('show');
       } else {
         banner.classList.remove('show');
+      }
+      // Mirror live startup progress or error right inside Step 3 of the wizard
+      const wLog = document.getElementById('wStartLog');
+      if (wLog && s.action && s.action.tail && s.action.tail.length) {
+        wLog.style.display = 'block';
+        wLog.textContent = s.action.tail.join('\n');
+        wLog.scrollTop = wLog.scrollHeight;
+        wLog.style.borderColor = s.action.state === 'error'
+          ? 'var(--red)'
+          : (s.action.state === 'done' && s.core_running ? 'var(--green)' : 'var(--orange)');
+      }
+      const wBtn = document.getElementById('wStartBtn');
+      if (wBtn) {
+        wBtn.disabled = Boolean(s.action && s.action.state === 'running');
+        wBtn.textContent = (s.action && s.action.state === 'running')
+          ? 'Starting…'
+          : (s.core_running ? 'Restart Home Node' : 'Start Home Node');
       }
     }
 

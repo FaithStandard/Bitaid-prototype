@@ -125,25 +125,24 @@ class CoreController:
         )
 
     def _run_sh(self, cmd: str, timeout: int = 12) -> Tuple[int, str]:
-        full_cmd = self._wrap_repo_cmd(cmd)
+        # Pass UTF-8 LF-only bytes via stdin (`bash -l -s`) so Windows never injects CR (\r) or mangles quotes.
+        full_bytes = ("set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n").replace("\r\n", "\n").encode("utf-8")
         if IS_WINDOWS:
-            argv = ["wsl.exe", "bash", "-lc", full_cmd]
+            argv = ["wsl.exe", "bash", "-l", "-s"]
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
-            argv = ["bash", "-lc", full_cmd]
+            argv = ["bash", "-l", "-s"]
             creationflags = 0
         try:
             res = subprocess.run(
                 argv,
+                input=full_bytes,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=timeout,
                 creationflags=creationflags,
             )
-            return res.returncode, res.stdout
+            return res.returncode, res.stdout.decode("utf-8", errors="replace")
         except subprocess.TimeoutExpired:
             return 124, "Timed out waiting for shell command"
         except FileNotFoundError as exc:
@@ -162,29 +161,29 @@ class CoreController:
             self.action_exit_code = None
 
         def worker() -> None:
-            full_cmd = self._wrap_repo_cmd(cmd)
+            full_bytes = ("set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n").replace("\r\n", "\n").encode("utf-8")
             if IS_WINDOWS:
-                argv = ["wsl.exe", "bash", "-lc", full_cmd]
+                argv = ["wsl.exe", "bash", "-l", "-s"]
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             else:
-                argv = ["bash", "-lc", full_cmd]
+                argv = ["bash", "-l", "-s"]
                 creationflags = 0
             try:
                 proc = subprocess.Popen(
                     argv,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
                     creationflags=creationflags,
                 )
+                assert proc.stdin is not None
+                proc.stdin.write(full_bytes)
+                proc.stdin.close()
                 with self.lock:
                     self.active_proc = proc
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    cleaned = line.rstrip("\r\n")
+                for raw_line in proc.stdout:
+                    cleaned = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                     with self.lock:
                         self.action_lines.append(cleaned)
                         if len(self.action_lines) > 600:
@@ -387,6 +386,7 @@ fi
     def _home_script_cmd(self, subcmd: str, env_vars: Optional[Dict[str, str]] = None) -> str:
         # Use local repo's home_node.sh if ~/Bitaid-prototype hasn't pulled it yet,
         # while preferring the compiled release binary from ~/Bitaid-prototype.
+        # Strip CR (\r) via `tr -d '\r'` so Windows CRLF checkouts never break WSL sh.
         local_script_wsl = win_to_wsl_path(self.repo_dir / "scripts" / "home_node.sh")
         env_prefix = ""
         if env_vars:
@@ -394,10 +394,10 @@ fi
             if parts:
                 env_prefix = " ".join(parts) + " "
         return (
-            f'HS="scripts/home_node.sh"; [ -f "$HS" ] || HS={shlex.quote(local_script_wsl)}; '
+            f'HS={shlex.quote(local_script_wsl)}; [ -f "$HS" ] || HS="scripts/home_node.sh"; '
             f'NB="target/release/bitaid-node"; '
             f'[ -x "$HOME/Bitaid-prototype/target/release/bitaid-node" ] && NB="$HOME/Bitaid-prototype/target/release/bitaid-node"; '
-            f'BITAID_NODE_BIN="$NB" {env_prefix}sh "$HS" {subcmd}'
+            f'tr -d "\\r" < "$HS" | BITAID_NODE_BIN="$NB" {env_prefix}sh -s -- {subcmd}'
         )
 
     def get_home_status(self) -> Dict[str, Any]:
@@ -489,9 +489,146 @@ fi
         proofs = [ln for ln in lines if re.search(r"light|pair|link up|link down|checkpoint|anchor|proof", ln, re.I)][-60:]
         return {"lines": lines, "proofs": proofs}
 
+    def get_home_prereqs(self) -> Dict[str, Any]:
+        probe = r"""
+python3 - <<'PY'
+import json, os, shutil, subprocess
+home = os.path.expanduser("~")
+paths_file = os.path.join(home, ".bitaid-home", "paths.json")
+overrides = {}
+if os.path.isfile(paths_file):
+    try:
+        loaded = json.load(open(paths_file, encoding="utf-8"))
+        if isinstance(loaded, dict):
+            overrides = {k: str(v).strip() for k, v in loaded.items() if v}
+    except Exception:
+        pass
+
+def resolve_bin(key, exe_name, defaults):
+    ov = overrides.get(key, "")
+    candidates = []
+    if ov:
+        ov_exp = os.path.expanduser(ov)
+        if os.path.isdir(ov_exp):
+            candidates.append(os.path.join(ov_exp, exe_name))
+        candidates.append(ov_exp)
+    candidates.extend(defaults)
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.abspath(c)
+    return ""
+
+def run_ver(cmd):
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=4)
+        return out.splitlines()[0].strip() if out.strip() else "ok"
+    except Exception:
+        return ""
+
+btc = resolve_bin("bitcoind", "bitcoind", [os.path.join(home, "bitcoin-31.1/bin/bitcoind"), shutil.which("bitcoind") or ""])
+btc_ver = run_ver([btc, "-version"]) if btc else ""
+tor = resolve_bin("tor", "tor", [shutil.which("tor") or ""])
+tor_ver = run_ver([tor, "--version"]) if tor else ""
+qr = resolve_bin("qrencode", "qrencode", [shutil.which("qrencode") or ""])
+qr_ver = run_ver([qr, "--version"]) if qr else ""
+node_bin = resolve_bin("bitaid_node", "bitaid-node", [
+    os.path.join(home, "Bitaid-prototype/target/release/bitaid-node"),
+    "target/release/bitaid-node",
+    "target/debug/bitaid-node",
+])
+cargo = shutil.which("cargo") or (os.path.join(home, ".cargo/bin/cargo") if os.path.isfile(os.path.join(home, ".cargo/bin/cargo")) else "")
+print(json.dumps({
+    "wsl_ok": True,
+    "bitcoind": {"ok": bool(btc), "path": btc, "override": overrides.get("bitcoind", ""), "detail": btc_ver or "Not installed (Bitcoin Core 31.1)", "can_install": True},
+    "tor": {"ok": bool(tor), "path": tor, "override": overrides.get("tor", ""), "detail": tor_ver or "Not installed — run: sudo apt-get install -y tor", "can_install": False},
+    "qrencode": {"ok": bool(qr), "path": qr, "override": overrides.get("qrencode", ""), "detail": qr_ver or "Not installed — run: sudo apt-get install -y qrencode", "can_install": False},
+    "bitaid_node": {"ok": bool(node_bin), "path": node_bin, "override": overrides.get("bitaid_node", ""), "detail": (os.path.basename(node_bin) + " ready") if node_bin else "Not built yet", "can_install": bool(cargo)},
+}))
+PY
+"""
+        rc, out = self._run_sh(probe, timeout=10)
+        if rc == 0:
+            for line in reversed(out.splitlines()):
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        return json.loads(s)
+                    except json.JSONDecodeError:
+                        pass
+        return {
+            "wsl_ok": False,
+            "error": out.strip()[:240] or "WSL / bash not available",
+            "bitcoind": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
+            "tor": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
+            "qrencode": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
+            "bitaid_node": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
+        }
+
+    def save_prereq_path(self, key: str, path_val: str) -> Tuple[bool, str]:
+        if key not in ("bitcoind", "tor", "qrencode", "bitaid_node"):
+            return False, "Invalid prerequisite key"
+        cleaned = path_val.strip()
+        if cleaned and not re.match(r"^[~a-zA-Z0-9_./:\\ -]+$", cleaned):
+            return False, "Invalid characters in path"
+        # Convert Windows C:\... path to /mnt/c/... if user pasted a Windows path
+        if len(cleaned) >= 2 and cleaned[1] == ":":
+            cleaned = f"/mnt/{cleaned[0].lower()}" + cleaned[2:].replace("\\", "/")
+        payload_b64 = base64.b64encode(json.dumps({"key": key, "path": cleaned}).encode("utf-8")).decode("ascii")
+        cmd = (
+            f'mkdir -p "$HOME/.bitaid-home" && python3 - {shlex.quote(payload_b64)} <<\'PY\'\n'
+            'import base64, json, os, sys\n'
+            'req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))\n'
+            'p = os.path.expanduser("~/.bitaid-home/paths.json")\n'
+            'data = {}\n'
+            'if os.path.isfile(p):\n'
+            '    try: data = json.load(open(p, encoding="utf-8"))\n'
+            '    except Exception: data = {}\n'
+            'if req["path"]: data[req["key"]] = req["path"]\n'
+            'else: data.pop(req["key"], None)\n'
+            'json.dump(data, open(p, "w", encoding="utf-8"), indent=2)\n'
+            'print("SAVED")\n'
+            'PY'
+        )
+        rc, out = self._run_sh(cmd, timeout=8)
+        if rc == 0 and "SAVED" in out:
+            return True, f"Updated location for {key}" if cleaned else f"Cleared custom path for {key}"
+        return False, out.strip()[:200] or "Failed to save path"
+
+    def install_prereq(self, target: str) -> Tuple[bool, str]:
+        if target == "bitcoind":
+            cmd = r"""
+set -e
+V=31.1
+F="bitcoin-$V-x86_64-linux-gnu.tar.gz"
+T=$(mktemp -d)
+echo "Downloading Bitcoin Core $V + SHA256SUMS..."
+curl -fSL "https://bitcoincore.org/bin/bitcoin-core-$V/$F" -o "$T/$F"
+curl -fSL "https://bitcoincore.org/bin/bitcoin-core-$V/SHA256SUMS" -o "$T/SHA256SUMS"
+echo "Verifying SHA-256 checksum..."
+(cd "$T" && grep " $F$" SHA256SUMS | sha256sum -c -)
+echo "Extracting to $HOME/bitcoin-$V ..."
+python3 -c "import tarfile,sys; tarfile.open(sys.argv[1]).extractall(sys.argv[2])" "$T/$F" "$HOME"
+chmod +x "$HOME/bitcoin-$V/bin/"* "$HOME/bitcoin-$V/libexec/"* 2>/dev/null || true
+rm -rf "$T"
+"$HOME/bitcoin-$V/bin/bitcoind" -version | head -1
+echo "BITCOIN_CORE_INSTALLED"
+"""
+            return self.start_async_action("Install Bitcoin Core 31.1", cmd)
+        if target == "bitaid_node":
+            cmd = r"""
+set -e
+. "$HOME/.cargo/env" 2>/dev/null || true
+echo "Building bitaid-node (release)..."
+cargo build --release -p bitaid-node
+echo "BITAID_NODE_BUILT"
+"""
+            return self.start_async_action("Build bitaid-node (release)", cmd)
+        return False, f"Unknown prerequisite: {target}"
+
     def get_home_policy(self) -> Dict[str, Any]:
         default_policy = {
             "cosign_mode": "auto_within_limits",
+            "min_offer_sats": 0,
             "max_amount_sats": 1000000,
             "area_lat": 13.6929,
             "area_lon": -89.2182,
@@ -517,6 +654,7 @@ fi
                 mode = "auto_within_limits"
             policy = {
                 "cosign_mode": mode,
+                "min_offer_sats": max(0, min(int(body.get("min_offer_sats", 0)), 100_000_000)),
                 "max_amount_sats": max(1000, min(int(body.get("max_amount_sats", 1000000)), 100_000_000)),
                 "area_lat": max(-90.0, min(float(body.get("area_lat", 13.6929)), 90.0)),
                 "area_lon": max(-180.0, min(float(body.get("area_lon", -89.2182)), 180.0)),
@@ -649,6 +787,10 @@ def make_handler(ctrl: CoreController, port: int):
 
             if path == "/api/home/policy":
                 self._send_json(ctrl.get_home_policy())
+                return
+
+            if path == "/api/home/prereqs":
+                self._send_json(ctrl.get_home_prereqs())
                 return
 
             if path == "/api/home/logs":
@@ -834,6 +976,22 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/policy":
                 ok, msg, pol = ctrl.save_home_policy(body)
                 self._send_json({"ok": ok, "message": msg, "policy": pol}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/install":
+                target = str(body.get("target", "")).strip()
+                if target not in ("bitcoind", "bitaid_node"):
+                    self._send_json({"ok": False, "message": "Invalid install target"}, HTTPStatus.BAD_REQUEST)
+                    return
+                ok, msg = ctrl.install_prereq(target)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/home/prereq-path":
+                key = str(body.get("id", "")).strip()
+                pval = str(body.get("path", "")).strip()
+                ok, msg = ctrl.save_prereq_path(key, pval)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
