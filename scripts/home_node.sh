@@ -164,13 +164,13 @@ start)
     fi
   fi
 
-  # Stop any prior home-core process cleanly
+  # Stop any prior Core process holding port 7700 (including an old core-pc from PC_20)
   if [ -f "$HOME_DIR/core.pid" ]; then
     OLD_PID=$(cat "$HOME_DIR/core.pid" 2>/dev/null || true)
     [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null || true
     rm -f "$HOME_DIR/core.pid"
   fi
-  pkill -f "bitaid-node --role core --name home-core" 2>/dev/null || true
+  pkill -f "bitaid-node --role core" 2>/dev/null || true
   sleep 1
 
   # Bring up Tor hidden service ONLY for this Home Core (7700) and optional test-chain wallet RPC
@@ -211,12 +211,15 @@ start)
   rm -f "$HOME_DIR/core.pub"
   nohup "$NODE_BIN" --role core --name home-core --listen-gossip 127.0.0.1:7700 \
     >/dev/null 2>"$HOME_DIR/home_core.log" </dev/null &
-  echo $! > "$HOME_DIR/core.pid"
+  CORE_PID=$!
+  echo "$CORE_PID" > "$HOME_DIR/core.pid"
 
   for _ in $(seq 1 20); do
+    kill -0 "$CORE_PID" 2>/dev/null || { echo "HOME_CORE_EXITED:"; tail -10 "$HOME_DIR/home_core.log"; exit 1; }
     [ -s "$HOME_DIR/core.pub" ] && break
     sleep 1
   done
+  kill -0 "$CORE_PID" 2>/dev/null || { echo "HOME_CORE_EXITED:"; tail -10 "$HOME_DIR/home_core.log"; exit 1; }
   write_pair_qr "$PAIR_TOK"
   echo "HOME_NODE_READY chain=$CHAIN height=$H onion=$ONION wallet=$WALLET"
   ;;
