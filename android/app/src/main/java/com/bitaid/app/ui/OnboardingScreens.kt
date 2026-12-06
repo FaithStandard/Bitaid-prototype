@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -244,8 +245,11 @@ fun RoleChoiceScreen(
 
 @Composable
 private fun EscrowChestDiagram() {
+    // Same drawing as core-app/ui.html (viewBox 360 x 112, labels below in Compose).
+    // Ink follows the theme (BitaidDark is the text colour); the user's key, glow and keyholes are orange.
     val ink = BitaidDark
     val glow = BitaidOrange
+    val p = remember { EscrowChestPaths() }
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -253,113 +257,38 @@ private fun EscrowChestDiagram() {
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(104.dp),
+                .aspectRatio(360f / 112f),
         ) {
-            val w = size.width
-            val h = size.height
-            val cx = w * 0.5f
-            val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-            val thin = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-
-            // Warm glow inside cracked-open chest
-            drawCircle(
+            val s = size.width / 360f
+            drawOval(
                 brush = Brush.radialGradient(
-                    colors = listOf(glow.copy(alpha = 0.42f), glow.copy(alpha = 0.0f)),
-                    center = Offset(cx, h * 0.52f),
-                    radius = h * 0.42f,
+                    0f to glow.copy(alpha = 0.55f),
+                    0.55f to glow.copy(alpha = 0.16f),
+                    1f to glow.copy(alpha = 0f),
+                    center = Offset(180f * s, 66f * s),
+                    radius = 70f * s,
                 ),
-                radius = h * 0.42f,
-                center = Offset(cx, h * 0.52f),
+                topLeft = Offset(110f * s, 22f * s),
+                size = androidx.compose.ui.geometry.Size(140f * s, 88f * s),
             )
-
-            // Light rays shining upward from the cracked lid
-            val rays = listOf(-0.18f to 0.24f, -0.09f to 0.16f, 0.09f to 0.16f, 0.18f to 0.24f)
-            rays.forEach { (dx, topY) ->
-                drawLine(
-                    color = glow,
-                    start = Offset(cx + w * dx * 0.45f, h * 0.46f),
-                    end = Offset(cx + w * dx * 0.85f, h * topY),
-                    strokeWidth = 1.6.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
+            withTransform({ scale(s, s, pivot = Offset.Zero) }) {
+                val st = Stroke(width = 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val rs = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                drawPath(p.rays, glow.copy(alpha = 0.9f), style = rs)
+                drawPath(p.hourglass, ink, style = st)
+                drawPath(p.sandBottom, glow)
+                drawPath(p.sandTop, glow.copy(alpha = 0.55f))
+                drawPath(p.lid, ink, style = st)
+                drawLine(glow, Offset(138f, 59f), Offset(222f, 59f), strokeWidth = 3.2f, cap = StrokeCap.Round)
+                drawPath(p.body, ink, style = st)
+                drawPath(p.keyholes, glow)
+                drawPath(p.hand, ink, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(p.key, glow, style = st)
+                withTransform({ scale(-1f, 1f, pivot = Offset(180f, 0f)) }) {
+                    drawPath(p.hand, ink, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(p.key, ink, style = st)
+                }
             }
-
-            // Hourglass (timelock) on top of chest
-            val hgTop = h * 0.08f
-            val hgBot = h * 0.34f
-            val hgMid = (hgTop + hgBot) * 0.5f
-            val hgHalf = h * 0.095f
-            drawLine(ink, Offset(cx - hgHalf, hgTop), Offset(cx + hgHalf, hgTop), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(ink, Offset(cx - hgHalf, hgBot), Offset(cx + hgHalf, hgBot), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            val hgPath = Path().apply {
-                moveTo(cx - hgHalf * 0.85f, hgTop)
-                lineTo(cx + hgHalf * 0.85f, hgTop)
-                lineTo(cx, hgMid)
-                close()
-                moveTo(cx, hgMid)
-                lineTo(cx + hgHalf * 0.85f, hgBot)
-                lineTo(cx - hgHalf * 0.85f, hgBot)
-                close()
-            }
-            drawPath(hgPath, color = ink, style = thin)
-            // Sand inside bottom bulb
-            val sandPath = Path().apply {
-                moveTo(cx, hgMid + (hgBot - hgMid) * 0.38f)
-                lineTo(cx + hgHalf * 0.55f, hgBot - 1.dp.toPx())
-                lineTo(cx - hgHalf * 0.55f, hgBot - 1.dp.toPx())
-                close()
-            }
-            drawPath(sandPath, color = glow)
-
-            // Chest base + semi-open lid
-            val chestW = h * 0.72f
-            val chestL = cx - chestW * 0.5f
-            val chestTop = h * 0.54f
-            val chestH = h * 0.36f
-            // Slightly tilted open lid
-            val lidPath = Path().apply {
-                moveTo(chestL, chestTop - h * 0.04f)
-                lineTo(chestL + chestW * 0.08f, chestTop - h * 0.16f)
-                lineTo(chestL + chestW * 0.92f, chestTop - h * 0.16f)
-                lineTo(chestL + chestW, chestTop - h * 0.04f)
-                close()
-            }
-            drawPath(lidPath, color = ink, style = stroke)
-            // Glowing crack between lid and base
-            drawLine(glow, Offset(chestL + 3.dp.toPx(), chestTop - h * 0.015f), Offset(chestL + chestW - 3.dp.toPx(), chestTop - h * 0.015f), strokeWidth = 2.5.dp.toPx(), cap = StrokeCap.Round)
-            // Chest body
-            drawRoundRect(
-                color = ink,
-                topLeft = Offset(chestL, chestTop),
-                size = Size(chestW, chestH),
-                cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
-                style = stroke,
-            )
-
-            // Two keyholes on front of chest
-            listOf(cx - chestW * 0.22f, cx + chestW * 0.22f).forEach { kx ->
-                drawCircle(color = glow, radius = 3.2.dp.toPx(), center = Offset(kx, chestTop + chestH * 0.42f))
-                drawLine(glow, Offset(kx, chestTop + chestH * 0.46f), Offset(kx, chestTop + chestH * 0.70f), strokeWidth = 2.2.dp.toPx(), cap = StrokeCap.Round)
-            }
-
-            // Left hand + key (Your Key(s))
-            val lBowX = chestL - h * 0.48f
-            val keyY = chestTop + chestH * 0.48f
-            // Minimalist hand grip arc behind left key
-            drawCircle(color = ink, radius = 7.dp.toPx(), center = Offset(lBowX - 9.dp.toPx(), keyY), style = thin)
-            // Key bow + shaft + teeth pointing right
-            drawCircle(color = glow, radius = 5.5.dp.toPx(), center = Offset(lBowX, keyY), style = stroke)
-            drawLine(glow, Offset(lBowX + 5.5.dp.toPx(), keyY), Offset(chestL - 9.dp.toPx(), keyY), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(glow, Offset(chestL - 15.dp.toPx(), keyY), Offset(chestL - 15.dp.toPx(), keyY + 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(glow, Offset(chestL - 10.dp.toPx(), keyY), Offset(chestL - 10.dp.toPx(), keyY + 4.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-
-            // Right hand + key (Oracle Key)
-            val rBowX = chestL + chestW + h * 0.48f
-            drawCircle(color = ink, radius = 7.dp.toPx(), center = Offset(rBowX + 9.dp.toPx(), keyY), style = thin)
-            drawCircle(color = ink, radius = 5.5.dp.toPx(), center = Offset(rBowX, keyY), style = stroke)
-            drawLine(ink, Offset(rBowX - 5.5.dp.toPx(), keyY), Offset(chestL + chestW + 9.dp.toPx(), keyY), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(ink, Offset(chestL + chestW + 15.dp.toPx(), keyY), Offset(chestL + chestW + 15.dp.toPx(), keyY + 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(ink, Offset(chestL + chestW + 10.dp.toPx(), keyY), Offset(chestL + chestW + 10.dp.toPx(), keyY + 4.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -370,6 +299,40 @@ private fun EscrowChestDiagram() {
             Text("Oracle key", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
         }
     }
+}
+
+/** Path data shared with core-app/ui.html (SVG units, viewBox 360 wide). */
+private class EscrowChestPaths {
+    private fun p(d: String): Path = androidx.compose.ui.graphics.vector.PathParser().parsePathString(d).toPath()
+    val rays = p("M150 60 L128 44 M160 57 L148 36 M200 57 L212 36 M210 60 L232 44 M140 63 L118 58 M220 63 L242 58")
+    val hourglass = p(
+        "M166 6 H194 M166 40 H194 " +
+            "M169 6 V9 C169 17 179 20 179.5 23 C179 26 169 29 169 37 V40 " +
+            "M191 6 V9 C191 17 181 20 180.5 23 C181 26 191 29 191 37 V40",
+    )
+    val sandBottom = p("M173 38 C174 33 178 31 180 30 C182 31 186 33 187 38 Z")
+    val sandTop = p("M175.5 12 H184.5 C183 15 181 16.5 180 17.5 C179 16.5 177 15 175.5 12 Z")
+    val lid = p("M136 56 C136 45 150 41 180 41 C210 41 224 45 224 56 Z M156 42.5 V56 M204 42.5 V56")
+    val body = p(
+        "M140 62 H220 A4 4 0 0 1 224 66 V106 A4 4 0 0 1 220 110 H140 A4 4 0 0 1 136 106 V66 A4 4 0 0 1 140 62 Z " +
+            "M156 62 V110 M204 62 V110 " +
+            "M168 70 H192 A4 4 0 0 1 196 74 V94 A4 4 0 0 1 192 98 H168 A4 4 0 0 1 164 94 V74 A4 4 0 0 1 168 70 Z",
+    )
+    val keyholes = p(
+        "M176.2 80 A3.2 3.2 0 1 1 169.8 80 A3.2 3.2 0 1 1 176.2 80 Z M171.3 81.5 L174.7 81.5 L175.8 90 L170.2 90 Z " +
+            "M190.2 80 A3.2 3.2 0 1 1 183.8 80 A3.2 3.2 0 1 1 190.2 80 Z M185.3 81.5 L188.7 81.5 L189.8 90 L184.2 90 Z",
+    )
+    val hand = p(
+        "M6 96 C14 94 20 90 26 84 C30 80 36 78 42 79 L58 80 C62 80.5 62 85 58 85.5 L48 86 " +
+            "M44 85 L60 86 C64 86.5 64 91 60 91.5 L46 92 " +
+            "M46 92 L58 92.5 C62 93 62 97.5 58 98 L44 98 " +
+            "M44 98 L54 98.5 C57.5 99 57.5 103 54 103.5 L38 104 C30 104 22 102 6 104 " +
+            "M42 79 C46 76 52 74 56 75.5",
+    )
+    val key = p(
+        "M82 89 A8 8 0 1 1 66 89 A8 8 0 1 1 82 89 Z M77 89 A3 3 0 1 1 71 89 A3 3 0 1 1 77 89 Z " +
+            "M82 89 H128 M118 89 V96 H122 V92 M126 89 V95",
+    )
 }
 
 @Composable

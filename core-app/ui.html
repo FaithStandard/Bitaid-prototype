@@ -419,68 +419,71 @@
             <summary>How do two-device keys &amp; non-custodial escrow work? ▾</summary>
             <div class="exp-body">
               <div style="text-align:center;margin:10px 0 12px;">
-                <svg viewBox="0 0 360 124" width="100%" style="max-width:340px;height:auto;" aria-label="Two hands holding keys on either side of a glowing two-keyhole chest with a timelock hourglass on top">
-                  <defs>
-                    <radialGradient id="chestGlow" cx="50%" cy="54%" r="36%">
-                      <stop offset="0%" stop-color="#F7931A" stop-opacity="0.48"/>
-                      <stop offset="100%" stop-color="#F7931A" stop-opacity="0"/>
-                    </radialGradient>
-                  </defs>
-                  <!-- Warm magic glow inside cracked chest -->
-                  <circle cx="180" cy="68" r="52" fill="url(#chestGlow)"/>
-                  <!-- Rays shining out from the semi-open lid -->
-                  <g stroke="#F7931A" stroke-width="2" stroke-linecap="round">
-                    <line x1="158" y1="58" x2="142" y2="34"/>
-                    <line x1="170" y1="54" x2="162" y2="26"/>
-                    <line x1="190" y1="54" x2="198" y2="26"/>
-                    <line x1="202" y1="58" x2="218" y2="34"/>
-                  </g>
-                  <!-- Hourglass (timelock) on top -->
-                  <g stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
-                    <line x1="168" y1="10" x2="192" y2="10"/>
-                    <line x1="168" y1="42" x2="192" y2="42"/>
-                    <path d="M170 10 L190 10 L180 26 Z"/>
-                    <path d="M180 26 L190 42 L170 42 Z"/>
-                  </g>
-                  <path d="M180 31 L187 41 L173 41 Z" fill="#F7931A"/>
-                  <!-- Semi-open chest lid & body -->
-                  <path d="M138 62 L144 48 L216 48 L222 62 Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
-                  <line x1="141" y1="65" x2="219" y2="65" stroke="#F7931A" stroke-width="3" stroke-linecap="round"/>
-                  <rect x="138" y="68" width="84" height="42" rx="6" fill="none" stroke="currentColor" stroke-width="2.2"/>
-                  <!-- Two keyholes -->
-                  <g fill="#F7931A" stroke="#F7931A" stroke-width="2.2" stroke-linecap="round">
-                    <circle cx="162" cy="85" r="3.5"/>
-                    <line x1="162" y1="88" x2="162" y2="98"/>
-                    <circle cx="198" cy="85" r="3.5"/>
-                    <line x1="198" y1="88" x2="198" y2="98"/>
-                  </g>
-                  <!-- Left hand holding Your Key -->
-                  <g stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M16 94 C24 84, 38 82, 46 88 C50 91, 48 98, 42 99 L24 99"/>
-                    <path d="M44 86 C48 82, 54 83, 55 88"/>
-                  </g>
-                  <g stroke="#F7931A" stroke-width="2.3" fill="none" stroke-linecap="round">
-                    <circle cx="62" cy="89" r="7"/>
-                    <line x1="69" y1="89" x2="124" y2="89"/>
-                    <line x1="112" y1="89" x2="112" y2="96"/>
-                    <line x1="120" y1="89" x2="120" y2="94"/>
-                  </g>
-                  <!-- Right hand holding Oracle Key -->
-                  <g stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M344 94 C336 84, 322 82, 314 88 C310 91, 312 98, 318 99 L336 99"/>
-                    <path d="M316 86 C312 82, 306 83, 305 88"/>
-                  </g>
-                  <g stroke="currentColor" stroke-width="2.3" fill="none" stroke-linecap="round">
-                    <circle cx="298" cy="89" r="7"/>
-                    <line x1="291" y1="89" x2="236" y2="89"/>
-                    <line x1="248" y1="89" x2="248" y2="96"/>
-                    <line x1="240" y1="89" x2="240" y2="94"/>
-                  </g>
-                  <!-- Labels -->
-                  <text x="64" y="119" text-anchor="middle" fill="#F7931A" font-size="10" font-weight="700" font-family="sans-serif">Your key(s)</text>
-                  <text x="180" y="119" text-anchor="middle" fill="currentColor" opacity="0.7" font-size="10" font-weight="700" font-family="sans-serif">Timelock + 2-key escrow</text>
-                  <text x="296" y="119" text-anchor="middle" fill="currentColor" font-size="10" font-weight="700" font-family="sans-serif">Oracle key</text>
-                </svg>
+                <svg viewBox="0 0 360 136" width="100%" style="max-width:360px;height:auto;" role="img" aria-label="Your key and the oracle key, held on either side of a glowing two-keyhole chest with a timelock hourglass on top">
+  <defs>
+    <radialGradient id="chestGlow2" cx="50%" cy="46%" r="50%">
+      <stop offset="0%" stop-color="#F7931A" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#F7931A" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#F7931A" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="180" cy="66" rx="70" ry="44" fill="url(#chestGlow2)"/>
+  <g stroke="#F7931A" stroke-width="1.8" stroke-linecap="round" opacity="0.9">
+    <path d="M150 60 L128 44"/><path d="M160 57 L148 36"/><path d="M200 57 L212 36"/><path d="M210 60 L232 44"/>
+    <path d="M140 63 L118 58"/><path d="M220 63 L242 58"/>
+  </g>
+  <g stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M166 6 H194"/><path d="M166 40 H194"/>
+    <path d="M169 6 V9 C169 17 179 20 179.5 23 C179 26 169 29 169 37 V40"/>
+    <path d="M191 6 V9 C191 17 181 20 180.5 23 C181 26 191 29 191 37 V40"/>
+  </g>
+  <path d="M173 38 C174 33 178 31 180 30 C182 31 186 33 187 38 Z" fill="#F7931A"/>
+  <path d="M175.5 12 H184.5 C183 15 181 16.5 180 17.5 C179 16.5 177 15 175.5 12 Z" fill="#F7931A" opacity="0.55"/>
+  <line x1="180" y1="22" x2="180" y2="30" stroke="#F7931A" stroke-width="1.2" stroke-dasharray="1.5 1.8"/>
+  <g stroke="currentColor" stroke-width="2.2" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M136 56 C136 45 150 41 180 41 C210 41 224 45 224 56 Z"/>
+    <path d="M156 42.5 V56 M204 42.5 V56"/>
+  </g>
+  <path d="M138 59 H222" stroke="#F7931A" stroke-width="3.2" stroke-linecap="round"/>
+  <g stroke="currentColor" stroke-width="2.2" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="136" y="62" width="88" height="48" rx="4"/>
+    <path d="M156 62 V110 M204 62 V110"/>
+    <rect x="164" y="70" width="32" height="28" rx="4"/>
+  </g>
+  <g fill="#F7931A">
+    <circle cx="173" cy="80" r="3.2"/><path d="M171.3 81.5 L174.7 81.5 L175.8 90 L170.2 90 Z"/>
+    <circle cx="187" cy="80" r="3.2"/><path d="M185.3 81.5 L188.7 81.5 L189.8 90 L184.2 90 Z"/>
+  </g>
+  <g stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 96 C14 94 20 90 26 84 C30 80 36 78 42 79 L58 80 C62 80.5 62 85 58 85.5 L48 86"/>
+    <path d="M44 85 L60 86 C64 86.5 64 91 60 91.5 L46 92"/>
+    <path d="M46 92 L58 92.5 C62 93 62 97.5 58 98 L44 98"/>
+    <path d="M44 98 L54 98.5 C57.5 99 57.5 103 54 103.5 L38 104 C30 104 22 102 6 104"/>
+    <path d="M42 79 C46 76 52 74 56 75.5"/>
+  </g>
+  <g stroke="#F7931A" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="74" cy="89" r="8"/><circle cx="74" cy="89" r="3"/>
+    <path d="M82 89 H128"/><path d="M118 89 V96 H122 V92 M126 89 V95"/>
+  </g>
+  <g transform="translate(360 0) scale(-1 1)">
+    <g stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 96 C14 94 20 90 26 84 C30 80 36 78 42 79 L58 80 C62 80.5 62 85 58 85.5 L48 86"/>
+      <path d="M44 85 L60 86 C64 86.5 64 91 60 91.5 L46 92"/>
+      <path d="M46 92 L58 92.5 C62 93 62 97.5 58 98 L44 98"/>
+      <path d="M44 98 L54 98.5 C57.5 99 57.5 103 54 103.5 L38 104 C30 104 22 102 6 104"/>
+      <path d="M42 79 C46 76 52 74 56 75.5"/>
+    </g>
+    <g stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="74" cy="89" r="8"/><circle cx="74" cy="89" r="3"/>
+      <path d="M82 89 H128"/><path d="M118 89 V96 H122 V92 M126 89 V95"/>
+    </g>
+  </g>
+  <g font-family="sans-serif" font-size="10.5" font-weight="700" text-anchor="middle">
+    <text x="52" y="128" fill="#F7931A">Your key(s)</text>
+    <text x="180" y="128" fill="currentColor">Timelock + 2-key escrow</text>
+    <text x="308" y="128" fill="currentColor">Oracle key</text>
+  </g>
+</svg>
               </div>
               <p><strong>Why two separate devices?</strong> If someone steals your phone in the street, they only have <em>half</em> the key — they cannot spend your bond or escrow. If someone hacks your PC, they still cannot spend your funds without your phone.</p>
               <p><strong>Non-custodial escrow (pre-signed Bitcoin contract):</strong> Neither Bitaid nor the Oracle can unilaterally steal or redirect your Bitcoin — every spend path is pre-signed by your keys, and a <strong>timelock (hourglass)</strong> always lets your cold wallet recover idle funds if the Oracle vanishes. <strong>The honest trade-off while locked:</strong> you cannot withdraw unilaterally during an active case until it settles or the timelock expires, and in a dispute the Oracle's attestation picks which pre-signed payout executes.</p>
