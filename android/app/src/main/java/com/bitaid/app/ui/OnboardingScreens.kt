@@ -112,8 +112,94 @@ fun RoleChoiceScreen(
             onClick = { onSelectRole("responder") },
         )
 
+        Spacer(Modifier.height(16.dp))
+
+        // Plain-English companion guideline + expandable semi-custody explainer
+        var showHowItWorks by remember { mutableStateOf(false) }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showHowItWorks = !showHowItWorks }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Needs Bitaid Home Node on a PC",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidDark,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (showHowItWorks) "Hide ▴" else "How it works ▾",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidOrange,
+                    )
+                }
+                Text(
+                    text = "This phone pairs with a second device running Bitaid Home Node so neither device alone can move your funds.",
+                    fontSize = 12.sp,
+                    color = BitaidMuted,
+                    lineHeight = 17.sp,
+                )
+                if (showHowItWorks) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "1. Why two devices?",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = "Your phone goes into the street; your Home Node stays safely at home checking the Bitcoin blockchain itself. Together they form a dual-key pair (2-of-2 for responders, or 2-of-3 with a backup delegate for callers). A stolen phone alone cannot spend your money, and a hacked PC alone cannot spend it either.",
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                        lineHeight = 17.sp,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "2. Semi-custody — you control the rules",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = "You never hand your Bitcoin to a company or an oracle. Your keys and the oracle coordinate a unique escrow address, and your devices pre-sign the allowed payouts. The oracle cannot steal or redirect your funds — it can only add its final signature to complete an outcome you already pre-signed, or let you withdraw whenever no alert is open.",
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                        lineHeight = 17.sp,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "3. Setup steps",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = "Start Bitaid Home Node on your PC → scan its QR code on the next screen → grant permissions → fund your bond or escrow.",
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                        lineHeight = 17.sp,
+                    )
+                }
+            }
+        }
+
         Spacer(Modifier.weight(1f, fill = true))
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(24.dp))
 
         Button(
             onClick = onContinue,

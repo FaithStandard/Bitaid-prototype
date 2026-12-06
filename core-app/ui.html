@@ -282,6 +282,68 @@
     z-index: 50;
   }
   .toast.show { opacity: 1; transform: translateY(0); }
+
+  /* Guided Beginner Setup Wizard */
+  .wizard-wrap { max-width: 720px; margin: 4px auto 24px; }
+  .wiz-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 10px; flex-wrap: wrap; }
+  .wiz-dots { display: flex; gap: 6px; align-items: center; }
+  .wiz-dot { width: 26px; height: 6px; border-radius: 999px; background: var(--border); transition: background 0.15s; }
+  .wiz-dot.done { background: var(--green); }
+  .wiz-dot.active { background: var(--orange); }
+  .wiz-step { display: none; }
+  .wiz-step.active { display: block; }
+  .wiz-title { font-size: 22px; font-weight: 800; margin: 0 0 6px; letter-spacing: -0.02em; }
+  .wiz-lead { font-size: 14px; color: var(--muted); margin: 0 0 16px; }
+  .role-card {
+    background: var(--subtle);
+    border: 2px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    cursor: pointer;
+    margin-bottom: 12px;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .role-card.selected { border-color: var(--orange); background: rgba(247,147,26,0.09); }
+  .role-card h3 { margin: 0 0 4px; font-size: 15px; font-weight: 800; }
+  .role-card p { margin: 0; font-size: 13px; color: var(--muted); }
+  details.explainer {
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px 14px;
+    margin: 14px 0;
+  }
+  details.explainer summary {
+    cursor: pointer;
+    font-weight: 700;
+    color: var(--orange);
+    font-size: 13px;
+    list-style: none;
+  }
+  details.explainer summary::-webkit-details-marker { display: none; }
+  details.explainer .exp-body { margin-top: 10px; font-size: 13px; color: var(--muted); }
+  details.explainer .exp-body strong { color: var(--text); }
+  .check-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .wiz-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    gap: 10px;
+  }
 </style>
 </head>
 <body>
@@ -304,6 +366,7 @@
     </div>
     <div class="pill"><span id="statusDot" class="dot"></span><span id="statusLabel">Checking...</span></div>
     <div class="pill" id="chainPill">chain: —</div>
+    <button class="btn btn-outline btn-sm" id="guideBtn" onclick="openWizard(1)">Setup Guide</button>
     <button class="btn btn-outline btn-sm" id="themeBtn" onclick="toggleTheme()">Light</button>
   </div>
 </header>
@@ -332,6 +395,194 @@
   <!-- =================================================================== -->
   <div id="mode-home" class="mode-section active">
 
+    <!-- GUIDED 6-STEP BEGINNER SETUP WIZARD -->
+    <div id="homeWizard" class="wizard-wrap" style="display:none;">
+      <div class="card">
+        <div class="wiz-head">
+          <div>
+            <span id="wizStepLabel" style="font-size:12px;font-weight:700;color:var(--orange);text-transform:uppercase;letter-spacing:0.05em;">Step 1 of 6</span>
+            <div class="wiz-dots" id="wizDots" style="margin-top:6px;"></div>
+          </div>
+          <button class="btn btn-outline btn-sm" onclick="closeWizard(true)">Skip to Full Dashboard</button>
+        </div>
+
+        <!-- STEP 1: HOW IT WORKS (TWO DEVICES + SEMI-CUSTODY) -->
+        <div class="wiz-step active" id="wiz-1">
+          <h2 class="wiz-title">Welcome to Bitaid Home Node</h2>
+          <p class="wiz-lead">Bitaid works as a <strong>pair of two devices</strong>: this Home Node on your PC, and the <strong>Bitaid Android App</strong> on your phone.</p>
+
+          <div class="check-item"><span>1. Phone goes into the street (alerts, GPS, camera)</span><span style="color:var(--orange);">Device A</span></div>
+          <div class="check-item"><span>2. This Home Node stays home (audits Bitcoin &amp; co-signs)</span><span style="color:var(--orange);">Device B</span></div>
+          <div class="check-item"><span>3. Neither device alone can move your Bitcoin</span><span style="color:var(--green);">Dual-Key Safe</span></div>
+
+          <details class="explainer">
+            <summary>How do two-device keys &amp; semi-custody actually work? ▾</summary>
+            <div class="exp-body">
+              <p><strong>Why two separate devices?</strong> If someone steals your phone in the street, they only have <em>half</em> the key — they cannot spend your bond or escrow. If someone hacks your PC, they still cannot spend your funds without your phone.</p>
+              <p><strong>What is "semi-custody" and what does the Oracle do?</strong> You never hand your money to a company or to an oracle. Your two devices and the Oracle coordinate a unique Bitcoin escrow address, and your devices <strong>pre-sign</strong> the exact allowed payouts (or refund). The Oracle <em>cannot</em> steal or redirect your coins — it can only add its final signature to complete one of the outcomes you already pre-signed, or let you withdraw whenever no alert is open.</p>
+              <p><strong>Why run Bitcoin Core at home?</strong> Your Home Node checks the real Bitcoin blockchain itself and sends tiny cryptographic proofs to your phone, so your phone never has to trust a stranger's server.</p>
+            </div>
+          </details>
+
+          <div class="wiz-foot">
+            <span style="font-size:12px;color:var(--muted);">Takes ~2 minutes to set up</span>
+            <button class="btn btn-primary" onclick="goWizard(2)">Get Started →</button>
+          </div>
+        </div>
+
+        <!-- STEP 2: CHOOSE ROLE -->
+        <div class="wiz-step" id="wiz-2">
+          <h2 class="wiz-title">How will you use this Home Node?</h2>
+          <p class="wiz-lead">Pick your main role — you'll pick the same role in the Android app on your phone.</p>
+
+          <div class="role-card selected" id="wRoleResp" onclick="selectWizRole('responder')">
+            <h3>Help Others (Responder)</h3>
+            <p>Go on duty, receive nearby alerts, and earn rewards. Uses <strong>2-of-2 signing</strong> (Phone + this Home Node) within safety limits you set.</p>
+          </div>
+          <div class="role-card" id="wRoleCall" onclick="selectWizRole('caller')">
+            <h3>Ask for Help (Caller)</h3>
+            <p>Raise an emergency alert with one gesture. Uses <strong>2-of-3 signing</strong> (Phone + Home Node + backup Delegate) so even if your phone is lost during an emergency, your escrow still settles.</p>
+          </div>
+
+          <div class="wiz-foot">
+            <button class="btn btn-outline" onclick="goWizard(1)">‹ Back</button>
+            <button class="btn btn-primary" onclick="goWizard(3)">Continue →</button>
+          </div>
+        </div>
+
+        <!-- STEP 3: CONNECT BITCOIN NODE & START CORE -->
+        <div class="wiz-step" id="wiz-3">
+          <h2 class="wiz-title">Start Your Home Node</h2>
+          <p class="wiz-lead">Connect to Bitcoin Core so this PC can audit the chain trustlessly and open a private Tor address for your phone.</p>
+
+          <div class="row" style="margin-bottom:12px;">
+            <div class="field">
+              <label for="wChainSel">Bitcoin Network</label>
+              <select id="wChainSel" onchange="document.getElementById('hChainSel').value=this.value">
+                <option value="public" selected>Public Signet (realistic test network)</option>
+                <option value="signet">Local Signet (PC test chain)</option>
+                <option value="regtest">Regtest (local dev)</option>
+              </select>
+            </div>
+          </div>
+
+          <details class="explainer" style="margin-top:0;">
+            <summary>Advanced Bitcoin Core settings (optional) ▾</summary>
+            <div class="exp-body">
+              <div class="field" style="margin-bottom:8px;">
+                <label for="wWalletIn">Wallet name</label>
+                <input id="wWalletIn" type="text" value="bitaid" oninput="document.getElementById('hWalletInput').value=this.value" />
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="wRpcIn">Custom RPC URL (leave blank to auto-detect)</label>
+                <input id="wRpcIn" type="text" placeholder="http://user:pass@127.0.0.1:38332" oninput="document.getElementById('hRpcInput').value=this.value" />
+              </div>
+            </div>
+          </details>
+
+          <div style="margin-bottom:12px;">
+            <button class="btn btn-primary" style="width:100%;" onclick="homeStart()">Start Home Node</button>
+          </div>
+
+          <div class="check-item"><span>Bitcoin Core Full Node</span><span id="wChkBtc" style="color:var(--muted);">Checking…</span></div>
+          <div class="check-item"><span>Private Tor Address (.onion)</span><span id="wChkTor" style="color:var(--muted);">Waiting…</span></div>
+          <div class="check-item"><span>Bitaid Home Core Daemon</span><span id="wChkCore" style="color:var(--muted);">Waiting…</span></div>
+
+          <div class="wiz-foot">
+            <button class="btn btn-outline" onclick="goWizard(2)">‹ Back</button>
+            <button class="btn btn-primary" onclick="goWizard(4)">Next: Pair Phone →</button>
+          </div>
+        </div>
+
+        <!-- STEP 4: PAIR PHONE VIA QR -->
+        <div class="wiz-step" id="wiz-4">
+          <h2 class="wiz-title">Pair Your Phone</h2>
+          <p class="wiz-lead">Open the <strong>Bitaid Android App</strong> on your phone, tap <strong>Continue</strong>, and scan this QR code to link your phone to this Home Node over Tor.</p>
+
+          <div style="text-align:center;margin:14px 0;">
+            <div class="qr-box" id="wQrBox">
+              <span style="color:#555;font-size:12px;">Start Home Node in Step 3 to generate QR</span>
+            </div>
+            <div style="margin-top:10px;">
+              <button class="btn btn-outline btn-sm" onclick="homeNewPair()">Mint Fresh QR</button>
+            </div>
+          </div>
+
+          <div class="check-item">
+            <span>Phone Pairing Status</span>
+            <span id="wChkPaired" style="color:var(--orange);">Waiting for phone scan…</span>
+          </div>
+
+          <div class="wiz-foot">
+            <button class="btn btn-outline" onclick="goWizard(3)">‹ Back</button>
+            <button class="btn btn-primary" onclick="goWizard(5)">Next: Safety Limits →</button>
+          </div>
+        </div>
+
+        <!-- STEP 5: SAFETY LIMITS (2-OF-2 GUARDRAILS) -->
+        <div class="wiz-step" id="wiz-5">
+          <h2 class="wiz-title">Set Your Safety Limits</h2>
+          <p class="wiz-lead">Your Home Node will only auto-co-sign requests from your phone that match the Bitcoin log <strong>and</strong> stay within these limits.</p>
+
+          <div class="row" style="margin-bottom:10px;">
+            <div class="field">
+              <label for="wMaxSats">Max Amount per Case (sats)</label>
+              <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
+            </div>
+            <div class="field">
+              <label for="wRadiusKm">Max Operating Radius (km)</label>
+              <input id="wRadiusKm" type="number" min="0.5" max="250" step="0.5" value="15" />
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:10px;">
+            <div class="field"><label for="wHoursStart">Active From</label><input id="wHoursStart" type="text" value="00:00" /></div>
+            <div class="field"><label for="wHoursEnd">Active Until</label><input id="wHoursEnd" type="text" value="23:59" /></div>
+          </div>
+
+          <div class="wiz-foot">
+            <button class="btn btn-outline" onclick="goWizard(4)">‹ Back</button>
+            <button class="btn btn-primary" onclick="saveWizardLimitsAndNext()">Save Limits &amp; Continue →</button>
+          </div>
+        </div>
+
+        <!-- STEP 6: FUND BOND / ESCROW ADDRESS -->
+        <div class="wiz-step" id="wiz-6">
+          <h2 class="wiz-title" id="wFundTitle">Fund Your Bond / Escrow</h2>
+          <p class="wiz-lead" id="wFundLead">Your Phone key + this Home Node key + the Oracle's threshold key coordinate a unique address for your bond or escrow. Your coins stay under your pre-signed rules and can be withdrawn whenever no case is open.</p>
+
+          <div class="stat-row">
+            <div class="stat"><div class="stat-k">Wallet Confirmed</div><div class="stat-v" id="wWizBal">—</div></div>
+            <div class="stat"><div class="stat-k">Bond-Ready Coins</div><div class="stat-v" id="wWizUtxos">—</div></div>
+          </div>
+
+          <div class="row" style="margin-bottom:12px;">
+            <button class="btn btn-primary" onclick="wizardNewAddress()">Show Deposit Address &amp; QR</button>
+            <button class="btn btn-outline" onclick="refreshHomeWallet()">Refresh Balance</button>
+          </div>
+
+          <div id="wWizAddrBox" style="display:none;margin-bottom:12px;">
+            <div class="kv">
+              <div><div class="kv-k">Deposit Address (bech32)</div><div class="kv-v" id="wWizAddrText">—</div></div>
+              <button class="btn btn-outline btn-sm" onclick="copyText('wWizAddrText')">Copy</button>
+            </div>
+            <div style="text-align:center;margin-top:8px;">
+              <div class="qr-box" id="wWizRecvQr" style="min-width:170px;min-height:170px;"></div>
+            </div>
+          </div>
+
+          <p style="font-size:12px;color:var(--muted);margin:8px 0 0;">
+            <em>Note:</em> Once funded with test coins, your node uses them automatically for bonds/escrows. Interactive step-by-step manual transaction co-signing for each funding output is on the roadmap next.
+          </p>
+
+          <div class="wiz-foot">
+            <button class="btn btn-outline" onclick="goWizard(5)">‹ Back</button>
+            <button class="btn btn-primary" onclick="closeWizard(true)">Finish Setup → Open Dashboard</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="homeDashboard">
     <!-- H1: NODE & CHAIN AUDIT -->
     <section id="tab-h-overview" class="panel active">
       <div class="grid">
@@ -527,6 +778,7 @@
         <div id="hLogTerminal" class="terminal">(loading...)</div>
       </div>
     </section>
+    </div><!-- /#homeDashboard -->
   </div>
 
   <!-- =================================================================== -->
@@ -643,6 +895,9 @@
 
 <script>
 let currentMode = 'home';
+let wizStep = 1;
+let wizRole = localStorage.getItem('bitaid_home_role') || 'responder';
+let wizardOpen = !localStorage.getItem('bitaid_setup_done');
 let homeLogView = 'home';
 let homeLogLines = [];
 let lastHomeQrMtime = 0;
@@ -682,13 +937,94 @@ function switchMode(mode) {
   document.getElementById('modeLabBtn').classList.toggle('active', mode === 'lab');
   document.getElementById('mode-home').classList.toggle('active', mode === 'home');
   document.getElementById('mode-lab').classList.toggle('active', mode === 'lab');
-  document.getElementById('nav-home').style.display = mode === 'home' ? 'flex' : 'none';
+  document.getElementById('nav-home').style.display = (mode === 'home' && !wizardOpen) ? 'flex' : 'none';
   document.getElementById('nav-lab').style.display = mode === 'lab' ? 'flex' : 'none';
   document.getElementById('modeSubtitle').textContent = mode === 'home'
     ? 'Responder Companion & Trustless Chain Auditor'
     : 'PC_20.bat Full Network Test Harness';
   if (mode === 'home') refreshHome();
   else refreshLab();
+}
+
+function renderWizard() {
+  const wizEl = document.getElementById('homeWizard');
+  const dashEl = document.getElementById('homeDashboard');
+  const navEl = document.getElementById('nav-home');
+  if (wizardOpen && currentMode === 'home') {
+    wizEl.style.display = 'block';
+    dashEl.style.display = 'none';
+    navEl.style.display = 'none';
+    document.getElementById('wizStepLabel').textContent = `Step ${wizStep} of 6`;
+    document.getElementById('wizDots').innerHTML = [1,2,3,4,5,6].map(n =>
+      `<div class="wiz-dot ${n < wizStep ? 'done' : (n === wizStep ? 'active' : '')}"></div>`
+    ).join('');
+    for (let i = 1; i <= 6; i++) {
+      document.getElementById('wiz-' + i).classList.toggle('active', i === wizStep);
+    }
+    selectWizRole(wizRole, true);
+    if (wizStep === 6) refreshHomeWallet();
+  } else {
+    wizEl.style.display = 'none';
+    dashEl.style.display = 'block';
+    if (currentMode === 'home') navEl.style.display = 'flex';
+  }
+}
+
+function openWizard(step) {
+  switchMode('home');
+  wizardOpen = true;
+  wizStep = step || 1;
+  renderWizard();
+}
+
+function closeWizard(markDone) {
+  if (markDone) localStorage.setItem('bitaid_setup_done', '1');
+  wizardOpen = false;
+  renderWizard();
+  refreshHome();
+}
+
+function goWizard(step) {
+  wizStep = Math.max(1, Math.min(6, step));
+  renderWizard();
+  refreshHome();
+}
+
+function selectWizRole(role, silent) {
+  wizRole = role;
+  if (!silent) localStorage.setItem('bitaid_home_role', role);
+  document.getElementById('wRoleResp').classList.toggle('selected', role === 'responder');
+  document.getElementById('wRoleCall').classList.toggle('selected', role === 'caller');
+  const isCall = role === 'caller';
+  document.getElementById('wFundTitle').textContent = isCall
+    ? 'Fund Your Caller Escrow Address'
+    : 'Fund Your Responder Bond';
+  document.getElementById('wFundLead').textContent = isCall
+    ? 'Your Phone key + this Home Node key + the Oracle combine to create your unique funding escrow address (2-of-3 with a backup delegate). Your coins stay yours under your pre-signed rules and can be withdrawn anytime no alert is open.'
+    : 'To go on duty as a Responder, your Home Node wallet needs bond funds plus a few small fee coins. Your Phone + Home Node form a 2-of-2 pair so neither device alone can commit your bond.';
+}
+
+function saveWizardLimitsAndNext() {
+  document.getElementById('pMaxSats').value = document.getElementById('wMaxSats').value;
+  document.getElementById('pRadiusKm').value = document.getElementById('wRadiusKm').value;
+  document.getElementById('pStart').value = document.getElementById('wHoursStart').value;
+  document.getElementById('pEnd').value = document.getElementById('wHoursEnd').value;
+  saveHomePolicy();
+  goWizard(6);
+}
+
+async function wizardNewAddress() {
+  const res = await fetch('/api/home/newaddress', { method: 'POST' });
+  const d = await res.json().catch(() => ({ ok: false }));
+  if (d.ok && d.address) {
+    document.getElementById('wWizAddrText').textContent = d.address;
+    document.getElementById('wWizAddrBox').style.display = 'block';
+    document.getElementById('wWizRecvQr').innerHTML =
+      `<img src="/api/home/receive_qr.png?t=${Date.now()}" style="width:170px;height:170px;" alt="Deposit QR" onerror="this.parentElement.innerHTML='<span style=color:#555;font-size:11px>Copy address above</span>'" />`;
+    showToast('Deposit address generated');
+  } else {
+    showToast(d.message || 'Start Home Node first to generate a deposit address');
+  }
 }
 
 function switchHomeTab(name) {
@@ -791,6 +1127,10 @@ async function refreshHomeWallet() {
     document.getElementById('wUnconfirmed').textContent = (w.unconfirmed || 0).toFixed(6) + ' BTC';
     document.getElementById('wBondUtxos').textContent = String(w.bond_ready_utxos || 0);
     document.getElementById('wFeeUtxos').textContent = String(w.fee_utxos || 0);
+    const wb = document.getElementById('wWizBal');
+    if (wb) wb.textContent = (w.confirmed || 0).toFixed(6) + ' BTC';
+    const wu = document.getElementById('wWizUtxos');
+    if (wu) wu.textContent = String(w.bond_ready_utxos || 0);
     const body = document.getElementById('wUtxoBody');
     const list = w.utxos || [];
     if (!list.length) {
@@ -879,9 +1219,33 @@ async function fetchHomeStatus() {
 
     if (s.qr_mtime && s.qr_mtime !== lastHomeQrMtime) {
       lastHomeQrMtime = s.qr_mtime;
-      document.getElementById('hQrBox').innerHTML = `<img src="/api/home/qr.png?t=${s.qr_mtime}" alt="Home Pairing QR" />`;
+      const qrImg = `<img src="/api/home/qr.png?t=${s.qr_mtime}" alt="Home Pairing QR" />`;
+      document.getElementById('hQrBox').innerHTML = qrImg;
+      const wqb = document.getElementById('wQrBox');
+      if (wqb) wqb.innerHTML = qrImg;
     } else if (!s.qr_mtime) {
       document.getElementById('hQrBox').innerHTML = `<span style="color:#555;font-size:12px;">Start Home Node to generate pairing QR</span>`;
+    }
+    const wBtc = document.getElementById('wChkBtc');
+    if (wBtc) {
+      wBtc.textContent = s.bitcoind_ok ? (s.ibd ? `Syncing (#${s.blocks})` : `Synced (#${s.blocks}) ✓`) : 'Not connected';
+      wBtc.style.color = s.bitcoind_ok ? 'var(--green)' : 'var(--muted)';
+    }
+    const wTor = document.getElementById('wChkTor');
+    if (wTor) {
+      wTor.textContent = s.tor_running && s.onion ? 'Ready ✓' : 'Waiting…';
+      wTor.style.color = s.tor_running && s.onion ? 'var(--green)' : 'var(--muted)';
+    }
+    const wCore = document.getElementById('wChkCore');
+    if (wCore) {
+      wCore.textContent = s.core_running ? 'Running ✓' : 'Stopped';
+      wCore.style.color = s.core_running ? 'var(--green)' : 'var(--muted)';
+    }
+    const wPair = document.getElementById('wChkPaired');
+    const pkLen = (s.paired_keys || []).length;
+    if (wPair) {
+      wPair.textContent = pkLen > 0 ? `Phone Paired ✓ (${pkLen} device${pkLen === 1 ? '' : 's'})` : 'Waiting for phone scan…';
+      wPair.style.color = pkLen > 0 ? 'var(--green)' : 'var(--orange)';
     }
     document.getElementById('hQrMeta').textContent =
       `Pending one-time tokens: ${s.pending_tokens || 0}` +
@@ -1000,6 +1364,7 @@ async function fetchLabStatus() {
 function refreshLab() { fetchLabStatus(); fetchLabLogs(); fetchCallerMilestones(); }
 
 buildRoleBar();
+renderWizard();
 refreshHome();
 setInterval(() => {
   if (currentMode === 'home') refreshHome();
