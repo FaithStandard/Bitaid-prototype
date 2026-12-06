@@ -523,11 +523,20 @@
           </div>
         </div>
 
-        <!-- STEP 3: CONNECT BITCOIN NODE & START CORE -->
+        <!-- STEP 3: CHECK REQUIREMENTS & START HOME NODE -->
         <div class="wiz-step" id="wiz-3">
-          <h2 class="wiz-title">Start Your Home Node</h2>
-          <p class="wiz-lead">Starts your own Bitcoin Core node (or connects to one you already run) and opens a private Tor address for your phone.</p>
+          <h2 class="wiz-title">Prepare &amp; Start Your Home Node</h2>
+          <p class="wiz-lead">First we check that Bitcoin Core, Tor, QR tools, and the Bitaid node are ready on this PC — nothing is assumed pre-installed.</p>
 
+          <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:14px;">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong style="font-size:13px;">1. System Requirements</strong>
+              <button class="btn btn-outline btn-sm" onclick="refreshHomePrereqs()">Re-check</button>
+            </div>
+            <div id="wPrereqList" style="font-size:12px;color:var(--muted);">Checking installed components…</div>
+          </div>
+
+          <strong style="font-size:13px;display:block;margin-bottom:8px;">2. Choose Network &amp; Start</strong>
           <div class="row" style="margin-bottom:12px;">
             <div class="field">
               <label for="wChainSel">Bitcoin Network</label>
@@ -1048,6 +1057,7 @@ function renderWizard() {
       document.getElementById('wiz-' + i).classList.toggle('active', i === wizStep);
     }
     selectWizRole(wizRole, true);
+    if (wizStep === 3) refreshHomePrereqs();
     if (wizStep === 6) refreshHomeWallet();
   } else {
     wizEl.style.display = 'none';
@@ -1146,6 +1156,57 @@ async function apiPost(url, payload, onDone) {
 }
 
 // ==================== HOME NODE ====================
+async function refreshHomePrereqs() {
+  const el = document.getElementById('wPrereqList');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/home/prereqs');
+    const p = await res.json();
+    if (!p.wsl_ok) {
+      el.innerHTML = `<div style="color:#ef5350;">WSL / Linux shell not available: ${p.error || 'Install WSL (wsl --install) in Windows PowerShell first.'}</div>`;
+      return;
+    }
+    const items = [
+      ['bitcoind', 'Bitcoin Core 31.1', p.bitcoind],
+      ['tor', 'Tor (private .onion)', p.tor],
+      ['qrencode', 'QR Generator (qrencode)', p.qrencode],
+      ['bitaid_node', 'Bitaid Node binary', p.bitaid_node],
+    ];
+    const allOk = items.every(([, , x]) => x && x.ok);
+    if (allOk) {
+      el.innerHTML = `<div style="color:var(--green);font-weight:700;">All 4 requirements installed and ready ✓</div>`;
+      return;
+    }
+    el.innerHTML = items.map(([id, label, info]) => {
+      const ok = Boolean(info && info.ok);
+      let actionHtml = '';
+      if (!ok && info && info.can_install) {
+        const btnLbl = id === 'bitcoind' ? 'Install Bitcoin Core' : 'Build Node';
+        actionHtml = `<button class="btn btn-primary btn-sm" onclick="installHomePrereq('${id}')">${btnLbl}</button>`;
+      }
+      return `<div class="check-item" style="margin-bottom:6px;background:var(--card);">
+        <div><div>${label}</div><div style="font-size:11px;color:var(--muted);font-weight:400;">${(info && info.detail) || ''}</div></div>
+        <div class="row" style="gap:6px;">
+          <span style="color:${ok ? 'var(--green)' : 'var(--orange)'};">${ok ? 'Ready ✓' : 'Missing'}</span>
+          ${actionHtml}
+        </div>
+      </div>`;
+    }).join('');
+  } catch (_) {
+    el.textContent = 'Could not check requirements.';
+  }
+}
+
+function installHomePrereq(target) {
+  const box = document.getElementById('wStartLog');
+  if (box) {
+    box.style.display = 'block';
+    box.style.borderColor = 'var(--orange)';
+    box.textContent = 'Installing ' + target + '…';
+  }
+  apiPost('/api/home/install', { target }, () => { refreshHome(); });
+}
+
 function homeStartFromWizard() {
   document.getElementById('hChainSel').value = document.getElementById('wChainSel').value;
   document.getElementById('hRpcInput').value = document.getElementById('wRpcIn').value.trim();

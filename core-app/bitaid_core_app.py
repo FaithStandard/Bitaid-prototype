@@ -125,16 +125,18 @@ class CoreController:
         )
 
     def _run_sh(self, cmd: str, timeout: int = 12) -> Tuple[int, str]:
-        full_cmd = self._wrap_repo_cmd(cmd)
+        # Pass the script via stdin (`bash -l -s`) so Windows `wsl.exe` never mangles quotes or $VARS.
+        full_cmd = "set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n"
         if IS_WINDOWS:
-            argv = ["wsl.exe", "bash", "-lc", full_cmd]
+            argv = ["wsl.exe", "bash", "-l", "-s"]
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
-            argv = ["bash", "-lc", full_cmd]
+            argv = ["bash", "-l", "-s"]
             creationflags = 0
         try:
             res = subprocess.run(
                 argv,
+                input=full_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -162,16 +164,17 @@ class CoreController:
             self.action_exit_code = None
 
         def worker() -> None:
-            full_cmd = self._wrap_repo_cmd(cmd)
+            full_cmd = "set -o pipefail\n" + self._wrap_repo_cmd(cmd) + "\n"
             if IS_WINDOWS:
-                argv = ["wsl.exe", "bash", "-lc", full_cmd]
+                argv = ["wsl.exe", "bash", "-l", "-s"]
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             else:
-                argv = ["bash", "-lc", full_cmd]
+                argv = ["bash", "-l", "-s"]
                 creationflags = 0
             try:
                 proc = subprocess.Popen(
                     argv,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -180,6 +183,9 @@ class CoreController:
                     bufsize=1,
                     creationflags=creationflags,
                 )
+                assert proc.stdin is not None
+                proc.stdin.write(full_cmd)
+                proc.stdin.close()
                 with self.lock:
                     self.active_proc = proc
                 assert proc.stdout is not None
@@ -490,6 +496,90 @@ fi
         proofs = [ln for ln in lines if re.search(r"light|pair|link up|link down|checkpoint|anchor|proof", ln, re.I)][-60:]
         return {"lines": lines, "proofs": proofs}
 
+    def get_home_prereqs(self) -> Dict[str, Any]:
+        probe = r"""
+python3 - <<'PY'
+import json, os, shutil, subprocess
+home = os.path.expanduser("~")
+def run_ver(cmd):
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=4)
+        return out.splitlines()[0].strip() if out.strip() else "ok"
+    except Exception:
+        return ""
+btc = os.path.join(home, "bitcoin-31.1/bin/bitcoind")
+if not (os.path.isfile(btc) and os.access(btc, os.X_OK)):
+    btc = shutil.which("bitcoind") or ""
+btc_ver = run_ver([btc, "-version"]) if btc else ""
+tor = shutil.which("tor") or ""
+tor_ver = run_ver([tor, "--version"]) if tor else ""
+qr = shutil.which("qrencode") or ""
+qr_ver = run_ver([qr, "--version"]) if qr else ""
+node_candidates = [
+    os.path.join(home, "Bitaid-prototype/target/release/bitaid-node"),
+    "target/release/bitaid-node",
+    "target/debug/bitaid-node",
+]
+node_bin = next((p for p in node_candidates if os.path.isfile(p) and os.access(p, os.X_OK)), "")
+cargo = shutil.which("cargo") or (os.path.join(home, ".cargo/bin/cargo") if os.path.isfile(os.path.join(home, ".cargo/bin/cargo")) else "")
+print(json.dumps({
+    "wsl_ok": True,
+    "bitcoind": {"ok": bool(btc), "detail": btc_ver or "Not installed (Bitcoin Core 31.1)", "can_install": True},
+    "tor": {"ok": bool(tor), "detail": tor_ver or "Not installed — run: sudo apt-get install -y tor", "can_install": False},
+    "qrencode": {"ok": bool(qr), "detail": qr_ver or "Not installed — run: sudo apt-get install -y qrencode", "can_install": False},
+    "bitaid_node": {"ok": bool(node_bin), "detail": node_bin or "Not built yet", "can_install": bool(cargo)},
+}))
+PY
+"""
+        rc, out = self._run_sh(probe, timeout=10)
+        if rc == 0:
+            for line in reversed(out.splitlines()):
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        return json.loads(s)
+                    except json.JSONDecodeError:
+                        pass
+        return {
+            "wsl_ok": False,
+            "error": out.strip()[:240] or "WSL / bash not available",
+            "bitcoind": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
+            "tor": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
+            "qrencode": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
+            "bitaid_node": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
+        }
+
+    def install_prereq(self, target: str) -> Tuple[bool, str]:
+        if target == "bitcoind":
+            cmd = r"""
+set -e
+V=31.1
+F="bitcoin-$V-x86_64-linux-gnu.tar.gz"
+T=$(mktemp -d)
+echo "Downloading Bitcoin Core $V + SHA256SUMS..."
+curl -fSL "https://bitcoincore.org/bin/bitcoin-core-$V/$F" -o "$T/$F"
+curl -fSL "https://bitcoincore.org/bin/bitcoin-core-$V/SHA256SUMS" -o "$T/SHA256SUMS"
+echo "Verifying SHA-256 checksum..."
+(cd "$T" && grep " $F$" SHA256SUMS | sha256sum -c -)
+echo "Extracting to $HOME/bitcoin-$V ..."
+python3 -c "import tarfile,sys; tarfile.open(sys.argv[1]).extractall(sys.argv[2])" "$T/$F" "$HOME"
+chmod +x "$HOME/bitcoin-$V/bin/"* "$HOME/bitcoin-$V/libexec/"* 2>/dev/null || true
+rm -rf "$T"
+"$HOME/bitcoin-$V/bin/bitcoind" -version | head -1
+echo "BITCOIN_CORE_INSTALLED"
+"""
+            return self.start_async_action("Install Bitcoin Core 31.1", cmd)
+        if target == "bitaid_node":
+            cmd = r"""
+set -e
+. "$HOME/.cargo/env" 2>/dev/null || true
+echo "Building bitaid-node (release)..."
+cargo build --release -p bitaid-node
+echo "BITAID_NODE_BUILT"
+"""
+            return self.start_async_action("Build bitaid-node (release)", cmd)
+        return False, f"Unknown prerequisite: {target}"
+
     def get_home_policy(self) -> Dict[str, Any]:
         default_policy = {
             "cosign_mode": "auto_within_limits",
@@ -650,6 +740,10 @@ def make_handler(ctrl: CoreController, port: int):
 
             if path == "/api/home/policy":
                 self._send_json(ctrl.get_home_policy())
+                return
+
+            if path == "/api/home/prereqs":
+                self._send_json(ctrl.get_home_prereqs())
                 return
 
             if path == "/api/home/logs":
@@ -835,6 +929,15 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/policy":
                 ok, msg, pol = ctrl.save_home_policy(body)
                 self._send_json({"ok": ok, "message": msg, "policy": pol}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/install":
+                target = str(body.get("target", "")).strip()
+                if target not in ("bitcoind", "bitaid_node"):
+                    self._send_json({"ok": False, "message": "Invalid install target"}, HTTPStatus.BAD_REQUEST)
+                    return
+                ok, msg = ctrl.install_prereq(target)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
