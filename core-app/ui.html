@@ -344,6 +344,46 @@
     border-top: 1px solid var(--border);
     gap: 10px;
   }
+  .warn-link {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--orange);
+    text-decoration: none;
+    font-weight: 700;
+  }
+  .warn-link .warn-tip {
+    display: none;
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + 8px);
+    width: 280px;
+    background: var(--card);
+    color: var(--text);
+    border: 1.5px solid var(--orange);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.42);
+    z-index: 60;
+    pointer-events: none;
+  }
+  .warn-link:hover .warn-tip, .warn-link:focus .warn-tip { display: block; }
+  .warn-badge {
+    display: inline-block;
+    background: rgba(247,147,26,0.18);
+    color: var(--orange);
+    border: 1px solid var(--orange);
+    border-radius: 5px;
+    padding: 0 5px;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 800;
+    margin-right: 5px;
+  }
 </style>
 </head>
 <body>
@@ -524,17 +564,17 @@
           </div>
         </div>
 
-        <!-- STEP 3: CHECK REQUIREMENTS & START HOME NODE -->
+        <!-- STEP 3: CHECK BITCOIN CORE & START HOME NODE -->
         <div class="wiz-step" id="wiz-3">
-          <h2 class="wiz-title">Prepare &amp; Start Your Home Node</h2>
-          <p class="wiz-lead">First we check that Bitcoin Core, Tor, QR tools, and the Bitaid node are ready on this PC — nothing is assumed pre-installed.</p>
+          <h2 class="wiz-title">Connect Bitcoin Core &amp; Start</h2>
+          <p class="wiz-lead">Bitcoin Core is the only external software you bring — so you verify the blockchain yourself (or connect to an existing node). Bitaid Node, Tor, and QR tools ship inside Bitaid.</p>
 
           <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:14px;">
             <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-              <strong style="font-size:13px;">1. System Requirements</strong>
+              <strong style="font-size:13px;">1. Bitcoin Full Node (External Requirement)</strong>
               <button class="btn btn-outline btn-sm" onclick="refreshHomePrereqs()">Re-check</button>
             </div>
-            <div id="wPrereqList" style="font-size:12px;color:var(--muted);">Checking installed components…</div>
+            <div id="wPrereqList" style="font-size:12px;color:var(--muted);">Checking Bitcoin Core…</div>
           </div>
 
           <strong style="font-size:13px;display:block;margin-bottom:8px;">2. Choose Network &amp; Start</strong>
@@ -1204,7 +1244,7 @@ async function refreshHomePrereqs() {
         verifyTip: 'Verify git commit and build from source: cargo build --release -p bitaid-node',
       },
     ];
-    el.innerHTML = items.map(item => {
+    const renderPrereqRow = (item) => {
       const ok = Boolean(item.info && item.info.ok);
       const curPath = (item.info && (item.info.path || item.info.override)) || '';
       let actionHtml = '';
@@ -1220,7 +1260,7 @@ async function refreshHomePrereqs() {
           <div style="flex:1;padding-right:10px;">
             <div>
               <strong>${item.label}</strong>
-              · <a href="${item.url}" target="_blank" rel="noopener noreferrer" style="color:var(--orange);text-decoration:none;font-weight:600;">${item.linkText} ↗</a>
+              · <a href="${item.url}" target="_blank" rel="noopener noreferrer" class="warn-link">${item.linkText} ↗<span class="warn-tip"><span class="warn-badge">/!\\</span><strong>Double-check link source &amp; verify checksums</strong><br/>${item.verifyTip}</span></a>
             </div>
             <div style="font-size:11px;color:var(--muted);font-weight:400;margin-top:2px;">
               ${ok ? ((item.info && item.info.detail) || 'Installed') : item.verifyTip}
@@ -1236,7 +1276,22 @@ async function refreshHomePrereqs() {
           <button class="btn btn-outline btn-sm" onclick="savePrereqPath('${item.id}')">Locate</button>
         </div>
       </div>`;
-    }).join('');
+    };
+
+    const btcItem = items[0];
+    const bundledItems = items.slice(1);
+    const bundledOk = bundledItems.every(x => x.info && x.info.ok);
+    const bundledHtml = `
+      <details style="margin-top:6px;" ${bundledOk ? '' : 'open'}>
+        <summary style="cursor:pointer;font-size:11px;font-weight:700;color:${bundledOk ? 'var(--green)' : 'var(--orange)'};">
+          ${bundledOk ? '✓ Bitaid internals ready (Bitaid Node, Tor, QR — bundled in single-file release) ▾' : '⚠ Dev source-repo check: bundled Bitaid internals missing ▾'}
+        </summary>
+        <div style="margin-top:8px;">
+          ${bundledItems.map(renderPrereqRow).join('')}
+        </div>
+      </details>
+    `;
+    el.innerHTML = renderPrereqRow(btcItem) + bundledHtml;
   } catch (_) {
     el.textContent = 'Could not check requirements.';
   }
