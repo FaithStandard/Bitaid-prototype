@@ -41,11 +41,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -112,8 +118,109 @@ fun RoleChoiceScreen(
             onClick = { onSelectRole("responder") },
         )
 
+        Spacer(Modifier.height(16.dp))
+
+        // Plain-English companion guideline + expandable non-custodial escrow explainer (role-aware per §7.2 & B.4)
+        var showHowItWorks by remember { mutableStateOf(false) }
+        val isCallerRole = selectedRole == "caller"
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.dp, BitaidBorder),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showHowItWorks = !showHowItWorks }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (isCallerRole) "No PC required (Home Node optional)" else "Needs Bitaid Home Node on a PC",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidDark,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (showHowItWorks) "Hide ▴" else "How it works ▾",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BitaidOrange,
+                    )
+                }
+                    Text(
+                        text = if (isCallerRole) {
+                            "Callers can start with just this phone + the Oracle (1-device), pair with a Home Node (2-of-2), or add a friend/family node or backup delegate (2-of-3) so even a smashed phone mid-alert still locks your escrow."
+                        } else {
+                            "Responders pair this phone with a Home Node running Bitcoin Core (2-of-2) so neither device alone can move your bond and your PC audits the chain trustlessly."
+                        },
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                        lineHeight = 17.sp,
+                    )
+                    if (showHowItWorks) {
+                        Spacer(Modifier.height(6.dp))
+                        EscrowChestDiagram()
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (isCallerRole) "1. Your key options (1+Oracle, 2-of-2, or 2-of-3)" else "1. Why two devices for responders?",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            text = if (isCallerRole) {
+                                "You do not need a PC to ask for help: a single phone key + Oracle works out of the box. You can also pair Phone + Home Node (2-of-2; funds stay recoverable via backup/cold wallet), or add a 3rd backup device — another device of your own, a friend/family Bitaid node, or a bonded delegate (2-of-3, recommended) — so losing your phone mid-emergency still lets the other two lock your escrow."
+                            } else {
+                                "Your phone goes into the street; your Home Node stays safely at home running Bitcoin Core. Together they form a 2-of-2 key pair: a stolen phone alone cannot spend your bond, and a hacked PC alone cannot spend it either."
+                            },
+                            fontSize = 12.sp,
+                            color = BitaidMuted,
+                            lineHeight = 17.sp,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "2. Non-custodial escrow (pre-signed Bitcoin contract)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BitaidDark,
+                        )
+                        Text(
+                            text = "No third party can unilaterally steal or redirect your Bitcoin: every spend path is pre-signed by your keys, and a timelock (hourglass) always lets your cold wallet recover idle funds if the Oracle vanishes. Trade-off while locked: you cannot withdraw unilaterally during an active case until it settles or the timelock expires, and in a dispute the Oracle's attestation picks which pre-signed payout executes.",
+                            fontSize = 12.sp,
+                            color = BitaidMuted,
+                            lineHeight = 17.sp,
+                        )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "3. Next steps",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BitaidDark,
+                    )
+                    Text(
+                        text = if (isCallerRole) {
+                            "Connect to a Core (your own Home Node on test runs, or light-client worker sampling once live) → grant permissions → fund your escrow."
+                        } else {
+                            "Start Bitaid Home Node on your PC → scan its QR code on the next screen → grant permissions → fund your responder bond."
+                        },
+                        fontSize = 12.sp,
+                        color = BitaidMuted,
+                        lineHeight = 17.sp,
+                    )
+                }
+            }
+        }
+
         Spacer(Modifier.weight(1f, fill = true))
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(24.dp))
 
         Button(
             onClick = onContinue,
@@ -134,6 +241,112 @@ fun RoleChoiceScreen(
             modifier = Modifier.fillMaxWidth(),
         )
     }
+}
+
+@Composable
+private fun EscrowChestDiagram() {
+    // Same drawing as core-app/ui.html (viewBox 0 -16 360 128, labels below in Compose).
+    // Ink follows the theme (BitaidDark is the text colour); the user's key, glow and keyholes are orange.
+    val ink = BitaidDark
+    val glow = BitaidOrange
+    val p = remember { EscrowChestPaths() }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(360f / 128f),
+        ) {
+            val s = size.width / 360f
+            drawOval(
+                brush = Brush.radialGradient(
+                    0f to glow.copy(alpha = 0.55f),
+                    0.55f to glow.copy(alpha = 0.16f),
+                    1f to glow.copy(alpha = 0f),
+                    center = Offset(180f * s, 82f * s),
+                    radius = 70f * s,
+                ),
+                topLeft = Offset(110f * s, 38f * s),
+                size = androidx.compose.ui.geometry.Size(140f * s, 88f * s),
+            )
+            withTransform({
+                scale(s, s, pivot = Offset.Zero)
+                translate(0f, 16f)
+            }) {
+                val st = Stroke(width = 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val rs = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                drawPath(p.rays, glow.copy(alpha = 0.9f), style = rs)
+                // The timeout runs one way: back to the user
+                drawPath(p.timeoutArrow, glow, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(p.hourglass, ink, style = st)
+                drawPath(p.sandBottom, glow)
+                drawPath(p.sandTop, glow.copy(alpha = 0.55f))
+                drawPath(p.lid, ink, style = st)
+                drawLine(glow, Offset(138f, 59f), Offset(222f, 59f), strokeWidth = 3.2f, cap = StrokeCap.Round)
+                drawPath(p.body, ink, style = st)
+                drawPath(p.keyholes, glow)
+                // Your key, at the chest: first to sign
+                withTransform({ translate(8f, 0f) }) {
+                    drawPath(p.hand, ink, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(p.key, glow, style = st)
+                }
+                // The oracle's key, raised and on watch: always second to sign
+                withTransform({
+                    translate(360f, -4f)
+                    scale(-1f, 1f, pivot = Offset.Zero)
+                    rotate(-26f, pivot = Offset(30f, 96f))
+                }) {
+                    drawPath(p.hand, ink, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(p.key, ink, style = st)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Your key(s)", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = BitaidOrange)
+            Text("Timelock + 2-key escrow", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = BitaidMuted)
+            Text("Oracle key", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+        }
+    }
+}
+
+/** Path data shared with core-app/ui.html (SVG units, viewBox 360 wide). */
+private class EscrowChestPaths {
+    private fun p(d: String): Path = androidx.compose.ui.graphics.vector.PathParser().parsePathString(d).toPath()
+    val rays = p("M150 60 L128 44 M160 57 L148 36 M200 57 L212 36 M210 60 L232 44 M140 63 L118 58 M220 63 L242 58")
+    val hourglass = p(
+        "M166 6 H194 M166 40 H194 " +
+            "M169 6 V9 C169 17 179 20 179.5 23 C179 26 169 29 169 37 V40 " +
+            "M191 6 V9 C191 17 181 20 180.5 23 C181 26 191 29 191 37 V40",
+    )
+    val timeoutArrow = p("M206 -2 C196 -11 164 -11 154 -2 M154 -2 L155 -9 M154 -2 L161 -3")
+    val sandBottom = p("M173 38 C174 33 178 31 180 30 C182 31 186 33 187 38 Z")
+    val sandTop = p("M175.5 12 H184.5 C183 15 181 16.5 180 17.5 C179 16.5 177 15 175.5 12 Z")
+    val lid = p("M136 56 C136 45 150 41 180 41 C210 41 224 45 224 56 Z M156 42.5 V56 M204 42.5 V56")
+    val body = p(
+        "M140 62 H220 A4 4 0 0 1 224 66 V106 A4 4 0 0 1 220 110 H140 A4 4 0 0 1 136 106 V66 A4 4 0 0 1 140 62 Z " +
+            "M156 62 V110 M204 62 V110 " +
+            "M168 70 H192 A4 4 0 0 1 196 74 V94 A4 4 0 0 1 192 98 H168 A4 4 0 0 1 164 94 V74 A4 4 0 0 1 168 70 Z",
+    )
+    val keyholes = p(
+        "M176.2 80 A3.2 3.2 0 1 1 169.8 80 A3.2 3.2 0 1 1 176.2 80 Z M171.3 81.5 L174.7 81.5 L175.8 90 L170.2 90 Z " +
+            "M190.2 80 A3.2 3.2 0 1 1 183.8 80 A3.2 3.2 0 1 1 190.2 80 Z M185.3 81.5 L188.7 81.5 L189.8 90 L184.2 90 Z",
+    )
+    val hand = p(
+        "M6 96 C14 94 20 90 26 84 C30 80 36 78 42 79 L58 80 C62 80.5 62 85 58 85.5 L48 86 " +
+            "M44 85 L60 86 C64 86.5 64 91 60 91.5 L46 92 " +
+            "M46 92 L58 92.5 C62 93 62 97.5 58 98 L44 98 " +
+            "M44 98 L54 98.5 C57.5 99 57.5 103 54 103.5 L38 104 C30 104 22 102 6 104 " +
+            "M42 79 C46 76 52 74 56 75.5",
+    )
+    val key = p(
+        "M82 89 A8 8 0 1 1 66 89 A8 8 0 1 1 82 89 Z M77 89 A3 3 0 1 1 71 89 A3 3 0 1 1 77 89 Z " +
+            "M82 89 H128 M118 89 V96 H122 V92 M126 89 V95",
+    )
 }
 
 @Composable
