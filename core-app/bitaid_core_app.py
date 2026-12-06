@@ -628,8 +628,11 @@ echo "BITAID_NODE_BUILT"
     def get_home_policy(self) -> Dict[str, Any]:
         default_policy = {
             "cosign_mode": "auto_within_limits",
+            "twofa_tier": "none",  # none | nfc | hww (applied at roster co-sign, never Accept)
+            "max_open_cases": 1,
+            "max_24h_noshow_sats": 1000000,
             "min_offer_sats": 0,
-            "max_amount_sats": 1000000,
+            "max_amount_sats": 1000000,  # caller per-alert escrow ceiling
             "area_lat": 13.6929,
             "area_lon": -89.2182,
             "area_radius_km": 15.0,
@@ -652,8 +655,14 @@ echo "BITAID_NODE_BUILT"
             mode = str(body.get("cosign_mode", "auto_within_limits"))
             if mode not in ("auto_within_limits", "manual_confirm"):
                 mode = "auto_within_limits"
+            twofa = str(body.get("twofa_tier", "none")).strip().lower()
+            if twofa not in ("none", "nfc", "hww"):
+                twofa = "none"
             policy = {
                 "cosign_mode": mode,
+                "twofa_tier": twofa,
+                "max_open_cases": max(1, min(int(body.get("max_open_cases", 1)), 10)),
+                "max_24h_noshow_sats": max(10000, min(int(body.get("max_24h_noshow_sats", 1000000)), 500_000_000)),
                 "min_offer_sats": max(0, min(int(body.get("min_offer_sats", 0)), 100_000_000)),
                 "max_amount_sats": max(1000, min(int(body.get("max_amount_sats", 1000000)), 100_000_000)),
                 "area_lat": max(-90.0, min(float(body.get("area_lat", 13.6929)), 90.0)),
@@ -674,6 +683,75 @@ echo "BITAID_NODE_BUILT"
         if rc == 0:
             return True, "Saved 2-of-2 co-sign policy (~/.bitaid-home/policy.json)", policy
         return False, out.strip()[:200] or "Failed to save policy", policy
+
+    def get_home_payout(self) -> Dict[str, Any]:
+        # Reads ~/.bitaid-home/payout.json (stored local-only, umask 077, never logged or sent to peers).
+        default_data: Dict[str, Any] = {
+            "has_descriptor": False,
+            "descriptor_preview": "",
+            "account_index": 0,
+            "next_index": 0,
+            "quick_exit_armed": False,
+            "updated_at": 0,
+        }
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/payout.json" 2>/dev/null || true', timeout=6)
+        if rc == 0 and out.strip():
+            try:
+                loaded = json.loads(out.strip())
+                if isinstance(loaded, dict):
+                    desc = str(loaded.get("descriptor", "")).strip()
+                    preview = (desc[:22] + "…" + desc[-10:]) if len(desc) > 36 else desc
+                    default_data.update({
+                        "has_descriptor": bool(desc),
+                        "descriptor_preview": preview,
+                        "account_index": int(loaded.get("account_index", 0)),
+                        "next_index": int(loaded.get("next_index", 0)),
+                        "quick_exit_armed": bool(desc),
+                        "updated_at": int(loaded.get("updated_at", 0)),
+                    })
+            except Exception:
+                pass
+        return default_data
+
+    def save_home_payout(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        action = str(body.get("action", "save")).strip().lower()
+        if action == "rotate":
+            # Clears current descriptor and increments account_index (N+1) so the user supplies the fresh account descriptor.
+            cur = self.get_home_payout()
+            next_acc = int(cur.get("account_index", 0)) + 1
+            data = {"descriptor": "", "account_index": next_acc, "next_index": 0, "updated_at": int(time.time())}
+            b64 = base64.b64encode(json.dumps(data, indent=2).encode("utf-8")).decode("ascii")
+            rc, _ = self._run_sh(
+                f'mkdir -p "$HOME/.bitaid-home" && (umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.json")',
+                timeout=6,
+            )
+            if rc == 0:
+                return True, f"Rotated to payout account #{next_acc} — paste its fresh descriptor below (and CoinJoin past receipts before merging into savings).", self.get_home_payout()
+            return False, "Failed to rotate payout account", cur
+
+        desc = str(body.get("descriptor", "")).strip()
+        if not desc:
+            return False, "Paste a dedicated Bitaid account descriptor (e.g. tr([fp/86'/0'/1']xpub.../0/*))", {}
+        # Accept standard Taproot/SegWit descriptor or extended pubkey (xpub/tpub/vpub/zpub); reject private keys (xprv/tprv)!
+        if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv")):
+            return False, "Refused: never enter a private key (xprv/tprv) — use a watch-only xpub/tpub descriptor.", {}
+        if not re.match(r"^[a-zA-Z0-9\[\]/'()*#,_-]{20,260}$", desc):
+            return False, "Invalid descriptor format", {}
+        cur = self.get_home_payout()
+        data = {
+            "descriptor": desc,
+            "account_index": int(body.get("account_index", cur.get("account_index", 0))),
+            "next_index": 0,
+            "updated_at": int(time.time()),
+        }
+        b64 = base64.b64encode(json.dumps(data, indent=2).encode("utf-8")).decode("ascii")
+        rc, _ = self._run_sh(
+            f'mkdir -p "$HOME/.bitaid-home" && (umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.json")',
+            timeout=6,
+        )
+        if rc == 0:
+            return True, "Saved dedicated payout descriptor locally (never sent to network or logs).", self.get_home_payout()
+        return False, "Failed to save payout descriptor", {}
 
 
 def make_handler(ctrl: CoreController, port: int):
@@ -787,6 +865,10 @@ def make_handler(ctrl: CoreController, port: int):
 
             if path == "/api/home/policy":
                 self._send_json(ctrl.get_home_policy())
+                return
+
+            if path == "/api/home/payout":
+                self._send_json(ctrl.get_home_payout())
                 return
 
             if path == "/api/home/prereqs":
@@ -976,6 +1058,11 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/policy":
                 ok, msg, pol = ctrl.save_home_policy(body)
                 self._send_json({"ok": ok, "message": msg, "policy": pol}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/payout":
+                ok, msg, po = ctrl.save_home_payout(body)
+                self._send_json({"ok": ok, "message": msg, "payout": po}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/install":

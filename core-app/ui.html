@@ -642,10 +642,33 @@
           </div>
         </div>
 
-        <!-- STEP 5: SAFETY LIMITS (2-OF-2 GUARDRAILS) -->
+        <!-- STEP 5: SAFETY LIMITS (EXPOSURE CAPS + OPTIONAL 2FA) -->
         <div class="wiz-step" id="wiz-5">
           <h2 class="wiz-title">Set Your Safety Limits</h2>
-          <p class="wiz-lead" id="wLimLead">Your Home Node auto-co-signs requests from your phone only when they match the Bitcoin log <strong>and</strong> stay within your area and hours.</p>
+          <p class="wiz-lead" id="wLimLead">Your Home Node auto-co-signs only when requests match the Bitcoin log and stay inside your exposure caps, area, and hours.</p>
+
+          <!-- Responder cumulative exposure caps -->
+          <div id="wRespCaps" class="row" style="margin-bottom:10px;">
+            <div class="field">
+              <label for="wMaxOpenCases">Max Open Cases at Once</label>
+              <input id="wMaxOpenCases" type="number" min="1" max="10" value="1" />
+              <span style="font-size:11px;color:var(--muted);">Default 1 — stops phone malware from accepting multiple fake gigs at once.</span>
+            </div>
+            <div class="field">
+              <label for="wMax24hSats">24h No-Show Exposure Cap (sats)</label>
+              <input id="wMax24hSats" type="number" min="10000" step="10000" value="1000000" />
+              <span style="font-size:11px;color:var(--muted);">Caps cumulative silent-no-show risk in any 24-hour window.</span>
+            </div>
+          </div>
+
+          <!-- Caller per-alert escrow ceiling -->
+          <div id="wCallCap" class="row" style="margin-bottom:10px;display:none;">
+            <div class="field">
+              <label for="wMaxSats">Max Escrow Locked per Alert (sats)</label>
+              <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
+              <span style="font-size:11px;color:var(--muted);">Caps how much of your funding output a stolen phone can lock into one alert.</span>
+            </div>
+          </div>
 
           <div class="row" style="margin-bottom:10px;">
             <div class="field" id="wMinOfferField">
@@ -664,12 +687,16 @@
           </div>
 
           <details class="explainer" style="margin-top:4px;">
-            <summary>Advanced: auto-co-sign exposure gate (optional — for multi-bond / large setups) ▾</summary>
+            <summary>Optional 2FA (NFC card / Hardware Wallet at roster co-sign — never delays Accept) ▾</summary>
             <div class="exp-body">
               <div class="field" style="margin-bottom:4px;">
-                <label for="wMaxSats" id="wMaxSatsLbl">Auto-Co-Sign Bond Limit (sats)</label>
-                <input id="wMaxSats" type="number" min="1000" step="10000" value="1000000" />
-                <span style="font-size:11px;color:var(--muted);" id="wMaxSatsHint">Does <strong>not</strong> lower protocol forfeiture tiers — it only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.</span>
+                <label for="wTwoFaTier">2FA Mode (opt-in; recommended for multi-bond or team setups)</label>
+                <select id="wTwoFaTier">
+                  <option value="none" selected>Tier 1 — Area + hours + exposure caps (default, fastest)</option>
+                  <option value="nfc">Tier 2 — NFC FIDO2 / TapSigner tap at roster co-sign</option>
+                  <option value="hww">Tier 3 — Hardware wallet SignMessage (Trezor / Jade / Coldcard) at roster co-sign</option>
+                </select>
+                <span style="font-size:11px;color:var(--muted);">2FA is <strong>never</strong> on the Accept button (speed to the caller comes first) — it runs during the roster co-sign window.</span>
               </div>
             </div>
           </details>
@@ -680,10 +707,26 @@
           </div>
         </div>
 
-        <!-- STEP 6: FUND BOND / ESCROW ADDRESS -->
+        <!-- STEP 6: PAYOUT DESCRIPTOR, FUNDING & QUICK-EXIT -->
         <div class="wiz-step" id="wiz-6">
-          <h2 class="wiz-title" id="wFundTitle">Fund Your Bond / Escrow</h2>
-          <p class="wiz-lead" id="wFundLead">Your Phone key + this Home Node key + the Oracle's threshold key coordinate a unique non-custodial escrow address. You fund it directly from <strong>your own external wallet or cold storage</strong> — this Home Node never imports your cold wallet keys.</p>
+          <h2 class="wiz-title" id="wFundTitle">Payout Account &amp; Funding</h2>
+          <p class="wiz-lead" id="wFundLead">Give a watch-only descriptor for a <strong>dedicated Bitaid account</strong> in your own wallet (Sparrow, Core, hardware wallet — <strong>not</strong> your main savings). Your devices derive a fresh unused address for every payout, refund, and quick-exit.</p>
+
+          <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px;">
+            <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+              <strong style="font-size:13px;">Dedicated Payout Descriptor (local-only, never sent to network)</strong>
+              <span id="wQuickExitBadge" style="font-size:11px;font-weight:700;color:var(--muted);">Quick-exit: pending descriptor</span>
+            </div>
+            <div id="wPayoutCur" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:8px;">No descriptor saved yet (account #0)</div>
+            <div class="row" style="gap:6px;margin-bottom:6px;">
+              <input id="wPayoutDescIn" type="text" placeholder="tr([fingerprint/86'/0'/1']xpub.../0/*) — watch-only xpub/tpub, never xprv" style="flex:1;font-family:var(--mono);font-size:11px;" />
+              <button class="btn btn-primary btn-sm" onclick="saveHomePayout()">Save</button>
+              <button class="btn btn-outline btn-sm" onclick="rotateHomePayout()" title="Move to account N+1 if a device was compromised">Rotate (N+1)</button>
+            </div>
+            <div style="font-size:11px;color:var(--muted);line-height:1.4;">
+              Index advances only after an address receives funds (keeps within the 20-address gap limit). Payouts are visibly Bitaid escrow spends on chain; fresh addresses stop them being linked to each other — CoinJoin / mix before merging into main savings.
+            </div>
+          </div>
 
           <div class="stat-row">
             <div class="stat"><div class="stat-k">Prototype Test Balance</div><div class="stat-v" id="wWizBal">—</div></div>
@@ -706,7 +749,7 @@
           </div>
 
           <p style="font-size:12px;color:var(--muted);margin:8px 0 0;">
-            <em>Prototype note:</em> On test chains, a local test wallet on <code>bitcoind</code> handles funding automatically so you can test end-to-end quickly. In production, this step outputs the coordinated 2-of-2 / 2-of-3 + Oracle Taproot address for you to fund directly from your own cold storage / external wallet.
+            <em>Quick-exit refund (TRUC v3 + P2A anchor):</em> Each new funding/bond output pre-signs a refund to a fresh address from your payout descriptor. Either device alone can request the Oracle to sweep it when no alert, roster, or ~24h dispute window is open.
           </p>
 
           <div class="wiz-foot">
@@ -1111,7 +1154,7 @@ function renderWizard() {
     }
     selectWizRole(wizRole, true);
     if (wizStep === 3) refreshHomePrereqs();
-    if (wizStep === 6) refreshHomeWallet();
+    if (wizStep === 6) { refreshHomeWallet(); loadHomePayout(); }
   } else {
     wizEl.style.display = 'none';
     dashEl.style.display = 'block';
@@ -1146,20 +1189,18 @@ function selectWizRole(role, silent) {
   document.getElementById('wRoleResp').classList.toggle('selected', role === 'responder');
   document.getElementById('wRoleCall').classList.toggle('selected', role === 'caller');
   const isCall = role === 'caller';
+  const respCaps = document.getElementById('wRespCaps');
+  if (respCaps) respCaps.style.display = isCall ? 'none' : 'flex';
+  const callCap = document.getElementById('wCallCap');
+  if (callCap) callCap.style.display = isCall ? 'flex' : 'none';
   const minField = document.getElementById('wMinOfferField');
   if (minField) minField.style.display = isCall ? 'none' : 'flex';
-  const maxLbl = document.getElementById('wMaxSatsLbl');
-  if (maxLbl) maxLbl.textContent = isCall ? 'Auto-Co-Sign Escrow Limit (sats)' : 'Auto-Co-Sign Bond Limit (sats)';
-  const maxHint = document.getElementById('wMaxSatsHint');
-  if (maxHint) maxHint.innerHTML = isCall
-    ? 'Does <strong>not</strong> change escrow rules — only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.'
-    : 'Does <strong>not</strong> lower protocol forfeiture tiers — only sets the threshold above which your Home Node refuses automated co-signing and requires manual approval instead.';
   document.getElementById('wFundTitle').textContent = isCall
-    ? 'Fund Your Caller Escrow Address'
-    : 'Fund Your Responder Bond';
+    ? 'Payout Account & Caller Escrow'
+    : 'Payout Account & Responder Bond';
   document.getElementById('wFundLead').textContent = isCall
-    ? 'Your Phone key + this Home Node key + the Oracle combine to create your unique funding escrow address (2-of-3 with a backup delegate). Your coins stay yours under your pre-signed rules and can be withdrawn anytime no alert is open.'
-    : 'To go on duty as a Responder, your Home Node wallet needs bond funds plus a few small fee coins. Your Phone + Home Node form a 2-of-2 pair so neither device alone can commit your bond.';
+    ? 'Provide a watch-only descriptor for a dedicated Bitaid account (not main savings). Fresh unused addresses receive your refunds and quick-exit sweeps; your funding escrow is funded directly from your own wallet.'
+    : 'Provide a watch-only descriptor for a dedicated Bitaid account (not main savings). Fresh unused addresses receive your case payouts, bond refunds, and quick-exit sweeps.';
 }
 
 function saveWizardLimitsAndNext() {
@@ -1169,6 +1210,9 @@ function saveWizardLimitsAndNext() {
   document.getElementById('pEnd').value = document.getElementById('wHoursEnd').value;
   apiPost('/api/home/policy', {
     cosign_mode: document.getElementById('pModeSel').value,
+    twofa_tier: document.getElementById('wTwoFaTier').value || 'none',
+    max_open_cases: parseInt(document.getElementById('wMaxOpenCases').value, 10) || 1,
+    max_24h_noshow_sats: parseInt(document.getElementById('wMax24hSats').value, 10) || 1000000,
     min_offer_sats: parseInt(document.getElementById('wMinOfferSats').value, 10) || 0,
     max_amount_sats: parseInt(document.getElementById('wMaxSats').value, 10) || 1000000,
     area_radius_km: parseFloat(document.getElementById('wRadiusKm').value) || 15,
@@ -1179,6 +1223,36 @@ function saveWizardLimitsAndNext() {
     require_log_match: true,
   });
   goWizard(6);
+}
+
+async function loadHomePayout() {
+  try {
+    const res = await fetch('/api/home/payout');
+    const po = await res.json();
+    const cur = document.getElementById('wPayoutCur');
+    const badge = document.getElementById('wQuickExitBadge');
+    if (cur) {
+      cur.textContent = po.has_descriptor
+        ? `Account #${po.account_index} · next index ${po.next_index} · ${po.descriptor_preview}`
+        : `No descriptor saved yet (account #${po.account_index || 0})`;
+    }
+    if (badge) {
+      badge.textContent = po.quick_exit_armed ? 'Quick-exit armed ✓' : 'Quick-exit: pending descriptor';
+      badge.style.color = po.quick_exit_armed ? 'var(--green)' : 'var(--orange)';
+    }
+  } catch (_) {}
+}
+
+function saveHomePayout() {
+  const inp = document.getElementById('wPayoutDescIn');
+  if (!inp) return;
+  apiPost('/api/home/payout', { action: 'save', descriptor: inp.value.trim() }, (d) => {
+    if (d && d.ok) { inp.value = ''; loadHomePayout(); }
+  });
+}
+
+function rotateHomePayout() {
+  apiPost('/api/home/payout', { action: 'rotate' }, () => { loadHomePayout(); });
 }
 
 async function wizardNewAddress() {
