@@ -13,6 +13,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -537,13 +538,36 @@ fi
         return False, out.strip()[:200] or "Failed to save policy", policy
 
 
-def make_handler(ctrl: CoreController):
+def make_handler(ctrl: CoreController, port: int):
     ui_path = SCRIPT_DIR / "ui.html"
+    # Per-launch secret: every POST must carry it. Only the page this server serves (on an exact
+    # 127.0.0.1/localhost Host) receives it, so a web page in the person's browser cannot drive the
+    # node (CSRF), and a DNS-rebinding page is refused by the Host check before it can read anything
+    # (pairing QR with the one-time token, wallet, logs).
+    session_token = secrets.token_urlsafe(32)
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    allowed_origins = {f"http://{h}" for h in allowed_hosts}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             # Keep terminal quiet unless debugging
             pass
+
+        def _host_ok(self) -> bool:
+            if (self.headers.get("Host") or "").strip().lower() in allowed_hosts:
+                return True
+            self.send_error(HTTPStatus.FORBIDDEN, "Bad Host")
+            return False
+
+        def _post_ok(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in allowed_origins:
+                self.send_error(HTTPStatus.FORBIDDEN, "Cross-origin request refused")
+                return False
+            if not secrets.compare_digest(self.headers.get("X-Bitaid-Token") or "", session_token):
+                self.send_error(HTTPStatus.FORBIDDEN, "Missing or wrong app token")
+                return False
+            return True
 
         def _send_json(self, payload: Any, code: int = HTTPStatus.OK) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -566,6 +590,8 @@ def make_handler(ctrl: CoreController):
                 return {}
 
         def do_GET(self) -> None:
+            if not self._host_ok():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -574,9 +600,11 @@ def make_handler(ctrl: CoreController):
                 if not ui_path.is_file():
                     self.send_error(HTTPStatus.NOT_FOUND, "ui.html missing")
                     return
-                body = ui_path.read_bytes()
+                body = ui_path.read_bytes().replace(b"__BITAID_SESSION_TOKEN__", session_token.encode("ascii"))
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -648,6 +676,8 @@ def make_handler(ctrl: CoreController):
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
+            if not self._host_ok() or not self._post_ok():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             body = self._read_json_body()
@@ -847,7 +877,7 @@ def main() -> None:
 
     win_dir = find_win_dir(args.win_dir)
     ctrl = CoreController(REPO_DIR, win_dir, wsl_repo=args.wsl_repo)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(ctrl))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(ctrl, args.port))
     url = f"http://127.0.0.1:{args.port}/"
     print(f"Bitaid Core App listening at {url}")
     print(f"  Repo: {REPO_DIR}")

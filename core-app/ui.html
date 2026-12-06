@@ -958,6 +958,19 @@
 <div id="toast" class="toast"></div>
 
 <script>
+// Per-launch token from the local server: sent on every POST so other web pages can't drive the node.
+const BITAID_TOKEN = '__BITAID_SESSION_TOKEN__';
+(function () {
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = function (url, opts) {
+    opts = Object.assign({}, opts || {});
+    if ((opts.method || 'GET').toUpperCase() !== 'GET' && String(url).startsWith('/api/')) {
+      opts.headers = Object.assign({}, opts.headers || {}, { 'X-Bitaid-Token': BITAID_TOKEN });
+    }
+    return nativeFetch(url, opts);
+  };
+})();
+
 let currentMode = 'home';
 let wizStep = 1;
 let wizRole = localStorage.getItem('bitaid_home_role') || 'responder';
