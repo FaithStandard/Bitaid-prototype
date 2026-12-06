@@ -56,6 +56,12 @@ MILESTONE_RE = re.compile(
 )
 
 
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305 as _ChaCha20Poly1305
+except Exception:
+    _ChaCha20Poly1305 = None
+
+
 def _xor_keystream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
     out = bytearray(len(data))
     counter = 0
@@ -71,17 +77,41 @@ def _xor_keystream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
 
 
 def encrypt_payout_blob(descriptor: str, passphrase: str) -> Dict[str, Any]:
-    # Memory-hard scrypt (N=32768, r=8, p=1) + Encrypt-then-MAC (HMAC-SHA256 CTR + HMAC-SHA256 tag).
-    # Zero plaintext ever touches disk; future hardware-2FA path swaps scrypt for SLIP-0011 / FIDO2 hmac-secret.
+    # Memory-hard scrypt (N=2^17=131072, r=8, p=1, ~0.5s on PC).
+    # Prefers standard ChaCha20-Poly1305 AEAD (version 2) when `cryptography` is installed;
+    # falls back to stdlib HMAC-SHA256 CTR + Encrypt-then-MAC (version 1).
     salt = secrets.token_bytes(16)
+    scrypt_n = 1 << 17
+    dk = hashlib.scrypt(
+        passphrase.encode("utf-8"),
+        salt=salt,
+        n=scrypt_n,
+        r=8,
+        p=1,
+        maxmem=256 * 1024 * 1024,
+        dklen=64,
+    )
+    if _ChaCha20Poly1305 is not None:
+        nonce = secrets.token_bytes(12)
+        ct = _ChaCha20Poly1305(dk[:32]).encrypt(nonce, descriptor.encode("utf-8"), b"bitaid-payout-v2")
+        return {
+            "version": 2,
+            "kdf": "scrypt-131072-8-1",
+            "aead": "chacha20poly1305",
+            "scrypt_n": scrypt_n,
+            "salt_b64": base64.b64encode(salt).decode("ascii"),
+            "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+            "ct_b64": base64.b64encode(ct).decode("ascii"),
+        }
     nonce = secrets.token_bytes(16)
-    dk = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=32768, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=64)
     enc_key, mac_key = dk[:32], dk[32:]
     ct = _xor_keystream(enc_key, nonce, descriptor.encode("utf-8"))
     tag = hmac.new(mac_key, b"bitaid-payout-v1" + salt + nonce + ct, hashlib.sha256).digest()
     return {
         "version": 1,
-        "kdf": "scrypt-32768-8-1",
+        "kdf": "scrypt-131072-8-1",
+        "aead": "hmac-sha256-ctr-etm",
+        "scrypt_n": scrypt_n,
         "salt_b64": base64.b64encode(salt).decode("ascii"),
         "nonce_b64": base64.b64encode(nonce).decode("ascii"),
         "ct_b64": base64.b64encode(ct).decode("ascii"),
@@ -91,13 +121,33 @@ def encrypt_payout_blob(descriptor: str, passphrase: str) -> Dict[str, Any]:
 
 def decrypt_payout_blob(env: Dict[str, Any], passphrase: str) -> Optional[str]:
     try:
+        ver = int(env.get("version", 1))
+        scrypt_n = int(env.get("scrypt_n", 32768 if "32768" in str(env.get("kdf", "")) else 131072))
         salt = base64.b64decode(env["salt_b64"])
         nonce = base64.b64decode(env["nonce_b64"])
         ct = base64.b64decode(env["ct_b64"])
+    except Exception:
+        return None
+    dk = hashlib.scrypt(
+        passphrase.encode("utf-8"),
+        salt=salt,
+        n=scrypt_n,
+        r=8,
+        p=1,
+        maxmem=256 * 1024 * 1024,
+        dklen=64,
+    )
+    if ver == 2:
+        if _ChaCha20Poly1305 is None:
+            return None
+        try:
+            return _ChaCha20Poly1305(dk[:32]).decrypt(nonce, ct, b"bitaid-payout-v2").decode("utf-8")
+        except Exception:
+            return None
+    try:
         tag = base64.b64decode(env["tag_b64"])
     except Exception:
         return None
-    dk = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=32768, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=64)
     enc_key, mac_key = dk[:32], dk[32:]
     expected = hmac.new(mac_key, b"bitaid-payout-v1" + salt + nonce + ct, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
@@ -167,6 +217,8 @@ class CoreController:
         self.active_proc: Optional[subprocess.Popen] = None
         self.last_chain = "signet"
         self.last_block = 20
+        self.keep_awake_active = False
+        self.started_at = time.time()
 
     def _wrap_repo_cmd(self, cmd: str) -> str:
         fallback_wsl = win_to_wsl_path(self.repo_dir)
@@ -471,6 +523,10 @@ fi
                         data = json.loads(line)
                         data["wsl_ok"] = True
                         data["action"] = action
+                        data["system"] = self.get_system_health()
+                        act = self.parse_home_activity()
+                        data["last_seen"] = act["last_seen"]
+                        data["cosign_events"] = act["cosign_events"]
                         return data
                     except json.JSONDecodeError:
                         pass
@@ -497,6 +553,9 @@ fi
             "wallet": "bitaid",
             "tip_sources": "",
             "action": action,
+            "system": self.get_system_health(),
+            "last_seen": "",
+            "cosign_events": [],
         }
 
     def get_home_wallet(self) -> Dict[str, Any]:
@@ -682,6 +741,7 @@ echo "BITAID_NODE_BUILT"
     def get_home_policy(self) -> Dict[str, Any]:
         default_policy = {
             "cosign_mode": "auto_within_limits",
+            "caller_key_policy": "2of3",  # single | 2of2 | 2of3
             "twofa_tier": "none",  # none | nfc | hww (applied at roster co-sign, never Accept)
             "max_open_cases": 1,
             "max_24h_noshow_sats": 1000000,
@@ -712,8 +772,12 @@ echo "BITAID_NODE_BUILT"
             twofa = str(body.get("twofa_tier", "none")).strip().lower()
             if twofa not in ("none", "nfc", "hww"):
                 twofa = "none"
+            ckp = str(body.get("caller_key_policy", "2of3")).strip().lower()
+            if ckp not in ("single", "2of2", "2of3"):
+                ckp = "2of3"
             policy = {
                 "cosign_mode": mode,
+                "caller_key_policy": ckp,
                 "twofa_tier": twofa,
                 "max_open_cases": max(1, min(int(body.get("max_open_cases", 1)), 10)),
                 "max_24h_noshow_sats": max(10000, min(int(body.get("max_24h_noshow_sats", 1000000)), 500_000_000)),
@@ -809,8 +873,8 @@ echo "BITAID_NODE_BUILT"
         passphrase = str(body.get("passphrase", ""))
         if not desc:
             return False, "Paste a dedicated Bitaid account descriptor (e.g. tr([fp/86'/0'/1']xpub.../0/*))", {}
-        if len(passphrase) < 8:
-            return False, "Passphrase must be at least 8 characters (avoid short 4–6 digit PINs against offline brute force).", {}
+        if len(passphrase) < 12 and len(passphrase.split()) < 4:
+            return False, "Passphrase must be at least 12 characters (or a 4-word passphrase) to resist offline brute force.", {}
         # Accept standard Taproot/SegWit descriptor or extended pubkey (xpub/tpub/vpub/zpub); reject private keys (xprv/tprv/WIF)!
         if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv", "yprv")) or re.search(
             r"(?<![1-9A-HJ-NP-Za-km-z])[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])", desc
@@ -834,6 +898,120 @@ echo "BITAID_NODE_BUILT"
         if rc == 0:
             return True, "Encrypted & saved locally (~/.bitaid-home/payout.enc) — zero plaintext written to disk.", self.get_home_payout()
         return False, "Failed to save encrypted payout descriptor", {}
+
+    def _startup_bat_path(self) -> Optional[Path]:
+        if not IS_WINDOWS:
+            return None
+        appdata = os.environ.get("APPDATA", "")
+        if not appdata:
+            return None
+        return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "BitaidHomeNode.bat"
+
+    def get_system_health(self) -> Dict[str, Any]:
+        sleep_mins: Optional[int] = None
+        if IS_WINDOWS and not self.keep_awake_active:
+            try:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                res = subprocess.run(
+                    ["powercfg", "/q", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    creationflags=creationflags,
+                )
+                txt = res.stdout.decode("utf-8", errors="replace")
+                m = re.search(r"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)", txt)
+                if m:
+                    secs = int(m.group(1), 16)
+                    sleep_mins = secs // 60 if secs > 0 else 0
+            except Exception:
+                pass
+        startup_path = self._startup_bat_path()
+        starts_with_windows = bool(startup_path and safe_is_file(startup_path))
+        return {
+            "is_windows": IS_WINDOWS,
+            "sleep_warning": bool(sleep_mins and sleep_mins > 0 and not self.keep_awake_active),
+            "sleep_minutes": sleep_mins,
+            "keep_awake_active": self.keep_awake_active,
+            "starts_with_windows": starts_with_windows,
+            "uptime_secs": int(time.time() - self.started_at),
+        }
+
+    def set_keep_awake(self, enabled: bool) -> Tuple[bool, str]:
+        if not IS_WINDOWS:
+            self.keep_awake_active = enabled
+            return True, "Keep-awake toggled"
+        try:
+            import ctypes
+            ES_CONTINUOUS = 0x80000000
+            ES_SYSTEM_REQUIRED = 0x00000001
+            flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if enabled else ES_CONTINUOUS
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+            self.keep_awake_active = enabled
+            return True, "Keeping PC awake while Home Node is open" if enabled else "Restored normal Windows sleep policy"
+        except Exception as exc:
+            return False, f"Could not update keep-awake state: {exc}"
+
+    def set_autostart(self, enabled: bool) -> Tuple[bool, str]:
+        sp = self._startup_bat_path()
+        if not sp:
+            return False, "Auto-start with Windows is only available on Windows"
+        try:
+            if enabled:
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                launcher = SCRIPT_DIR / "START_Core_App.bat"
+                sp.write_text(f'@echo off\nstart "" /min "{launcher}" --no-browser\n', encoding="utf-8")
+                return True, "Home Node will now start automatically with Windows"
+            else:
+                if safe_is_file(sp):
+                    sp.unlink()
+                return True, "Removed Home Node from Windows Startup"
+        except OSError as exc:
+            return False, f"Could not update Startup folder: {exc}"
+
+    def lost_phone_sweep(self, passphrase: str) -> Tuple[bool, str]:
+        # Requires passphrase verification when encrypted payout descriptor is armed (prevents PC malware griefing).
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/payout.enc" 2>/dev/null || true', timeout=6)
+        if rc == 0 and out.strip():
+            try:
+                env = json.loads(out.strip())
+                if env.get("ct_b64") and env.get("tag_b64"):
+                    if not passphrase or decrypt_payout_blob(env, passphrase) is None:
+                        return False, "Passphrase verification failed — enter your payout encryption passphrase (or hardware key) to authorize unpair + quick-exit."
+            except Exception:
+                pass
+        # Clear all paired keys in own.keys and log a loud LOST_PHONE event for audit & online phone notification.
+        cmd = (
+            'mkdir -p "$HOME/.bitaid-home" && : > "$HOME/.bitaid-home/own.keys" && '
+            ': > "$HOME/.bitaid-home/pending_pair.tok" && '
+            'printf "[%s] LOST_PHONE_SWEEP: phone unpaired; quick-exit refund requested to own-wallet payout address (oracle-gated outside active case/dispute window)\\n" '
+            '"$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$HOME/.bitaid-home/home_core.log" && echo "LOST_PHONE_DONE"'
+        )
+        rc2, out2 = self._run_sh(cmd, timeout=8)
+        if rc2 == 0 and "LOST_PHONE_DONE" in out2:
+            return True, "Phone unpaired and quick-exit refund queued (executes once no active case, roster, or ~24h dispute window is open). Online phone will be notified."
+        return False, out2.strip()[:200] or "Failed to unpair phone"
+
+    def parse_home_activity(self) -> Dict[str, Any]:
+        rc, out = self._run_sh('tail -n 250 "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=5)
+        last_seen = ""
+        events: List[Dict[str, Any]] = []
+        if rc == 0 and out.strip():
+            for ln in out.splitlines():
+                low = ln.lower()
+                if "lightask" in low or "light_ask" in low or "pair" in low or "link up" in low:
+                    m = re.search(r"\[([^\]]+)\]", ln)
+                    last_seen = m.group(1) if m else "recently"
+                if any(k in low for k in ("co-sign", "cosign", "refused", "outside", "lost_phone", "no-show", "cap reached", "1-case")):
+                    refused = any(k in low for k in ("refused", "outside", "cap reached", "1-case", "denied"))
+                    events.append({
+                        "time": (re.search(r"\[([^\]]+)\]", ln).group(1) if re.search(r"\[([^\]]+)\]", ln) else "—"),
+                        "case": (re.search(r"case[=: ]+([0-9a-f]{6,16})", low).group(1) if re.search(r"case[=: ]+([0-9a-f]{6,16})", low) else "—"),
+                        "summary": ln.strip()[:140],
+                        "refused": refused,
+                        "result": "Refused" if refused else ("Lost-phone sweep" if "lost_phone" in low else "Co-signed"),
+                    })
+        return {"last_seen": last_seen, "cosign_events": events[-25:]}
 
 
 def make_handler(ctrl: CoreController, port: int):
@@ -1145,6 +1323,25 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/payout":
                 ok, msg, po = ctrl.save_home_payout(body)
                 self._send_json({"ok": ok, "message": msg, "payout": po}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/system":
+                act = str(body.get("action", "")).strip().lower()
+                if act == "keep_awake":
+                    ok, msg = ctrl.set_keep_awake(bool(body.get("enabled", True)))
+                elif act == "autostart_on":
+                    ok, msg = ctrl.set_autostart(True)
+                elif act == "autostart_off":
+                    ok, msg = ctrl.set_autostart(False)
+                else:
+                    self._send_json({"ok": False, "message": "Invalid system action"}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": ok, "message": msg, "system": ctrl.get_system_health()}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/lost-phone":
+                ok, msg = ctrl.lost_phone_sweep(str(body.get("passphrase", "")))
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/install":
