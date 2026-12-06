@@ -114,8 +114,9 @@ fun RoleChoiceScreen(
 
         Spacer(Modifier.height(16.dp))
 
-        // Plain-English companion guideline + expandable semi-custody explainer
+        // Plain-English companion guideline + expandable semi-custody explainer (role-aware per §7.2 & B.4)
         var showHowItWorks by remember { mutableStateOf(false) }
+        val isCallerRole = selectedRole == "caller"
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
@@ -135,7 +136,7 @@ fun RoleChoiceScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Needs Bitaid Home Node on a PC",
+                        text = if (isCallerRole) "No PC required (Home Node optional)" else "Needs Bitaid Home Node on a PC",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = BitaidDark,
@@ -149,7 +150,11 @@ fun RoleChoiceScreen(
                     )
                 }
                 Text(
-                    text = "This phone pairs with a second device running Bitaid Home Node so neither device alone can move your funds.",
+                    text = if (isCallerRole) {
+                        "Callers can start with just this phone + the Oracle (low-barrier 1-device setup), or add a Home Node / delegates (2-of-3) so a lost phone never stalls an emergency."
+                    } else {
+                        "Responders pair this phone with a Home Node running Bitcoin Core (2-of-2) so neither device alone can move your bond and your PC audits the chain trustlessly."
+                    },
                     fontSize = 12.sp,
                     color = BitaidMuted,
                     lineHeight = 17.sp,
@@ -157,13 +162,17 @@ fun RoleChoiceScreen(
                 if (showHowItWorks) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "1. Why two devices?",
+                        text = if (isCallerRole) "1. Your key options (1+Oracle or 2-of-3)" else "1. Why two devices for responders?",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = BitaidDark,
                     )
                     Text(
-                        text = "Your phone goes into the street; your Home Node stays safely at home checking the Bitcoin blockchain itself. Together they form a dual-key pair (2-of-2 for responders, or 2-of-3 with a backup delegate for callers). A stolen phone alone cannot spend your money, and a hacked PC alone cannot spend it either.",
+                        text = if (isCallerRole) {
+                            "You do not need to run a PC node to ask for help. The simplest setup is a single device key on this phone + the Oracle. For stronger protection (recommended for larger escrows), use 2-of-3 across your phone, a Home Node, and/or bonded delegates — never 2-of-2, so losing your phone in an emergency still leaves two signers."
+                        } else {
+                            "Your phone goes into the street; your Home Node stays safely at home running Bitcoin Core. Together they form a 2-of-2 key pair: a stolen phone alone cannot spend your bond, and a hacked PC alone cannot spend it either."
+                        },
                         fontSize = 12.sp,
                         color = BitaidMuted,
                         lineHeight = 17.sp,
@@ -176,20 +185,24 @@ fun RoleChoiceScreen(
                         color = BitaidDark,
                     )
                     Text(
-                        text = "You never hand your Bitcoin to a company or an oracle. Your keys and the oracle coordinate a unique escrow address, and your devices pre-sign the allowed payouts. The oracle cannot steal or redirect your funds — it can only add its final signature to complete an outcome you already pre-signed, or let you withdraw whenever no alert is open.",
+                        text = "You never hand your Bitcoin to a company or an oracle. Your keys and the Oracle coordinate a unique escrow address, and your device pre-signs the allowed payouts. The Oracle cannot steal or redirect your funds — it can only add its final signature to complete an outcome you already pre-signed, or let you withdraw whenever no alert is open.",
                         fontSize = 12.sp,
                         color = BitaidMuted,
                         lineHeight = 17.sp,
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "3. Setup steps",
+                        text = "3. Next steps",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = BitaidDark,
                     )
                     Text(
-                        text = "Start Bitaid Home Node on your PC → scan its QR code on the next screen → grant permissions → fund your bond or escrow.",
+                        text = if (isCallerRole) {
+                            "Connect to a Core (your own Home Node on test runs, or light-client worker sampling once live) → grant permissions → fund your escrow."
+                        } else {
+                            "Start Bitaid Home Node on your PC → scan its QR code on the next screen → grant permissions → fund your responder bond."
+                        },
                         fontSize = 12.sp,
                         color = BitaidMuted,
                         lineHeight = 17.sp,
