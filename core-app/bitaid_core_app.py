@@ -494,33 +494,55 @@ fi
 python3 - <<'PY'
 import json, os, shutil, subprocess
 home = os.path.expanduser("~")
+paths_file = os.path.join(home, ".bitaid-home", "paths.json")
+overrides = {}
+if os.path.isfile(paths_file):
+    try:
+        loaded = json.load(open(paths_file, encoding="utf-8"))
+        if isinstance(loaded, dict):
+            overrides = {k: str(v).strip() for k, v in loaded.items() if v}
+    except Exception:
+        pass
+
+def resolve_bin(key, exe_name, defaults):
+    ov = overrides.get(key, "")
+    candidates = []
+    if ov:
+        ov_exp = os.path.expanduser(ov)
+        if os.path.isdir(ov_exp):
+            candidates.append(os.path.join(ov_exp, exe_name))
+        candidates.append(ov_exp)
+    candidates.extend(defaults)
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.abspath(c)
+    return ""
+
 def run_ver(cmd):
     try:
         out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=4)
         return out.splitlines()[0].strip() if out.strip() else "ok"
     except Exception:
         return ""
-btc = os.path.join(home, "bitcoin-31.1/bin/bitcoind")
-if not (os.path.isfile(btc) and os.access(btc, os.X_OK)):
-    btc = shutil.which("bitcoind") or ""
+
+btc = resolve_bin("bitcoind", "bitcoind", [os.path.join(home, "bitcoin-31.1/bin/bitcoind"), shutil.which("bitcoind") or ""])
 btc_ver = run_ver([btc, "-version"]) if btc else ""
-tor = shutil.which("tor") or ""
+tor = resolve_bin("tor", "tor", [shutil.which("tor") or ""])
 tor_ver = run_ver([tor, "--version"]) if tor else ""
-qr = shutil.which("qrencode") or ""
+qr = resolve_bin("qrencode", "qrencode", [shutil.which("qrencode") or ""])
 qr_ver = run_ver([qr, "--version"]) if qr else ""
-node_candidates = [
+node_bin = resolve_bin("bitaid_node", "bitaid-node", [
     os.path.join(home, "Bitaid-prototype/target/release/bitaid-node"),
     "target/release/bitaid-node",
     "target/debug/bitaid-node",
-]
-node_bin = next((p for p in node_candidates if os.path.isfile(p) and os.access(p, os.X_OK)), "")
+])
 cargo = shutil.which("cargo") or (os.path.join(home, ".cargo/bin/cargo") if os.path.isfile(os.path.join(home, ".cargo/bin/cargo")) else "")
 print(json.dumps({
     "wsl_ok": True,
-    "bitcoind": {"ok": bool(btc), "detail": btc_ver or "Not installed (Bitcoin Core 31.1)", "can_install": True},
-    "tor": {"ok": bool(tor), "detail": tor_ver or "Not installed — run: sudo apt-get install -y tor", "can_install": False},
-    "qrencode": {"ok": bool(qr), "detail": qr_ver or "Not installed — run: sudo apt-get install -y qrencode", "can_install": False},
-    "bitaid_node": {"ok": bool(node_bin), "detail": node_bin or "Not built yet", "can_install": bool(cargo)},
+    "bitcoind": {"ok": bool(btc), "path": btc, "override": overrides.get("bitcoind", ""), "detail": btc_ver or "Not installed (Bitcoin Core 31.1)", "can_install": True},
+    "tor": {"ok": bool(tor), "path": tor, "override": overrides.get("tor", ""), "detail": tor_ver or "Not installed — run: sudo apt-get install -y tor", "can_install": False},
+    "qrencode": {"ok": bool(qr), "path": qr, "override": overrides.get("qrencode", ""), "detail": qr_ver or "Not installed — run: sudo apt-get install -y qrencode", "can_install": False},
+    "bitaid_node": {"ok": bool(node_bin), "path": node_bin, "override": overrides.get("bitaid_node", ""), "detail": (os.path.basename(node_bin) + " ready") if node_bin else "Not built yet", "can_install": bool(cargo)},
 }))
 PY
 """
@@ -536,11 +558,41 @@ PY
         return {
             "wsl_ok": False,
             "error": out.strip()[:240] or "WSL / bash not available",
-            "bitcoind": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
-            "tor": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
-            "qrencode": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
-            "bitaid_node": {"ok": False, "detail": "Requires WSL / Linux", "can_install": False},
+            "bitcoind": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
+            "tor": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
+            "qrencode": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
+            "bitaid_node": {"ok": False, "path": "", "detail": "Requires WSL / Linux", "can_install": False},
         }
+
+    def save_prereq_path(self, key: str, path_val: str) -> Tuple[bool, str]:
+        if key not in ("bitcoind", "tor", "qrencode", "bitaid_node"):
+            return False, "Invalid prerequisite key"
+        cleaned = path_val.strip()
+        if cleaned and not re.match(r"^[~a-zA-Z0-9_./:\\ -]+$", cleaned):
+            return False, "Invalid characters in path"
+        # Convert Windows C:\... path to /mnt/c/... if user pasted a Windows path
+        if len(cleaned) >= 2 and cleaned[1] == ":":
+            cleaned = f"/mnt/{cleaned[0].lower()}" + cleaned[2:].replace("\\", "/")
+        payload_b64 = base64.b64encode(json.dumps({"key": key, "path": cleaned}).encode("utf-8")).decode("ascii")
+        cmd = (
+            f'mkdir -p "$HOME/.bitaid-home" && python3 - {shlex.quote(payload_b64)} <<\'PY\'\n'
+            'import base64, json, os, sys\n'
+            'req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))\n'
+            'p = os.path.expanduser("~/.bitaid-home/paths.json")\n'
+            'data = {}\n'
+            'if os.path.isfile(p):\n'
+            '    try: data = json.load(open(p, encoding="utf-8"))\n'
+            '    except Exception: data = {}\n'
+            'if req["path"]: data[req["key"]] = req["path"]\n'
+            'else: data.pop(req["key"], None)\n'
+            'json.dump(data, open(p, "w", encoding="utf-8"), indent=2)\n'
+            'print("SAVED")\n'
+            'PY'
+        )
+        rc, out = self._run_sh(cmd, timeout=8)
+        if rc == 0 and "SAVED" in out:
+            return True, f"Updated location for {key}" if cleaned else f"Cleared custom path for {key}"
+        return False, out.strip()[:200] or "Failed to save path"
 
     def install_prereq(self, target: str) -> Tuple[bool, str]:
         if target == "bitcoind":
@@ -931,6 +983,13 @@ def make_handler(ctrl: CoreController, port: int):
                     return
                 ok, msg = ctrl.install_prereq(target)
                 self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                return
+
+            if path == "/api/home/prereq-path":
+                key = str(body.get("id", "")).strip()
+                pval = str(body.get("path", "")).strip()
+                ok, msg = ctrl.save_prereq_path(key, pval)
+                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
