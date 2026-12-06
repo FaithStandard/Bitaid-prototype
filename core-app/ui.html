@@ -540,17 +540,12 @@
           </div>
 
           <details class="explainer" style="margin-top:0;">
-            <summary>Advanced Bitcoin Core settings (optional — leave defaults for testing) ▾</summary>
+            <summary>Advanced: connect to an existing Bitcoin Core node (optional) ▾</summary>
             <div class="exp-body">
-              <div class="field" style="margin-bottom:10px;">
-                <label for="wWalletIn">Wallet name (created automatically if missing)</label>
-                <input id="wWalletIn" type="text" value="bitaid" oninput="document.getElementById('hWalletInput').value=this.value" />
-                <span style="font-size:11px;color:var(--muted);">Just the name of the Bitcoin Core wallet holding your node's test coins. Default <code>bitaid</code> works fine.</span>
-              </div>
               <div class="field" style="margin-bottom:8px;">
-                <label for="wRpcIn">Custom RPC URL (leave blank unless connecting to another machine)</label>
+                <label for="wRpcIn">Custom Bitcoin Core RPC URL (leave blank to auto-detect)</label>
                 <input id="wRpcIn" type="text" placeholder="Leave blank — auto-started for Regtest / Local Signet" oninput="document.getElementById('hRpcInput').value=this.value" />
-                <span style="font-size:11px;color:var(--muted);">For Regtest &amp; Local Signet, Home Node auto-starts its own local <code>bitcoind</code> (separate from PC_20). For Public Signet, it reads <code>bitaid-signet/bitcoin.conf</code> automatically.</span>
+                <span style="font-size:11px;color:var(--muted);">Your Home Node uses Bitcoin Core <strong>only to audit the blockchain trustlessly</strong> — it never asks for or imports your cold-storage wallet keys (Spec §7.1).</span>
               </div>
             </div>
           </details>
@@ -626,15 +621,15 @@
         <!-- STEP 6: FUND BOND / ESCROW ADDRESS -->
         <div class="wiz-step" id="wiz-6">
           <h2 class="wiz-title" id="wFundTitle">Fund Your Bond / Escrow</h2>
-          <p class="wiz-lead" id="wFundLead">Your Phone key + this Home Node key + the Oracle's threshold key coordinate a unique address for your bond or escrow. Your coins stay under your pre-signed rules and can be withdrawn whenever no case is open.</p>
+          <p class="wiz-lead" id="wFundLead">Your Phone key + this Home Node key + the Oracle's threshold key coordinate a unique non-custodial escrow address. You fund it directly from <strong>your own external wallet or cold storage</strong> — this Home Node never imports your cold wallet keys.</p>
 
           <div class="stat-row">
-            <div class="stat"><div class="stat-k">Wallet Confirmed</div><div class="stat-v" id="wWizBal">—</div></div>
+            <div class="stat"><div class="stat-k">Prototype Test Balance</div><div class="stat-v" id="wWizBal">—</div></div>
             <div class="stat"><div class="stat-k">Bond-Ready Coins</div><div class="stat-v" id="wWizUtxos">—</div></div>
           </div>
 
           <div class="row" style="margin-bottom:12px;">
-            <button class="btn btn-primary" onclick="wizardNewAddress()">Show Deposit Address &amp; QR</button>
+            <button class="btn btn-primary" onclick="wizardNewAddress()">Show Test Deposit Address &amp; QR</button>
             <button class="btn btn-outline" onclick="refreshHomeWallet()">Refresh Balance</button>
           </div>
 
@@ -649,7 +644,7 @@
           </div>
 
           <p style="font-size:12px;color:var(--muted);margin:8px 0 0;">
-            <em>Note:</em> Once funded with test coins, your node uses them automatically for bonds/escrows. Interactive step-by-step manual transaction co-signing for each funding output is on the roadmap next.
+            <em>Prototype note:</em> On test chains, a local test wallet on <code>bitcoind</code> handles funding automatically so you can test end-to-end quickly. In production, this step outputs the coordinated 2-of-2 / 2-of-3 + Oracle Taproot address for you to fund directly from your own cold storage / external wallet.
           </p>
 
           <div class="wiz-foot">
@@ -1153,7 +1148,6 @@ async function apiPost(url, payload, onDone) {
 // ==================== HOME NODE ====================
 function homeStartFromWizard() {
   document.getElementById('hChainSel').value = document.getElementById('wChainSel').value;
-  document.getElementById('hWalletInput').value = document.getElementById('wWalletIn').value.trim() || 'bitaid';
   document.getElementById('hRpcInput').value = document.getElementById('wRpcIn').value.trim();
   const box = document.getElementById('wStartLog');
   if (box) {
