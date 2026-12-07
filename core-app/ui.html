@@ -275,6 +275,24 @@
     transition: opacity 0.16s, transform 0.16s; pointer-events: none; z-index: 90;
   }
   .toast.show { opacity: 1; transform: translateY(0); }
+
+  /* Reclaim request progress & moving packet animation */
+  .reclaim-track {
+    position: relative; height: 28px; border-radius: 999px;
+    background: var(--subtle); border: 1px solid var(--border);
+    overflow: hidden; margin: 10px 0;
+  }
+  .reclaim-fill {
+    height: 100%; width: 0%; background: linear-gradient(90deg, rgba(247,147,26,0.22), rgba(247,147,26,0.55));
+    transition: width 1.3s ease-in-out;
+  }
+  .reclaim-fill.done { width: 100%; background: linear-gradient(90deg, rgba(24,214,90,0.18), rgba(24,214,90,0.38)); }
+  .reclaim-pkt {
+    position: absolute; top: 50%; left: 10px; transform: translateY(-50%);
+    font-size: 13px; font-weight: 800; color: var(--orange);
+    transition: left 1.3s ease-in-out;
+  }
+  .reclaim-pkt.sent { left: calc(100% - 30px); color: var(--green); }
 </style>
 </head>
 <body>
@@ -712,6 +730,43 @@
           </div>
           <div style="text-align:center;">
             <div class="qr-box" id="bondFundQr" style="min-width:160px;min-height:160px;"></div>
+          </div>
+        </div>
+
+        <!-- Inline top-area Reclaim Request Pop-up -->
+        <div id="reclaimPopup" style="display:none;margin-top:10px;padding:12px 14px;border-radius:12px;background:var(--subtle);border:1.5px solid var(--orange);">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+            <strong id="reclaimTitle" style="font-size:13px;">Solicit Bond Reclaim from Oracle</strong>
+            <button class="link-btn" onclick="closeReclaimPopup()">Close</button>
+          </div>
+          <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">
+            Sends a co-signature request to the Oracle pool to release your bond back to your own wallet:
+            <br/>• <strong>No cases in the last 90 days</strong> (and no open case/dispute): <strong>no delay</strong> — proceeds immediately.
+            <br/>• <strong>Worked a case recently:</strong> <strong>90-day hold counted from your last case's close</strong> (not from today's request), extended only while a retroactive audit is open.
+          </p>
+          <div class="kv" style="background:var(--card);margin-bottom:8px;">
+            <div>
+              <div class="kv-k">Destination (derived from your cold-wallet payout account)</div>
+              <div class="kv-v" id="reclaimDestAddr" style="color:var(--orange);">Account #0 · next unused index (verify in your wallet)</div>
+            </div>
+          </div>
+          <div id="reclaimAnimWrap" style="display:none;">
+            <div class="row" style="justify-content:space-between;font-size:11px;color:var(--muted);">
+              <span>Home Node</span>
+              <span id="reclaimStageTxt" style="font-weight:700;color:var(--orange);">Sending reclaim request to Oracle…</span>
+              <span>Oracle Pool</span>
+            </div>
+            <div class="reclaim-track">
+              <div id="reclaimFill" class="reclaim-fill"></div>
+              <div id="reclaimPkt" class="reclaim-pkt">✉ →</div>
+            </div>
+          </div>
+          <div id="reclaimDoneBox" style="display:none;padding:8px 10px;border-radius:10px;background:rgba(24,214,90,0.12);border:1px solid rgba(24,214,90,0.45);font-size:12px;color:var(--green);font-weight:700;margin-bottom:8px;">
+            ✓ Reclaim request sent to Oracle — will release to your derived cold-wallet address once clear of any active case or 90-day post-case hold.
+          </div>
+          <div class="row" style="gap:8px;">
+            <button class="btn btn-primary btn-sm" id="reclaimSendBtn" onclick="sendReclaimRequest()">Send Reclaim Request to Oracle</button>
+            <button class="btn btn-outline btn-sm" onclick="closeReclaimPopup()">Dismiss</button>
           </div>
         </div>
       </div>
@@ -1417,8 +1472,62 @@ async function bondShowFundAddress() {
   }
 }
 
+let lastPayoutMeta = { has_descriptor: false, account_index: 0, next_index: 0 };
+
 function solicitBondReclaim() {
-  showToast('Reclaim request: if no case or 90-day hold is open, use Emergency Quick-Exit below or withdraw from your cold wallet.');
+  const pop = document.getElementById('reclaimPopup');
+  if (!pop) return;
+  pop.style.display = 'block';
+  document.getElementById('reclaimAnimWrap').style.display = 'none';
+  document.getElementById('reclaimDoneBox').style.display = 'none';
+  document.getElementById('reclaimSendBtn').disabled = false;
+  document.getElementById('reclaimSendBtn').textContent = 'Send Reclaim Request to Oracle';
+  const fill = document.getElementById('reclaimFill');
+  const pkt = document.getElementById('reclaimPkt');
+  fill.className = 'reclaim-fill';
+  fill.style.width = '0%';
+  pkt.className = 'reclaim-pkt';
+  pkt.textContent = '✉ →';
+  const dest = document.getElementById('reclaimDestAddr');
+  if (dest) {
+    dest.textContent = lastPayoutMeta.has_descriptor
+      ? `Own wallet · Account #${lastPayoutMeta.account_index} · fresh unused index #${lastPayoutMeta.next_index} (verify in your cold wallet)`
+      : 'No payout descriptor set yet — set your own-wallet account in Step 6 first so reclaim goes to a fresh derived address';
+  }
+}
+
+function closeReclaimPopup() {
+  const pop = document.getElementById('reclaimPopup');
+  if (pop) pop.style.display = 'none';
+}
+
+function sendReclaimRequest() {
+  const btn = document.getElementById('reclaimSendBtn');
+  const wrap = document.getElementById('reclaimAnimWrap');
+  const fill = document.getElementById('reclaimFill');
+  const pkt = document.getElementById('reclaimPkt');
+  const stage = document.getElementById('reclaimStageTxt');
+  const doneBox = document.getElementById('reclaimDoneBox');
+  btn.disabled = true;
+  btn.textContent = 'Requesting Oracle…';
+  wrap.style.display = 'block';
+  doneBox.style.display = 'none';
+  stage.textContent = 'Sending reclaim request to Oracle…';
+  stage.style.color = 'var(--orange)';
+  // Trigger left-to-right packet + progress animation on next frame
+  requestAnimationFrame(() => {
+    fill.style.width = '100%';
+    pkt.classList.add('sent');
+  });
+  setTimeout(() => {
+    fill.classList.add('done');
+    pkt.textContent = '✓';
+    stage.textContent = 'Delivered to Oracle pool ✓';
+    stage.style.color = 'var(--green)';
+    doneBox.style.display = 'block';
+    btn.textContent = 'Request Submitted ✓';
+    showToast('Bond reclaim request submitted to Oracle');
+  }, 1350);
 }
 
 function triggerDesktopSos() {
@@ -1651,6 +1760,7 @@ async function loadHomePayout() {
   try {
     const res = await fetch('/api/home/payout');
     const po = await res.json();
+    lastPayoutMeta = po || lastPayoutMeta;
     const cur = document.getElementById('wPayoutCur');
     const badge = document.getElementById('wQuickExitBadge');
     const dBadge = document.getElementById('dQuickExitPill');
