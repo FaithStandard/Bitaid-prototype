@@ -54,6 +54,7 @@ class BitaidService : Service() {
     private val wantOnDuty = AtomicBoolean(false)
 
     private var secretStore: KeystoreSecretStore? = null
+    private var payoutQueue: PayoutAddressQueue? = null
     private var storeInitError: String? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -132,6 +133,7 @@ class BitaidService : Service() {
         try {
             val store = KeystoreSecretStore(applicationContext)
             secretStore = store
+            payoutQueue = PayoutAddressQueue(store)
             if (!NativeBridge.installSecretStore(store)) {
                 storeInitError = "Failed to install SecretStore in native layer"
             }
@@ -507,6 +509,58 @@ class BitaidService : Service() {
                             EmergencyAlarm.stop(this@BitaidService)
                             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                             nm.cancel(ALERT_NOTIF_ID)
+                            runCatching {
+                                val cid = JSONObject(json).optString("case")
+                                if (cid.isNotEmpty()) payoutQueue?.releaseCase(cid)
+                            }
+                        }
+                        "AlertPassed" -> {
+                            runCatching {
+                                val cid = JSONObject(json).optString("case")
+                                if (cid.isNotEmpty()) payoutQueue?.releaseCase(cid)
+                            }
+                        }
+                        "SeatStatus" -> {
+                            // PR #56: reserve payout address at roster v0 ("seated"), NEVER at Accept;
+                            // release unused address on "released"/"standby" so indices are never burned.
+                            runCatching {
+                                val obj = JSONObject(json)
+                                val cid = obj.optString("case")
+                                val st = obj.optString("status").lowercase()
+                                if (cid.isNotEmpty()) {
+                                    when (st) {
+                                        "seated" -> {
+                                            val q = payoutQueue
+                                            if (q != null) {
+                                                q.reserveForCase(cid)
+                                                val snap = q.snapshot()
+                                                if (snap.needsRefill) {
+                                                    val note = "[app] Payout address queue low (${snap.unusedCount} left) — refill via Home Node when convenient"
+                                                    BitaidState.update { cur -> cur.copy(logs = (cur.logs + note).takeLast(300)) }
+                                                }
+                                            }
+                                        }
+                                        "released", "standby" -> payoutQueue?.releaseCase(cid)
+                                    }
+                                }
+                            }
+                        }
+                        "Check" -> {
+                            // Purge settled payout address from the phone once settlement/payout confirms.
+                            runCatching {
+                                val obj = JSONObject(json)
+                                val ok = obj.optBoolean("ok", false)
+                                val what = obj.optString("what").lowercase()
+                                val detail = obj.optString("detail")
+                                if (ok && (what.contains("settle") || what.contains("payout"))) {
+                                    val cid = obj.optString("case").ifEmpty {
+                                        BitaidState.snapshot.activeOffer?.caseId
+                                            ?: BitaidState.snapshot.ballotDue?.caseId
+                                            ?: detail.take(64).trim()
+                                    }
+                                    if (cid.isNotEmpty()) payoutQueue?.markSettledAndPurge(cid)
+                                }
+                            }
                         }
                         "AutoAccepted" -> {
                             val distM = try {
