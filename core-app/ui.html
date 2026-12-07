@@ -683,6 +683,40 @@
       <button id="attBtn" class="btn btn-primary btn-sm" onclick="runAttentionFix()">Fix now</button>
     </div>
 
+    <!-- #1 PRIORITY: CLICKABLE HORIZONTAL STAKED BOND / ESCROW BAR AT THE VERY TOP -->
+    <div style="margin-bottom:14px;">
+      <div onclick="toggleBondDrawer()" style="cursor:pointer;background:var(--card);border:1.5px solid var(--border);border-radius:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div class="row" style="gap:10px;align-items:center;">
+          <span class="dot on" id="bondBarDot"></span>
+          <span id="bondBarLabel" style="font-size:13px;font-weight:800;">Staked Bond</span>
+          <span id="dBondAmount" style="font-family:var(--mono);font-size:14px;font-weight:800;color:var(--orange);">0.0100 BTC (~$1,000)</span>
+          <span id="dBondState" style="font-size:12px;color:var(--muted);">· Idle: not at stake</span>
+        </div>
+        <div class="row" style="gap:10px;align-items:center;">
+          <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
+          <span style="font-size:12px;font-weight:700;color:var(--orange);" id="bondBarChevron">Fund / Reclaim ▾</span>
+        </div>
+      </div>
+      <div id="bondDetailDrawer" style="display:none;margin-top:8px;padding:14px 16px;border-radius:14px;background:var(--card);border:1px solid var(--border);">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+          Your funds stay under non-custodial pre-signed rules — neither your phone nor this Home Node can spend them alone. Responder bond floor: <strong>0.01 BTC</strong> (90-day hold after last case close; instant quick-exit when idle with no open cases/reviews).
+        </div>
+        <div class="row" style="gap:8px;margin-bottom:8px;">
+          <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Add / Fund More</button>
+          <button class="btn btn-outline btn-sm" onclick="solicitBondReclaim()">Solicit Reclaim</button>
+        </div>
+        <div id="bondFundBox" style="display:none;margin-top:8px;">
+          <div class="kv" style="background:var(--subtle);margin-bottom:6px;">
+            <div><div class="kv-k">Deposit Address (bech32)</div><div class="kv-v" id="bondFundAddr">—</div></div>
+            <button class="btn btn-outline btn-sm" onclick="copyText('bondFundAddr')">Copy</button>
+          </div>
+          <div style="text-align:center;">
+            <div class="qr-box" id="bondFundQr" style="min-width:160px;min-height:160px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- 3. HEALTH STRIP (4 TILES) -->
     <div class="health-strip">
       <div class="tile">
@@ -724,7 +758,6 @@
             <p class="sub" style="margin:0;">Mirror nearby alerts on your PC. Accepting prompts your paired phone (2-of-2).</p>
           </div>
         </div>
-        <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
       </div>
 
       <!-- APK-style local radar & coverage map (sweep reaches strictly to white dashed radius ring) -->
@@ -752,7 +785,7 @@
         <button class="btn btn-primary" id="deskDutyBtn" onclick="toggleDeskDuty()">Go On Duty</button>
       </div>
 
-      <div id="deskAlertBox" class="kv" style="margin-bottom:8px;">
+      <div id="deskAlertBox" class="kv" style="margin-bottom:0;">
         <div>
           <div class="kv-k">Nearby Alerts</div>
           <div class="kv-v" id="deskAlertText" style="font-family:var(--sans);color:var(--muted);">Off duty — tap "Go On Duty" to scan your radius on this screen.</div>
@@ -760,34 +793,6 @@
         <div class="row" id="deskAlertActions" style="display:none;gap:6px;">
           <button class="btn btn-primary btn-sm" onclick="showToast('Sent 2-of-2 accept prompt to paired phone')">Accept (Prompt Phone)</button>
           <button class="btn btn-outline btn-sm" onclick="showToast('Alert declined')">Decline</button>
-        </div>
-      </div>
-      <!-- Clickable horizontal Staked Bond Deposit Bar -->
-      <div onclick="toggleBondDrawer()" style="cursor:pointer;background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-        <div class="row" style="gap:8px;align-items:center;">
-          <span class="dot on" id="bondBarDot"></span>
-          <span style="font-size:12px;font-weight:700;">Staked Bond:</span>
-          <span id="dBondAmount" style="font-family:var(--mono);font-size:12px;font-weight:700;color:var(--orange);">0.0100 BTC (~$1,000)</span>
-          <span id="dBondState" style="font-size:12px;color:var(--muted);">· Idle: not at stake</span>
-        </div>
-        <span style="font-size:11px;font-weight:700;color:var(--orange);" id="bondBarChevron">Fund / Reclaim ▾</span>
-      </div>
-      <div id="bondDetailDrawer" style="display:none;margin-top:8px;padding:12px;border-radius:12px;background:var(--subtle);border:1px solid var(--border);">
-        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
-          Responder bond floor: <strong>0.01 BTC</strong> (genesis). Withdrawn after a 90-day hold from last case close (or immediately via quick-exit when idle with no open cases/reviews).
-        </div>
-        <div class="row" style="gap:8px;margin-bottom:8px;">
-          <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Add / Fund More Bond</button>
-          <button class="btn btn-outline btn-sm" onclick="solicitBondReclaim()">Solicit Reclaim</button>
-        </div>
-        <div id="bondFundBox" style="display:none;margin-top:8px;">
-          <div class="kv" style="background:var(--card);margin-bottom:6px;">
-            <div><div class="kv-k">Deposit Address (bech32)</div><div class="kv-v" id="bondFundAddr">—</div></div>
-            <button class="btn btn-outline btn-sm" onclick="copyText('bondFundAddr')">Copy</button>
-          </div>
-          <div style="text-align:center;">
-            <div class="qr-box" id="bondFundQr" style="min-width:160px;min-height:160px;"></div>
-          </div>
         </div>
       </div>
     </div>
@@ -1363,6 +1368,8 @@ function switchDashRole(role, silent) {
   if (dR) dR.style.display = role === 'responder' ? 'block' : 'none';
   if (dC) dC.style.display = role === 'caller' ? 'block' : 'none';
   if (dA) dA.style.display = role === 'arbitrator' ? 'block' : 'none';
+  const bLbl = document.getElementById('bondBarLabel');
+  if (bLbl) bLbl.textContent = role === 'caller' ? 'Escrow Deposit' : (role === 'arbitrator' ? 'Entry Bond' : 'Staked Bond');
   if (role === 'caller') loadHomeCameras();
 }
 
