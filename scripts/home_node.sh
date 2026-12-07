@@ -227,6 +227,7 @@ start)
   export BITAID_SOCKS="127.0.0.1:${TOR_SOCKS:-9160}"
   export BITAID_PAIR_TOKEN_FILE="$HOME_DIR/pending_pair.tok"
   export BITAID_OWN_KEYS_FILE="$HOME_DIR/own.keys"
+  export BITAID_POLICY_FILE="$HOME_DIR/policy.json"
   export BITAID_PUBKEY_FILE="$HOME_DIR/core.pub"
   export BITAID_LINK_NAMES="${ONION%.onion}.onion:7700"
   export BITAID_INDEX_FROM="$(( H > 1 ? H - 1 : 0 ))"

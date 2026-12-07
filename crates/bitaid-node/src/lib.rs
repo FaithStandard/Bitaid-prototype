@@ -197,6 +197,7 @@ pub mod seat_rank;
 pub mod scene;
 /// Where secrets made while running are kept: files, or an app's encrypted store (M4).
 pub mod secrets;
+pub mod home_policy;
 pub mod settle;
 pub mod wire;
 
