@@ -1490,9 +1490,13 @@ function solicitBondReclaim() {
   pkt.textContent = '✉ →';
   const dest = document.getElementById('reclaimDestAddr');
   if (dest) {
-    dest.textContent = lastPayoutMeta.has_descriptor
-      ? `Own wallet · Account #${lastPayoutMeta.account_index} · fresh unused index #${lastPayoutMeta.next_index} (verify in your cold wallet)`
-      : 'No payout descriptor set yet — set your own-wallet account in Step 6 first so reclaim goes to a fresh derived address';
+    if (lastPayoutMeta.next_address) {
+      dest.textContent = `${lastPayoutMeta.next_address} (Account #${lastPayoutMeta.account_index} · index #${lastPayoutMeta.next_index} — verify in Sparrow / cold wallet)`;
+    } else if (lastPayoutMeta.has_descriptor) {
+      dest.textContent = `Own wallet · Account #${lastPayoutMeta.account_index} · fresh unused index #${lastPayoutMeta.next_index} (start Bitcoin Core to preview address)`;
+    } else {
+      dest.textContent = 'No payout descriptor set yet — paste your Sparrow / cold-wallet xpub descriptor in Step 6 first';
+    }
   }
 }
 
@@ -1768,6 +1772,12 @@ async function loadHomePayout() {
       cur.textContent = po.has_descriptor
         ? `Account #${po.account_index} · next index ${po.next_index} · 🔒 Encrypted at rest`
         : `Not set yet (account #${po.account_index || 0})`;
+    }
+    const qEl = document.getElementById('dQueueLeft');
+    if (qEl) {
+      qEl.textContent = po.queue_left > 0
+        ? `${po.queue_left} unused derived (next: ${po.next_address.slice(0, 14)}…)`
+        : (po.has_descriptor ? '0 queued — click Refill' : 'Not set yet');
     }
     const armed = Boolean(po.quick_exit_armed);
     if (badge) {

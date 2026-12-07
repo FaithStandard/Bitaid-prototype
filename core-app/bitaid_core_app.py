@@ -802,9 +802,66 @@ echo "BITAID_NODE_BUILT"
             return True, "Saved 2-of-2 co-sign policy (~/.bitaid-home/policy.json)", policy
         return False, out.strip()[:200] or "Failed to save policy", policy
 
+    def _derive_queue_via_bitcoind(self, descriptor: str, start_index: int = 0, count: int = 20) -> List[str]:
+        # Derives real BIP-86/BIP-84 addresses via local bitcoin-cli (stdin only — descriptor never in argv/ps).
+        # Works identically to Sparrow Wallet on regtest/signet/public.
+        d = descriptor.strip()
+        # Normalize bare xpub/tpub/vpub/zpub into a ranged descriptor if user pasted just the extended pubkey
+        if not ("(" in d and ")" in d):
+            if d.startswith(("zpub", "vpub")):
+                d = f"wpkh({d}/0/*)" if "/0/*" not in d else f"wpkh({d})"
+            else:
+                d = f"tr({d}/0/*)" if "/0/*" not in d else f"tr({d})"
+        req_json = json.dumps({"desc": d, "start": start_index, "end": start_index + count - 1})
+        py_code = (
+            'import json, os, subprocess, sys\n'
+            'req = json.loads(sys.stdin.read())\n'
+            'desc = req["desc"]\n'
+            'home = os.path.expanduser("~")\n'
+            'conf = {}\n'
+            'cf = os.path.join(home, ".bitaid-home", "config.env")\n'
+            'if os.path.isfile(cf):\n'
+            '    for ln in open(cf, encoding="utf-8", errors="replace"):\n'
+            '        if "=" in ln:\n'
+            '            k, v = ln.strip().split("=", 1)\n'
+            '            conf[k] = v\n'
+            'chain = conf.get("CHAIN", "regtest")\n'
+            'cli = os.path.join(home, "bitcoin-31.1/bin/bitcoin-cli")\n'
+            'if not os.path.isfile(cli): cli = "bitcoin-cli"\n'
+            'base = [cli, "-stdin"]\n'
+            'if chain == "public": base += ["-signet", "-rpcconnect=127.0.0.1", "-rpcport=38332", "-rpcuser=bitaid"]\n'
+            'elif chain == "signet": base += ["-signet", "-signetchallenge=51", "-rpcconnect=127.0.0.1", "-rpcport=18443", "-rpcuser=bitaid", "-rpcpassword=regtest"]\n'
+            'else: base += ["-regtest", "-rpcconnect=127.0.0.1", "-rpcport=18443", "-rpcuser=bitaid", "-rpcpassword=regtest"]\n'
+            'try:\n'
+            '    r1 = subprocess.run(base + ["getdescriptorinfo"], input=desc + "\\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=6)\n'
+            '    if r1.returncode != 0: sys.exit(0)\n'
+            '    info = json.loads(r1.stdout)\n'
+            '    full_desc = info.get("descriptor", desc)\n'
+            '    is_range = bool(info.get("isrange", False))\n'
+            '    inp = f"{full_desc}\\n[{req[\'start\']},{req[\'end\']}]\\n" if is_range else f"{full_desc}\\n"\n'
+            '    r2 = subprocess.run(base + ["deriveaddresses"], input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=6)\n'
+            '    if r2.returncode == 0:\n'
+            '        addrs = json.loads(r2.stdout)\n'
+            '        if isinstance(addrs, list):\n'
+            '            print("DERIVED_JSON:" + json.dumps(addrs))\n'
+            'except Exception:\n'
+            '    pass\n'
+        )
+        cmd = f"python3 -c {shlex.quote(py_code)} <<'BITAID_DESC_EOF'\n{req_json}\nBITAID_DESC_EOF"
+        rc, out = self._run_sh(cmd, timeout=10)
+        if rc == 0:
+            for line in reversed(out.splitlines()):
+                if line.startswith("DERIVED_JSON:"):
+                    try:
+                        addrs = json.loads(line[len("DERIVED_JSON:"):])
+                        if isinstance(addrs, list):
+                            return [str(a) for a in addrs if isinstance(a, str)]
+                    except json.JSONDecodeError:
+                        pass
+        return []
+
     def get_home_payout(self) -> Dict[str, Any]:
-        # Reads ~/.bitaid-home/payout.enc metadata ONLY (ciphertext stored local-only, umask 077;
-        # zero plaintext descriptor ever written to disk or sent to peers/logs).
+        # Reads ~/.bitaid-home/payout.enc metadata + unused payout_queue.json ONLY (zero xpub in plaintext!).
         default_data: Dict[str, Any] = {
             "has_descriptor": False,
             "encrypted": False,
@@ -812,6 +869,8 @@ echo "BITAID_NODE_BUILT"
             "account_index": 0,
             "next_index": 0,
             "quick_exit_armed": False,
+            "queue_left": 0,
+            "next_address": "",
             "updated_at": 0,
         }
         rc, out = self._run_sh('cat "$HOME/.bitaid-home/payout.enc" 2>/dev/null || true', timeout=6)
@@ -829,6 +888,15 @@ echo "BITAID_NODE_BUILT"
                         "quick_exit_armed": has_ct,
                         "updated_at": int(loaded.get("updated_at", 0)),
                     })
+            except Exception:
+                pass
+        rc2, out2 = self._run_sh('cat "$HOME/.bitaid-home/payout_queue.json" 2>/dev/null || true', timeout=5)
+        if rc2 == 0 and out2.strip():
+            try:
+                qd = json.loads(out2.strip())
+                addrs = qd.get("addresses", []) if isinstance(qd, dict) else []
+                default_data["queue_left"] = len(addrs)
+                default_data["next_address"] = str(addrs[0]) if addrs else ""
             except Exception:
                 pass
         return default_data
@@ -890,13 +958,18 @@ echo "BITAID_NODE_BUILT"
         envelope["next_index"] = 0
         envelope["updated_at"] = int(time.time())
         b64 = base64.b64encode(json.dumps(envelope, indent=2).encode("utf-8")).decode("ascii")
+        # Derive a fresh batch of 20 unused addresses via local bitcoind (zero xpub stored in queue!)
+        derived = self._derive_queue_via_bitcoind(desc, 0, 20)
+        q_b64 = base64.b64encode(json.dumps({"addresses": derived, "start_index": 0}, indent=2).encode("utf-8")).decode("ascii")
         rc, _ = self._run_sh(
             f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
-            f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc")',
+            f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc"; '
+            f'printf %s {shlex.quote(q_b64)} | base64 -d > "$HOME/.bitaid-home/payout_queue.json")',
             timeout=6,
         )
         if rc == 0:
-            return True, "Encrypted & saved locally (~/.bitaid-home/payout.enc) — zero plaintext written to disk.", self.get_home_payout()
+            extra = f" Derived {len(derived)} real unused addresses ({derived[0][:14]}…)." if derived else ""
+            return True, f"Encrypted & saved locally (~/.bitaid-home/payout.enc).{extra}", self.get_home_payout()
         return False, "Failed to save encrypted payout descriptor", {}
 
     def _startup_bat_path(self) -> Optional[Path]:
