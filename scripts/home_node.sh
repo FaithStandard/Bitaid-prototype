@@ -154,14 +154,38 @@ start)
 
   # Ensure wallet is loaded (create if missing on test chains)
   cli_cmd loadwallet "$WALLET" >/dev/null 2>&1 || cli_cmd createwallet "$WALLET" >/dev/null 2>&1 || true
-  # On a brand-new regtest chain, mine 101 blocks so the wallet has spendable test coins right away
+  # On regtest, ensure phone test wallets (r1, caller) exist; auto-fund unless AUTO_FUND=0 (Sparrow manual mode)
   if [ "$CHAIN" = regtest ]; then
-    H_NOW=$(cli_cmd getblockcount)
-    if [ "$H_NOW" -lt 101 ]; then
-      echo "Mining initial regtest blocks (to height 101) so your test wallet has coins..."
-      ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
-      cli_cmd -rpcwallet="$WALLET" generatetoaddress $(( 101 - H_NOW )) "$ADDR" >/dev/null
+    for pw in r1 caller; do
+      cli_cmd loadwallet "$pw" >/dev/null 2>&1 || cli_cmd createwallet "$pw" >/dev/null 2>&1 || true
+    done
+    if [ "${AUTO_FUND:-1}" = "1" ]; then
+      H_NOW=$(cli_cmd getblockcount)
+      BAL_W=$(cli_cmd -rpcwallet="$WALLET" getbalance 2>/dev/null || echo 0)
+      if [ "$H_NOW" -lt 101 ] || [ "$BAL_W" = "0.00000000" ] || [ "$BAL_W" = "0" ]; then
+        echo "Mining regtest blocks so test wallet '$WALLET' has spendable coins..."
+        ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
+        cli_cmd -rpcwallet="$WALLET" generatetoaddress 101 "$ADDR" >/dev/null
+      fi
+      NEED_MINE=0
+      for pw in r1 caller; do
+        PBAL=$(cli_cmd -rpcwallet="$pw" getbalance 2>/dev/null || echo 0)
+        if [ "$PBAL" = "0.00000000" ] || [ "$PBAL" = "0" ]; then
+          echo "Funding regtest phone test wallet '$pw' (3 BTC)..."
+          PADDR=$(cli_cmd -rpcwallet="$pw" getnewaddress)
+          cli_cmd -rpcwallet="$WALLET" sendtoaddress "$PADDR" 3 >/dev/null 2>&1 && NEED_MINE=1
+        fi
+      done
+      if [ "$NEED_MINE" = 1 ]; then
+        ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
+        cli_cmd -rpcwallet="$WALLET" generatetoaddress 1 "$ADDR" >/dev/null
+      fi
     fi
+  elif [ "$CHAIN" = signet ]; then
+    # Load existing phone test wallets on local signet if present
+    for pw in r1 caller; do
+      cli_cmd loadwallet "$pw" >/dev/null 2>&1 || true
+    done
   fi
 
   # Stop any prior Core process holding port 7700 (including an old core-pc from PC_20)
@@ -203,6 +227,7 @@ start)
   export BITAID_SOCKS="127.0.0.1:${TOR_SOCKS:-9160}"
   export BITAID_PAIR_TOKEN_FILE="$HOME_DIR/pending_pair.tok"
   export BITAID_OWN_KEYS_FILE="$HOME_DIR/own.keys"
+  export BITAID_POLICY_FILE="$HOME_DIR/policy.json"
   export BITAID_PUBKEY_FILE="$HOME_DIR/core.pub"
   export BITAID_LINK_NAMES="${ONION%.onion}.onion:7700"
   export BITAID_INDEX_FROM="$(( H > 1 ? H - 1 : 0 ))"
@@ -273,16 +298,24 @@ wallet)
   cli_cmd loadwallet "$WALLET" >/dev/null 2>&1 || true
   BAL=$(cli_cmd -rpcwallet="$WALLET" getbalances 2>/dev/null || echo '{}')
   UTXOS=$(cli_cmd -rpcwallet="$WALLET" listunspent 0 2>/dev/null || echo '[]')
-  python3 - "$BAL" "$UTXOS" "$WALLET" <<'PY'
+  R1_BAL=$(cli_cmd -rpcwallet=r1 getbalances 2>/dev/null || echo '{}')
+  CALL_BAL=$(cli_cmd -rpcwallet=caller getbalances 2>/dev/null || echo '{}')
+  python3 - "$BAL" "$UTXOS" "$WALLET" "$R1_BAL" "$CALL_BAL" <<'PY'
 import json, sys
 bal = json.loads(sys.argv[1] or '{}')
 utxos = json.loads(sys.argv[2] or '[]')
+r1 = json.loads(sys.argv[4] or '{}').get('mine', {})
+ca = json.loads(sys.argv[5] or '{}').get('mine', {})
 mine = bal.get('mine', {})
 out = {
     "wallet": sys.argv[3],
     "confirmed": mine.get("trusted", 0.0),
     "unconfirmed": mine.get("untrusted_pending", 0.0),
     "immature": mine.get("immature", 0.0),
+    "r1_confirmed": r1.get("trusted", 0.0),
+    "r1_unconfirmed": r1.get("untrusted_pending", 0.0),
+    "caller_confirmed": ca.get("trusted", 0.0),
+    "caller_unconfirmed": ca.get("untrusted_pending", 0.0),
     "utxo_count": len(utxos),
     "bond_ready_utxos": sum(1 for u in utxos if u.get("amount", 0) >= 0.0005),
     "fee_utxos": sum(1 for u in utxos if 0.0001 <= u.get("amount", 0) < 0.0005),
@@ -298,6 +331,47 @@ out = {
 }
 print(json.dumps(out))
 PY
+  ;;
+
+autofund)
+  resolve_rpc || exit 1
+  if [ "$CHAIN" != regtest ]; then
+    echo "AUTOFUND_REGTEST_ONLY: auto-fund is only available on regtest (current: $CHAIN)"
+    exit 1
+  fi
+  cli_cmd loadwallet "$WALLET" >/dev/null 2>&1 || cli_cmd createwallet "$WALLET" >/dev/null 2>&1 || true
+  H_NOW=$(cli_cmd getblockcount 2>/dev/null || echo 0)
+  BAL_W=$(cli_cmd -rpcwallet="$WALLET" getbalance 2>/dev/null || echo 0)
+  if [ "$H_NOW" -lt 101 ] || [ "$BAL_W" = "0.00000000" ] || [ "$BAL_W" = "0" ]; then
+    ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
+    cli_cmd -rpcwallet="$WALLET" generatetoaddress 101 "$ADDR" >/dev/null
+  fi
+  for pw in r1 caller; do
+    cli_cmd loadwallet "$pw" >/dev/null 2>&1 || cli_cmd createwallet "$pw" >/dev/null 2>&1 || true
+    PADDR=$(cli_cmd -rpcwallet="$pw" getnewaddress)
+    cli_cmd -rpcwallet="$WALLET" sendtoaddress "$PADDR" 3 >/dev/null 2>&1 || true
+  done
+  ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
+  cli_cmd -rpcwallet="$WALLET" generatetoaddress 1 "$ADDR" >/dev/null
+  echo "AUTOFUND_OK: funded $WALLET, r1, and caller on regtest (height $(cli_cmd getblockcount))"
+  ;;
+
+mine)
+  resolve_rpc || exit 1
+  if [ "$CHAIN" != regtest ]; then
+    echo "MINE_REGTEST_ONLY: mining is only available on regtest (current: $CHAIN)"
+    exit 1
+  fi
+  N="${2:-1}"
+  case "$N" in
+    *[!0-9]*|"") N=1 ;;
+  esac
+  [ "$N" -lt 1 ] && N=1
+  [ "$N" -gt 101 ] && N=101
+  cli_cmd loadwallet "$WALLET" >/dev/null 2>&1 || cli_cmd createwallet "$WALLET" >/dev/null 2>&1 || true
+  ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
+  cli_cmd -rpcwallet="$WALLET" generatetoaddress "$N" "$ADDR" >/dev/null
+  echo "MINE_OK: mined $N block(s) (height $(cli_cmd getblockcount))"
   ;;
 
 newaddress)

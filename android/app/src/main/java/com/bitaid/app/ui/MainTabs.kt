@@ -291,6 +291,25 @@ fun MainAppScaffold(
                 },
             )
 
+            // #1 priority on Home: clickable Staked Bond / Escrow Deposit bar right below brand header
+            if (activeTab == "responder" || activeTab == "caller") {
+                val ctx = LocalContext.current
+                val reclaimAddr = remember(activeTab) {
+                    try {
+                        com.bitaid.app.PayoutAddressQueue(com.bitaid.app.KeystoreSecretStore(ctx)).peekNextForReclaim()
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                StakedBondTopBar(
+                    snap = snap,
+                    isCallerMode = selectedRole == "caller",
+                    callerDepositSats = form.callerDeposit,
+                    reclaimDestAddress = reclaimAddr,
+                    onOpenFundingSettings = { onSelectTab("settings") },
+                )
+            }
+
             // Quick return banner if responder is on another tab while a case is active
             if (activeLoc != null && selectedRole == "responder") {
                 Button(

@@ -93,6 +93,21 @@ impl AskScheduler {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect();
+        if let Some(pp) = crate::home_policy::policy_path_from_env() {
+            if let Some(pol) = crate::home_policy::load_policy(&pp) {
+                eprintln!(
+                    "home_policy: loaded {} (mode={}, max_open_cases={}, max_24h_noshow_sats={}, radius_km={}, hours={}..{}, 2fa={})",
+                    pp.display(),
+                    pol.cosign_mode,
+                    pol.max_open_cases,
+                    pol.max_24h_noshow_sats,
+                    pol.area_radius_km,
+                    pol.hours_start,
+                    pol.hours_end,
+                    pol.twofa_tier
+                );
+            }
+        }
         s
     }
 
