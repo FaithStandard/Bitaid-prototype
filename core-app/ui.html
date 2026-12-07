@@ -414,16 +414,52 @@
         <p class="wiz-lead">Pick your main role — you'll pick the same role in the Bitaid app on your phone.</p>
 
         <div class="role-card selected" id="wRoleResp" onclick="selectWizRole('responder')">
-          <h3>Help Others (Responder)</h3>
-          <p>Go on duty, receive nearby alerts, and earn rewards. Your phone and this Home Node co-sign together within safety limits you set.</p>
+          <div class="row" style="align-items:center;gap:14px;flex-wrap:nowrap;">
+            <svg width="48" height="48" viewBox="0 0 48 48" style="flex-shrink:0;" aria-hidden="true">
+              <path d="M24 2 L42 8 L42 22 C42 34 34 42 24 46 C14 42 6 34 6 22 L6 8 Z" fill="#F7931A"/>
+              <g fill="#FFFFFF" transform="translate(12,11) scale(0.5)">
+                <path d="M13,2H22V17H17V22H2V13H13z"/><path d="M35,2H26V17H31V22H46V13H35z"/>
+                <path d="M13,46H22V31H17V26H2V35H13z"/><path d="M35,46H26V31H31V26H46V35H35z"/>
+              </g>
+            </svg>
+            <div>
+              <h3>Help Others (Responder)</h3>
+              <p>Go on duty, receive nearby alerts, and earn rewards. Your phone and this Home Node co-sign together within safety limits you set.</p>
+            </div>
+          </div>
         </div>
         <div class="role-card" id="wRoleCall" onclick="selectWizRole('caller')">
-          <h3>Ask for Help (Caller — optional Home Node)</h3>
-          <p>Callers don't <em>need</em> a Home Node (a phone alone + Oracle works out of the box). Running one here adds your own Bitcoin verification, 2-of-2 or 2-of-3 backup signing, and home CCTV → BCAEN evidence streaming.</p>
+          <div class="row" style="align-items:center;gap:14px;flex-wrap:nowrap;">
+            <svg width="48" height="48" viewBox="0 0 68 68" style="flex-shrink:0;" aria-hidden="true">
+              <path d="M10 20 C10 16 14 15 17 16 L22 21 C24 23 23 27 20 29 C22 35 28 41 34 43 L37 40 C39 38 43 38 45 40 L50 45 C52 48 50 53 46 54 C33 56 12 36 10 20 Z" fill="currentColor"/>
+              <g stroke="#F7931A" stroke-width="4.8" stroke-linecap="round">
+                <line x1="42" y1="8" x2="42" y2="19"/><line x1="52" y1="5" x2="52" y2="19"/><line x1="62" y1="2" x2="62" y2="19"/>
+              </g>
+              <g fill="#F7931A">
+                <circle cx="42" cy="27" r="3"/><circle cx="52" cy="27" r="3"/><circle cx="62" cy="27" r="3"/>
+              </g>
+            </svg>
+            <div>
+              <h3>Ask for Help (Caller — optional Home Node)</h3>
+              <p>Callers don't <em>need</em> a Home Node (a phone alone + Oracle works out of the box). Running one here adds your own Bitcoin verification, 2-of-2 or 2-of-3 backup signing, and geofenced home CCTV → BCAEN streaming.</p>
+            </div>
+          </div>
         </div>
         <div class="role-card" id="wRoleArb" onclick="selectWizRole('arbitrator')">
-          <h3>Arbitrator (Candidate &amp; Adjudicator)</h3>
-          <p>Qualify via the Calibration Canon exam (≥ 80% coherence across ≥ 10 cases), post a 0.1 BTC entry bond with a 2-of-2 second device, and bid on contested case seats in the fee market.</p>
+          <div class="row" style="align-items:center;gap:14px;flex-wrap:nowrap;">
+            <svg width="48" height="48" viewBox="0 0 48 48" style="flex-shrink:0;" aria-hidden="true">
+              <g stroke="currentColor" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="24" y1="8" x2="24" y2="40"/><line x1="14" y1="40" x2="34" y2="40"/>
+                <line x1="10" y1="15" x2="38" y2="15"/>
+                <path d="M10 15 L5 27 H15 Z"/><path d="M38 15 L33 27 H43 Z"/>
+              </g>
+              <circle cx="24" cy="10" r="3.2" fill="#F7931A"/>
+            </svg>
+            <div>
+              <h3>Arbitrator (Candidate &amp; Adjudicator)</h3>
+              <p>Qualify via the Calibration Canon exam (≥ 80% coherence across ≥ 10 cases), post a 0.1 BTC entry bond with a 2-of-2 second device, and bid on contested case seats in the fee market.</p>
+            </div>
+          </div>
         </div>
 
         <div class="wiz-foot">
@@ -672,19 +708,54 @@
     </div>
 
     <!-- PRIMARY ROLE CARD (ONLY YOUR ACTIVE ROLE IS SHOWN — ZERO CROSS-ROLE CLUTTER) -->
-    <!-- RESPONDER PRIMARY -->
+    <!-- RESPONDER PRIMARY (APK-STYLE RADAR MAP + RANGE SELECTOR + DUTY TOGGLE) -->
     <div id="deskResponder" class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <div>
-          <h2 style="margin:0;">Responder Desk</h2>
-          <p class="sub" style="margin:2px 0 0;">Receive nearby alerts on your PC. Accepting prompts your paired phone (2-of-2) so PC malware alone can never commit your bond.</p>
+        <div class="row" style="gap:10px;align-items:center;">
+          <svg width="30" height="30" viewBox="0 0 48 48" style="flex-shrink:0;" aria-hidden="true">
+            <path d="M24 2 L42 8 L42 22 C42 34 34 42 24 46 C14 42 6 34 6 22 L6 8 Z" fill="#F7931A"/>
+            <g fill="#FFFFFF" transform="translate(12,11) scale(0.5)">
+              <path d="M13,2H22V17H17V22H2V13H13z"/><path d="M35,2H26V17H31V22H46V13H35z"/>
+              <path d="M13,46H22V31H17V26H2V35H13z"/><path d="M35,46H26V31H31V26H46V35H35z"/>
+            </g>
+          </svg>
+          <div>
+            <h2 style="margin:0;">Responder Desk</h2>
+            <p class="sub" style="margin:0;">Mirror nearby alerts on your PC. Accepting prompts your paired phone (2-of-2).</p>
+          </div>
         </div>
-        <button class="btn btn-primary btn-sm" id="deskDutyBtn" onclick="toggleDeskDuty()">Go On Duty (Desktop)</button>
+        <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
       </div>
+
+      <!-- APK-style local radar & coverage map (sweep reaches strictly to white dashed radius ring) -->
+      <div style="position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--border);background:#14161A;margin-bottom:10px;">
+        <canvas id="respRadarMap" width="880" height="260" style="width:100%;height:230px;display:block;"></canvas>
+        <div style="position:absolute;top:10px;left:10px;" class="pill" id="radarOverlayPill">
+          <span class="dot" id="radarOverlayDot"></span>
+          <span id="radarOverlayText">Off duty</span>
+        </div>
+        <div style="position:absolute;bottom:10px;right:10px;background:rgba(25,25,28,0.82);border:1px solid rgba(255,255,255,0.16);border-radius:999px;padding:3px 10px;font-family:var(--mono);font-size:11px;color:#F5F4F1;" id="radarRangeBadge">
+          Radius: 5 km
+        </div>
+      </div>
+
+      <!-- Range selector pills + Go On Duty button -->
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <div class="row" style="gap:6px;">
+          <span style="font-size:11px;color:var(--muted);font-weight:700;text-transform:uppercase;">Range:</span>
+          <button class="role-chip" data-km="1" onclick="setDeskRange(1)">1 km</button>
+          <button class="role-chip" data-km="3" onclick="setDeskRange(3)">3 km</button>
+          <button class="role-chip active" data-km="5" onclick="setDeskRange(5)">5 km</button>
+          <button class="role-chip" data-km="10" onclick="setDeskRange(10)">10 km</button>
+          <button class="role-chip" data-km="15" onclick="setDeskRange(15)">15 km</button>
+        </div>
+        <button class="btn btn-primary" id="deskDutyBtn" onclick="toggleDeskDuty()">Go On Duty</button>
+      </div>
+
       <div id="deskAlertBox" class="kv" style="margin-bottom:8px;">
         <div>
           <div class="kv-k">Nearby Alerts</div>
-          <div class="kv-v" id="deskAlertText" style="font-family:var(--sans);color:var(--muted);">Off duty — click "Go On Duty (Desktop)" to mirror alerts here.</div>
+          <div class="kv-v" id="deskAlertText" style="font-family:var(--sans);color:var(--muted);">Off duty — tap "Go On Duty" to scan your radius on this screen.</div>
         </div>
         <div class="row" id="deskAlertActions" style="display:none;gap:6px;">
           <button class="btn btn-primary btn-sm" onclick="showToast('Sent 2-of-2 accept prompt to paired phone')">Accept (Prompt Phone)</button>
@@ -693,16 +764,27 @@
       </div>
       <div class="row" style="justify-content:space-between;font-size:12px;color:var(--muted);">
         <span>Bond: <strong id="dBondState" style="color:var(--text);">Idle: not at stake</strong></span>
-        <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
+        <span style="font-size:11px;">Sweep stops at your white dashed radius ring</span>
       </div>
     </div>
 
-    <!-- CALLER PRIMARY (SIMPLE, CALM, GEOFENCED HOME CCTV) -->
+    <!-- CALLER PRIMARY (SIMPLE, CALM, GEOFENCED HOME CCTV + APK CALLER ICON) -->
     <div id="deskCaller" class="card" style="display:none;">
       <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <div>
-          <h2 style="margin:0;">Caller Protection Ready</h2>
-          <p class="sub" style="margin:2px 0 0;">Your phone triggers SOS. This Home Node verifies Bitcoin, co-signs your escrow, and attaches home CCTV <strong>only</strong> when an SOS is raised near home.</p>
+        <div class="row" style="gap:10px;align-items:center;">
+          <svg width="32" height="32" viewBox="0 0 68 68" style="flex-shrink:0;" aria-hidden="true">
+            <path d="M10 20 C10 16 14 15 17 16 L22 21 C24 23 23 27 20 29 C22 35 28 41 34 43 L37 40 C39 38 43 38 45 40 L50 45 C52 48 50 53 46 54 C33 56 12 36 10 20 Z" fill="currentColor"/>
+            <g stroke="#F7931A" stroke-width="4.8" stroke-linecap="round">
+              <line x1="42" y1="8" x2="42" y2="19"/><line x1="52" y1="5" x2="52" y2="19"/><line x1="62" y1="2" x2="62" y2="19"/>
+            </g>
+            <g fill="#F7931A">
+              <circle cx="42" cy="27" r="3"/><circle cx="52" cy="27" r="3"/><circle cx="62" cy="27" r="3"/>
+            </g>
+          </svg>
+          <div>
+            <h2 style="margin:0;">Caller Protection Ready</h2>
+            <p class="sub" style="margin:0;">Your phone triggers SOS. Home Node verifies Bitcoin, co-signs your escrow, and attaches home CCTV <strong>only</strong> near home.</p>
+          </div>
         </div>
         <span class="pill ok" style="font-size:11px;">Home CCTV ≤ 150 m</span>
       </div>
@@ -1143,8 +1225,102 @@ function selectWizRole(role, silent) {
 }
 
 let deskOnDuty = false;
+let deskRangeKm = Number(localStorage.getItem('bitaid_desk_range_km')) || 5;
+let radarAngle = 0;
 let deskSosArmed = false;
 let sampleCanonDone = 0;
+
+function setDeskRange(km) {
+  deskRangeKm = km;
+  localStorage.setItem('bitaid_desk_range_km', String(km));
+  document.querySelectorAll('#deskResponder [data-km]').forEach(b =>
+    b.classList.toggle('active', Number(b.dataset.km) === km)
+  );
+  const badge = document.getElementById('radarRangeBadge');
+  if (badge) badge.textContent = `Radius: ${km} km`;
+  const ov = document.getElementById('radarOverlayText');
+  if (ov && deskOnDuty) ov.textContent = `ON DUTY · Scanning ${km} km`;
+  const wRad = document.getElementById('wRadiusKm');
+  if (wRad) wRad.value = km;
+  drawDeskRadar();
+}
+
+function drawDeskRadar() {
+  const c = document.getElementById('respRadarMap');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  const cx = w / 2, cy = h / 2;
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle dark tactical map grid
+  ctx.fillStyle = '#14161A';
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < w; x += 36) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+  for (let y = 0; y < h; y += 36) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+  // Stylized road diagonals for map feel
+  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, h * 0.72); ctx.lineTo(w, h * 0.28); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(w * 0.22, 0); ctx.lineTo(w * 0.78, h); ctx.stroke();
+
+  // Radius scales smoothly with selected km (1..15 km)
+  const frac = 0.28 + (Math.min(deskRangeKm, 15) / 15) * 0.56;
+  const radius = Math.min(w, h) * 0.5 * frac;
+
+  // Inner subtle reference ring
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(cx, cy, radius * 0.5, 0, Math.PI * 2); ctx.stroke();
+
+  // Animated orange radar sweep strictly clipped to the white dashed radius ring!
+  if (deskOnDuty) {
+    const sweepSpan = 0.85;
+    for (let i = 0; i < 16; i++) {
+      const a0 = radarAngle - (sweepSpan * (i + 1)) / 16;
+      const a1 = radarAngle - (sweepSpan * i) / 16;
+      const alpha = (1 - i / 16) * 0.26;
+      ctx.fillStyle = `rgba(247, 147, 26, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, radius, a0, a1);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(247, 147, 26, 0.9)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(radarAngle) * radius, cy + Math.sin(radarAngle) * radius);
+    ctx.stroke();
+  }
+
+  // White dashed radius circle (exact outer boundary of the scan!)
+  ctx.strokeStyle = 'rgba(255,255,255,0.82)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([7, 6]);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Center home pin
+  ctx.fillStyle = deskOnDuty ? 'rgba(247,147,26,0.28)' : 'rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.arc(cx, cy, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#F7931A';
+  ctx.beginPath(); ctx.arc(cx, cy, 5.5, 0, Math.PI * 2); ctx.fill();
+}
+
+function tickRadar() {
+  if (deskOnDuty && wizRole === 'responder' && !wizardOpen) {
+    radarAngle = (radarAngle + 0.045) % (Math.PI * 2);
+    drawDeskRadar();
+  }
+  requestAnimationFrame(tickRadar);
+}
 
 function switchDashRole(role, silent) {
   if (!silent) {
@@ -1171,12 +1347,20 @@ function toggleDeskDuty() {
   const btn = document.getElementById('deskDutyBtn');
   const txt = document.getElementById('deskAlertText');
   const act = document.getElementById('deskAlertActions');
-  if (btn) btn.textContent = deskOnDuty ? 'On Duty (Listening…)' : 'Go On Duty (Desktop)';
+  const ovDot = document.getElementById('radarOverlayDot');
+  const ovTxt = document.getElementById('radarOverlayText');
+  if (btn) {
+    btn.textContent = deskOnDuty ? 'Stop Duty' : 'Go On Duty';
+    btn.className = deskOnDuty ? 'btn btn-outline' : 'btn btn-primary';
+  }
+  if (ovDot) ovDot.className = 'dot ' + (deskOnDuty ? 'on' : '');
+  if (ovTxt) ovTxt.textContent = deskOnDuty ? `ON DUTY · Scanning ${deskRangeKm} km` : 'Off duty';
   if (txt) txt.textContent = deskOnDuty
-    ? 'Listening on your Home Node — incoming nearby alerts will appear here with desktop audio/notification.'
-    : 'Off duty — click "Go On Duty (Desktop)" to mirror alerts on this screen.';
+    ? `Scanning within ${deskRangeKm} km — incoming alerts will appear here with desktop audio/notification.`
+    : 'Off duty — tap "Go On Duty" to scan your radius on this screen.';
   if (act) act.style.display = 'none';
-  showToast(deskOnDuty ? 'Desktop Alert Desk is now on duty' : 'Desktop Alert Desk off duty');
+  drawDeskRadar();
+  showToast(deskOnDuty ? `Responder Desk on duty (${deskRangeKm} km)` : 'Responder Desk off duty');
 }
 
 function triggerDesktopSos() {
@@ -1648,6 +1832,8 @@ async function refreshLab() {
 buildRoleBar();
 renderWizard();
 switchDashRole(wizRole, true);
+setDeskRange(deskRangeKm);
+requestAnimationFrame(tickRadar);
 refreshHome();
 setInterval(() => {
   refreshHome();
