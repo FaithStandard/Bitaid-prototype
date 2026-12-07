@@ -719,9 +719,14 @@
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
           Your funds stay under non-custodial pre-signed rules — neither your phone nor this Home Node can spend them alone. Responder bond floor: <strong>0.01 BTC</strong> (90-day hold after last case close; instant quick-exit when idle with no open cases/reviews).
         </div>
-        <div class="row" style="gap:8px;margin-bottom:8px;">
+        <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Add / Fund More</button>
           <button class="btn btn-outline btn-sm" onclick="solicitBondReclaim()">Solicit Reclaim</button>
+          <button class="btn btn-outline btn-sm" id="btnRegtestAutofund" style="display:none;" onclick="runAutoFundTemp()">Auto-fund test wallets (temp)</button>
+          <button class="btn btn-outline btn-sm" id="btnRegtestMine" style="display:none;" onclick="runMineOneBlock()">Mine 1 block (regtest)</button>
+        </div>
+        <div id="regtestSparrowHint" style="display:none;font-size:11px;color:var(--muted);margin-bottom:8px;">
+          Sparrow regtest RPC: <code style="font-family:var(--mono);">http://127.0.0.1:18443</code> (user <code style="font-family:var(--mono);">bitaid</code>, pass <code style="font-family:var(--mono);">regtest</code>). Send to the deposit address below, then click <strong>Mine 1 block</strong>.
         </div>
         <div id="bondFundBox" style="display:none;margin-top:8px;">
           <div class="kv" style="background:var(--subtle);margin-bottom:6px;">
@@ -1472,6 +1477,43 @@ async function bondShowFundAddress() {
   }
 }
 
+function runAutoFundTemp() {
+  apiPost('/api/home/autofund', {}, () => { refreshHomeWallet(); fetchHomeStatus(); });
+}
+
+function runMineOneBlock() {
+  apiPost('/api/home/mine', { blocks: 1 }, () => { refreshHomeWallet(); fetchHomeStatus(); });
+}
+
+async function refreshHomeWallet() {
+  try {
+    const res = await fetch('/api/home/wallet');
+    const w = await res.json();
+    if (!w || typeof w.confirmed === 'undefined') return;
+    const conf = Number(w.confirmed || 0);
+    const unconf = Number(w.unconfirmed || 0);
+    const roleBal = wizRole === 'caller' ? Number(w.caller_confirmed ?? conf) : (wizRole === 'responder' ? Number(w.r1_confirmed ?? conf) : conf);
+    const roleUnconf = wizRole === 'caller' ? Number(w.caller_unconfirmed ?? unconf) : (wizRole === 'responder' ? Number(w.r1_unconfirmed ?? unconf) : unconf);
+    const effConf = Math.max(conf, roleBal);
+    const effUnconf = Math.max(unconf, roleUnconf);
+    const floor = wizRole === 'arbitrator' ? 0.1 : 0.01;
+    const amtEl = document.getElementById('dBondAmount');
+    const stEl = document.getElementById('dBondState');
+    const dotEl = document.getElementById('bondBarDot');
+    if (amtEl) amtEl.textContent = `${effConf.toFixed(4)} BTC`;
+    if (effConf >= floor) {
+      if (dotEl) dotEl.className = 'dot on';
+      if (stEl) stEl.textContent = `· Confirmed on-chain · Idle: not at stake`;
+    } else if (effUnconf > 0) {
+      if (dotEl) dotEl.className = 'dot warn';
+      if (stEl) stEl.textContent = `· +${effUnconf.toFixed(4)} BTC unconfirmed (0/1) — waiting for 1 block`;
+    } else {
+      if (dotEl) dotEl.className = 'dot warn';
+      if (stEl) stEl.textContent = `· Needs funding (${floor} BTC floor)`;
+    }
+  } catch (_) {}
+}
+
 let lastPayoutMeta = { has_descriptor: false, account_index: 0, next_index: 0 };
 
 function solicitBondReclaim() {
@@ -1891,6 +1933,13 @@ async function fetchHomeStatus() {
     document.getElementById('tBtcDot').className = 'dot ' + (s.bitcoind_ok && !s.ibd ? 'on' : (s.bitcoind_ok ? 'warn' : ''));
     document.getElementById('tBtcVal').textContent = s.bitcoind_ok ? (s.ibd ? 'Syncing…' : `Block #${s.blocks}`) : 'Offline';
     document.getElementById('tBtcSub').textContent = s.bitcoind_ok ? `${s.chain} · verified by your own node` : 'Connect Bitcoin Core';
+    const isReg = (s.chain === 'regtest' || s.configured_chain === 'regtest');
+    const bAf = document.getElementById('btnRegtestAutofund');
+    const bMn = document.getElementById('btnRegtestMine');
+    const bSh = document.getElementById('regtestSparrowHint');
+    if (bAf) bAf.style.display = isReg ? 'inline-flex' : 'none';
+    if (bMn) bMn.style.display = isReg ? 'inline-flex' : 'none';
+    if (bSh) bSh.style.display = isReg ? 'block' : 'none';
 
     document.getElementById('tTorDot').className = 'dot ' + (s.tor_running && s.onion ? 'on' : '');
     document.getElementById('tTorVal').textContent = s.tor_running && s.onion ? 'Reachable' : 'Offline';
@@ -1964,6 +2013,7 @@ async function fetchHomeStatus() {
 
 function refreshHome() {
   fetchHomeStatus();
+  refreshHomeWallet();
   loadHomePolicy();
   loadHomePayout();
   fetchHomeLogs();
