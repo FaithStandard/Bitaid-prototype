@@ -762,9 +762,33 @@
           <button class="btn btn-outline btn-sm" onclick="showToast('Alert declined')">Decline</button>
         </div>
       </div>
-      <div class="row" style="justify-content:space-between;font-size:12px;color:var(--muted);">
-        <span>Bond: <strong id="dBondState" style="color:var(--text);">Idle: not at stake</strong></span>
-        <span style="font-size:11px;">Sweep stops at your white dashed radius ring</span>
+      <!-- Clickable horizontal Staked Bond Deposit Bar -->
+      <div onclick="toggleBondDrawer()" style="cursor:pointer;background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div class="row" style="gap:8px;align-items:center;">
+          <span class="dot on" id="bondBarDot"></span>
+          <span style="font-size:12px;font-weight:700;">Staked Bond:</span>
+          <span id="dBondAmount" style="font-family:var(--mono);font-size:12px;font-weight:700;color:var(--orange);">0.0100 BTC (~$1,000)</span>
+          <span id="dBondState" style="font-size:12px;color:var(--muted);">· Idle: not at stake</span>
+        </div>
+        <span style="font-size:11px;font-weight:700;color:var(--orange);" id="bondBarChevron">Fund / Reclaim ▾</span>
+      </div>
+      <div id="bondDetailDrawer" style="display:none;margin-top:8px;padding:12px;border-radius:12px;background:var(--subtle);border:1px solid var(--border);">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+          Responder bond floor: <strong>0.01 BTC</strong> (genesis). Withdrawn after a 90-day hold from last case close (or immediately via quick-exit when idle with no open cases/reviews).
+        </div>
+        <div class="row" style="gap:8px;margin-bottom:8px;">
+          <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Add / Fund More Bond</button>
+          <button class="btn btn-outline btn-sm" onclick="solicitBondReclaim()">Solicit Reclaim</button>
+        </div>
+        <div id="bondFundBox" style="display:none;margin-top:8px;">
+          <div class="kv" style="background:var(--card);margin-bottom:6px;">
+            <div><div class="kv-k">Deposit Address (bech32)</div><div class="kv-v" id="bondFundAddr">—</div></div>
+            <button class="btn btn-outline btn-sm" onclick="copyText('bondFundAddr')">Copy</button>
+          </div>
+          <div style="text-align:center;">
+            <div class="qr-box" id="bondFundQr" style="min-width:160px;min-height:160px;"></div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1361,6 +1385,33 @@ function toggleDeskDuty() {
   if (act) act.style.display = 'none';
   drawDeskRadar();
   showToast(deskOnDuty ? `Responder Desk on duty (${deskRangeKm} km)` : 'Responder Desk off duty');
+}
+
+function toggleBondDrawer() {
+  const el = document.getElementById('bondDetailDrawer');
+  const ch = document.getElementById('bondBarChevron');
+  if (!el) return;
+  const open = el.style.display === 'none';
+  el.style.display = open ? 'block' : 'none';
+  if (ch) ch.textContent = open ? 'Hide ▴' : 'Fund / Reclaim ▾';
+}
+
+async function bondShowFundAddress() {
+  const res = await fetch('/api/home/newaddress', { method: 'POST' });
+  const d = await res.json().catch(() => ({ ok: false }));
+  if (d.ok && d.address) {
+    document.getElementById('bondFundAddr').textContent = d.address;
+    document.getElementById('bondFundBox').style.display = 'block';
+    document.getElementById('bondFundQr').innerHTML =
+      `<img src="/api/home/receive_qr.png?t=${Date.now()}" style="width:160px;height:160px;" alt="Bond Deposit QR" onerror="this.parentElement.innerHTML='<span style=color:#555;font-size:11px>Copy address above</span>'" />`;
+    showToast('Deposit address ready');
+  } else {
+    showToast(d.message || 'Start Home Node first to generate a deposit address');
+  }
+}
+
+function solicitBondReclaim() {
+  showToast('Reclaim request: if no case or 90-day hold is open, use Emergency Quick-Exit below or withdraw from your cold wallet.');
 }
 
 function triggerDesktopSos() {

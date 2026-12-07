@@ -154,14 +154,34 @@ start)
 
   # Ensure wallet is loaded (create if missing on test chains)
   cli_cmd loadwallet "$WALLET" >/dev/null 2>&1 || cli_cmd createwallet "$WALLET" >/dev/null 2>&1 || true
-  # On a brand-new regtest chain, mine 101 blocks so the wallet has spendable test coins right away
+  # On regtest, ensure the Home Node wallet AND the paired phone test wallets (r1, caller) are funded & confirmed
   if [ "$CHAIN" = regtest ]; then
     H_NOW=$(cli_cmd getblockcount)
-    if [ "$H_NOW" -lt 101 ]; then
-      echo "Mining initial regtest blocks (to height 101) so your test wallet has coins..."
+    BAL_W=$(cli_cmd -rpcwallet="$WALLET" getbalance 2>/dev/null || echo 0)
+    if [ "$H_NOW" -lt 101 ] || [ "$BAL_W" = "0.00000000" ] || [ "$BAL_W" = "0" ]; then
+      echo "Mining regtest blocks so test wallet '$WALLET' has spendable coins..."
       ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
-      cli_cmd -rpcwallet="$WALLET" generatetoaddress $(( 101 - H_NOW )) "$ADDR" >/dev/null
+      cli_cmd -rpcwallet="$WALLET" generatetoaddress 101 "$ADDR" >/dev/null
     fi
+    NEED_MINE=0
+    for pw in r1 caller; do
+      cli_cmd loadwallet "$pw" >/dev/null 2>&1 || cli_cmd createwallet "$pw" >/dev/null 2>&1 || true
+      PBAL=$(cli_cmd -rpcwallet="$pw" getbalance 2>/dev/null || echo 0)
+      if [ "$PBAL" = "0.00000000" ] || [ "$PBAL" = "0" ]; then
+        echo "Funding regtest phone test wallet '$pw' (3 BTC)..."
+        PADDR=$(cli_cmd -rpcwallet="$pw" getnewaddress)
+        cli_cmd -rpcwallet="$WALLET" sendtoaddress "$PADDR" 3 >/dev/null 2>&1 && NEED_MINE=1
+      fi
+    done
+    if [ "$NEED_MINE" = 1 ]; then
+      ADDR=$(cli_cmd -rpcwallet="$WALLET" getnewaddress)
+      cli_cmd -rpcwallet="$WALLET" generatetoaddress 1 "$ADDR" >/dev/null
+    fi
+  elif [ "$CHAIN" = signet ]; then
+    # Load existing phone test wallets on local signet if present
+    for pw in r1 caller; do
+      cli_cmd loadwallet "$pw" >/dev/null 2>&1 || true
+    done
   fi
 
   # Stop any prior Core process holding port 7700 (including an old core-pc from PC_20)
