@@ -671,62 +671,62 @@
       </div>
     </div>
 
-    <!-- ROLE WORKSPACE SWITCHER (RESPONDER DESK / CALLER SOS+CCTV / ARBITRATOR) -->
-    <div class="role-bar" style="margin-bottom:14px;">
-      <button class="role-chip active" id="dashRoleResp" onclick="switchDashRole('responder')">Responder Desk</button>
-      <button class="role-chip" id="dashRoleCall" onclick="switchDashRole('caller')">Caller &amp; Home Cameras</button>
-      <button class="role-chip" id="dashRoleArb" onclick="switchDashRole('arbitrator')">Arbitrator (Canon &amp; Queue)</button>
-    </div>
-
-    <!-- DESKTOP RESPONDER ALERT DESK -->
+    <!-- PRIMARY ROLE CARD (ONLY YOUR ACTIVE ROLE IS SHOWN — ZERO CROSS-ROLE CLUTTER) -->
+    <!-- RESPONDER PRIMARY -->
     <div id="deskResponder" class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
         <div>
-          <h2 style="margin:0;">Desktop Alert Desk (Responder)</h2>
-          <p class="sub" style="margin:2px 0 0;">Receive nearby alerts while sitting at your PC. Accepting from desktop still sends a 2-of-2 confirmation prompt to your paired phone so a hacked PC alone can never commit your bond.</p>
+          <h2 style="margin:0;">Responder Desk</h2>
+          <p class="sub" style="margin:2px 0 0;">Receive nearby alerts on your PC. Accepting prompts your paired phone (2-of-2) so PC malware alone can never commit your bond.</p>
         </div>
         <button class="btn btn-primary btn-sm" id="deskDutyBtn" onclick="toggleDeskDuty()">Go On Duty (Desktop)</button>
       </div>
-      <div id="deskAlertBox" class="kv" style="margin-bottom:0;">
+      <div id="deskAlertBox" class="kv" style="margin-bottom:8px;">
         <div>
-          <div class="kv-k">Live Nearby Alerts</div>
-          <div class="kv-v" id="deskAlertText" style="font-family:var(--sans);color:var(--muted);">Off duty — click "Go On Duty (Desktop)" to mirror alerts on this screen.</div>
+          <div class="kv-k">Nearby Alerts</div>
+          <div class="kv-v" id="deskAlertText" style="font-family:var(--sans);color:var(--muted);">Off duty — click "Go On Duty (Desktop)" to mirror alerts here.</div>
         </div>
         <div class="row" id="deskAlertActions" style="display:none;gap:6px;">
           <button class="btn btn-primary btn-sm" onclick="showToast('Sent 2-of-2 accept prompt to paired phone')">Accept (Prompt Phone)</button>
           <button class="btn btn-outline btn-sm" onclick="showToast('Alert declined')">Decline</button>
         </div>
       </div>
+      <div class="row" style="justify-content:space-between;font-size:12px;color:var(--muted);">
+        <span>Bond: <strong id="dBondState" style="color:var(--text);">Idle: not at stake</strong></span>
+        <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
+      </div>
     </div>
 
-    <!-- DESKTOP CALLER SOS & HOME CAMERAS -->
+    <!-- CALLER PRIMARY (SIMPLE, CALM, GEOFENCED HOME CCTV) -->
     <div id="deskCaller" class="card" style="display:none;">
-      <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:10px;">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
         <div>
-          <h2 style="margin:0;">Desktop SOS &amp; Home Camera Evidence</h2>
-          <p class="sub" style="margin:2px 0 0;">Trigger an emergency alert from your PC and automatically stream local CCTV / IP cameras into BCAEN for rich early evidence before you even reach your phone.</p>
+          <h2 style="margin:0;">Caller Protection Ready</h2>
+          <p class="sub" style="margin:2px 0 0;">Your phone triggers SOS. This Home Node verifies Bitcoin, co-signs your escrow, and attaches home CCTV <strong>only</strong> when an SOS is raised near home.</p>
         </div>
-        <button class="btn btn-danger" id="deskSosBtn" onclick="triggerDesktopSos()">Arm Desktop SOS</button>
+        <span class="pill ok" style="font-size:11px;">Home CCTV ≤ 150 m</span>
       </div>
-      <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;">
-        <strong style="font-size:13px;display:block;margin-bottom:4px;">Connected Home Cameras (RTSP / IP Cam → BCAEN on SOS)</strong>
-        <p style="font-size:11px;color:var(--muted);margin:0 0 8px;">Stored strictly locally (<code>umask 077</code>). Streams stay idle until an SOS fires, then hash &amp; upload chunks to BCAEN immediately.</p>
-        <div id="camList" style="margin-bottom:8px;"></div>
-        <div class="row" style="gap:6px;">
-          <input id="camNameIn" type="text" placeholder="Label (e.g. Front Door)" style="width:160px;font-size:12px;" />
-          <input id="camUrlIn" type="text" autocomplete="off" spellcheck="false" placeholder="rtsp://192.168.1.50:554/stream1" style="flex:1;font-family:var(--mono);font-size:11px;" />
-          <button class="btn btn-primary btn-sm" onclick="addHomeCamera()">Add Camera</button>
+      <details class="explainer" style="margin:8px 0 0;">
+        <summary>Home Security Cameras (auto-attached only if SOS is within 150 m of home) ▾</summary>
+        <div class="exp-body">
+          <p style="font-size:11px;margin:0 0 8px;">When your phone raises an alert near home (≤ 150 m), your Home Node assumes a home incident and automatically streams these local cameras to BCAEN for early context. Alerts raised far away never share home CCTV.</p>
+          <div id="camList" style="margin-bottom:8px;"></div>
+          <div class="row" style="gap:6px;">
+            <input id="camNameIn" type="text" placeholder="Label (e.g. Front Door)" style="width:155px;font-size:12px;" />
+            <input id="camUrlIn" type="text" autocomplete="off" spellcheck="false" placeholder="rtsp://192.168.1.50:554/stream1" style="flex:1;font-family:var(--mono);font-size:11px;" />
+            <button class="btn btn-primary btn-sm" onclick="addHomeCamera()">Add Camera</button>
+          </div>
         </div>
-      </div>
+      </details>
     </div>
 
-    <!-- ARBITRATOR WORKSPACE (CANDIDATE CANON EXAM + FEE MARKET + CASE QUEUE) -->
+    <!-- ARBITRATOR PRIMARY (CANDIDATE CANON EXAM + FEE MARKET / CASE QUEUE) -->
     <div id="deskArbitrator" style="display:none;">
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:12px;">
           <div>
             <h2 style="margin:0;">Arbitrator Workspace</h2>
-            <p class="sub" style="margin:2px 0 0;">Closed merit pool (§10.2–§10.6): qualify via Calibration Canon exam, post ≥ 0.1 BTC entry bond with a 2-of-2 second device, and bid on contested case seats.</p>
+            <p class="sub" style="margin:2px 0 0;">Closed merit pool (§10.2–§10.6): qualify via Calibration Canon exam, post ≥ 0.1 BTC entry bond with a 2-of-2 second device, and bid on contested seats.</p>
           </div>
           <div class="row" style="gap:6px;">
             <button class="role-chip active" id="arbSubCand" onclick="switchArbSub('candidate')">Candidate &amp; Fee Market</button>
@@ -734,29 +734,21 @@
           </div>
         </div>
 
-        <!-- ARBITRATOR SUB 1: CANDIDATE EXAM & FEE MARKET -->
         <div id="arbViewCandidate">
-          <div class="health-strip" style="margin-bottom:12px;">
-            <div class="tile"><div class="tile-k">Pool Status</div><div class="tile-v" style="color:var(--orange);">Closed (Merit)</div><div class="tile-s">Opens 0.06% after 1,008 blocks &gt; 1d backlog</div></div>
-            <div class="tile"><div class="tile-k">Entry Bond Floor</div><div class="tile-v">0.10 BTC</div><div class="tile-s">+$10k equiv · 90-day hold (§10.8)</div></div>
-            <div class="tile"><div class="tile-k">Case Unit</div><div class="tile-v">≥ 2× Case Value</div><div class="tile-s">Committed per seat taken (§10.2)</div></div>
-            <div class="tile"><div class="tile-k">Key Policy</div><div class="tile-v">2-of-2 Mandatory</div><div class="tile-s">Node + independent 2nd device (B.4)</div></div>
-          </div>
-
           <div class="grid" style="margin-bottom:0;">
             <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;">
               <strong style="font-size:13px;display:block;margin-bottom:4px;">Calibration Canon Exam (§10.2)</strong>
-              <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">Score <strong>≥ 80% coherence</strong> against final canon rulings across at least <strong>10 historical cases</strong> to enter the candidate ranking for the next open slot.</p>
+              <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">Score <strong>≥ 80% coherence</strong> across <strong>≥ 10 historical cases</strong> to rank for the next open slot (0.1 BTC entry bond floor · 2-of-2 mandatory · 90d hold).</p>
               <div class="kv" style="background:var(--card);margin-bottom:8px;">
                 <div><div class="kv-k">Your Progress</div><div class="kv-v" id="arbExamProg" style="font-family:var(--sans);font-weight:700;">0 / 10 canon cases graded</div></div>
                 <span class="pill warn" style="font-size:11px;">Candidate</span>
               </div>
               <button class="btn btn-primary btn-sm" onclick="startSampleCanon()">Preview Sample Canon Case</button>
               <div id="arbSampleBox" style="display:none;margin-top:10px;padding:10px;border-radius:10px;background:var(--card);border:1px solid var(--border);font-size:12px;">
-                <strong>Canon Case #0042 (Preview — §11.6 Aid Test):</strong> Responder restrains an armed attacker after disarming him; footage shows no strikes after suppression, victim safely evacuated, responder leaves aggressor restrained.<br/>
+                <strong>Canon Case #0042 (§11.6 Aid Test):</strong> Responder disarms and restrains an armed attacker; no strikes after suppression, victim evacuated, aggressor left restrained.<br/>
                 <div class="row" style="margin-top:8px;gap:6px;">
                   <button class="btn btn-outline btn-sm" onclick="gradeSampleCanon(true)">Within aid bounds (Q2–Q7 True)</button>
-                  <button class="btn btn-outline btn-sm" onclick="gradeSampleCanon(false)">Flag misconduct (Q6 detention)</button>
+                  <button class="btn btn-outline btn-sm" onclick="gradeSampleCanon(false)">Flag misconduct (Q6 custody)</button>
                 </div>
                 <div id="arbSampleFeedback" style="margin-top:6px;font-size:11px;color:var(--muted);"></div>
               </div>
@@ -767,7 +759,7 @@
                 <strong style="font-size:13px;">Seat Fee Market (90-Day Preview)</strong>
                 <span style="font-size:10px;color:var(--muted);text-transform:uppercase;font-weight:700;">Illustrative</span>
               </div>
-              <p style="font-size:11px;color:var(--muted);margin:0 0 8px;">Reference seat fee ~20,000 sats; rises dynamically when backlog exceeds 1-day capacity. Premium tier (50+ cases, 90%+ coherence, 180d) clears higher.</p>
+              <p style="font-size:11px;color:var(--muted);margin:0 0 8px;">Reference ~20,000 sats/seat; rises when backlog exceeds 1-day capacity (0.06% slot opens after 1,008 blocks).</p>
               <svg viewBox="0 0 320 110" width="100%" style="height:auto;display:block;" aria-label="Illustrative 90-day arbitrator seat fee market chart">
                 <defs>
                   <linearGradient id="feeFill" x1="0" y1="0" x2="0" y2="1">
@@ -778,9 +770,7 @@
                 <line x1="28" y1="20" x2="310" y2="20" stroke="currentColor" opacity="0.12" stroke-dasharray="3 3"/>
                 <line x1="28" y1="55" x2="310" y2="55" stroke="currentColor" opacity="0.18" stroke-dasharray="3 3"/>
                 <line x1="28" y1="90" x2="310" y2="90" stroke="currentColor" opacity="0.22"/>
-                <!-- Premium tier line -->
                 <path d="M28 42 L68 38 L108 32 L148 26 L188 30 L228 22 L268 18 L310 21" fill="none" stroke="#18D65A" stroke-width="1.8" stroke-dasharray="4 2"/>
-                <!-- Standard market clearing fee area + line -->
                 <path d="M28 68 L68 62 L108 58 L148 44 L188 52 L228 38 L268 46 L310 40 L310 90 L28 90 Z" fill="url(#feeFill)"/>
                 <path d="M28 68 L68 62 L108 58 L148 44 L188 52 L228 38 L268 46 L310 40" fill="none" stroke="#F7931A" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
                 <g font-family="monospace" font-size="9" fill="currentColor" opacity="0.65">
@@ -789,142 +779,108 @@
                 </g>
               </svg>
               <div class="row" style="gap:12px;margin-top:4px;font-size:11px;color:var(--muted);">
-                <span><span style="color:var(--orange);font-weight:800;">━</span> Standard seat fee (sats)</span>
+                <span><span style="color:var(--orange);font-weight:800;">━</span> Standard seat fee</span>
                 <span><span style="color:var(--green);font-weight:800;">┄</span> Premium tier (90%+ coherence)</span>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- ARBITRATOR SUB 2: OPEN CASE QUEUE & BIDS -->
         <div id="arbViewQueue" style="display:none;">
-          <div class="health-strip" style="margin-bottom:12px;">
-            <div class="tile"><div class="tile-k">Lifetime Coherence</div><div class="tile-v" style="color:var(--green);">—</div><div class="tile-s">Qualify via Canon first</div></div>
-            <div class="tile"><div class="tile-k">Cases Heard</div><div class="tile-v">0</div><div class="tile-s">50+ for Premium tier</div></div>
-            <div class="tile"><div class="tile-k">Active Case Units</div><div class="tile-v">0 BTC</div><div class="tile-s">2× value per seated case</div></div>
-            <div class="tile"><div class="tile-k">Review Duty Price</div><div class="tile-v">25,000 sats</div><div class="tile-s">Replacement seat ask (§10.3)</div></div>
-          </div>
           <div style="overflow-x:auto;">
             <table>
-              <thead><tr><th>Case (Preview)</th><th>Tier</th><th>Required Unit (2×)</th><th>Seat Fee</th><th>Offer Window</th><th>Action</th></tr></thead>
+              <thead><tr><th>Case (Preview)</th><th>Tier</th><th>Required Unit (2×)</th><th>Seat Fee</th><th>Window</th><th>Action</th></tr></thead>
               <tbody id="arbQueueBody">
                 <tr>
-                  <td style="font-family:var(--mono);">case_7a4e1c</td>
-                  <td>Tier 1 (3 seats)</td>
-                  <td style="font-family:var(--mono);">0.0040 BTC</td>
-                  <td style="font-family:var(--mono);color:var(--orange);font-weight:700;">22,500 sats</td>
-                  <td>28 blocks</td>
-                  <td><button class="btn btn-outline btn-sm" onclick="showToast('Qualify in the Calibration Canon exam + pair 2-of-2 second device to bid live seats')">Bid Seat</button></td>
+                  <td style="font-family:var(--mono);">case_7a4e1c</td><td>Tier 1 (3 seats)</td><td style="font-family:var(--mono);">0.0040 BTC</td>
+                  <td style="font-family:var(--mono);color:var(--orange);font-weight:700;">22,500 sats</td><td>28 blocks</td>
+                  <td><button class="btn btn-outline btn-sm" onclick="showToast('Qualify in Calibration Canon + pair 2nd device to bid live seats')">Bid Seat</button></td>
                 </tr>
                 <tr>
-                  <td style="font-family:var(--mono);">case_9b12f0</td>
-                  <td>Tier 2 (7 seats)</td>
-                  <td style="font-family:var(--mono);">0.0200 BTC</td>
-                  <td style="font-family:var(--mono);color:var(--orange);font-weight:700;">38,000 sats</td>
-                  <td>19 blocks</td>
-                  <td><button class="btn btn-outline btn-sm" onclick="showToast('Qualify in the Calibration Canon exam + pair 2-of-2 second device to bid live seats')">Bid Seat</button></td>
+                  <td style="font-family:var(--mono);">case_9b12f0</td><td>Tier 2 (7 seats)</td><td style="font-family:var(--mono);">0.0200 BTC</td>
+                  <td style="font-family:var(--mono);color:var(--orange);font-weight:700;">38,000 sats</td><td>19 blocks</td>
+                  <td><button class="btn btn-outline btn-sm" onclick="showToast('Qualify in Calibration Canon + pair 2nd device to bid live seats')">Bid Seat</button></td>
                 </tr>
                 <tr>
-                  <td style="font-family:var(--mono);">rev_3c88d1</td>
-                  <td>Staged Review (30)</td>
-                  <td style="font-family:var(--mono);">Entry bond</td>
-                  <td style="font-family:var(--mono);color:var(--green);font-weight:700;">25,000 sats</td>
-                  <td>40 blocks</td>
+                  <td style="font-family:var(--mono);">rev_3c88d1</td><td>Staged Review (30)</td><td style="font-family:var(--mono);">Entry bond</td>
+                  <td style="font-family:var(--mono);color:var(--green);font-weight:700;">25,000 sats</td><td>40 blocks</td>
                   <td><button class="btn btn-outline btn-sm" onclick="showToast('Review duty draws from seasoned pool (§10.3)')">Offer Review</button></td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p style="font-size:11px;color:var(--muted);margin:10px 0 0;">
-            <em>Blind commit-reveal (§10.4):</em> Once seated, both your Home Node and independent 2nd device must co-sign your vote commitment before the commit cutoff block.
-          </p>
+          <p style="font-size:11px;color:var(--muted);margin:10px 0 0;"><em>Blind commit-reveal (§10.4):</em> Home Node + independent 2nd device co-sign your vote commitment before the cutoff block.</p>
         </div>
       </div>
     </div>
 
-    <!-- 4. YOUR MONEY + 5. YOUR SAFETY LIMITS -->
-    <div class="grid">
-      <div class="card">
-        <h2>Your Money</h2>
-        <p class="sub">Paid straight to your own wallet, a fresh address each time. Bitaid never holds it.</p>
+    <!-- SECONDARY DRAWERS (COLLAPSED BY DEFAULT SO HOME SCREEN STAYS CALM & PRIORITIZED) -->
+    <details class="explainer" style="background:var(--card);border-radius:16px;padding:14px 16px;">
+      <summary style="font-size:14px;">Your Money &amp; Payouts (paid straight to your own wallet) ▾</summary>
+      <div class="exp-body">
+        <p style="font-size:12px;margin:0 0 10px;">Paid straight to your own wallet, a fresh address each time. Bitaid never holds it.</p>
         <div class="kv">
-          <div>
-            <div class="kv-k">Bond Status</div>
-            <div class="kv-v" id="dBondState" style="font-family:var(--sans);font-weight:700;">Idle: not at stake</div>
-          </div>
-          <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
+          <div><div class="kv-k">Payouts Received</div><div class="kv-v" id="dPayoutSummary" style="font-family:var(--sans);">0 payouts · 0 BTC (~$0)</div></div>
         </div>
-        <div class="kv">
-          <div>
-            <div class="kv-k">Payouts Received</div>
-            <div class="kv-v" id="dPayoutSummary" style="font-family:var(--sans);">0 payouts · 0 BTC (~$0)</div>
-          </div>
-        </div>
-        <div class="kv">
-          <div>
-            <div class="kv-k">Payout Addresses on Phone</div>
-            <div class="kv-v" id="dQueueLeft" style="font-family:var(--sans);">15 left</div>
-          </div>
+        <div class="kv" style="margin-bottom:0;">
+          <div><div class="kv-k">Payout Addresses on Phone</div><div class="kv-v" id="dQueueLeft" style="font-family:var(--sans);">15 left</div></div>
           <button class="btn btn-outline btn-sm" onclick="openWizard(6)">Refill</button>
         </div>
       </div>
+    </details>
 
-      <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-          <h2 style="margin:0;">Your Safety Limits</h2>
+    <details class="explainer" id="limitsDrawer" style="background:var(--card);border-radius:16px;padding:14px 16px;">
+      <summary style="font-size:14px;">Safety Limits &amp; Co-Sign Activity ▾</summary>
+      <div class="exp-body">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <strong style="font-size:13px;color:var(--text);">Active Safety Limits</strong>
           <button class="btn btn-outline btn-sm" onclick="openWizard(5)">Edit limits</button>
         </div>
-        <p class="sub">Limits are enforced independently by this Home Node before co-signing.</p>
-        <div id="dLimitsSentence" style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;font-size:13px;line-height:1.5;margin-bottom:10px;">
+        <div id="dLimitsSentence" style="background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:12px;color:var(--text);margin-bottom:6px;">
           Loading your safety limits…
         </div>
-        <div id="dTwoFaLine" style="font-size:12px;color:var(--muted);">2FA: Default (area, hours &amp; exposure caps)</div>
-      </div>
-    </div>
+        <div id="dTwoFaLine" style="font-size:11px;color:var(--muted);margin-bottom:12px;">2FA: Default</div>
 
-    <!-- 6. "I LOST MY PHONE" -->
-    <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:flex-start;">
-        <div style="flex:1;min-width:240px;">
-          <h2>I Lost My Phone</h2>
-          <p class="sub" style="margin-bottom:8px;">
-            Unpairs your phone immediately, notifies it if online, and triggers your pre-signed quick-exit refund back to your own wallet (executes once no active case, roster, or ~24h dispute window is open).
-          </p>
+        <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+          <strong style="font-size:13px;color:var(--text);">Co-Sign Activity</strong>
+          <button class="btn btn-outline btn-sm" onclick="requestNotifPerm()">Enable refusal alerts</button>
         </div>
-        <button class="btn btn-danger" onclick="toggleLostPhoneBox()">I lost my phone…</button>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Time</th><th>Case</th><th>Summary</th><th>Result</th></tr></thead>
+            <tbody id="dCosignBody">
+              <tr><td colspan="4" style="color:var(--muted);">No co-sign activity yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <div id="lostPhoneBox" style="display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+    </details>
+
+    <details class="explainer" style="background:var(--card);border-radius:16px;padding:14px 16px;">
+      <summary style="font-size:14px;color:#ef5350;">Emergency: I Lost My Phone (Unpair &amp; Quick-Exit) ▾</summary>
+      <div class="exp-body">
+        <p style="font-size:12px;margin:0 0 10px;">
+          Unpairs your phone immediately, notifies it if online, and triggers your pre-signed quick-exit refund back to your own wallet (executes once no active case, roster, or ~24h dispute window is open).
+        </p>
         <div class="row" style="gap:8px;">
           <input id="lostPhonePass" type="password" autocomplete="off" placeholder="Enter your payout passphrase (or hardware key) to confirm" style="flex:1;" />
           <button class="btn btn-danger btn-sm" onclick="confirmLostPhone()">Confirm Unpair &amp; Quick-Exit</button>
-          <button class="btn btn-outline btn-sm" onclick="toggleLostPhoneBox()">Cancel</button>
         </div>
       </div>
-    </div>
+    </details>
 
-    <!-- 7. CO-SIGN ACTIVITY TABLE -->
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <h2 style="margin:0;">Co-Sign Activity</h2>
-          <p class="sub" style="margin:2px 0 0;">Every co-sign request from your phone. Unexpected refusals raise a desktop alert.</p>
-        </div>
-        <button class="btn btn-outline btn-sm" onclick="requestNotifPerm()">Enable alerts</button>
-      </div>
-      <div style="overflow-x:auto;">
-        <table>
-          <thead><tr><th>Time</th><th>Case</th><th>Summary</th><th>Result</th></tr></thead>
-          <tbody id="dCosignBody">
-            <tr><td colspan="4" style="color:var(--muted);">No co-sign activity yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- 8. ADVANCED (COLLAPSED BY DEFAULT — ALL JARGON & TEST LAB LIVE HERE) -->
+    <!-- ADVANCED, MANAGE ROLE & TEST LAB (COLLAPSED BY DEFAULT) -->
     <details class="explainer" id="advSection" style="background:var(--card);border-radius:16px;padding:14px 16px;">
-      <summary style="font-size:14px;">Advanced (network, RPC, onion, tip sources, logs, Test Lab PC_20) ▾</summary>
+      <summary style="font-size:14px;">Advanced, Manage Role &amp; Test Lab (PC_20) ▾</summary>
       <div class="exp-body">
+        <div style="margin-bottom:12px;">
+          <strong style="font-size:12px;color:var(--text);display:block;margin-bottom:6px;">Active Role (expands only the features for roles you opt into)</strong>
+          <div class="role-bar" style="margin-bottom:0;">
+            <button class="role-chip active" id="dashRoleResp" onclick="switchDashRole('responder')">Responder</button>
+            <button class="role-chip" id="dashRoleCall" onclick="switchDashRole('caller')">Caller</button>
+            <button class="role-chip" id="dashRoleArb" onclick="switchDashRole('arbitrator')">Arbitrator</button>
+          </div>
+        </div>
         <div class="row" style="margin-bottom:12px;">
           <div class="field">
             <label for="hChainSel">Network</label>
@@ -1316,10 +1272,7 @@ function confirmLostPhone() {
   const pass = document.getElementById('lostPhonePass');
   apiPost('/api/home/lost-phone', { passphrase: pass.value }, (d) => {
     pass.value = '';
-    if (d && d.ok) {
-      toggleLostPhoneBox();
-      refreshHome();
-    }
+    if (d && d.ok) refreshHome();
   });
 }
 
@@ -1587,12 +1540,16 @@ async function fetchHomeStatus() {
       ? (s.last_seen ? `Last seen: ${s.last_seen}` : 'Paired · waiting for first check-in')
       : 'Pair in Setup Guide';
 
-    // 7. Co-sign activity table + desktop notification on new refusals
+    // Co-sign activity table + auto-open drawer & desktop notification on new refusals
     const evs = s.cosign_events || [];
     const refusals = evs.filter(e => e.refused).length;
-    if (refusals > lastRefusalCount && 'Notification' in window && Notification.permission === 'granted') {
-      const latest = evs.filter(e => e.refused).slice(-1)[0];
-      new Notification('Bitaid Home Node refused a co-sign request', { body: latest ? latest.summary : 'Check Co-Sign Activity' });
+    if (refusals > lastRefusalCount) {
+      const ld = document.getElementById('limitsDrawer');
+      if (ld) ld.open = true;
+      if ('Notification' in window && Notification.permission === 'granted') {
+        const latest = evs.filter(e => e.refused).slice(-1)[0];
+        new Notification('Bitaid Home Node refused a co-sign request', { body: latest ? latest.summary : 'Check Co-Sign Activity' });
+      }
     }
     lastRefusalCount = refusals;
     const tbody = document.getElementById('dCosignBody');
