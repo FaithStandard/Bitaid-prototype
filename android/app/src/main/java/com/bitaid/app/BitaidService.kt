@@ -434,6 +434,7 @@ class BitaidService : Service() {
                     when (type) {
                         "Listening" -> {
                             ringingCaseId = null
+                            payoutQueue?.peekNextForReclaim()?.let { NativeBridge.setPayoutAddress("", it) }
                             BitaidState.markT3Ready("responder")
                             startBatteryDutySession()
                             // Release continuous wakelock once idle; AlarmManager wakes briefly every 4 min.
@@ -532,8 +533,13 @@ class BitaidService : Service() {
                                         "seated" -> {
                                             val q = payoutQueue
                                             if (q != null) {
-                                                q.reserveForCase(cid)
+                                                val addr = q.reserveForCase(cid)
+                                                if (!addr.isNullOrBlank()) {
+                                                    NativeBridge.setPayoutAddress(cid, addr)
+                                                }
                                                 val snap = q.snapshot()
+                                                // Stage next unused address as wildcard for any future auto-accept
+                                                snap.nextAddress?.let { NativeBridge.setPayoutAddress("", it) }
                                                 if (snap.needsRefill) {
                                                     val note = "[app] Payout address queue low (${snap.unusedCount} left) — refill via Home Node when convenient"
                                                     BitaidState.update { cur -> cur.copy(logs = (cur.logs + note).takeLast(300)) }

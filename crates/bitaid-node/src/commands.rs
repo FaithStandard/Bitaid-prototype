@@ -2,7 +2,9 @@
 //! duty. The binary sends none: its roles act on their flags as before. A role started with the
 //! matching flag (`--ask-alert`, `--ask-accept`, `--ask-vote`) waits for the command instead.
 
-use std::sync::{Condvar, Mutex};
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,10 +79,45 @@ pub fn send(c: Command) {
     READY.notify_all();
 }
 
+static PAYOUT_OVERRIDES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn payout_overrides() -> std::sync::MutexGuard<'static, HashMap<String, String>> {
+    PAYOUT_OVERRIDES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registers a reserved own-wallet payout address for `case` (or `""` as next-case fallback for
+/// auto-accept) from the phone's `PayoutAddressQueue` (PR #56).
+pub fn set_payout_address(case: String, address: String) {
+    let addr = address.trim().to_string();
+    let mut map = payout_overrides();
+    if addr.is_empty() {
+        map.remove(&case);
+    } else {
+        map.insert(case, addr);
+    }
+}
+
+/// Consumes the reserved payout address for `case` (falling back to `""` wildcard if staged),
+/// converting it to a Bitcoin `ScriptBuf`. Returns `None` if absent or unparseable so the caller
+/// falls back to `rpc.new_spk()` without ever blocking Accept.
+pub fn take_payout_spk(case: &str) -> Option<bitcoin::ScriptBuf> {
+    let addr = {
+        let mut map = payout_overrides();
+        map.remove(case).or_else(|| map.remove(""))
+    }?;
+    bitcoin::Address::from_str(&addr)
+        .ok()
+        .map(|a| a.assume_checked().script_pubkey())
+}
+
 /// Drops every queued command: called when a role starts, so nothing left from an earlier role (an
 /// OffDuty sent during a case, an answer that came after its prompt timed out) reaches the new one.
 pub fn clear() {
     queue().clear();
+    payout_overrides().clear();
 }
 
 /// Takes the first queued command that `want` accepts, waiting up to `timeout` for one.
@@ -116,5 +153,33 @@ mod tests {
         assert_eq!(take(Duration::from_millis(10), |c| matches!(c, Command::RaiseAlert { .. })), None);
         clear();
         assert!(!pending(|_| true));
+    }
+
+    #[test]
+    fn payout_override_exact_then_wildcard_and_invalid_rejected() {
+        use bitcoin::hashes::Hash;
+        let a_exact = bitcoin::Address::from_script(
+            &bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([1u8; 20])),
+            bitcoin::Network::Regtest,
+        )
+        .unwrap()
+        .to_string();
+        let a_wild = bitcoin::Address::from_script(
+            &bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([2u8; 20])),
+            bitcoin::Network::Regtest,
+        )
+        .unwrap()
+        .to_string();
+        set_payout_address("".into(), a_wild.clone());
+        set_payout_address("case-payout-1".into(), a_exact.clone());
+        let spk1 = take_payout_spk("case-payout-1").expect("valid exact regtest address");
+        assert!(spk1.is_p2wpkh());
+        // Exact match consumed; second lookup falls back to wildcard
+        let spk_wild = take_payout_spk("case-payout-2").expect("valid wildcard regtest address");
+        assert!(spk_wild.is_p2wpkh());
+        assert_ne!(spk1, spk_wild);
+        // Invalid address returns None (never blocks Accept)
+        set_payout_address("case-payout-bad".into(), "not-a-bitcoin-address".into());
+        assert_eq!(take_payout_spk("case-payout-bad"), None);
     }
 }

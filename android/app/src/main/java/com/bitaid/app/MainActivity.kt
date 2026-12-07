@@ -457,6 +457,12 @@ class MainActivity : AppCompatActivity() {
                         onAcceptAlert = { a ->
                             EmergencyAlarm.stop(this)
                             BitaidState.markAcceptedNow()
+                            runCatching {
+                                val reserved = PayoutAddressQueue(KeystoreSecretStore(applicationContext)).reserveForCase(a.caseId)
+                                if (!reserved.isNullOrBlank()) {
+                                    NativeBridge.setPayoutAddress(a.caseId, reserved)
+                                }
+                            }
                             NativeBridge.sendAccept(a.caseId)
                             BitaidState.update {
                                 it.copy(

@@ -10242,7 +10242,10 @@ fn responder(mut n: Node) -> i32 {
     std::thread::sleep(Duration::from_millis(300 + delay));
     let sk = random_scalar();
     keep_case_key(&n, &c, "seat", &sk);
-    let payout = {
+    let payout = if let Some(spk) = crate::commands::take_payout_spk(&c) {
+        n.log("payout address taken from PayoutAddressQueue (own-wallet derived)");
+        spk
+    } else {
         let tried = Instant::now();
         loop {
             match n.rpc.new_spk() {
