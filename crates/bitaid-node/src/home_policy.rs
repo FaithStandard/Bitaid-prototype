@@ -146,12 +146,19 @@ impl PolicyTracker {
                 policy.hours_start, policy.hours_end
             ));
         }
-        if let Some(d_km) = req.distance_km {
-            if policy.area_radius_km > 0.0 && d_km > policy.area_radius_km {
-                return CoSignDecision::Refused(format!(
-                    "distance {:.1} km exceeds area limit {:.1} km",
-                    d_km, policy.area_radius_km
-                ));
+        // Fail closed: with an area limit set, a request without a distance is refused, so a
+        // tampered phone can't skip the check by leaving it out. The distance must come from the
+        // Core's own view (the alert's cell in the log vs the home area), never from the phone.
+        if policy.area_radius_km > 0.0 {
+            match req.distance_km {
+                Some(d_km) if d_km.is_finite() && d_km <= policy.area_radius_km => {}
+                Some(d_km) if d_km.is_finite() => {
+                    return CoSignDecision::Refused(format!(
+                        "distance {:.1} km exceeds area limit {:.1} km",
+                        d_km, policy.area_radius_km
+                    ));
+                }
+                _ => return CoSignDecision::Refused("no distance to check against the area limit".into()),
             }
         }
 
@@ -327,6 +334,11 @@ mod tests {
         let mut far = base_req("case-far");
         far.distance_km = Some(12.4);
         assert!(matches!(tr.evaluate(&pol, &far), CoSignDecision::Refused(ref r) if r.contains("area limit")));
+        let mut unknown = far.clone();
+        unknown.distance_km = None;
+        assert!(matches!(tr.evaluate(&pol, &unknown), CoSignDecision::Refused(ref r) if r.contains("no distance")));
+        unknown.distance_km = Some(f64::NAN);
+        assert!(matches!(tr.evaluate(&pol, &unknown), CoSignDecision::Refused(_)));
     }
 
     #[test]
