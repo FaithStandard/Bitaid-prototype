@@ -692,6 +692,16 @@
   <!-- POST-SETUP SINGLE-SCREEN HOME NODE DASHBOARD                        -->
   <!-- =================================================================== -->
   <div id="homeDashboard">
+    <!-- LIVE HOME CAMERAS SHARING INDICATOR (ONLY WHEN STREAMING ACTIVE) -->
+    <div id="camLiveGlobalBanner" style="display:none;margin-bottom:12px;padding:10px 14px;border-radius:12px;background:rgba(211,47,47,0.12);border:1.5px solid var(--red);align-items:center;justify-content:space-between;gap:10px;">
+      <div class="row" style="gap:8px;align-items:center;">
+        <span class="dot" style="background:var(--red);box-shadow:0 0 8px var(--red);"></span>
+        <strong style="font-size:13px;color:var(--red);">Home cameras sharing live to BCAEN</strong>
+        <span style="font-size:12px;color:var(--muted);">Responders &amp; arbitrators on this near-home alert can view opted-in cameras.</span>
+      </div>
+      <button class="btn btn-danger btn-sm" onclick="stopHomeCameraStream()">Stop Sharing Now</button>
+    </div>
+
     <!-- 2. ATTENTION BANNER (ONLY WHEN NEEDED — ONE ISSUE AT A TIME) -->
     <div id="attentionBanner" class="attention">
       <div style="flex:1;">
@@ -777,6 +787,13 @@
       </div>
     </div>
 
+    <!-- VIEW TABS: HOME NODE (BRIEF SINGLE SCREEN) VS ROLE WORKSPACE -->
+    <div class="row" style="gap:8px;margin-bottom:14px;">
+      <button class="role-chip active" id="tabHomeNode" onclick="switchMainTab('home')">Home Node</button>
+      <button class="role-chip" id="tabRoleWork" onclick="switchMainTab('workspace')">Role Workspace</button>
+    </div>
+
+    <div id="panelHomeBrief">
     <!-- 3. HEALTH STRIP (4 TILES) -->
     <div class="health-strip">
       <div class="tile">
@@ -800,8 +817,10 @@
         <div class="tile-s" id="tPhoneSub">—</div>
       </div>
     </div>
+    </div>
 
-    <!-- PRIMARY ROLE CARD (ONLY YOUR ACTIVE ROLE IS SHOWN — ZERO CROSS-ROLE CLUTTER) -->
+    <!-- ROLE WORKSPACE TAB (ONLY YOUR ACTIVE ROLE IS SHOWN — ZERO CROSS-ROLE CLUTTER) -->
+    <div id="panelRoleWorkspace" style="display:none;">
     <!-- RESPONDER PRIMARY (APK-STYLE RADAR MAP + RANGE SELECTOR + DUTY TOGGLE) -->
     <div id="deskResponder" class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:10px;">
@@ -878,14 +897,23 @@
         <span class="pill ok" style="font-size:11px;">Home CCTV ≤ 150 m</span>
       </div>
       <details class="explainer" style="margin:8px 0 0;">
-        <summary>Home Security Cameras (auto-attached only if SOS is within 150 m of home) ▾</summary>
+        <summary>Home Security Cameras (opt-in per camera · ≤ 150 m near-home alerts only) ▾</summary>
         <div class="exp-body">
-          <p style="font-size:11px;margin:0 0 8px;">When your phone raises an alert near home (≤ 150 m), your Home Node assumes a home incident and automatically streams these local cameras to BCAEN for early context. Alerts raised far away never share home CCTV.</p>
+          <div style="padding:8px 10px;border-radius:10px;background:rgba(247,147,26,0.10);border:1px solid rgba(247,147,26,0.40);font-size:11px;color:var(--text);margin-bottom:8px;">
+            <strong>Privacy warning:</strong> Opted-in cameras will be shared with the responders and arbitrators of an alert raised near home (≤ 150 m). New cameras default to <strong>OFF</strong>; you can stop streaming from your phone or this dashboard at any time. Camera credentials are encrypted at rest (never stored in plaintext).
+          </div>
           <div id="camList" style="margin-bottom:8px;"></div>
-          <div class="row" style="gap:6px;">
-            <input id="camNameIn" type="text" placeholder="Label (e.g. Front Door)" style="width:155px;font-size:12px;" />
-            <input id="camUrlIn" type="text" autocomplete="off" spellcheck="false" placeholder="rtsp://192.168.1.50:554/stream1" style="flex:1;font-family:var(--mono);font-size:11px;" />
-            <button class="btn btn-primary btn-sm" onclick="addHomeCamera()">Add Camera</button>
+          <div class="row" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;">
+            <input id="camNameIn" type="text" placeholder="Label (e.g. Front Door)" style="width:150px;font-size:12px;" />
+            <input id="camUrlIn" type="text" autocomplete="off" spellcheck="false" placeholder="rtsp://user:pass@192.168.1.50:554/stream1" style="flex:1;min-width:200px;font-family:var(--mono);font-size:11px;" />
+            <input id="camPassIn" type="password" autocomplete="off" placeholder="Passphrase (required if URL has user:pass)" style="width:220px;font-size:11px;" />
+          </div>
+          <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text);text-transform:none;cursor:pointer;">
+              <input type="checkbox" id="camOptInChk" style="width:15px;height:15px;" />
+              Opt in: share this camera with responders &amp; arbitrators if an alert is raised ≤ 150 m from home
+            </label>
+            <button class="btn btn-primary btn-sm" onclick="addHomeCamera()">Add Camera (Encrypted)</button>
           </div>
         </div>
       </details>
@@ -985,6 +1013,9 @@
       </div>
     </div>
 
+    </div>
+
+    <div id="panelHomeDrawers">
     <!-- SECONDARY DRAWERS (COLLAPSED BY DEFAULT SO HOME SCREEN STAYS CALM & PRIORITIZED) -->
     <details class="explainer" style="background:var(--card);border-radius:16px;padding:14px 16px;">
       <summary style="font-size:14px;">Your Money &amp; Payouts (paid straight to your own wallet) ▾</summary>
@@ -1030,12 +1061,12 @@
     <details class="explainer" style="background:var(--card);border-radius:16px;padding:14px 16px;">
       <summary style="font-size:14px;color:#ef5350;">Emergency: I Lost My Phone (Unpair &amp; Quick-Exit) ▾</summary>
       <div class="exp-body">
-        <p style="font-size:12px;margin:0 0 10px;">
-          Unpairs your phone immediately, notifies it if online, and triggers your pre-signed quick-exit refund back to your own wallet (executes once no active case, roster, or ~24h dispute window is open).
+        <p id="lostPhoneDesc" style="font-size:12px;margin:0 0 10px;">
+          Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) and unpairs your phone immediately. Only after the hold ends does it reach your payout address.
         </p>
         <div class="row" style="gap:8px;">
           <input id="lostPhonePass" type="password" autocomplete="off" placeholder="Enter your payout passphrase (or hardware key) to confirm" style="flex:1;" />
-          <button class="btn btn-danger btn-sm" onclick="confirmLostPhone()">Confirm Unpair &amp; Quick-Exit</button>
+          <button class="btn btn-danger btn-sm" onclick="confirmLostPhone()">Confirm Unpair &amp; Re-Key</button>
         </div>
       </div>
     </details>
@@ -1131,6 +1162,8 @@
       </div>
     </details>
 
+    </div>
+
     <!-- 9. FOOTER -->
     <footer>
       <span>Bitaid Home Node · v6.0-prototype</span>
@@ -1152,7 +1185,7 @@
     <p style="font-size:13px;color:var(--muted);"><strong>1. Your Bitcoin cold wallet seed phrase:</strong> Always backed up offline on paper/metal. Your Home Node never holds it.</p>
     <p style="font-size:13px;color:var(--muted);"><strong>2. Your payout descriptor:</strong> Stored encrypted in <code>~/.bitaid-home/payout.enc</code>. If you lose this PC or forget your passphrase, nothing is lost — simply re-export the same watch-only account descriptor from Sparrow / Bitcoin Core / your hardware wallet on the new PC.</p>
     <p style="font-size:13px;color:var(--muted);"><strong>3. Moving to a new PC:</strong> Install Bitaid Home Node on the new PC, run the Setup Guide, pair your phone with the new QR, and re-enter your safety limits and payout descriptor.</p>
-    <p style="font-size:13px;color:var(--muted);"><strong>4. If a phone is lost:</strong> Use <strong>I Lost My Phone</strong> on this dashboard to unpair it and sweep idle bond funds via your pre-signed quick-exit back to your own wallet.</p>
+    <p style="font-size:13px;color:var(--muted);"><strong>4. If a phone is lost:</strong> Use <strong>I Lost My Phone</strong> on this dashboard to unpair it immediately. For responders inside a 90-day hold, your bond moves to new keys under the same hold (reaching your payout address after the hold); for callers, funding outputs sweep when no case is open.</p>
   </div>
 </div>
 
@@ -1411,6 +1444,20 @@ function tickRadar() {
   requestAnimationFrame(tickRadar);
 }
 
+function switchMainTab(tab) {
+  const isHome = tab === 'home';
+  const th = document.getElementById('tabHomeNode');
+  const tw = document.getElementById('tabRoleWork');
+  const pb = document.getElementById('panelHomeBrief');
+  const pd = document.getElementById('panelHomeDrawers');
+  const pw = document.getElementById('panelRoleWorkspace');
+  if (th) th.classList.toggle('active', isHome);
+  if (tw) tw.classList.toggle('active', !isHome);
+  if (pb) pb.style.display = isHome ? 'block' : 'none';
+  if (pd) pd.style.display = isHome ? 'block' : 'none';
+  if (pw) pw.style.display = isHome ? 'none' : 'block';
+}
+
 function switchDashRole(role, silent) {
   if (!silent) {
     wizRole = role;
@@ -1422,6 +1469,14 @@ function switchDashRole(role, silent) {
   if (bR) bR.classList.toggle('active', role === 'responder');
   if (bC) bC.classList.toggle('active', role === 'caller');
   if (bA) bA.classList.toggle('active', role === 'arbitrator');
+  const tw = document.getElementById('tabRoleWork');
+  if (tw) tw.textContent = role === 'caller' ? 'Caller Workspace' : (role === 'arbitrator' ? 'Arbitrator Workspace' : 'Responder Workspace');
+  const lp = document.getElementById('lostPhoneDesc');
+  if (lp) {
+    lp.textContent = role === 'caller'
+      ? 'Unpairs your phone immediately and sweeps your caller funding outputs to your own-wallet payout address once no case is open.'
+      : 'Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) and unpairs your phone immediately. Only after the hold ends does it reach your payout address.';
+  }
   const dR = document.getElementById('deskResponder');
   const dC = document.getElementById('deskCaller');
   const dA = document.getElementById('deskArbitrator');
@@ -1620,26 +1675,46 @@ async function loadHomeCameras() {
     const res = await fetch('/api/home/cameras');
     const d = await res.json();
     const list = d.cameras || [];
+    const liveBanner = document.getElementById('camLiveGlobalBanner');
+    if (liveBanner) liveBanner.style.display = d.streaming_active ? 'flex' : 'none';
     const el = document.getElementById('camList');
     if (!el) return;
     el.innerHTML = list.length
-      ? list.map(c => `<div class="kv" style="background:var(--card);margin-bottom:6px;">
-          <div><div class="kv-k">${c.name}</div><div class="kv-v">${c.url_display}</div></div>
-          <button class="btn btn-danger btn-sm" onclick="removeHomeCamera('${c.id}')">Remove</button>
+      ? list.map(c => `<div class="kv" style="background:var(--card);margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+          <div>
+            <div class="kv-k">${c.name} ${c.encrypted ? '· 🔒 Encrypted' : ''}</div>
+            <div class="kv-v">${c.url_display}</div>
+          </div>
+          <div class="row" style="gap:6px;">
+            <button class="btn ${c.share_on_home_alert ? 'btn-primary' : 'btn-outline'} btn-sm" onclick="toggleCameraShare('${c.id}', ${!c.share_on_home_alert})">
+              ${c.share_on_home_alert ? 'Sharing ≤150m: ON' : 'Sharing ≤150m: OFF'}
+            </button>
+            <button class="btn btn-danger btn-sm" onclick="removeHomeCamera('${c.id}')">Remove</button>
+          </div>
         </div>`).join('')
-      : `<div style="font-size:12px;color:var(--muted);">No home cameras linked yet. Add an RTSP / IP camera URL below.</div>`;
+      : `<div style="font-size:12px;color:var(--muted);">No home cameras linked yet. Add an RTSP / IP camera URL below (sharing defaults to OFF).</div>`;
   } catch (_) {}
 }
 function addHomeCamera() {
   const name = document.getElementById('camNameIn').value.trim() || 'Home Camera';
   const url = document.getElementById('camUrlIn').value.trim();
-  apiPost('/api/home/cameras', { action: 'add', name, url }, (d) => {
+  const passphrase = (document.getElementById('camPassIn') || {}).value || '';
+  const share_on_home_alert = Boolean((document.getElementById('camOptInChk') || {}).checked);
+  apiPost('/api/home/cameras', { action: 'add', name, url, passphrase, share_on_home_alert }, (d) => {
     if (d && d.ok) {
       document.getElementById('camNameIn').value = '';
       document.getElementById('camUrlIn').value = '';
+      if (document.getElementById('camPassIn')) document.getElementById('camPassIn').value = '';
+      if (document.getElementById('camOptInChk')) document.getElementById('camOptInChk').checked = false;
       loadHomeCameras();
     }
   });
+}
+function toggleCameraShare(id, share) {
+  apiPost('/api/home/cameras', { action: 'toggle_share', id, share_on_home_alert: share }, () => loadHomeCameras());
+}
+function stopHomeCameraStream() {
+  apiPost('/api/home/cameras', { action: 'stop_streaming' }, () => loadHomeCameras());
 }
 function removeHomeCamera(id) {
   apiPost('/api/home/cameras', { action: 'remove', id }, () => loadHomeCameras());
@@ -1692,7 +1767,7 @@ function requestNotifPerm() {
 
 function confirmLostPhone() {
   const pass = document.getElementById('lostPhonePass');
-  apiPost('/api/home/lost-phone', { passphrase: pass.value }, (d) => {
+  apiPost('/api/home/lost-phone', { passphrase: pass.value, role: wizRole }, (d) => {
     pass.value = '';
     if (d && d.ok) refreshHome();
   });

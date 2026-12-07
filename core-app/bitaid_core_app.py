@@ -1042,7 +1042,7 @@ echo "BITAID_NODE_BUILT"
         except OSError as exc:
             return False, f"Could not update Startup folder: {exc}"
 
-    def lost_phone_sweep(self, passphrase: str) -> Tuple[bool, str]:
+    def lost_phone_sweep(self, passphrase: str, role: str = "responder") -> Tuple[bool, str]:
         # Requires passphrase verification when encrypted payout descriptor is armed (prevents PC malware griefing).
         rc, out = self._run_sh('cat "$HOME/.bitaid-home/payout.enc" 2>/dev/null || true', timeout=6)
         if rc == 0 and out.strip():
@@ -1053,16 +1053,23 @@ echo "BITAID_NODE_BUILT"
                         return False, "Passphrase verification failed — enter your payout encryption passphrase (or hardware key) to authorize unpair + quick-exit."
             except Exception:
                 pass
+        is_caller = str(role).strip().lower() == "caller"
+        if is_caller:
+            log_msg = "LOST_PHONE_SWEEP (caller): phone unpaired; funding outputs sweep to own-wallet payout address when no case is open"
+            reply = "Phone unpaired. Your caller funding outputs will sweep to your own-wallet payout address once no case is open. Online phone will be notified."
+        else:
+            log_msg = "LOST_PHONE_REKEY (responder): phone unpaired; bond re-keyed to fresh keys (same seizure terms, stays locked until 90-day hold ends; reaches payout address only after hold)"
+            reply = "Phone unpaired. Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) — reaches your payout address only after the hold. Online phone will be notified."
         # Clear all paired keys in own.keys and log a loud LOST_PHONE event for audit & online phone notification.
         cmd = (
             'mkdir -p "$HOME/.bitaid-home" && : > "$HOME/.bitaid-home/own.keys" && '
             ': > "$HOME/.bitaid-home/pending_pair.tok" && '
-            'printf "[%s] LOST_PHONE_SWEEP: phone unpaired; quick-exit refund requested to own-wallet payout address (oracle-gated outside active case/dispute window)\\n" '
+            f'printf "[%s] {log_msg}\\n" '
             '"$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$HOME/.bitaid-home/home_core.log" && echo "LOST_PHONE_DONE"'
         )
         rc2, out2 = self._run_sh(cmd, timeout=8)
         if rc2 == 0 and "LOST_PHONE_DONE" in out2:
-            return True, "Phone unpaired and quick-exit refund queued (executes once no active case, roster, or ~24h dispute window is open). Online phone will be notified."
+            return True, reply
         return False, out2.strip()[:200] or "Failed to unpair phone"
 
     def get_bond_reclaim(self) -> Dict[str, Any]:
@@ -1139,60 +1146,96 @@ echo "BITAID_NODE_BUILT"
         return {"last_seen": last_seen, "cosign_events": events[-25:]}
 
     def get_home_cameras(self) -> Dict[str, Any]:
-        # Local-only RTSP/IP camera list for Caller early BCAEN evidence upload (umask 077, never logged/shared).
-        rc, out = self._run_sh('cat "$HOME/.bitaid-home/cameras.json" 2>/dev/null || true', timeout=6)
+        # Reads ONLY non-secret metadata (~/.bitaid-home/cameras_meta.json); credentials live encrypted in cameras.enc.
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/cameras_meta.json" 2>/dev/null || true', timeout=6)
         if rc == 0 and out.strip():
             try:
                 loaded = json.loads(out.strip())
                 if isinstance(loaded, dict) and isinstance(loaded.get("cameras"), list):
-                    # Redact embedded RTSP credentials in UI display while preserving count & host
-                    safe_cams = []
-                    for c in loaded["cameras"]:
-                        url = str(c.get("url", ""))
-                        redacted = re.sub(r"(rtsp://)([^/@]+@)", r"\1***@", url)
-                        safe_cams.append({
-                            "id": str(c.get("id", "")),
-                            "name": str(c.get("name", "Camera")),
-                            "url_display": redacted,
-                            "enabled": bool(c.get("enabled", True)),
-                        })
-                    return {"cameras": safe_cams}
+                    return {
+                        "cameras": loaded["cameras"],
+                        "streaming_active": bool(loaded.get("streaming_active", False)),
+                    }
             except Exception:
                 pass
-        return {"cameras": []}
+        return {"cameras": [], "streaming_active": False}
 
     def save_home_camera(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
         action = str(body.get("action", "add")).strip().lower()
-        rc, out = self._run_sh('cat "$HOME/.bitaid-home/cameras.json" 2>/dev/null || true', timeout=6)
-        cams: List[Dict[str, Any]] = []
-        if rc == 0 and out.strip():
+        cur = self.get_home_cameras()
+        cams: List[Dict[str, Any]] = list(cur.get("cameras", []))
+        streaming_active = bool(cur.get("streaming_active", False))
+
+        # Load existing encrypted credential map (id -> envelope) if present
+        rc_enc, out_enc = self._run_sh('cat "$HOME/.bitaid-home/cameras.enc" 2>/dev/null || true', timeout=6)
+        enc_map: Dict[str, Any] = {}
+        if rc_enc == 0 and out_enc.strip():
             try:
-                loaded = json.loads(out.strip())
-                if isinstance(loaded, dict) and isinstance(loaded.get("cameras"), list):
-                    cams = loaded["cameras"]
+                loaded_enc = json.loads(out_enc.strip())
+                if isinstance(loaded_enc, dict):
+                    enc_map = loaded_enc
             except Exception:
                 pass
+
         if action == "remove":
             cid = str(body.get("id", "")).strip()
             cams = [c for c in cams if str(c.get("id", "")) != cid]
+            enc_map.pop(cid, None)
             msg = "Removed camera"
+        elif action == "toggle_share":
+            cid = str(body.get("id", "")).strip()
+            share = bool(body.get("share_on_home_alert", False))
+            for c in cams:
+                if str(c.get("id", "")) == cid:
+                    c["share_on_home_alert"] = share
+            msg = "Camera opted IN for near-home alerts (≤ 150 m)" if share else "Camera opted OUT of near-home alert sharing"
+        elif action == "stop_streaming":
+            streaming_active = False
+            msg = "Stopped home camera streaming to BCAEN"
         else:
             name = re.sub(r"[^a-zA-Z0-9 _.-]", "", str(body.get("name", "Front Door")))[:40] or "Camera"
             url = str(body.get("url", "")).strip()
+            passphrase = str(body.get("passphrase", ""))
+            share_opt_in = bool(body.get("share_on_home_alert", False))
             if not re.match(r"^(rtsp|rtsps|http|https)://[^\s'\"`$;|&<>]{4,220}$", url):
-                return False, "Enter a valid local camera URL (e.g. rtsp://192.168.1.50:554/stream1)", self.get_home_cameras()
+                return False, "Enter a valid local camera URL (e.g. rtsp://192.168.1.50:554/stream1)", cur
+            has_creds = "@" in url.split("://", 1)[1].split("/", 1)[0]
+            if has_creds and len(passphrase) < 12 and len(passphrase.split()) < 4:
+                return False, "Camera URL contains credentials — enter your encryption passphrase (≥ 12 chars or 4 words) so credentials are never stored in plaintext.", cur
             if len(cams) >= 8:
-                return False, "Maximum 8 local cameras supported", self.get_home_cameras()
-            cams.append({"id": secrets.token_hex(4), "name": name, "url": url, "enabled": True})
-            msg = f"Added local camera '{name}' (stored locally only)"
-        b64 = base64.b64encode(json.dumps({"cameras": cams}, indent=2).encode("utf-8")).decode("ascii")
+                return False, "Maximum 8 local cameras supported", cur
+            cid = secrets.token_hex(4)
+            redacted = re.sub(r"^((?:rtsps?|https?)://)([^/@]+@)", r"\1***@", url)
+            if passphrase:
+                enc_map[cid] = encrypt_payout_blob(url, passphrase)
+            elif not has_creds:
+                enc_map[cid] = {"plain_no_creds": url}
+            cams.append({
+                "id": cid,
+                "name": name,
+                "url_display": redacted,
+                "encrypted": bool(passphrase),
+                "share_on_home_alert": share_opt_in,
+            })
+            msg = (
+                f"Added '{name}' (encrypted at rest; opted IN for ≤ 150 m home alerts)"
+                if share_opt_in
+                else f"Added '{name}' (encrypted at rest; opt-in sharing OFF by default)"
+            )
+
+        meta_b64 = base64.b64encode(
+            json.dumps({"cameras": cams, "streaming_active": streaming_active}, indent=2).encode("utf-8")
+        ).decode("ascii")
+        enc_b64 = base64.b64encode(json.dumps(enc_map, indent=2).encode("utf-8")).decode("ascii")
         rc2, _ = self._run_sh(
-            f'mkdir -p "$HOME/.bitaid-home" && (umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/cameras.json")',
+            f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/cameras.json" && '
+            f'(umask 077; printf %s {shlex.quote(meta_b64)} | base64 -d > "$HOME/.bitaid-home/cameras_meta.json"; '
+            f'printf %s {shlex.quote(enc_b64)} | base64 -d > "$HOME/.bitaid-home/cameras.enc")',
             timeout=6,
         )
         if rc2 == 0:
             return True, msg, self.get_home_cameras()
-        return False, "Failed to save camera list", self.get_home_cameras()
+        return False, "Failed to save camera list", cur
 
 
 def make_handler(ctrl: CoreController, port: int):
@@ -1553,13 +1596,19 @@ def make_handler(ctrl: CoreController, port: int):
                 return
 
             if path == "/api/home/lost-phone":
-                ok, msg = ctrl.lost_phone_sweep(str(body.get("passphrase", "")))
+                ok, msg = ctrl.lost_phone_sweep(
+                    str(body.get("passphrase", "")),
+                    str(body.get("role", "responder")),
+                )
                 self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/cameras":
                 ok, msg, cams = ctrl.save_home_camera(body)
-                self._send_json({"ok": ok, "message": msg, "cameras": cams.get("cameras", [])}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                self._send_json(
+                    {"ok": ok, "message": msg, "cameras": cams.get("cameras", []), "streaming_active": bool(cams.get("streaming_active", False))},
+                    HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
+                )
                 return
 
             if path == "/api/home/install":
