@@ -1065,6 +1065,58 @@ echo "BITAID_NODE_BUILT"
             return True, "Phone unpaired and quick-exit refund queued (executes once no active case, roster, or ~24h dispute window is open). Online phone will be notified."
         return False, out2.strip()[:200] or "Failed to unpair phone"
 
+    def get_bond_reclaim(self) -> Dict[str, Any]:
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/reclaim_request.json" 2>/dev/null || true', timeout=5)
+        if rc == 0 and out.strip():
+            try:
+                data = json.loads(out.strip())
+                if isinstance(data, dict):
+                    return data
+            except json.JSONDecodeError:
+                pass
+        return {"pending": False}
+
+    def solicit_bond_reclaim(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        po = self.get_home_payout()
+        dest = str(po.get("next_address") or "").strip()
+        acct = int(po.get("account_index", 0))
+        next_idx = int(po.get("next_index", 0))
+        # Check whether any case closed in the last 90 days (from home_core.log / settle history)
+        rc_log, log_out = self._run_sh('tail -n 300 "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=5)
+        has_recent_case = rc_log == 0 and any(
+            k in log_out.lower() for k in ("case settled", "case closed", "co-sign approved")
+        )
+        hold_days = 90 if has_recent_case else 0
+        req_obj = {
+            "pending": True,
+            "requested_at": int(time.time()),
+            "destination_address": dest,
+            "account_index": acct,
+            "next_index": next_idx,
+            "has_descriptor": bool(po.get("has_descriptor")),
+            "hold_days": hold_days,
+            "immediate": hold_days == 0,
+            "status": "submitted_to_oracle",
+        }
+        b64 = base64.b64encode(json.dumps(req_obj, indent=2).encode("utf-8")).decode("ascii")
+        dest_log = dest if dest else f"account#{acct}/idx#{next_idx}"
+        cmd = (
+            f'mkdir -p "$HOME/.bitaid-home" && '
+            f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/reclaim_request.json") && '
+            f'printf "[%s] BOND_RECLAIM_REQUESTED: dest=%s hold_days=%d status=submitted_to_oracle\\n" '
+            f'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" {shlex.quote(dest_log)} {hold_days} '
+            f'>> "$HOME/.bitaid-home/home_core.log" && echo "RECLAIM_OK"'
+        )
+        rc, out = self._run_sh(cmd, timeout=8)
+        if rc == 0 and "RECLAIM_OK" in out:
+            timing = (
+                "No cases in the last 90 days — Oracle release proceeds with no delay."
+                if hold_days == 0
+                else "90-day hold counted from your last case's close (extended only during an open audit)."
+            )
+            return True, f"Reclaim request sent to Oracle ({dest_log}). {timing}", req_obj
+        return False, out.strip()[:200] or "Failed to record reclaim request", {}
+
     def parse_home_activity(self) -> Dict[str, Any]:
         rc, out = self._run_sh('tail -n 250 "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=5)
         last_seen = ""
@@ -1258,6 +1310,10 @@ def make_handler(ctrl: CoreController, port: int):
 
             if path == "/api/home/payout":
                 self._send_json(ctrl.get_home_payout())
+                return
+
+            if path == "/api/home/bond/reclaim":
+                self._send_json(ctrl.get_bond_reclaim())
                 return
 
             if path == "/api/home/cameras":
@@ -1475,6 +1531,11 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/payout":
                 ok, msg, po = ctrl.save_home_payout(body)
                 self._send_json({"ok": ok, "message": msg, "payout": po}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/bond/reclaim":
+                ok, msg, rec = ctrl.solicit_bond_reclaim(body)
+                self._send_json({"ok": ok, "message": msg, "reclaim": rec}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/system":

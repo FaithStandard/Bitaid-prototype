@@ -1547,7 +1547,7 @@ function closeReclaimPopup() {
   if (pop) pop.style.display = 'none';
 }
 
-function sendReclaimRequest() {
+async function sendReclaimRequest() {
   const btn = document.getElementById('reclaimSendBtn');
   const wrap = document.getElementById('reclaimAnimWrap');
   const fill = document.getElementById('reclaimFill');
@@ -1562,18 +1562,43 @@ function sendReclaimRequest() {
   stage.style.color = 'var(--orange)';
   // Trigger left-to-right packet + progress animation on next frame
   requestAnimationFrame(() => {
-    fill.style.width = '100%';
+    fill.style.width = '75%';
     pkt.classList.add('sent');
   });
-  setTimeout(() => {
-    fill.classList.add('done');
-    pkt.textContent = '✓';
-    stage.textContent = 'Delivered to Oracle pool ✓';
-    stage.style.color = 'var(--green)';
-    doneBox.style.display = 'block';
-    btn.textContent = 'Request Submitted ✓';
-    showToast('Bond reclaim request submitted to Oracle');
-  }, 1350);
+  try {
+    const res = await fetch('/api/home/bond/reclaim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: wizRole }),
+    });
+    const d = await res.json().catch(() => ({ ok: false, message: 'Bad response' }));
+    setTimeout(() => {
+      if (d.ok) {
+        fill.style.width = '100%';
+        fill.classList.add('done');
+        pkt.textContent = '✓';
+        stage.textContent = 'Delivered to Oracle pool ✓';
+        stage.style.color = 'var(--green)';
+        doneBox.textContent = '✓ ' + (d.message || 'Reclaim request sent to Oracle.');
+        doneBox.style.display = 'block';
+        btn.textContent = 'Request Submitted ✓';
+        showToast('Bond reclaim request submitted to Oracle');
+        fetchHomeLogs();
+      } else {
+        fill.style.width = '0%';
+        pkt.classList.remove('sent');
+        stage.textContent = d.message || 'Reclaim request failed';
+        stage.style.color = 'var(--red)';
+        btn.disabled = false;
+        btn.textContent = 'Retry Reclaim Request';
+        showToast(d.message || 'Reclaim request failed');
+      }
+    }, 850);
+  } catch (_) {
+    btn.disabled = false;
+    btn.textContent = 'Retry Reclaim Request';
+    showToast('Could not reach Home Node backend');
+  }
 }
 
 function triggerDesktopSos() {
