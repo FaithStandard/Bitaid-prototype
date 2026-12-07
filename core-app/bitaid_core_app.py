@@ -1013,6 +1013,62 @@ echo "BITAID_NODE_BUILT"
                     })
         return {"last_seen": last_seen, "cosign_events": events[-25:]}
 
+    def get_home_cameras(self) -> Dict[str, Any]:
+        # Local-only RTSP/IP camera list for Caller early BCAEN evidence upload (umask 077, never logged/shared).
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/cameras.json" 2>/dev/null || true', timeout=6)
+        if rc == 0 and out.strip():
+            try:
+                loaded = json.loads(out.strip())
+                if isinstance(loaded, dict) and isinstance(loaded.get("cameras"), list):
+                    # Redact embedded RTSP credentials in UI display while preserving count & host
+                    safe_cams = []
+                    for c in loaded["cameras"]:
+                        url = str(c.get("url", ""))
+                        redacted = re.sub(r"(rtsp://)([^/@]+@)", r"\1***@", url)
+                        safe_cams.append({
+                            "id": str(c.get("id", "")),
+                            "name": str(c.get("name", "Camera")),
+                            "url_display": redacted,
+                            "enabled": bool(c.get("enabled", True)),
+                        })
+                    return {"cameras": safe_cams}
+            except Exception:
+                pass
+        return {"cameras": []}
+
+    def save_home_camera(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        action = str(body.get("action", "add")).strip().lower()
+        rc, out = self._run_sh('cat "$HOME/.bitaid-home/cameras.json" 2>/dev/null || true', timeout=6)
+        cams: List[Dict[str, Any]] = []
+        if rc == 0 and out.strip():
+            try:
+                loaded = json.loads(out.strip())
+                if isinstance(loaded, dict) and isinstance(loaded.get("cameras"), list):
+                    cams = loaded["cameras"]
+            except Exception:
+                pass
+        if action == "remove":
+            cid = str(body.get("id", "")).strip()
+            cams = [c for c in cams if str(c.get("id", "")) != cid]
+            msg = "Removed camera"
+        else:
+            name = re.sub(r"[^a-zA-Z0-9 _.-]", "", str(body.get("name", "Front Door")))[:40] or "Camera"
+            url = str(body.get("url", "")).strip()
+            if not re.match(r"^(rtsp|rtsps|http|https)://[^\s'\"`$;|&<>]{4,220}$", url):
+                return False, "Enter a valid local camera URL (e.g. rtsp://192.168.1.50:554/stream1)", self.get_home_cameras()
+            if len(cams) >= 8:
+                return False, "Maximum 8 local cameras supported", self.get_home_cameras()
+            cams.append({"id": secrets.token_hex(4), "name": name, "url": url, "enabled": True})
+            msg = f"Added local camera '{name}' (stored locally only)"
+        b64 = base64.b64encode(json.dumps({"cameras": cams}, indent=2).encode("utf-8")).decode("ascii")
+        rc2, _ = self._run_sh(
+            f'mkdir -p "$HOME/.bitaid-home" && (umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/cameras.json")',
+            timeout=6,
+        )
+        if rc2 == 0:
+            return True, msg, self.get_home_cameras()
+        return False, "Failed to save camera list", self.get_home_cameras()
+
 
 def make_handler(ctrl: CoreController, port: int):
     ui_path = SCRIPT_DIR / "ui.html"
@@ -1129,6 +1185,10 @@ def make_handler(ctrl: CoreController, port: int):
 
             if path == "/api/home/payout":
                 self._send_json(ctrl.get_home_payout())
+                return
+
+            if path == "/api/home/cameras":
+                self._send_json(ctrl.get_home_cameras())
                 return
 
             if path == "/api/home/prereqs":
@@ -1342,6 +1402,11 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/lost-phone":
                 ok, msg = ctrl.lost_phone_sweep(str(body.get("passphrase", "")))
                 self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/cameras":
+                ok, msg, cams = ctrl.save_home_camera(body)
+                self._send_json({"ok": ok, "message": msg, "cameras": cams.get("cameras", [])}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/install":
