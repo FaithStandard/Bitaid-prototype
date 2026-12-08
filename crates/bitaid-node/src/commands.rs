@@ -101,16 +101,19 @@ pub fn set_payout_address(case: String, address: String) {
 }
 
 /// Consumes the reserved payout address for `case` (falling back to `""` wildcard if staged),
-/// converting it to a Bitcoin `ScriptBuf`. Returns `None` if absent or unparseable so the caller
-/// falls back to `rpc.new_spk()` without ever blocking Accept.
-pub fn take_payout_spk(case: &str) -> Option<bitcoin::ScriptBuf> {
+/// verifying it matches `expected_network` via `require_network` before converting to a Bitcoin
+/// `ScriptBuf`. Returns `None` if absent, unparseable, or wrong network so a mainnet address can
+/// never be pre-signed on signet/regtest (or vice versa) without ever blocking Accept.
+pub fn take_payout_spk(case: &str, expected_network: bitcoin::Network) -> Option<bitcoin::ScriptBuf> {
     let addr = {
         let mut map = payout_overrides();
         map.remove(case).or_else(|| map.remove(""))
     }?;
     bitcoin::Address::from_str(&addr)
+        .ok()?
+        .require_network(expected_network)
         .ok()
-        .map(|a| a.assume_checked().script_pubkey())
+        .map(|checked| checked.script_pubkey())
 }
 
 /// Drops every queued command: called when a role starts, so nothing left from an earlier role (an
@@ -170,16 +173,29 @@ mod tests {
         )
         .unwrap()
         .to_string();
+        let a_mainnet = bitcoin::Address::from_script(
+            &bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([3u8; 20])),
+            bitcoin::Network::Bitcoin,
+        )
+        .unwrap()
+        .to_string();
         set_payout_address("".into(), a_wild.clone());
         set_payout_address("case-payout-1".into(), a_exact.clone());
-        let spk1 = take_payout_spk("case-payout-1").expect("valid exact regtest address");
+        let spk1 = take_payout_spk("case-payout-1", bitcoin::Network::Regtest)
+            .expect("valid exact regtest address");
         assert!(spk1.is_p2wpkh());
         // Exact match consumed; second lookup falls back to wildcard
-        let spk_wild = take_payout_spk("case-payout-2").expect("valid wildcard regtest address");
+        let spk_wild = take_payout_spk("case-payout-2", bitcoin::Network::Regtest)
+            .expect("valid wildcard regtest address");
         assert!(spk_wild.is_p2wpkh());
         assert_ne!(spk1, spk_wild);
+        // Mainnet address MUST be refused on Regtest and Signet
+        set_payout_address("case-payout-wrong-net".into(), a_mainnet.clone());
+        assert_eq!(take_payout_spk("case-payout-wrong-net", bitcoin::Network::Regtest), None);
+        set_payout_address("case-payout-wrong-net2".into(), a_mainnet);
+        assert_eq!(take_payout_spk("case-payout-wrong-net2", bitcoin::Network::Signet), None);
         // Invalid address returns None (never blocks Accept)
         set_payout_address("case-payout-bad".into(), "not-a-bitcoin-address".into());
-        assert_eq!(take_payout_spk("case-payout-bad"), None);
+        assert_eq!(take_payout_spk("case-payout-bad", bitcoin::Network::Regtest), None);
     }
 }
