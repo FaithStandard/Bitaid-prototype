@@ -887,20 +887,22 @@ echo "BITAID_NODE_BUILT"
                         "kdf": str(loaded.get("kdf", "")),
                         "account_index": int(loaded.get("account_index", 0)),
                         "next_index": int(loaded.get("next_index", 0)),
+                        "desc_fp": str(loaded.get("desc_fp", "")),
                         "quick_exit_armed": has_ct,
                         "updated_at": int(loaded.get("updated_at", 0)),
                     })
             except Exception:
                 pass
-        rc2, out2 = self._run_sh('cat "$HOME/.bitaid-home/payout_queue.json" 2>/dev/null || true', timeout=5)
-        if rc2 == 0 and out2.strip():
-            try:
-                qd = json.loads(out2.strip())
-                addrs = qd.get("addresses", []) if isinstance(qd, dict) else []
-                default_data["queue_left"] = len(addrs)
-                default_data["next_address"] = str(addrs[0]) if addrs else ""
-            except Exception:
-                pass
+        if default_data["has_descriptor"]:
+            rc2, out2 = self._run_sh('cat "$HOME/.bitaid-home/payout_queue.json" 2>/dev/null || true', timeout=5)
+            if rc2 == 0 and out2.strip():
+                try:
+                    qd = json.loads(out2.strip())
+                    addrs = qd.get("addresses", []) if isinstance(qd, dict) else []
+                    default_data["queue_left"] = len(addrs)
+                    default_data["next_address"] = str(addrs[0]) if addrs else ""
+                except Exception:
+                    pass
         return default_data
 
     def save_home_payout(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
@@ -954,16 +956,22 @@ echo "BITAID_NODE_BUILT"
             return False, "Invalid descriptor format", {}
 
         cur = self.get_home_payout()
+        # Hash the normalized descriptor so re-saving the SAME xpub preserves next_index (no address reuse!),
+        # while saving a DIFFERENT xpub starts fresh at index 0.
+        desc_fp = hashlib.sha256(desc.encode("utf-8")).hexdigest()[:16]
+        same_xpub = bool(cur.get("has_descriptor")) and cur.get("desc_fp") == desc_fp
+        start_idx = int(cur.get("next_index", 0)) if same_xpub else 0
         # Encrypt directly in Python memory; ONLY ciphertext ever crosses to WSL/disk (never write plaintext first!).
         envelope = encrypt_payout_blob(desc, passphrase)
-        envelope["account_index"] = int(body.get("account_index", cur.get("account_index", 0)))
-        envelope["next_index"] = 0
+        envelope["desc_fp"] = desc_fp
+        envelope["account_index"] = int(body.get("account_index", 0))
+        envelope["next_index"] = start_idx
         envelope["updated_at"] = int(time.time())
         b64 = base64.b64encode(json.dumps(envelope, indent=2).encode("utf-8")).decode("ascii")
         # Derive a fresh batch of 20 unused addresses via local bitcoind (zero xpub stored in queue!)
         script_type = str(body.get("script_type", "p2wpkh")).strip().lower()
-        derived = self._derive_queue_via_bitcoind(desc, 0, 20, script_type=script_type)
-        q_b64 = base64.b64encode(json.dumps({"addresses": derived, "start_index": 0}, indent=2).encode("utf-8")).decode("ascii")
+        derived = self._derive_queue_via_bitcoind(desc, start_idx, 20, script_type=script_type)
+        q_b64 = base64.b64encode(json.dumps({"addresses": derived, "start_index": start_idx}, indent=2).encode("utf-8")).decode("ascii")
         rc, _ = self._run_sh(
             f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
             f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc"; '
