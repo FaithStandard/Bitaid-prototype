@@ -732,10 +732,10 @@
     <div style="margin-bottom:14px;">
       <div onclick="toggleBondDrawer()" style="cursor:pointer;background:var(--card);border:1.5px solid var(--border);border-radius:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <div class="row" style="gap:10px;align-items:center;">
-          <span class="dot on" id="bondBarDot"></span>
+          <span class="dot warn" id="bondBarDot"></span>
           <span id="bondBarLabel" style="font-size:13px;font-weight:800;">Staked Bond</span>
-          <span id="dBondAmount" style="font-family:var(--mono);font-size:14px;font-weight:800;color:var(--orange);">0.0100 BTC (~$1,000)</span>
-          <span id="dBondState" style="font-size:12px;color:var(--muted);">· Idle: not at stake</span>
+          <span id="dBondAmount" style="font-family:var(--mono);font-size:14px;font-weight:800;color:var(--orange);">0.0000 BTC</span>
+          <span id="dBondState" style="font-size:12px;color:var(--muted);">· Needs funding (0.01 BTC floor)</span>
         </div>
         <div class="row" style="gap:10px;align-items:center;">
           <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
@@ -747,21 +747,23 @@
           Your funds stay under non-custodial pre-signed rules — neither your phone nor this Home Node can spend them alone. Responder bond floor: <strong>0.01 BTC</strong> (90-day hold after last case close; instant quick-exit when idle with no open cases/reviews).
         </div>
         <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-          <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Add / Fund More</button>
+          <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Fund Bond (Taproot Contract)</button>
           <button class="btn btn-outline btn-sm" onclick="solicitBondReclaim()">Solicit Reclaim</button>
-          <button class="btn btn-outline btn-sm" id="btnRegtestAutofund" style="display:none;" onclick="runAutoFundTemp()">Auto-fund test wallets (temp)</button>
-          <button class="btn btn-outline btn-sm" id="btnRegtestMine" style="display:none;" onclick="runMineOneBlock()">Mine 1 block (regtest)</button>
-        </div>
-        <div id="regtestSparrowHint" style="display:none;font-size:11px;color:var(--muted);margin-bottom:8px;">
-          Sparrow regtest RPC: <code style="font-family:var(--mono);">http://127.0.0.1:18443</code> (user <code style="font-family:var(--mono);">bitaid</code>, pass <code style="font-family:var(--mono);">regtest</code>). Send to the deposit address below, then click <strong>Mine 1 block</strong>.
         </div>
         <div id="bondFundBox" style="display:none;margin-top:8px;">
           <div class="kv" style="background:var(--subtle);margin-bottom:6px;">
-            <div><div class="kv-k">Deposit Address (bech32)</div><div class="kv-v" id="bondFundAddr">—</div></div>
+            <div><div class="kv-k">Taproot Bond Contract Address (fund from your own wallet)</div><div class="kv-v" id="bondFundAddr">—</div></div>
             <button class="btn btn-outline btn-sm" onclick="copyText('bondFundAddr')">Copy</button>
           </div>
-          <div style="text-align:center;">
-            <div class="qr-box" id="bondFundQr" style="min-width:160px;min-height:160px;"></div>
+          <div id="bondContractMeta" style="font-size:11px;color:var(--muted);background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:8px;font-family:var(--mono);line-height:1.5;">
+            Keys &amp; fallback height will appear here once paired with your phone, payout xpub, and pool Oracle key.
+          </div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:8px;">
+            <strong>Unilateral 365-day fallback recovery:</strong> The fallback leaf (<code>after(h) &amp; pk(P_cold)</code>) is a custom tapscript spend. Sparrow cannot spend custom tapscript leaves today; import the public descriptor below into Bitcoin Core (or any miniscript-capable wallet) to recover with your own cold key without Bitaid.
+          </div>
+          <div id="bondFallbackDescBox" style="display:none;" class="kv">
+            <div><div class="kv-k">Public Fallback Recovery Descriptor (Bitcoin Core)</div><div class="kv-v" id="bondFallbackDesc" style="font-size:10px;">—</div></div>
+            <button class="btn btn-outline btn-sm" onclick="copyText('bondFallbackDesc')">Copy</button>
           </div>
         </div>
 
@@ -1089,9 +1091,9 @@
       </div>
     </details>
 
-    <!-- ADVANCED, MANAGE ROLE & TEST LAB (COLLAPSED BY DEFAULT) -->
+    <!-- ADVANCED & MANAGE ROLE (COLLAPSED BY DEFAULT — SIMULATION TOOLKIT LIVES OUTSIDE THIS APP) -->
     <details class="explainer" id="advSection" style="background:var(--card);border-radius:16px;padding:14px 16px;">
-      <summary style="font-size:14px;">Advanced, Manage Role &amp; Test Lab (PC_20) ▾</summary>
+      <summary style="font-size:14px;">Advanced &amp; Manage Role ▾</summary>
       <div class="exp-body">
         <div style="margin-bottom:12px;">
           <strong style="font-size:12px;color:var(--text);display:block;margin-bottom:6px;">Active Role (expands only the features for roles you opt into)</strong>
@@ -1124,7 +1126,6 @@
           <button class="btn btn-primary btn-sm" onclick="homeStart()">Start / Restart Home Node</button>
           <button class="btn btn-danger btn-sm" onclick="homeStop()">Stop Home Node</button>
           <button class="btn btn-outline btn-sm" onclick="homeNewPair()">Mint Pairing QR</button>
-          <button class="btn btn-outline btn-sm" onclick="toggleTestLab()">Toggle Test Lab (PC_20)</button>
         </div>
 
         <div class="kv"><div><div class="kv-k">Tor Onion Endpoint</div><div class="kv-v" id="hOnion">—</div></div><button class="btn btn-outline btn-sm" onclick="copyText('hOnion')">Copy</button></div>
@@ -1149,33 +1150,6 @@
             </div>
           </div>
           <div id="hLogTerminal" class="terminal">(loading…)</div>
-        </div>
-
-        <!-- TEST LAB (PC_20.bat SIMULATION HARNESS — HIDDEN UNTIL TOGGLED) -->
-        <div id="testLabPanel" style="display:none;margin-top:16px;padding-top:16px;border-top:2px dashed var(--border);">
-          <h2 style="color:var(--orange);margin:0 0 4px;">Test Lab (PC_20.bat Simulation Harness)</h2>
-          <p class="sub">Runs the simulated pool 1–4, archivist, 3 arbitrators, hot test wallets, and PC caller for APK testing.</p>
-          <div class="row" style="margin-bottom:10px;">
-            <div class="field"><label for="chainSel">Chain</label><select id="chainSel"><option value="signet" selected>signet</option><option value="regtest">regtest</option><option value="public">public</option></select></div>
-            <div class="field"><label for="blockInput">Block (s)</label><input id="blockInput" type="number" value="20" /></div>
-            <div class="field"><label for="poolInput">Pool</label><input id="poolInput" type="text" value="bitaid" /></div>
-          </div>
-          <div class="row" style="margin-bottom:12px;">
-            <button class="btn btn-primary btn-sm" onclick="runStart()">Start Test Lab (APP=1)</button>
-            <button class="btn btn-danger btn-sm" onclick="runStop()">Stop Lab</button>
-            <button class="btn btn-outline btn-sm" onclick="runNewPair()">Mint Lab QR</button>
-            <button class="btn btn-outline btn-sm" onclick="runAlert()">Send Test Alert</button>
-            <button class="btn btn-outline btn-sm" onclick="runAudit()">Audit</button>
-            <button class="btn btn-outline btn-sm" onclick="runBalances()">Test Balances</button>
-          </div>
-          <div class="svc-grid" id="svcGrid" style="margin-bottom:12px;"></div>
-          <div class="row" style="align-items:flex-start;margin-bottom:12px;">
-            <div class="qr-box" id="qrBox" style="min-width:170px;min-height:170px;"><span style="color:#555;font-size:11px;">Lab QR</span></div>
-            <div style="flex:1;min-width:240px;">
-              <div class="role-bar" id="roleBar"></div>
-              <div id="logTerminal" class="terminal" style="height:170px;">(lab logs)</div>
-            </div>
-          </div>
         </div>
       </div>
     </details>
@@ -1537,52 +1511,65 @@ function toggleBondDrawer() {
 }
 
 async function bondShowFundAddress() {
-  const res = await fetch('/api/home/newaddress', { method: 'POST' });
-  const d = await res.json().catch(() => ({ ok: false }));
-  if (d.ok && d.address) {
-    document.getElementById('bondFundAddr').textContent = d.address;
-    document.getElementById('bondFundBox').style.display = 'block';
-    document.getElementById('bondFundQr').innerHTML =
-      `<img src="/api/home/receive_qr.png?t=${Date.now()}" style="width:160px;height:160px;" alt="Bond Deposit QR" onerror="this.parentElement.innerHTML='<span style=color:#555;font-size:11px>Copy address above</span>'" />`;
-    showToast('Deposit address ready');
-  } else {
-    showToast(d.message || 'Start Home Node first to generate a deposit address');
-  }
+  const box = document.getElementById('bondFundBox');
+  if (box) box.style.display = 'block';
+  await refreshExternalBondStatus(true);
 }
 
-function runAutoFundTemp() {
-  apiPost('/api/home/autofund', {}, () => { refreshHomeWallet(); fetchHomeStatus(); });
-}
-
-function runMineOneBlock() {
-  apiPost('/api/home/mine', { blocks: 1 }, () => { refreshHomeWallet(); fetchHomeStatus(); });
-}
-
-async function refreshHomeWallet() {
+async function refreshExternalBondStatus(toastOnMissing) {
   try {
-    const res = await fetch('/api/home/wallet');
-    const w = await res.json();
-    if (!w || typeof w.confirmed === 'undefined') return;
-    const conf = Number(w.confirmed || 0);
-    const unconf = Number(w.unconfirmed || 0);
-    const roleBal = wizRole === 'caller' ? Number(w.caller_confirmed ?? conf) : (wizRole === 'responder' ? Number(w.r1_confirmed ?? conf) : conf);
-    const roleUnconf = wizRole === 'caller' ? Number(w.caller_unconfirmed ?? unconf) : (wizRole === 'responder' ? Number(w.r1_unconfirmed ?? unconf) : unconf);
-    const effConf = Math.max(conf, roleBal);
-    const effUnconf = Math.max(unconf, roleUnconf);
+    const res = await fetch('/api/home/bond');
+    const b = await res.json();
     const floor = wizRole === 'arbitrator' ? 0.1 : 0.01;
     const amtEl = document.getElementById('dBondAmount');
     const stEl = document.getElementById('dBondState');
     const dotEl = document.getElementById('bondBarDot');
-    if (amtEl) amtEl.textContent = `${effConf.toFixed(4)} BTC`;
-    if (effConf >= floor) {
+    const addrEl = document.getElementById('bondFundAddr');
+    const metaEl = document.getElementById('bondContractMeta');
+    const fbBox = document.getElementById('bondFallbackDescBox');
+    const fbEl = document.getElementById('bondFallbackDesc');
+
+    const confBtc = Number(b.confirmed_btc || 0);
+    const unconfBtc = Number(b.unconfirmed_btc || 0);
+    if (amtEl) amtEl.textContent = `${confBtc.toFixed(4)} BTC`;
+    if (confBtc >= floor) {
       if (dotEl) dotEl.className = 'dot on';
       if (stEl) stEl.textContent = `· Confirmed on-chain · Idle: not at stake`;
-    } else if (effUnconf > 0) {
+    } else if (unconfBtc > 0) {
       if (dotEl) dotEl.className = 'dot warn';
-      if (stEl) stEl.textContent = `· +${effUnconf.toFixed(4)} BTC unconfirmed (0/1) — waiting for 1 block`;
+      if (stEl) stEl.textContent = `· +${unconfBtc.toFixed(4)} BTC unconfirmed (0/1) — waiting for 1 block`;
     } else {
       if (dotEl) dotEl.className = 'dot warn';
       if (stEl) stEl.textContent = `· Needs funding (${floor} BTC floor)`;
+    }
+
+    if (addrEl) {
+      addrEl.textContent = b.address || 'Waiting for paired phone + payout xpub + pool Oracle key';
+    }
+    if (metaEl) {
+      const pHome = b.p_home ? `${b.p_home.slice(0, 14)}…` : 'not ready';
+      const pPhone = b.p_phone ? `${b.p_phone.slice(0, 14)}…` : 'pair phone in Step 4';
+      const pCold = b.p_cold ? `${b.p_cold.slice(0, 14)}…` : 'set own-wallet xpub in Step 6';
+      const pOracle = b.p_oracle ? `${b.p_oracle.slice(0, 14)}…` : 'connect to a pool';
+      const fb = b.fallback_height ? `block #${b.fallback_height}` : 'pending';
+      metaEl.textContent =
+        `Policy: KeyPolicy::threshold(2, [P_phone, P_home]) + P_oracle (tapscript, no MuSig2)\n` +
+        `P_home:   ${pHome}\n` +
+        `P_phone:  ${pPhone}\n` +
+        `P_cold:   ${pCold}\n` +
+        `P_oracle: ${pOracle}\n` +
+        `Fallback: ${fb}`;
+    }
+    if (fbBox && fbEl) {
+      if (b.fallback_descriptor) {
+        fbBox.style.display = 'flex';
+        fbEl.textContent = b.fallback_descriptor;
+      } else {
+        fbBox.style.display = 'none';
+      }
+    }
+    if (toastOnMissing && !b.address) {
+      showToast('Pair phone, set payout xpub, and connect to a pool to derive your Taproot bond contract address');
     }
   } catch (_) {}
 }
@@ -2165,51 +2152,12 @@ async function fetchHomeStatus() {
 
 function refreshHome() {
   fetchHomeStatus();
-  refreshHomeWallet();
+  refreshExternalBondStatus(false);
   loadHomePolicy();
   loadHomePayout();
   fetchHomeLogs();
 }
 
-// ==================== TEST LAB (INSIDE ADVANCED) ====================
-function buildRoleBar() {
-  document.getElementById('roleBar').innerHTML = ROLES.map(([id, lbl]) =>
-    `<button class="role-chip ${id === activeLabRole ? 'active' : ''}" onclick="selectLabRole('${id}')">${lbl}</button>`
-  ).join('');
-}
-function selectLabRole(role) { activeLabRole = role; buildRoleBar(); fetchLabLogs(); }
-function runStart() { apiPost('/api/action/start', { chain: document.getElementById('chainSel').value, block_secs: parseInt(document.getElementById('blockInput').value, 10) || 20, pool: document.getElementById('poolInput').value.trim() || 'bitaid' }, refreshLab); }
-function runStop() { apiPost('/api/action/stop', { chain: document.getElementById('chainSel').value }, refreshLab); }
-function runNewPair() { apiPost('/api/action/newpair', { chain: document.getElementById('chainSel').value }, refreshLab); }
-function runAlert() { apiPost('/api/action/alert', { chain: document.getElementById('chainSel').value, lat: 13.6929, lon: -89.2182, window: 120, pool: document.getElementById('poolInput').value.trim() || 'bitaid' }, refreshLab); }
-function runAudit() { apiPost('/api/action/audit', { chain: document.getElementById('chainSel').value }, refreshLab); }
-function runBalances() { apiPost('/api/action/balances', { chain: document.getElementById('chainSel').value }, refreshLab); }
-
-async function fetchLabLogs() {
-  try {
-    const res = await fetch('/api/logs?role=' + encodeURIComponent(activeLabRole) + '&lines=180');
-    const d = await res.json();
-    const term = document.getElementById('logTerminal');
-    term.textContent = (d.lines || []).join('\n') || '(no logs)';
-    term.scrollTop = term.scrollHeight;
-  } catch (_) {}
-}
-async function refreshLab() {
-  try {
-    const res = await fetch('/api/status');
-    const s = await res.json();
-    document.getElementById('svcGrid').innerHTML = SVC_LABELS.map(([k, title]) =>
-      `<div class="svc"><span>${title}</span><span class="dot ${s.services && s.services[k] ? 'on' : ''}"></span></div>`
-    ).join('');
-    if (s.qr_available && s.qr_mtime !== lastLabQrMtime) {
-      lastLabQrMtime = s.qr_mtime;
-      document.getElementById('qrBox').innerHTML = `<img src="/api/qr.png?t=${s.qr_mtime}" style="width:170px;height:170px;" alt="Lab QR" />`;
-    }
-    fetchLabLogs();
-  } catch (_) {}
-}
-
-buildRoleBar();
 renderWizard();
 switchDashRole(wizRole, true);
 setDeskRange(deskRangeKm);
@@ -2217,7 +2165,6 @@ requestAnimationFrame(tickRadar);
 refreshHome();
 setInterval(() => {
   refreshHome();
-  if (testLabOpen) refreshLab();
 }, 3500);
 </script>
 </body>
