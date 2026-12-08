@@ -803,16 +803,17 @@ echo "BITAID_NODE_BUILT"
             return True, "Saved 2-of-2 co-sign policy (~/.bitaid-home/policy.json)", policy
         return False, out.strip()[:200] or "Failed to save policy", policy
 
-    def _derive_queue_via_bitcoind(self, descriptor: str, start_index: int = 0, count: int = 20) -> List[str]:
-        # Derives real BIP-86/BIP-84 addresses via local bitcoin-cli (stdin only — descriptor never in argv/ps).
-        # Works identically to Sparrow Wallet on regtest/signet/public.
+    def _derive_queue_via_bitcoind(self, descriptor: str, start_index: int = 0, count: int = 20, script_type: str = "p2wpkh") -> List[str]:
+        # Derives real BIP-84/BIP-86 addresses via local bitcoin-cli (stdin only — descriptor never in argv/ps).
+        # Accepts bare xpub/tpub/vpub/zpub (auto-wrapping based on script_type / derivation path) OR full descriptors.
         d = descriptor.strip()
-        # Normalize bare xpub/tpub/vpub/zpub into a ranged descriptor if user pasted just the extended pubkey
         if not ("(" in d and ")" in d):
-            if d.startswith(("zpub", "vpub")):
-                d = f"wpkh({d}/0/*)" if "/0/*" not in d else f"wpkh({d})"
-            else:
-                d = f"tr({d}/0/*)" if "/0/*" not in d else f"tr({d})"
+            st = (script_type or "p2wpkh").strip().lower()
+            is_taproot = (st == "p2tr") or ("86'" in d) or ("86h" in d)
+            if d.startswith(("zpub", "vpub")) or "84'" in d or "84h" in d:
+                is_taproot = False
+            fn = "tr" if is_taproot else "wpkh"
+            d = f"{fn}({d})" if "/0/*" in d else f"{fn}({d}/0/*)"
         req_json = json.dumps({"desc": d, "start": start_index, "end": start_index + count - 1})
         py_code = (
             'import json, os, subprocess, sys\n'
@@ -960,7 +961,8 @@ echo "BITAID_NODE_BUILT"
         envelope["updated_at"] = int(time.time())
         b64 = base64.b64encode(json.dumps(envelope, indent=2).encode("utf-8")).decode("ascii")
         # Derive a fresh batch of 20 unused addresses via local bitcoind (zero xpub stored in queue!)
-        derived = self._derive_queue_via_bitcoind(desc, 0, 20)
+        script_type = str(body.get("script_type", "p2wpkh")).strip().lower()
+        derived = self._derive_queue_via_bitcoind(desc, 0, 20, script_type=script_type)
         q_b64 = base64.b64encode(json.dumps({"addresses": derived, "start_index": 0}, indent=2).encode("utf-8")).decode("ascii")
         rc, _ = self._run_sh(
             f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
