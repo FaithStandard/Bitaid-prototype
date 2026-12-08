@@ -68,14 +68,15 @@ pub fn policy_and(p: &KeyPolicy, b: &XOnlyPublicKey) -> ScriptBuf {
         .into_script()
 }
 
-/// One key after an absolute height: `<h> OP_CLTV OP_DROP <x> OP_CHECKSIG`.
+/// One key after an absolute height: `<x> OP_CHECKSIGVERIFY <h> OP_CLTV`.
 pub fn after_height(height: u32, x: &XOnlyPublicKey) -> ScriptBuf {
+    // Miniscript `and_v(v:pk(x),after(height))`, so Bitcoin Core can rebuild the address and
+    // the owner can recover with a plain descriptor wallet. Witness is unchanged: `[sig]`.
     Builder::new()
+        .push_x_only_key(x)
+        .push_opcode(OP_CHECKSIGVERIFY)
         .push_int(height as i64)
         .push_opcode(OP_CLTV)
-        .push_opcode(OP_DROP)
-        .push_x_only_key(x)
-        .push_opcode(OP_CHECKSIG)
         .into_script()
 }
 

@@ -120,7 +120,7 @@ def make_sim_handler(ctrl: core_mod.CoreController, port: int):
 
         def _post_ok(self) -> bool:
             origin = (self.headers.get("Origin") or "").strip().lower()
-            if origin and origin not in allowed_origins:
+            if origin not in allowed_origins:
                 self.send_error(HTTPStatus.FORBIDDEN, "Bad Origin")
                 return False
             if not secrets.compare_digest((self.headers.get("X-Bitaid-Token") or "").strip(), session_token):
@@ -163,7 +163,12 @@ def make_sim_handler(ctrl: core_mod.CoreController, port: int):
             except Exception:
                 body = {}
             path = urllib.parse.urlparse(self.path).path
+            try:
+                self._route(path, body if isinstance(body, dict) else {})
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "message": "Bad request field"}, HTTPStatus.BAD_REQUEST)
 
+        def _route(self, path, body):
             if path == "/api/sim/mine":
                 n = max(1, min(int(body.get("blocks", 1)), 101))
                 rc, out = ctrl._run_sh(ctrl._home_script_cmd(f"mine {n}"), timeout=20)
@@ -184,8 +189,8 @@ def make_sim_handler(ctrl: core_mod.CoreController, port: int):
                     'if [ "$BAL" = "0.00000000" ] || [ "$BAL" = "0" ]; then FA=$($CLI -rpcwallet=faucet getnewaddress); $CLI -rpcwallet=faucet generatetoaddress 101 "$FA" >/dev/null; fi; '
                     f'TX=$($CLI -rpcwallet=faucet sendtoaddress {shlex.quote(addr)} {btc:.4f}) && '
                     'FA=$($CLI -rpcwallet=faucet getnewaddress) && $CLI -rpcwallet=faucet generatetoaddress 1 "$FA" >/dev/null && '
-                    '$CLI unloadwallet faucet >/dev/null 2>&1 || true; '
-                    'echo "FAUCET_OK txid=$TX"'
+                    '{ $CLI unloadwallet faucet >/dev/null 2>&1 || true; } && '
+                    '[ -n "$TX" ] && echo "FAUCET_OK txid=$TX"'
                 )
                 rc, out = ctrl._run_sh(cmd, timeout=25)
                 ok = rc == 0 and "FAUCET_OK" in out

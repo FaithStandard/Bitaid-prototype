@@ -1619,24 +1619,6 @@ def make_handler(ctrl: CoreController, port: int):
                 self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
                 return
 
-            if path == "/api/home/autofund":
-                rc, out = ctrl._run_sh(ctrl._home_script_cmd("autofund"), timeout=25)
-                ok = rc == 0 and "AUTOFUND_OK" in out
-                msg = out.strip().splitlines()[-1] if out.strip() else ("Auto-funded regtest wallets" if ok else "Auto-fund failed")
-                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
-                return
-
-            if path == "/api/home/mine":
-                try:
-                    n = max(1, min(int(body.get("blocks", 1)), 101))
-                except (TypeError, ValueError):
-                    n = 1
-                rc, out = ctrl._run_sh(ctrl._home_script_cmd(f"mine {n}"), timeout=15)
-                ok = rc == 0 and "MINE_OK" in out
-                msg = out.strip().splitlines()[-1] if out.strip() else (f"Mined {n} block(s)" if ok else "Mine failed")
-                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
-                return
-
             if path == "/api/home/stop":
                 cmd = ctrl._home_script_cmd("stop")
                 ok, msg = ctrl.start_async_action("Stop Home Node", cmd)

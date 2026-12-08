@@ -8,7 +8,7 @@ def sec(label): return b2i(hashlib.sha256(b'bitaid-vector|' + label.encode()).di
 def even(d): return d if has_even_y(point_mul(G, d)) else n - d
 P2A = bytes.fromhex('51024e73')
 def cs(a, b): return push(a) + bytes([OP_CHECKSIGVERIFY]) + push(b) + bytes([OP_CHECKSIG])
-def fb(h, x): return push_num(h) + bytes([OP_CLTV, OP_DROP]) + push(x) + bytes([OP_CHECKSIG])
+def fb(h, x): return push(x) + bytes([OP_CHECKSIGVERIFY]) + push_num(h) + bytes([OP_CLTV])
 
 W, K, I, C = (Key(sec(s)) for s in ('wallet', 'scoped', 'insurer', 'cold'))
 X = even(sec('oracle')); XP = point_mul(G, X)
