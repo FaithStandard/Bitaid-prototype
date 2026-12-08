@@ -944,7 +944,7 @@ echo "BITAID_NODE_BUILT"
         if not desc:
             return False, "Paste a dedicated Bitaid account descriptor (e.g. tr([fp/86'/0'/1']xpub.../0/*))", {}
         if len(passphrase) < 12 and len(passphrase.split()) < 4:
-            return False, "Passphrase must be at least 12 characters (or a 4-word passphrase) to resist offline brute force.", {}
+            return False, "Local lock password must be at least 12 characters (or 4 words) to resist offline brute force.", {}
         # Accept standard Taproot/SegWit descriptor or extended pubkey (xpub/tpub/vpub/zpub); reject private keys (xprv/tprv/WIF)!
         if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv", "yprv")) or re.search(
             r"(?<![1-9A-HJ-NP-Za-km-z])[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])", desc

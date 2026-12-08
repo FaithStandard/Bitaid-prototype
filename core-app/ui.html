@@ -677,9 +677,9 @@
             </select>
           </div>
           <div class="row" style="gap:6px;margin-bottom:6px;">
-            <input id="wPayoutPassIn" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" placeholder="Encryption passphrase (12+ chars or 4 words)" style="flex:1;font-size:12px;" />
+            <input id="wPayoutPassIn" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" placeholder="Local lock password (12+ chars, this PC only — NOT your wallet's 25th word)" style="flex:1;font-size:12px;" />
             <button class="btn btn-primary btn-sm" onclick="saveHomePayout()">Encrypt &amp; Save</button>
-            <button class="btn btn-outline btn-sm" onclick="rotateHomePayout()">Rotate (N+1)</button>
+            <button class="btn btn-outline btn-sm" id="wRotatePayoutBtn" style="display:none;" onclick="rotateHomePayout()">Rotate (N+1)</button>
           </div>
           <div style="font-size:11px;color:var(--muted);">
             Encrypted directly in memory before touching disk (never sent to the network). Mix / CoinJoin before consolidating into main savings.
@@ -925,7 +925,7 @@
           <div class="row" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;">
             <input id="camNameIn" type="text" placeholder="Label (e.g. Front Door)" style="width:150px;font-size:12px;" />
             <input id="camUrlIn" type="text" autocomplete="off" spellcheck="false" placeholder="rtsp://user:pass@192.168.1.50:554/stream1" style="flex:1;min-width:200px;font-family:var(--mono);font-size:11px;" />
-            <input id="camPassIn" type="password" autocomplete="off" placeholder="Passphrase (required if URL has user:pass)" style="width:220px;font-size:11px;" />
+            <input id="camPassIn" type="password" autocomplete="off" placeholder="Local lock password (required if URL has user:pass)" style="width:240px;font-size:11px;" />
           </div>
           <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text);text-transform:none;cursor:pointer;">
@@ -1084,7 +1084,7 @@
           Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) and unpairs your phone immediately. Only after the hold ends does it reach your payout address.
         </p>
         <div class="row" style="gap:8px;">
-          <input id="lostPhonePass" type="password" autocomplete="off" placeholder="Enter your payout passphrase (or hardware key) to confirm" style="flex:1;" />
+          <input id="lostPhonePass" type="password" autocomplete="off" placeholder="Enter your local lock password (not wallet 25th word) to confirm" style="flex:1;" />
           <button class="btn btn-danger btn-sm" onclick="confirmLostPhone()">Confirm Unpair &amp; Re-Key</button>
         </div>
       </div>
@@ -1943,6 +1943,8 @@ async function loadHomePayout() {
         ? `Account #${po.account_index} · next index ${po.next_index} · 🔒 Encrypted at rest`
         : `Not set yet (account #${po.account_index || 0})`;
     }
+    const rotBtn = document.getElementById('wRotatePayoutBtn');
+    if (rotBtn) rotBtn.style.display = po.has_descriptor ? 'inline-flex' : 'none';
     const a0 = document.getElementById('wPayoutAddr0');
     if (a0) {
       if (po.next_address) {
