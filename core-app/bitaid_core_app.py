@@ -556,6 +556,7 @@ fi
             "system": self.get_system_health(),
             "last_seen": "",
             "cosign_events": [],
+            "pending_pair_requests": [],
         }
 
     def get_home_wallet(self) -> Dict[str, Any]:
@@ -1128,12 +1129,18 @@ echo "BITAID_NODE_BUILT"
         rc, out = self._run_sh('tail -n 250 "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=5)
         last_seen = ""
         events: List[Dict[str, Any]] = []
+        pending_pair_keys: List[str] = []
         if rc == 0 and out.strip():
             for ln in out.splitlines():
                 low = ln.lower()
                 if "lightask" in low or "light_ask" in low or "pair" in low or "link up" in low:
                     m = re.search(r"\[([^\]]+)\]", ln)
                     last_seen = m.group(1) if m else "recently"
+                mp = re.search(r"pair request refused from ([0-9a-f]{64})\b", low)
+                if mp:
+                    pk = mp.group(1)
+                    if pk not in pending_pair_keys:
+                        pending_pair_keys.append(pk)
                 if any(k in low for k in ("co-sign", "cosign", "refused", "outside", "lost_phone", "no-show", "cap reached", "1-case")):
                     refused = any(k in low for k in ("refused", "outside", "cap reached", "1-case", "denied"))
                     events.append({
@@ -1143,7 +1150,7 @@ echo "BITAID_NODE_BUILT"
                         "refused": refused,
                         "result": "Refused" if refused else ("Lost-phone sweep" if "lost_phone" in low else "Co-signed"),
                     })
-        return {"last_seen": last_seen, "cosign_events": events[-25:]}
+        return {"last_seen": last_seen, "cosign_events": events[-25:], "pending_pair_requests": pending_pair_keys[-5:]}
 
     def get_home_cameras(self) -> Dict[str, Any]:
         # Reads ONLY non-secret metadata (~/.bitaid-home/cameras_meta.json); credentials live encrypted in cameras.enc.

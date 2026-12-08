@@ -886,7 +886,14 @@ fn main_inner() -> i32 {
     let peers = args_all("--peer");
     let listen = arg("--listen-gossip");
     let name = arg("--name").unwrap_or(role.clone());
-    let secret = arg("--secret").and_then(|s| h32(&s));
+    let secret = arg("--secret")
+        .and_then(|s| h32(&s))
+        .or_else(|| {
+            crate::config::var("BITAID_SECRET_FILE")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+                .and_then(|s| h32(s.trim()))
+        });
     // the Specification's transport: gossip between Cores (over Tor when --socks is given);
     // --relay keeps the Nostr-relay stand-in of the earlier tests
     let node = if !peers.is_empty() || listen.is_some() {

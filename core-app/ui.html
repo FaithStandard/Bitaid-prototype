@@ -551,6 +551,19 @@
           <span id="wChkPaired" style="color:var(--orange);">Waiting for phone scan…</span>
         </div>
 
+        <div id="wPendingPairBox" style="display:none;margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(247,147,26,0.10);border:1.5px solid var(--orange);">
+          <strong style="font-size:12px;display:block;margin-bottom:6px;">Incoming Phone Request (scanned your Home Node)</strong>
+          <div id="wPendingPairList"></div>
+        </div>
+
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Or paste your phone's 64-character identity key directly (from the phone app's <em>Settings → This phone's key</em>):</div>
+          <div class="row" style="gap:8px;">
+            <input id="wStep4KeyInput" type="text" autocomplete="off" spellcheck="false" placeholder="Paste 64-hex phone identity key" style="flex:1;font-family:var(--mono);font-size:11px;" />
+            <button class="btn btn-outline btn-sm" onclick="homeStep4PairKey()">Pair Key</button>
+          </div>
+        </div>
+
         <div class="wiz-foot">
           <button class="btn btn-outline" onclick="goWizard(3)">‹ Back</button>
           <div class="row">
@@ -1844,6 +1857,15 @@ function homeManualPair() {
   const key = document.getElementById('hManualKey').value.trim();
   apiPost('/api/home/pair', { key }, () => { document.getElementById('hManualKey').value = ''; refreshHome(); });
 }
+function homeStep4PairKey() {
+  const inp = document.getElementById('wStep4KeyInput');
+  if (!inp) return;
+  const key = inp.value.trim();
+  apiPost('/api/home/pair', { key }, (d) => { if (d && d.ok) { inp.value = ''; refreshHome(); } });
+}
+function approvePendingPhone(key) {
+  apiPost('/api/home/pair', { key }, () => refreshHome());
+}
 function homeUnpair(key) { apiPost('/api/home/unpair', { key }, refreshHome); }
 
 async function loadHomePolicy() {
@@ -2082,6 +2104,19 @@ async function fetchHomeStatus() {
     if (wPair) { wPair.textContent = pkLen > 0 ? `Registered ✓ (${pkLen})` : 'Waiting for phone scan…'; wPair.style.color = pkLen > 0 ? 'var(--green)' : 'var(--orange)'; }
     const wNext = document.getElementById('wPairNextBtn');
     if (wNext) wNext.disabled = (pkLen === 0);
+    const pendBox = document.getElementById('wPendingPairBox');
+    const pendList = document.getElementById('wPendingPairList');
+    if (pendBox && pendList) {
+      const pairedSet = new Set((s.paired_keys || []).map(x => x.toLowerCase()));
+      const pending = (s.pending_pair_requests || []).filter(k => !pairedSet.has(k.toLowerCase()));
+      pendBox.style.display = pending.length ? 'block' : 'none';
+      pendList.innerHTML = pending.map(k =>
+        `<div class="kv" style="background:var(--card);margin-bottom:4px;">
+          <div><div class="kv-k">Signed Phone Key</div><div class="kv-v">${k.slice(0, 16)}…${k.slice(-8)}</div></div>
+          <button class="btn btn-primary btn-sm" onclick="approvePendingPhone('${k}')">Approve &amp; Pair</button>
+        </div>`
+      ).join('');
+    }
 
     const wLog = document.getElementById('wStartLog');
     if (wLog && s.action && s.action.tail && s.action.tail.length) {
