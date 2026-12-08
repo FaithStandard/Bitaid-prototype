@@ -1095,6 +1095,17 @@ echo "BITAID_NODE_BUILT"
         return {"pending": False}
 
     def solicit_bond_reclaim(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        # Never claim delivery when no Oracle pool is connected!
+        rc_ora, out_ora = self._run_sh(
+            'pgrep -f "bitaid-node --role oracle" >/dev/null 2>&1 && echo "ORACLE_UP" || echo "ORACLE_DOWN"',
+            timeout=5,
+        )
+        if rc_ora != 0 or "ORACLE_UP" not in out_ora:
+            return (
+                False,
+                "No Oracle pool connected — reclaim request not sent. Connect to a live pool (or start Test Lab PC_20) first.",
+                {"pending": False, "status": "no_oracle_connected"},
+            )
         po = self.get_home_payout()
         dest = str(po.get("next_address") or "").strip()
         acct = int(po.get("account_index", 0))
