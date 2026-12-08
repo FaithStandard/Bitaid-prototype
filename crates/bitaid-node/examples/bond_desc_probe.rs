@@ -1,6 +1,5 @@
 //! Prints each test bond's address and its exported fallback descriptor (H=<height> overrides the
 //! fallback height). Check with bitcoind: `deriveaddresses` on the descriptor must give the same address.
-//! Prints an external bond's address and its exported fallback descriptor (test helper).
 use bitaid_node::external_bond::ExternalBondDescriptor;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 fn xo(seed: u8) -> String {
