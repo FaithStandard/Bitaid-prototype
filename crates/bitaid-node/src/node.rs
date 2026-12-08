@@ -308,11 +308,43 @@ pub fn link_spk(k: &XOnlyPublicKey) -> bitcoin::ScriptBuf {
     bitcoin::ScriptBuf::new_p2tr(&Secp256k1::verification_only(), *k, None)
 }
 
-/// A Core's check of a claimed link stake: unspent, in a block, paying at least the link stake to
+/// Returns true if `pk_hex` (64-hex x-only pubkey) is registered in the Core owner's paired
+/// device list (`BITAID_OWN_KEYS` or `BITAID_OWN_KEYS_FILE`). Paired devices on the owner's own
+/// Home Node are exempt from the 20,000-sat third-party link stake (§7.1 / B.4).
+pub fn is_own_paired_key(pk_hex: &str) -> bool {
+    let want = pk_hex.trim().to_ascii_lowercase();
+    if want.len() != 64 {
+        return false;
+    }
+    if let Ok(raw) = crate::config::var("BITAID_OWN_KEYS") {
+        if raw.split(',').any(|k| k.trim().eq_ignore_ascii_case(&want)) {
+            return true;
+        }
+    }
+    if let Ok(paths) = crate::config::var("BITAID_OWN_KEYS_FILE") {
+        for p in paths.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Ok(txt) = std::fs::read_to_string(p) {
+                if txt
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .any(|k| k.trim().eq_ignore_ascii_case(&want))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A Core's check of a claimed link stake: paired owner devices in `own.keys` are exempt; all
+/// third-party peers must prove an unspent, confirmed output paying at least the link stake to
 /// the key alone.
 pub fn link_verifier() -> Verify {
     let rpc = Arc::new(Rpc::from_env());
     Arc::new(move |k: &XOnlyPublicKey, stake: &str| {
+        if is_own_paired_key(&k.to_string()) {
+            return Ok(());
+        }
         let op: bitcoin::OutPoint = stake.parse().map_err(|_| "not an outpoint".to_string())?;
         // a stake whose spend waits in the mempool no longer holds; a backend that cannot be asked
         // says nothing either way (the error starts with `UNAVAILABLE`, and a link is not cut for it)

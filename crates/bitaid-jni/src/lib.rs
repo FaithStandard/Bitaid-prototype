@@ -319,6 +319,13 @@ enum WireEvent {
         segments_uploaded: usize,
         merkle_root: String,
     },
+    BondNeedsFunding {
+        node: String,
+        address: String,
+        sats: u64,
+        fallback_height: u32,
+        fallback_descriptor: String,
+    },
     RoleExited {
         code: i32,
     },
@@ -497,6 +504,19 @@ impl From<Event> for WireEvent {
                 chunks_pending,
                 segments_uploaded,
                 merkle_root,
+            },
+            Event::BondNeedsFunding {
+                node,
+                address,
+                sats,
+                fallback_height,
+                fallback_descriptor,
+            } => WireEvent::BondNeedsFunding {
+                node,
+                address,
+                sats,
+                fallback_height,
+                fallback_descriptor,
             },
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },

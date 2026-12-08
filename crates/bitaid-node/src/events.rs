@@ -112,6 +112,14 @@ pub enum Event {
         segments_uploaded: usize,
         merkle_root: String,
     },
+    /// external Taproot bond contract needs funding from the user's own wallet (zero RPC hot wallet)
+    BondNeedsFunding {
+        node: String,
+        address: String,
+        sats: u64,
+        fallback_height: u32,
+        fallback_descriptor: String,
+    },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

@@ -1083,6 +1083,84 @@ echo "BITAID_NODE_BUILT"
             return True, reply
         return False, out2.strip()[:200] or "Failed to unpair phone"
 
+    def get_home_bond(self) -> Dict[str, Any]:
+        # Watch-only external Taproot bond status (never reads Bitcoin Core hot-wallet balances!).
+        out: Dict[str, Any] = {
+            "address": "",
+            "confirmed_btc": 0.0,
+            "unconfirmed_btc": 0.0,
+            "p_home": "",
+            "p_phone": "",
+            "p_cold": "",
+            "p_oracle": "",
+            "fallback_height": 0,
+            "fallback_descriptor": "",
+        }
+        rc, txt = self._run_sh(
+            'printf "HOME=%s\\n" "$(cat "$HOME/.bitaid-home/core.pub" 2>/dev/null || true)"; '
+            'printf "PHONE=%s\\n" "$(head -n 1 "$HOME/.bitaid-home/own.keys" 2>/dev/null || true)"; '
+            'cat "$HOME/.bitaid-home/bond_external.json" 2>/dev/null || true',
+            timeout=6,
+        )
+        if rc == 0 and txt.strip():
+            json_lines = []
+            for ln in txt.splitlines():
+                if ln.startswith("HOME="):
+                    out["p_home"] = ln[5:].strip()
+                elif ln.startswith("PHONE="):
+                    out["p_phone"] = ln[6:].strip()
+                else:
+                    json_lines.append(ln)
+            blob = "\n".join(json_lines).strip()
+            if blob.startswith("{"):
+                try:
+                    bd = json.loads(blob)
+                    if isinstance(bd, dict):
+                        for k in ("address", "p_cold", "p_oracle", "fallback_descriptor"):
+                            if bd.get(k):
+                                out[k] = str(bd[k])
+                        if bd.get("fallback_height"):
+                            out["fallback_height"] = int(bd["fallback_height"])
+                except Exception:
+                    pass
+        # If an external Taproot bond address exists, watch it via scantxoutset (watch-only, zero hot keys)
+        addr = out["address"]
+        if addr and re.fullmatch(r"[a-zA-Z0-9]{20,90}", addr):
+            scan_cmd = (
+                'python3 - <<\'PY\'\n'
+                f'import json, os, subprocess\n'
+                f'addr = {json.dumps(addr)}\n'
+                'home = os.path.expanduser("~")\n'
+                'cli = os.path.join(home, "bitcoin-31.1/bin/bitcoin-cli")\n'
+                'if not os.path.isfile(cli): cli = "bitcoin-cli"\n'
+                'conf = {}\n'
+                'cf = os.path.join(home, ".bitaid-home", "config.env")\n'
+                'if os.path.isfile(cf):\n'
+                '    for ln in open(cf, encoding="utf-8", errors="replace"):\n'
+                '        if "=" in ln:\n'
+                '            k, v = ln.strip().split("=", 1)\n'
+                '            conf[k] = v\n'
+                'chain = conf.get("CHAIN", "regtest")\n'
+                'base = [cli]\n'
+                'if chain == "public": base += ["-signet", "-rpcconnect=127.0.0.1", "-rpcport=38332", "-rpcuser=bitaid"]\n'
+                'elif chain == "signet": base += ["-signet", "-signetchallenge=51", "-rpcconnect=127.0.0.1", "-rpcport=18443", "-rpcuser=bitaid", "-rpcpassword=regtest"]\n'
+                'else: base += ["-regtest", "-rpcconnect=127.0.0.1", "-rpcport=18443", "-rpcuser=bitaid", "-rpcpassword=regtest"]\n'
+                'r = subprocess.run(base + ["scantxoutset", "start", json.dumps([f"addr({addr})"])], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)\n'
+                'if r.returncode == 0:\n'
+                '    d = json.loads(r.stdout)\n'
+                '    print("SCAN_BTC:" + str(d.get("total_amount", 0.0)))\n'
+                'PY'
+            )
+            rc_s, out_s = self._run_sh(scan_cmd, timeout=10)
+            if rc_s == 0:
+                for ln in out_s.splitlines():
+                    if ln.startswith("SCAN_BTC:"):
+                        try:
+                            out["confirmed_btc"] = float(ln[9:].strip())
+                        except ValueError:
+                            pass
+        return out
+
     def get_bond_reclaim(self) -> Dict[str, Any]:
         rc, out = self._run_sh('cat "$HOME/.bitaid-home/reclaim_request.json" 2>/dev/null || true', timeout=5)
         if rc == 0 and out.strip():
@@ -1383,6 +1461,10 @@ def make_handler(ctrl: CoreController, port: int):
                 self._send_json(ctrl.get_home_payout())
                 return
 
+            if path == "/api/home/bond":
+                self._send_json(ctrl.get_home_bond())
+                return
+
             if path == "/api/home/bond/reclaim":
                 self._send_json(ctrl.get_bond_reclaim())
                 return
@@ -1535,24 +1617,6 @@ def make_handler(ctrl: CoreController, port: int):
                 )
                 ok, msg = ctrl.start_async_action(f"Start Home Node ({chain})", cmd)
                 self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
-                return
-
-            if path == "/api/home/autofund":
-                rc, out = ctrl._run_sh(ctrl._home_script_cmd("autofund"), timeout=25)
-                ok = rc == 0 and "AUTOFUND_OK" in out
-                msg = out.strip().splitlines()[-1] if out.strip() else ("Auto-funded regtest wallets" if ok else "Auto-fund failed")
-                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
-                return
-
-            if path == "/api/home/mine":
-                try:
-                    n = max(1, min(int(body.get("blocks", 1)), 101))
-                except (TypeError, ValueError):
-                    n = 1
-                rc, out = ctrl._run_sh(ctrl._home_script_cmd(f"mine {n}"), timeout=15)
-                ok = rc == 0 and "MINE_OK" in out
-                msg = out.strip().splitlines()[-1] if out.strip() else (f"Mined {n} block(s)" if ok else "Mine failed")
-                self._send_json({"ok": ok, "message": msg}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/stop":

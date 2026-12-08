@@ -17,7 +17,7 @@ def check(name, ok, detail=''):
     st = 'PASS' if ok else 'FAIL'; results.append((st, name, detail)); print(f'[{st}] {name}' + (f' — {detail}' if detail else ''))
 FEE = 1000
 def cs(a_x, b_x): return push(a_x) + bytes([OP_CHECKSIGVERIFY]) + push(b_x) + bytes([OP_CHECKSIG])
-def cltv(h, x): return push_num(h) + bytes([OP_CLTV, OP_DROP]) + push(x) + bytes([OP_CHECKSIG])
+def cltv(h, x): return push(x) + bytes([OP_CHECKSIGVERIFY]) + push_num(h) + bytes([OP_CLTV])
 
 pool = Pool(21, batch=8)
 CASE = 'case-liquid'
