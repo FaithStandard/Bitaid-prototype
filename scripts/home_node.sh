@@ -188,7 +188,7 @@ start)
     done
   fi
 
-  # Stop any prior Core process holding port 7700 (including an old core-pc from PC_20)
+  # Stop ALL prior Core processes holding port 7700 (SIGKILL if still alive after 2s so no zombie stays bound!)
   if [ -f "$HOME_DIR/core.pid" ]; then
     OLD_PID=$(cat "$HOME_DIR/core.pid" 2>/dev/null || true)
     [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null || true
@@ -196,6 +196,10 @@ start)
   fi
   pkill -f "bitaid-node --role core" 2>/dev/null || true
   sleep 1
+  if pgrep -f "bitaid-node --role core" >/dev/null 2>&1; then
+    pkill -9 -f "bitaid-node --role core" 2>/dev/null || true
+    sleep 1
+  fi
 
   # Bring up Tor hidden service ONLY for this Home Core (7700) and optional test-chain wallet RPC
   TOR_PORTS="7700"
@@ -216,6 +220,12 @@ start)
   AHASH=$(cli_cmd getblockhash "$AH")
   echo "$AH:$AHASH" > "$HOME_DIR/anchor.txt"
 
+  # Persist stable Core identity secret (umask 077) so Home Node restarts never change Core pubkey or break paired phones
+  if [ ! -s "$HOME_DIR/core.sec" ]; then
+    CORE_SEC=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+    (umask 077; printf '%s\n' "$CORE_SEC" > "$HOME_DIR/core.sec")
+  fi
+
   # Mint initial one-time pairing token
   PAIR_TOK=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
   (umask 077; printf '%s %s\n' "$PAIR_TOK" "$(date +%s)" > "$HOME_DIR/pending_pair.tok")
@@ -225,6 +235,7 @@ start)
   export BITAID_WALLET="$WALLET"
   export BITAID_SELF_ONION="$ONION"
   export BITAID_SOCKS="127.0.0.1:${TOR_SOCKS:-9160}"
+  export BITAID_SECRET_FILE="$HOME_DIR/core.sec"
   export BITAID_PAIR_TOKEN_FILE="$HOME_DIR/pending_pair.tok"
   export BITAID_OWN_KEYS_FILE="$HOME_DIR/own.keys"
   export BITAID_POLICY_FILE="$HOME_DIR/policy.json"

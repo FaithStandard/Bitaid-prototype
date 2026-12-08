@@ -764,6 +764,20 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendRaiseAlert(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_setPayoutAddress(
+    mut env: JNIEnv,
+    _class: JClass,
+    case_id: JString,
+    address: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let (Some(case), Some(addr)) = (get_string(&mut env, &case_id), get_string(&mut env, &address)) {
+            commands::set_payout_address(case, addr);
+        }
+    }));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendAccept(
     mut env: JNIEnv,
     _class: JClass,

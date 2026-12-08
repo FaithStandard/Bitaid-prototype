@@ -556,6 +556,7 @@ fi
             "system": self.get_system_health(),
             "last_seen": "",
             "cosign_events": [],
+            "pending_pair_requests": [],
         }
 
     def get_home_wallet(self) -> Dict[str, Any]:
@@ -802,16 +803,17 @@ echo "BITAID_NODE_BUILT"
             return True, "Saved 2-of-2 co-sign policy (~/.bitaid-home/policy.json)", policy
         return False, out.strip()[:200] or "Failed to save policy", policy
 
-    def _derive_queue_via_bitcoind(self, descriptor: str, start_index: int = 0, count: int = 20) -> List[str]:
-        # Derives real BIP-86/BIP-84 addresses via local bitcoin-cli (stdin only — descriptor never in argv/ps).
-        # Works identically to Sparrow Wallet on regtest/signet/public.
+    def _derive_queue_via_bitcoind(self, descriptor: str, start_index: int = 0, count: int = 20, script_type: str = "p2wpkh") -> List[str]:
+        # Derives real BIP-84/BIP-86 addresses via local bitcoin-cli (stdin only — descriptor never in argv/ps).
+        # Accepts bare xpub/tpub/vpub/zpub (auto-wrapping based on script_type / derivation path) OR full descriptors.
         d = descriptor.strip()
-        # Normalize bare xpub/tpub/vpub/zpub into a ranged descriptor if user pasted just the extended pubkey
         if not ("(" in d and ")" in d):
-            if d.startswith(("zpub", "vpub")):
-                d = f"wpkh({d}/0/*)" if "/0/*" not in d else f"wpkh({d})"
-            else:
-                d = f"tr({d}/0/*)" if "/0/*" not in d else f"tr({d})"
+            st = (script_type or "p2wpkh").strip().lower()
+            is_taproot = (st == "p2tr") or ("86'" in d) or ("86h" in d)
+            if d.startswith(("zpub", "vpub")) or "84'" in d or "84h" in d:
+                is_taproot = False
+            fn = "tr" if is_taproot else "wpkh"
+            d = f"{fn}({d})" if "/0/*" in d else f"{fn}({d}/0/*)"
         req_json = json.dumps({"desc": d, "start": start_index, "end": start_index + count - 1})
         py_code = (
             'import json, os, subprocess, sys\n'
@@ -885,20 +887,22 @@ echo "BITAID_NODE_BUILT"
                         "kdf": str(loaded.get("kdf", "")),
                         "account_index": int(loaded.get("account_index", 0)),
                         "next_index": int(loaded.get("next_index", 0)),
+                        "desc_fp": str(loaded.get("desc_fp", "")),
                         "quick_exit_armed": has_ct,
                         "updated_at": int(loaded.get("updated_at", 0)),
                     })
             except Exception:
                 pass
-        rc2, out2 = self._run_sh('cat "$HOME/.bitaid-home/payout_queue.json" 2>/dev/null || true', timeout=5)
-        if rc2 == 0 and out2.strip():
-            try:
-                qd = json.loads(out2.strip())
-                addrs = qd.get("addresses", []) if isinstance(qd, dict) else []
-                default_data["queue_left"] = len(addrs)
-                default_data["next_address"] = str(addrs[0]) if addrs else ""
-            except Exception:
-                pass
+        if default_data["has_descriptor"]:
+            rc2, out2 = self._run_sh('cat "$HOME/.bitaid-home/payout_queue.json" 2>/dev/null || true', timeout=5)
+            if rc2 == 0 and out2.strip():
+                try:
+                    qd = json.loads(out2.strip())
+                    addrs = qd.get("addresses", []) if isinstance(qd, dict) else []
+                    default_data["queue_left"] = len(addrs)
+                    default_data["next_address"] = str(addrs[0]) if addrs else ""
+                except Exception:
+                    pass
         return default_data
 
     def save_home_payout(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
@@ -942,7 +946,7 @@ echo "BITAID_NODE_BUILT"
         if not desc:
             return False, "Paste a dedicated Bitaid account descriptor (e.g. tr([fp/86'/0'/1']xpub.../0/*))", {}
         if len(passphrase) < 12 and len(passphrase.split()) < 4:
-            return False, "Passphrase must be at least 12 characters (or a 4-word passphrase) to resist offline brute force.", {}
+            return False, "Local lock password must be at least 12 characters (or 4 words) to resist offline brute force.", {}
         # Accept standard Taproot/SegWit descriptor or extended pubkey (xpub/tpub/vpub/zpub); reject private keys (xprv/tprv/WIF)!
         if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv", "yprv")) or re.search(
             r"(?<![1-9A-HJ-NP-Za-km-z])[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])", desc
@@ -952,15 +956,22 @@ echo "BITAID_NODE_BUILT"
             return False, "Invalid descriptor format", {}
 
         cur = self.get_home_payout()
+        # Hash the normalized descriptor so re-saving the SAME xpub preserves next_index (no address reuse!),
+        # while saving a DIFFERENT xpub starts fresh at index 0.
+        desc_fp = hashlib.sha256(desc.encode("utf-8")).hexdigest()[:16]
+        same_xpub = bool(cur.get("has_descriptor")) and cur.get("desc_fp") == desc_fp
+        start_idx = int(cur.get("next_index", 0)) if same_xpub else 0
         # Encrypt directly in Python memory; ONLY ciphertext ever crosses to WSL/disk (never write plaintext first!).
         envelope = encrypt_payout_blob(desc, passphrase)
-        envelope["account_index"] = int(body.get("account_index", cur.get("account_index", 0)))
-        envelope["next_index"] = 0
+        envelope["desc_fp"] = desc_fp
+        envelope["account_index"] = int(body.get("account_index", 0))
+        envelope["next_index"] = start_idx
         envelope["updated_at"] = int(time.time())
         b64 = base64.b64encode(json.dumps(envelope, indent=2).encode("utf-8")).decode("ascii")
         # Derive a fresh batch of 20 unused addresses via local bitcoind (zero xpub stored in queue!)
-        derived = self._derive_queue_via_bitcoind(desc, 0, 20)
-        q_b64 = base64.b64encode(json.dumps({"addresses": derived, "start_index": 0}, indent=2).encode("utf-8")).decode("ascii")
+        script_type = str(body.get("script_type", "p2wpkh")).strip().lower()
+        derived = self._derive_queue_via_bitcoind(desc, start_idx, 20, script_type=script_type)
+        q_b64 = base64.b64encode(json.dumps({"addresses": derived, "start_index": start_idx}, indent=2).encode("utf-8")).decode("ascii")
         rc, _ = self._run_sh(
             f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
             f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc"; '
@@ -1084,6 +1095,17 @@ echo "BITAID_NODE_BUILT"
         return {"pending": False}
 
     def solicit_bond_reclaim(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        # Never claim delivery when no Oracle pool is connected!
+        rc_ora, out_ora = self._run_sh(
+            'pgrep -f "bitaid-node --role oracle" >/dev/null 2>&1 && echo "ORACLE_UP" || echo "ORACLE_DOWN"',
+            timeout=5,
+        )
+        if rc_ora != 0 or "ORACLE_UP" not in out_ora:
+            return (
+                False,
+                "No Oracle pool connected — reclaim request not sent. Connect to a live pool (or start Test Lab PC_20) first.",
+                {"pending": False, "status": "no_oracle_connected"},
+            )
         po = self.get_home_payout()
         dest = str(po.get("next_address") or "").strip()
         acct = int(po.get("account_index", 0))
@@ -1128,12 +1150,18 @@ echo "BITAID_NODE_BUILT"
         rc, out = self._run_sh('tail -n 250 "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=5)
         last_seen = ""
         events: List[Dict[str, Any]] = []
+        pending_pair_keys: List[str] = []
         if rc == 0 and out.strip():
             for ln in out.splitlines():
                 low = ln.lower()
                 if "lightask" in low or "light_ask" in low or "pair" in low or "link up" in low:
                     m = re.search(r"\[([^\]]+)\]", ln)
                     last_seen = m.group(1) if m else "recently"
+                mp = re.search(r"pair request refused from ([0-9a-f]{64})\b", low)
+                if mp:
+                    pk = mp.group(1)
+                    if pk not in pending_pair_keys:
+                        pending_pair_keys.append(pk)
                 if any(k in low for k in ("co-sign", "cosign", "refused", "outside", "lost_phone", "no-show", "cap reached", "1-case")):
                     refused = any(k in low for k in ("refused", "outside", "cap reached", "1-case", "denied"))
                     events.append({
@@ -1143,7 +1171,7 @@ echo "BITAID_NODE_BUILT"
                         "refused": refused,
                         "result": "Refused" if refused else ("Lost-phone sweep" if "lost_phone" in low else "Co-signed"),
                     })
-        return {"last_seen": last_seen, "cosign_events": events[-25:]}
+        return {"last_seen": last_seen, "cosign_events": events[-25:], "pending_pair_requests": pending_pair_keys[-5:]}
 
     def get_home_cameras(self) -> Dict[str, Any]:
         # Reads ONLY non-secret metadata (~/.bitaid-home/cameras_meta.json); credentials live encrypted in cameras.enc.

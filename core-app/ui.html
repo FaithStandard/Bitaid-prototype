@@ -551,6 +551,19 @@
           <span id="wChkPaired" style="color:var(--orange);">Waiting for phone scan…</span>
         </div>
 
+        <div id="wPendingPairBox" style="display:none;margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(247,147,26,0.10);border:1.5px solid var(--orange);">
+          <strong style="font-size:12px;display:block;margin-bottom:6px;">Incoming Phone Request (scanned your Home Node)</strong>
+          <div id="wPendingPairList"></div>
+        </div>
+
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Or paste your phone's 64-character identity key directly (from the phone app's <em>Settings → This phone's key</em>):</div>
+          <div class="row" style="gap:8px;">
+            <input id="wStep4KeyInput" type="text" autocomplete="off" spellcheck="false" placeholder="Paste 64-hex phone identity key" style="flex:1;font-family:var(--mono);font-size:11px;" />
+            <button class="btn btn-outline btn-sm" onclick="homeStep4PairKey()">Pair Key</button>
+          </div>
+        </div>
+
         <div class="wiz-foot">
           <button class="btn btn-outline" onclick="goWizard(3)">‹ Back</button>
           <div class="row">
@@ -654,14 +667,18 @@
           <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">
             Paste the watch-only extended public key for <strong>a separate account in your own wallet</strong> (Sparrow, Bitcoin Core, or hardware wallet — <em>not</em> your main savings). Each payout uses a fresh address so payments aren't linked together.
           </p>
-          <div id="wPayoutCur" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:8px;">Not set yet (account #0)</div>
-          <div class="row" style="gap:6px;margin-bottom:6px;">
-            <input id="wPayoutDescIn" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" placeholder="tr([fingerprint/86'/0'/1']xpub.../0/*) — watch-only, never private key" style="flex:1;font-family:var(--mono);font-size:11px;" />
+          <div id="wPayoutCur" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:4px;">Not set yet (account #0)</div>
+          <div id="wPayoutAddr0" style="display:none;font-family:var(--mono);font-size:11px;color:var(--green);margin-bottom:8px;"></div>
+          <div class="row" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;">
+            <input id="wPayoutDescIn" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" placeholder="Paste xpub / tpub / zpub / vpub (or full descriptor) — watch-only, never private key" style="flex:1;min-width:240px;font-family:var(--mono);font-size:11px;" />
+            <select id="wPayoutScriptSel" style="width:215px;font-size:11px;">
+              <option value="p2wpkh" selected>Native SegWit (P2WPKH · m/84')</option>
+              <option value="p2tr">Taproot (P2TR · m/86')</option>
+            </select>
           </div>
           <div class="row" style="gap:6px;margin-bottom:6px;">
-            <input id="wPayoutPassIn" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" placeholder="Encryption passphrase (12+ chars or 4 words)" style="flex:1;font-size:12px;" />
+            <input id="wPayoutPassIn" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" placeholder="Local lock password (12+ chars, this PC only — NOT your wallet's 25th word)" style="flex:1;font-size:12px;" />
             <button class="btn btn-primary btn-sm" onclick="saveHomePayout()">Encrypt &amp; Save</button>
-            <button class="btn btn-outline btn-sm" onclick="rotateHomePayout()">Rotate (N+1)</button>
           </div>
           <div style="font-size:11px;color:var(--muted);">
             Encrypted directly in memory before touching disk (never sent to the network). Mix / CoinJoin before consolidating into main savings.
@@ -901,12 +918,13 @@
         <div class="exp-body">
           <div style="padding:8px 10px;border-radius:10px;background:rgba(247,147,26,0.10);border:1px solid rgba(247,147,26,0.40);font-size:11px;color:var(--text);margin-bottom:8px;">
             <strong>Privacy warning:</strong> Opted-in cameras will be shared with the responders and arbitrators of an alert raised near home (≤ 150 m). New cameras default to <strong>OFF</strong>; you can stop streaming from your phone or this dashboard at any time. Camera credentials are encrypted at rest (never stored in plaintext).
+            <div style="margin-top:4px;color:var(--muted);">If you added cameras with passwords before this version, rotate those camera passwords (deleting the old file does not scrub disk blocks).</div>
           </div>
           <div id="camList" style="margin-bottom:8px;"></div>
           <div class="row" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;">
             <input id="camNameIn" type="text" placeholder="Label (e.g. Front Door)" style="width:150px;font-size:12px;" />
             <input id="camUrlIn" type="text" autocomplete="off" spellcheck="false" placeholder="rtsp://user:pass@192.168.1.50:554/stream1" style="flex:1;min-width:200px;font-family:var(--mono);font-size:11px;" />
-            <input id="camPassIn" type="password" autocomplete="off" placeholder="Passphrase (required if URL has user:pass)" style="width:220px;font-size:11px;" />
+            <input id="camPassIn" type="password" autocomplete="off" placeholder="Local lock password (required if URL has user:pass)" style="width:240px;font-size:11px;" />
           </div>
           <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text);text-transform:none;cursor:pointer;">
@@ -1065,7 +1083,7 @@
           Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) and unpairs your phone immediately. Only after the hold ends does it reach your payout address.
         </p>
         <div class="row" style="gap:8px;">
-          <input id="lostPhonePass" type="password" autocomplete="off" placeholder="Enter your payout passphrase (or hardware key) to confirm" style="flex:1;" />
+          <input id="lostPhonePass" type="password" autocomplete="off" placeholder="Enter your local lock password (not wallet 25th word) to confirm" style="flex:1;" />
           <button class="btn btn-danger btn-sm" onclick="confirmLostPhone()">Confirm Unpair &amp; Re-Key</button>
         </div>
       </div>
@@ -1843,6 +1861,15 @@ function homeManualPair() {
   const key = document.getElementById('hManualKey').value.trim();
   apiPost('/api/home/pair', { key }, () => { document.getElementById('hManualKey').value = ''; refreshHome(); });
 }
+function homeStep4PairKey() {
+  const inp = document.getElementById('wStep4KeyInput');
+  if (!inp) return;
+  const key = inp.value.trim();
+  apiPost('/api/home/pair', { key }, (d) => { if (d && d.ok) { inp.value = ''; refreshHome(); } });
+}
+function approvePendingPhone(key) {
+  apiPost('/api/home/pair', { key }, () => refreshHome());
+}
 function homeUnpair(key) { apiPost('/api/home/unpair', { key }, refreshHome); }
 
 async function loadHomePolicy() {
@@ -1915,6 +1942,17 @@ async function loadHomePayout() {
         ? `Account #${po.account_index} · next index ${po.next_index} · 🔒 Encrypted at rest`
         : `Not set yet (account #${po.account_index || 0})`;
     }
+    const rotBtn = document.getElementById('wRotatePayoutBtn');
+    if (rotBtn) rotBtn.style.display = po.has_descriptor ? 'inline-flex' : 'none';
+    const a0 = document.getElementById('wPayoutAddr0');
+    if (a0) {
+      if (po.next_address) {
+        a0.style.display = 'block';
+        a0.textContent = `Address #${po.next_index || 0}: ${po.next_address} (verify in your wallet's Receive tab)`;
+      } else {
+        a0.style.display = 'none';
+      }
+    }
     const qEl = document.getElementById('dQueueLeft');
     if (qEl) {
       qEl.textContent = po.queue_left > 0
@@ -1937,7 +1975,8 @@ function saveHomePayout() {
   const inp = document.getElementById('wPayoutDescIn');
   const pass = document.getElementById('wPayoutPassIn');
   if (!inp || !pass) return;
-  apiPost('/api/home/payout', { action: 'save', descriptor: inp.value.trim(), passphrase: pass.value }, (d) => {
+  const script_type = (document.getElementById('wPayoutScriptSel') || {}).value || 'p2wpkh';
+  apiPost('/api/home/payout', { action: 'save', descriptor: inp.value.trim(), passphrase: pass.value, script_type }, (d) => {
     if (d && d.ok) {
       inp.value = '';
       pass.value = '';
@@ -2081,6 +2120,19 @@ async function fetchHomeStatus() {
     if (wPair) { wPair.textContent = pkLen > 0 ? `Registered ✓ (${pkLen})` : 'Waiting for phone scan…'; wPair.style.color = pkLen > 0 ? 'var(--green)' : 'var(--orange)'; }
     const wNext = document.getElementById('wPairNextBtn');
     if (wNext) wNext.disabled = (pkLen === 0);
+    const pendBox = document.getElementById('wPendingPairBox');
+    const pendList = document.getElementById('wPendingPairList');
+    if (pendBox && pendList) {
+      const pairedSet = new Set((s.paired_keys || []).map(x => x.toLowerCase()));
+      const pending = (s.pending_pair_requests || []).filter(k => !pairedSet.has(k.toLowerCase()));
+      pendBox.style.display = pending.length ? 'block' : 'none';
+      pendList.innerHTML = pending.map(k =>
+        `<div class="kv" style="background:var(--card);margin-bottom:4px;">
+          <div><div class="kv-k">Signed Phone Key</div><div class="kv-v">${k.slice(0, 16)}…${k.slice(-8)}</div></div>
+          <button class="btn btn-primary btn-sm" onclick="approvePendingPhone('${k}')">Approve &amp; Pair</button>
+        </div>`
+      ).join('');
+    }
 
     const wLog = document.getElementById('wStartLog');
     if (wLog && s.action && s.action.tail && s.action.tail.length) {

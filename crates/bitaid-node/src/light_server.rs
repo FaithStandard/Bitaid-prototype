@@ -765,7 +765,7 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                                 Err(e) => {
                                     crate::say!(
                                         "light-server: pair request refused from {} ({e})",
-                                        crate::pre(&env.sender, 8)
+                                        &env.sender
                                     );
                                     (false, e)
                                 }

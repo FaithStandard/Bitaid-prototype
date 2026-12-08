@@ -886,7 +886,14 @@ fn main_inner() -> i32 {
     let peers = args_all("--peer");
     let listen = arg("--listen-gossip");
     let name = arg("--name").unwrap_or(role.clone());
-    let secret = arg("--secret").and_then(|s| h32(&s));
+    let secret = arg("--secret")
+        .and_then(|s| h32(&s))
+        .or_else(|| {
+            crate::config::var("BITAID_SECRET_FILE")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+                .and_then(|s| h32(s.trim()))
+        });
     // the Specification's transport: gossip between Cores (over Tor when --socks is given);
     // --relay keeps the Nostr-relay stand-in of the earlier tests
     let node = if !peers.is_empty() || listen.is_some() {
@@ -10242,7 +10249,10 @@ fn responder(mut n: Node) -> i32 {
     std::thread::sleep(Duration::from_millis(300 + delay));
     let sk = random_scalar();
     keep_case_key(&n, &c, "seat", &sk);
-    let payout = {
+    let payout = if let Some(spk) = crate::commands::take_payout_spk(&c) {
+        n.log("payout address taken from PayoutAddressQueue (own-wallet derived)");
+        spk
+    } else {
         let tried = Instant::now();
         loop {
             match n.rpc.new_spk() {
