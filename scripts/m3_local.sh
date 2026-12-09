@@ -94,6 +94,8 @@ COMMON="$R $RELAY --archivists 2 --mine"
 # and commands by examples/app_drive (accept on the alert event, ballot I,D on the ballot event, the
 # alert raised on the ready event), with its settings passed in rather than read from the environment
 R1=$BIN/bitaid-node; CALLER=$BIN/bitaid-node; R1X=""; CX=""
+# the harness is the simulation toolkit: it funds the app's bond from the test wallet
+[ -n "$APP" ] && export BITAID_FUND_BOND_FROM_RPC=1
 [ -n "$APP" ] && { R1=$BIN/examples/app_drive; CALLER=$BIN/examples/app_drive; R1X="--ask-accept --ask-vote"; CX="--ask-alert"; export BITAID_APP_BALLOT=I,D; }
 [ -n "$R1_EXTRA" ] && R1X="$R1X $R1_EXTRA"   # e.g. R1_EXTRA="--auto-accept --max-distance-m 2000" (tests)
 # LIGHT_R1=1 / LIGHT_CALLER=1: run r1 and/or caller with BITAID_CHAIN=core, pinned Core key,
@@ -122,12 +124,17 @@ if { [ -n "${LIGHT_R1:-}" ] || [ -n "${LIGHT_CALLER:-}" ]; } && [ -z "$RELAY_STA
   # r1 and the caller stand for the Core owner's own phone: each writes its key where the Core reads
   # its own devices' keys (BITAID_OWN_KEYS_FILE), so its asks get the owner's budget, not a stranger's
   rm -f m3logs/r1.pub m3logs/caller.pub
+  # like the APK: a fixed identity key (--secret) that the Core lists in own.keys, and the own-Core
+  # link proves with it and no stake; the foreign tip sources still get a staked link key
+  od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > m3logs/r1.sec
+  od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > m3logs/caller.sec
+  LIGHT_ENV="$LIGHT_ENV BITAID_OWN_CORE=${OWN_CORE:-1}"
   if [ -n "${LIGHT_R1:-}" ]; then
-    R1_ENV="$R1_ENV $LIGHT_ENV BITAID_PUBKEY_FILE=m3logs/r1.pub"
+    R1_ENV="$R1_ENV $LIGHT_ENV BITAID_PUBKEY_FILE=m3logs/r1.pub BITAID_SECRET_FILE=m3logs/r1.sec"
     R1_PEERS="$LIGHT_PEERS"
   fi
   if [ -n "${LIGHT_CALLER:-}" ]; then
-    CALLER_ENV="$CALLER_ENV $LIGHT_ENV BITAID_PUBKEY_FILE=m3logs/caller.pub"
+    CALLER_ENV="$CALLER_ENV $LIGHT_ENV BITAID_PUBKEY_FILE=m3logs/caller.pub BITAID_SECRET_FILE=m3logs/caller.sec"
     CALLER_PEERS="$LIGHT_PEERS"
   fi
 fi

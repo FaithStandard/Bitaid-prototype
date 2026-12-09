@@ -456,6 +456,32 @@ impl Rpc {
         Some((TxOut { value, script_pubkey: spk }, c))
     }
 
+    /// Watch-only UTXO scan for an externally funded Taproot bond address (zero wallet keys needed).
+    /// Returns the first unspent output paying at least `min_sats`.
+    pub fn find_utxo_by_address(&self, addr: &str, min_sats: u64) -> Result<Option<(OutPoint, u64)>, String> {
+        let v = self
+            .call("scantxoutset", json!(["start", [format!("addr({addr})")]]))
+            .map_err(|e| e.to_string())?;
+        let Some(arr) = v["unspents"].as_array() else {
+            return Ok(None);
+        };
+        for u in arr {
+            let sats = u["amount"]
+                .as_f64()
+                .map(|b| (b * 100_000_000.0).round() as u64)
+                .unwrap_or(0);
+            if sats < min_sats {
+                continue;
+            }
+            if let (Some(txs), Some(vout)) = (u["txid"].as_str(), u["vout"].as_u64()) {
+                if let Ok(txid) = Txid::from_str(txs) {
+                    return Ok(Some((OutPoint { txid, vout: vout as u32 }, sats)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn confirmations(&self, txid: &Txid) -> u32 {
         self.raw_tx(&txid.to_string())
             .and_then(|v| v["confirmations"].as_u64())

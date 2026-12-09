@@ -9628,51 +9628,201 @@ fn responder(mut n: Node) -> i32 {
     let light = init_responder_light(&n);
     n.light = light.clone();
     // ------------------------------------------------ bond
-    let (bond_scoped, bond_cold) = (random_scalar(), random_scalar());
     let tip_now = light
         .as_ref()
         .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
         .unwrap_or_else(|| n.rpc.height());
-    let bf = tip_now + fallback_blocks();
-    keep_keys("bond", &name_of(&n), &bond_scoped, &bond_cold, &okey, bf);
-    let btree = outputs::bond(
-        &secp,
-        &xo(&bond_scoped),
-        &xo(&bond_cold),
-        &wire::xonly(&okey).unwrap(),
-        bf,
-    );
-    // Fund the bond off the message thread so Tor wallet RPC latency never stalls incoming events.
-    let bond = {
-        let rpc = n.rpc.clone();
-        let spk = btree.script_pubkey();
-        let bond_amt = amt("--bond", RESPONDER_BOND);
-        let (tx_f, rx_f) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx_f.send(rpc.fund(&spk, bond_amt));
-        });
-        let res = loop {
-            match rx_f.try_recv() {
-                Ok(r) => break r,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    n.pull(Duration::from_millis(250));
+    let external_bond_mode = flag("--external-bond")
+        || arg("--bond-outpoint").is_some()
+        || arg("--bond-cold-key").is_some()
+        || (crate::events::attached()
+            && !flag("--fund-bond-from-rpc")
+            && crate::config::var("BITAID_FUND_BOND_FROM_RPC").ok().as_deref() != Some("1"));
+
+    let (bond_scoped, bond_cold_xo, bf, bond) = if external_bond_mode {
+        let who = name_of(&n);
+        let secret_name = format!("bond_{who}");
+        let home_dir = crate::config::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join(".bitaid-home"))
+            .unwrap_or_else(std::env::temp_dir);
+        let fallback_path = home_dir.join(format!("bond_{who}.json")).to_string_lossy().to_string();
+
+        let desc = match crate::external_bond::ExternalBondDescriptor::load(&secret_name, &fallback_path) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                let sc = random_scalar();
+                let sc_xo = xo(&sc);
+                // The cold key must be the user's own wallet key (their fallback and withdrawal path).
+                let cold_arg = arg("--bond-cold-key").or_else(|| crate::config::var("BITAID_BOND_COLD_KEY").ok());
+                let cold_hex = match cold_arg {
+                    Some(ck) => match wire::xonly(ck.trim()) {
+                        Some(x) => x.to_string(),
+                        None => {
+                            n.check("bond descriptor", false, "invalid --bond-cold-key (expected 64-hex x-only pubkey)");
+                            return n.summary();
+                        }
+                    },
+                    None if n.rpc.network() == bitcoin::Network::Bitcoin => {
+                        n.check(
+                            "bond descriptor",
+                            false,
+                            "no cold key: set --bond-cold-key to a key from your own wallet (refused on mainnet)",
+                        );
+                        return n.summary();
+                    }
+                    None => {
+                        // Test chains only: a stand-in cold key, kept with the scoped key in the
+                        // reclaim ledger so `--role reclaim` can still take the bond back.
+                        let cold_sc = random_scalar();
+                        keep_keys("bond", &who, &sc, &cold_sc, &okey, tip_now + fallback_blocks());
+                        n.log("bond: no --bond-cold-key; test-chain stand-in cold key kept for reclaim");
+                        xo(&cold_sc).to_string()
+                    }
+                };
+                let created = crate::external_bond::ExternalBondDescriptor {
+                    scoped_keys: vec![sc_xo.to_string()],
+                    scoped_threshold: 1,
+                    cold_key: cold_hex,
+                    oracle_key: wire::xonly(&okey).map(|x| x.to_string()).unwrap_or_else(|| okey.clone()),
+                    fallback_height: tip_now + fallback_blocks(),
+                    sats: amt("--bond", RESPONDER_BOND),
+                    scoped_secret_hex: Some(hex::encode(sc.serialize())),
+                };
+                if let Err(e) = created.save(&secret_name, &fallback_path) {
+                    n.check("bond descriptor", false, &format!("save failed: {e}"));
+                    return n.summary();
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    break Err("bond funding thread exited unexpectedly".into());
+                created
+            }
+            Err(e) => {
+                n.check("bond descriptor", false, &e);
+                return n.summary();
+            }
+        };
+
+        let bond_scoped = match desc.scoped_secret_hex.as_deref().and_then(scalar_from) {
+            Some(s) => s,
+            None => {
+                n.check("bond descriptor", false, "missing scoped_secret_hex in persisted bond descriptor");
+                return n.summary();
+            }
+        };
+        let bond_cold_xo = match wire::xonly(&desc.cold_key) {
+            Some(x) => x,
+            None => {
+                n.check("bond descriptor", false, "invalid cold_key in persisted bond descriptor");
+                return n.summary();
+            }
+        };
+        let bf = desc.fallback_height;
+        let net = n.rpc.network();
+        let bond_addr = match desc.address(net) {
+            Ok(a) => a.to_string(),
+            Err(e) => {
+                n.check("bond descriptor", false, &e);
+                return n.summary();
+            }
+        };
+        let fb_desc = desc.public_fallback_descriptor();
+        // Publish public watch-only contract metadata (never scoped_secret_hex) for Home Node dashboard
+        if let Ok(home_env) = crate::config::var("HOME") {
+            let hd = std::path::PathBuf::from(home_env).join(".bitaid-home");
+            if hd.is_dir() {
+                let pub_meta = serde_json::json!({
+                    "address": bond_addr,
+                    "p_cold": desc.cold_key,
+                    "p_oracle": desc.oracle_key,
+                    "fallback_height": bf,
+                    "fallback_descriptor": fb_desc,
+                    "sats": desc.sats,
+                });
+                let _ = std::fs::write(hd.join("bond_external.json"), pub_meta.to_string());
+            }
+        }
+
+        let explicit_op: Option<OutPoint> = arg("--bond-outpoint").and_then(|s| s.parse().ok());
+        let mut emitted_wait = false;
+        let op = loop {
+            if crate::commands::pending(|c| matches!(c, crate::commands::Command::OffDuty)) {
+                n.log("OffDuty requested while awaiting external bond funding");
+                return 0;
+            }
+            let found = if let Some(ref ex_op) = explicit_op {
+                let res = match light.as_ref() {
+                    Some(cl) => desc.verify_outpoint_light(cl.as_ref(), ex_op),
+                    None => desc.verify_outpoint(&n.rpc, ex_op),
+                };
+                res.ok().map(|_| *ex_op)
+            } else {
+                n.rpc.find_utxo_by_address(&bond_addr, desc.sats).ok().flatten().map(|(op, _)| op)
+            };
+            if let Some(op) = found {
+                break op;
+            }
+            if !emitted_wait {
+                emitted_wait = true;
+                n.log(&format!("awaiting external Taproot bond funding at {bond_addr} ({} sats, fallback #{bf})", desc.sats));
+                crate::events::emit(crate::events::Event::BondNeedsFunding {
+                    node: n.name.clone(),
+                    address: bond_addr.clone(),
+                    sats: desc.sats,
+                    fallback_height: bf,
+                    fallback_descriptor: fb_desc.clone(),
+                });
+            }
+            for _ in 0..12 {
+                if crate::commands::pending(|c| matches!(c, crate::commands::Command::OffDuty)) {
+                    return 0;
+                }
+                n.pull(Duration::from_millis(250));
+            }
+        };
+        (bond_scoped, bond_cold_xo, bf, op)
+    } else {
+        let (bond_scoped, bond_cold) = (random_scalar(), random_scalar());
+        let bf = tip_now + fallback_blocks();
+        keep_keys("bond", &name_of(&n), &bond_scoped, &bond_cold, &okey, bf);
+        let btree = outputs::bond(
+            &secp,
+            &xo(&bond_scoped),
+            &xo(&bond_cold),
+            &wire::xonly(&okey).unwrap(),
+            bf,
+        );
+        // Fund the bond off the message thread so Tor wallet RPC latency never stalls incoming events.
+        let bond = {
+            let rpc = n.rpc.clone();
+            let spk = btree.script_pubkey();
+            let bond_amt = amt("--bond", RESPONDER_BOND);
+            let (tx_f, rx_f) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx_f.send(rpc.fund(&spk, bond_amt));
+            });
+            let res = loop {
+                match rx_f.try_recv() {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        n.pull(Duration::from_millis(250));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err("bond funding thread exited unexpectedly".into());
+                    }
+                }
+            };
+            match res {
+                Ok(op) => op,
+                Err(e) => {
+                    n.check("bond posted", false, &e);
+                    return n.summary();
                 }
             }
         };
-        match res {
-            Ok(op) => op,
-            Err(e) => {
-                n.check("bond posted", false, &e);
-                return n.summary();
-            }
+        if flag("--mine") {
+            n.rpc.mine(1).ok();
         }
+        (bond_scoped, xo(&bond_cold), bf, bond)
     };
-    if flag("--mine") {
-        n.rpc.mine(1).ok();
-    }
     // ------------------------------------------------ listen to my cell and its neighbours
     let (mut lat, mut lon) = (num("--lat", 13.6929f64), num("--lon", -89.2182f64));
     // Fail closed: starting --lat/--lon has unknown age and accuracy unless explicitly passed via
@@ -9974,7 +10124,7 @@ fn responder(mut n: Node) -> i32 {
                         case_id: cid.clone(),
                         bond: bond.to_string(),
                         bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
-                        bond_cold: hex::encode(xo(&bond_cold).serialize()),
+                        bond_cold: hex::encode(bond_cold_xo.serialize()),
                         bond_fallback: bf,
                     };
                     n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
@@ -10283,7 +10433,7 @@ fn responder(mut n: Node) -> i32 {
         musig_key: point_hex(&(sk * G)),
         bond: bond.to_string(),
         bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
-        bond_cold: hex::encode(xo(&bond_cold).serialize()),
+        bond_cold: hex::encode(bond_cold_xo.serialize()),
         bond_fallback: bf,
         payout_spk: payout.to_hex_string(),
         mode: mode.as_str().into(),
@@ -10513,7 +10663,7 @@ fn responder(mut n: Node) -> i32 {
                 op: bond,
                 value: amt("--bond", RESPONDER_BOND),
                 scoped: xo(&bond_scoped),
-                cold: xo(&bond_cold),
+                cold: bond_cold_xo,
                 fallback: bf,
                 payout: payout.clone(),
             };

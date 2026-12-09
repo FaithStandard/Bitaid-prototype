@@ -544,12 +544,20 @@ impl Node {
             }
             _ => None,
         };
-        let cred = if peers.is_empty() {
-            None
-        } else {
-            link_credential(name, &rpc)
+        // Paired device dialling its own Core (§7.1): that one dial proves with the paired identity
+        // key in the Core's `own.keys` and no stake. Every other peer (tip sources, other Cores)
+        // still gets the staked link key, funded only if there is such a peer.
+        let own = match (crate::config::var("BITAID_OWN_CORE").ok().as_deref(), secret, crate::config::var("BITAID_CORE_PEER")) {
+            (Some("1"), Some(s), Ok(core)) if peers.iter().any(|p| *p == core) => {
+                let kp = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&s).unwrap());
+                crate::say!("[{name}] gossip: own Core link proves with the paired key, no stake");
+                Some((core, Credential { keys: kp, stake: String::new() }))
+            }
+            _ => None,
         };
-        let g = Gossip::start_with(listen, peers, socks, demand, cred).expect("gossip listen");
+        let others = peers.iter().any(|p| own.as_ref().is_none_or(|(c, _)| c != p));
+        let cred = if others { link_credential(name, &rpc) } else { None };
+        let g = Gossip::start_with_own(listen, peers, socks, demand, cred, own).expect("gossip listen");
         if let Some(l) = listen {
             crate::say!("[{name}] gossip: listening on {l}");
         }
@@ -2695,6 +2703,84 @@ mod tests {
         }
         assert_eq!(v.iter().filter(|x| x.0).count(), 100, "every kept entry stays");
         assert_eq!(v.iter().take(100).map(|x| x.1).collect::<Vec<_>>(), (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn own_paired_device_connects_without_stake_and_foreign_core_refuses() {
+        let secp = Secp256k1::new();
+        let phone_sk = SecretKey::from_slice(&[0x42u8; 32]).unwrap();
+        let phone_kp = Keypair::from_secret_key(&secp, &phone_sk);
+        let phone_pub = phone_kp.x_only_public_key().0.to_string();
+
+        // Pick two free local TCP ports
+        let p_own = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let p_foreign = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+
+        let phone_pub_own = phone_pub.clone();
+        let own_verify: Verify = Arc::new(move |k: &XOnlyPublicKey, stake: &str| {
+            if k.to_string().eq_ignore_ascii_case(&phone_pub_own) {
+                return Ok(());
+            }
+            let _: bitcoin::OutPoint = stake.parse().map_err(|_| "not an outpoint".to_string())?;
+            Ok(())
+        });
+        let foreign_verify: Verify = Arc::new(|_k: &XOnlyPublicKey, stake: &str| {
+            let _: bitcoin::OutPoint = stake.parse().map_err(|_| "not an outpoint".to_string())?;
+            Ok(())
+        });
+
+        let _own_core = Gossip::start_with(
+            Some(&p_own),
+            &[],
+            None,
+            Some(Demand { verify: own_verify, names: vec![p_own.clone()] }),
+            None,
+        )
+        .expect("own core listen");
+        let _foreign_core = Gossip::start_with(
+            Some(&p_foreign),
+            &[],
+            None,
+            Some(Demand { verify: foreign_verify, names: vec![p_foreign.clone()] }),
+            None,
+        )
+        .expect("foreign core listen");
+
+        let no_stake_cred = Credential { keys: phone_kp, stake: String::new() };
+
+        // Dialling own Core with paired identity key and empty stake MUST succeed
+        let d_own = Gossip::start_with(None, &[p_own.clone()], None, None, Some(no_stake_cred.clone()))
+            .expect("dial own core");
+        assert_eq!(d_own.wait_links(1, Duration::from_secs(3)), 1, "own Core must accept paired device without stake");
+
+        // Dialling foreign Core with the exact same empty-stake credential MUST be refused
+        let d_foreign = Gossip::start_with(None, &[p_foreign.clone()], None, None, Some(no_stake_cred))
+            .expect("dial foreign core");
+        assert_eq!(d_foreign.wait_links(1, Duration::from_millis(800)), 0, "foreign Core must refuse empty stake");
+
+        // A phone dials its own Core AND foreign tip sources: only the own-Core dial may go without
+        // a stake; the foreign one must get the staked credential, so both links come up.
+        let staked = Credential {
+            keys: Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[0x43u8; 32]).unwrap()),
+            stake: format!("{}:0", "ab".repeat(32)),
+        };
+        let own = Credential { keys: phone_kp, stake: String::new() };
+        let d_both = Gossip::start_with_own(
+            None,
+            &[p_own.clone(), p_foreign.clone()],
+            None,
+            None,
+            Some(staked),
+            Some((p_own.clone(), own)),
+        )
+        .expect("dial both");
+        assert_eq!(d_both.wait_links(2, Duration::from_secs(3)), 2, "own Core without stake, foreign with stake");
     }
 }
 

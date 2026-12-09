@@ -243,8 +243,8 @@ export BITAID_REPLY_MIN=${REPLY_MIN:-900}
   sleep 2
   R3APPEAL="--appeal --greedy"; [ "${CHALLENGE:-1}" = 1 ] && R3APPEAL=""; [ "$REVIEW" = 1 ] && R3APPEAL=""
   # (APP=1: no responder here; the app's is the only one, so the alert reaches it and it accepts)
-  [ "$APP" = 1 ] || BITAID_WALLET=r3 nohup target/release/bitaid-node --role responder --name r3-pc $P --mine --act I --claim I --others D $R3APPEAL --offer-window 40 --settle-wait 1800 --lat 13.6920 --lon -89.2170 $X >"$L/r3.out" 2>"$L/r3.log" </dev/null &
-  [ "$APP" = 1 ] || BITAID_WALLET=r4 nohup target/release/bitaid-node --role responder --name r4-pc-cheat $P --mine --claim I --others D --bad-partial --accept-delay-ms 800 $X >"$L/r4.out" 2>"$L/r4.log" </dev/null &
+  [ "$APP" = 1 ] || BITAID_WALLET=r3 nohup target/release/bitaid-node --role responder --name r3-pc $P --fund-bond-from-rpc --mine --act I --claim I --others D $R3APPEAL --offer-window 40 --settle-wait 1800 --lat 13.6920 --lon -89.2170 $X >"$L/r3.out" 2>"$L/r3.log" </dev/null &
+  [ "$APP" = 1 ] || BITAID_WALLET=r4 nohup target/release/bitaid-node --role responder --name r4-pc-cheat $P --fund-bond-from-rpc --mine --claim I --others D --bad-partial --accept-delay-ms 800 $X >"$L/r4.out" 2>"$L/r4.log" </dev/null &
   sleep 3
   # ROGUE=1: a hostile stranger attacks the Core's gossip port ROGUE_WAIT seconds in, while the case
   # runs (examples/rogue.rs): oversized and malformed messages, stale and future-dated ones, a replay,
