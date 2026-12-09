@@ -516,9 +516,15 @@ class BitaidService : Service() {
                                 val o = JSONObject(json)
                                 val addr = o.optString("address")
                                 val sats = o.optLong("sats")
-                                val note = "[app] Fund your responder bond: send $sats sats to $addr (fallback height ${o.optLong("fallback_height")})"
+                                val fallbackHeight = o.optLong("fallback_height")
+                                val fallbackDesc = o.optString("fallback_descriptor")
+                                val note = "[app] Fund your responder bond: send $sats sats to $addr (fallback height $fallbackHeight)"
                                 BitaidState.update { cur ->
-                                    cur.copy(statusDetail = "Waiting for your bond: $sats sats to $addr", logs = (cur.logs + note).takeLast(300))
+                                    cur.copy(
+                                        statusDetail = "Waiting for your bond: $sats sats to $addr",
+                                        bondNeedsFunding = BondFundingPrompt(addr, sats, fallbackHeight, fallbackDesc),
+                                        logs = (cur.logs + note).takeLast(300),
+                                    )
                                 }
                                 updateNotification("Fund your bond to go on duty — $sats sats")
                             }

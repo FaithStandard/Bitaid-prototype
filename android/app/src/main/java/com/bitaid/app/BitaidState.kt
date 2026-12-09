@@ -52,6 +52,13 @@ data class BallotPrompt(
     val resolved: Boolean = false,
 )
 
+data class BondFundingPrompt(
+    val address: String,
+    val sats: Long,
+    val fallbackHeight: Long,
+    val fallbackDescriptor: String = "",
+)
+
 data class CheckLine(
     val node: String,
     val what: String,
@@ -130,6 +137,7 @@ data class AppSnapshot(
     val lastHomeNodeOkMs: Long = 0L,
     val warning: String? = null,
     val alert: AlertPrompt? = null,
+    val bondNeedsFunding: BondFundingPrompt? = null,
     val location: VerifiedLocation? = null,
     val activeOffer: ActiveCaseOffer? = null,
     val ballotDue: BallotPrompt? = null,
@@ -505,6 +513,7 @@ object BitaidState {
                         lastHomeNodeOkMs = System.currentTimeMillis(),
                         // a new listening round: the last case's prompt and location are over
                         alert = null,
+                        bondNeedsFunding = null,
                         location = null,
                         activeOffer = null,
                         ballotDue = null,

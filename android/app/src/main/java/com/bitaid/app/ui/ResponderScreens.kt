@@ -1,6 +1,16 @@
 package com.bitaid.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.provider.Settings as AndroidSettings
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -253,6 +263,90 @@ fun ResponderHomeBody(
                 color = BitaidDark,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             )
+        }
+    }
+
+    snap.bondNeedsFunding?.let { b ->
+        val ctx = LocalContext.current
+        val qrBitmap = remember(b.address, b.sats) {
+            runCatching {
+                val uri = "bitcoin:${b.address}?amount=${"%.8f".format(b.sats / 1e8)}"
+                val matrix = QRCodeWriter().encode(uri, BarcodeFormat.QR_CODE, 220, 220)
+                Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565).apply {
+                    for (x in 0 until matrix.width) {
+                        for (y in 0 until matrix.height) {
+                            setPixel(x, y, if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE)
+                        }
+                    }
+                }
+            }.getOrNull()
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(1.5.dp, BitaidOrange),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    text = "Fund Your Taproot Bond",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BitaidDark,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = "${"%,d".format(b.sats)} sats · fallback block #${b.fallbackHeight}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BitaidOrange,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                qrBitmap?.let { bmp ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.White,
+                    ) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Taproot bond address QR",
+                            modifier = Modifier.size(180.dp).padding(8.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = b.address,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = BitaidDark,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Bitaid Bond Address", b.address))
+                        Toast.makeText(ctx, "Bond address copied", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BitaidOrange,
+                        contentColor = Color(0xFF19191C),
+                    ),
+                ) {
+                    Text("Copy Bond Address", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+                Text(
+                    text = "Send from your own wallet (Sparrow / hardware wallet). Duty starts automatically once confirmed.",
+                    fontSize = 11.sp,
+                    color = BitaidMuted,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 

@@ -662,7 +662,6 @@
         <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:14px;">
           <div class="row" style="justify-content:space-between;margin-bottom:6px;">
             <strong style="font-size:13px;">1. Where payouts go</strong>
-            <span id="wQuickExitBadge" style="font-size:11px;font-weight:700;color:var(--orange);">Quick-exit: pending</span>
           </div>
           <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">
             Paste the watch-only extended public key for <strong>a separate account in your own wallet</strong> (Sparrow, Bitcoin Core, or hardware wallet — <em>not</em> your main savings). Each payout uses a fresh address so payments aren't linked together.
@@ -689,7 +688,7 @@
         <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;">
           <strong style="font-size:13px;display:block;margin-bottom:4px;">2. Your bond (funded from your own wallet)</strong>
           <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">
-            You fund your bond directly from your own external wallet or cold storage — neither your phone nor this Home Node can spend it alone. Once funded, both devices arm a pre-signed quick-exit refund back to your wallet above.
+            You fund your bond directly from your own external wallet or cold storage — neither your phone nor this Home Node can exit it alone. Withdrawals and 365-day fallback recovery always require your cold key.
           </p>
           <div class="check-item" style="margin-bottom:0;background:var(--card);">
             <span>Bond status</span>
@@ -738,13 +737,12 @@
           <span id="dBondState" style="font-size:12px;color:var(--muted);">· Needs funding (0.01 BTC floor)</span>
         </div>
         <div class="row" style="gap:10px;align-items:center;">
-          <span id="dQuickExitPill" class="pill" style="font-size:11px;">Quick-exit: pending</span>
           <span style="font-size:12px;font-weight:700;color:var(--orange);" id="bondBarChevron">Fund / Reclaim ▾</span>
         </div>
       </div>
       <div id="bondDetailDrawer" style="display:none;margin-top:8px;padding:14px 16px;border-radius:14px;background:var(--card);border:1px solid var(--border);">
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
-          Your funds stay under non-custodial pre-signed rules — neither your phone nor this Home Node can spend them alone. Responder bond floor: <strong>0.01 BTC</strong> (90-day hold after last case close; instant quick-exit when idle with no open cases/reviews).
+          Responder bond floor: <strong>0.01 BTC</strong>. Hot devices (2-of-2 phone + Home Node) only sign case transactions and yearly re-locks; withdrawals and fallback recovery always require your cold key (after any 90-day post-case hold).
         </div>
         <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Fund Bond (Taproot Contract)</button>
@@ -1079,14 +1077,14 @@
     </details>
 
     <details class="explainer" style="background:var(--card);border-radius:16px;padding:14px 16px;">
-      <summary style="font-size:14px;color:#ef5350;">Emergency: I Lost My Phone (Unpair &amp; Quick-Exit) ▾</summary>
+      <summary style="font-size:14px;color:#ef5350;">Emergency: I Lost My Phone (Unpair Device) ▾</summary>
       <div class="exp-body">
         <p id="lostPhoneDesc" style="font-size:12px;margin:0 0 10px;">
-          Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) and unpairs your phone immediately. Only after the hold ends does it reach your payout address.
+          Unpairs your phone immediately. Hot devices never withdraw your bond alone — withdraw using your cold wallet once the 90-day hold ends, and start a fresh bond with your replacement device.
         </p>
         <div class="row" style="gap:8px;">
           <input id="lostPhonePass" type="password" autocomplete="off" placeholder="Enter your local lock password (not wallet 25th word) to confirm" style="flex:1;" />
-          <button class="btn btn-danger btn-sm" onclick="confirmLostPhone()">Confirm Unpair &amp; Re-Key</button>
+          <button class="btn btn-danger btn-sm" onclick="confirmLostPhone()">Confirm Unpair Phone</button>
         </div>
       </div>
     </details>
@@ -1177,7 +1175,7 @@
     <p style="font-size:13px;color:var(--muted);"><strong>1. Your Bitcoin cold wallet seed phrase:</strong> Always backed up offline on paper/metal. Your Home Node never holds it.</p>
     <p style="font-size:13px;color:var(--muted);"><strong>2. Your payout descriptor:</strong> Stored encrypted in <code>~/.bitaid-home/payout.enc</code>. If you lose this PC or forget your passphrase, nothing is lost — simply re-export the same watch-only account descriptor from Sparrow / Bitcoin Core / your hardware wallet on the new PC.</p>
     <p style="font-size:13px;color:var(--muted);"><strong>3. Moving to a new PC:</strong> Install Bitaid Home Node on the new PC, run the Setup Guide, pair your phone with the new QR, and re-enter your safety limits and payout descriptor.</p>
-    <p style="font-size:13px;color:var(--muted);"><strong>4. If a phone is lost:</strong> Use <strong>I Lost My Phone</strong> on this dashboard to unpair it immediately. For responders inside a 90-day hold, your bond moves to new keys under the same hold (reaching your payout address after the hold); for callers, funding outputs sweep when no case is open.</p>
+    <p style="font-size:13px;color:var(--muted);"><strong>4. If a phone is lost:</strong> Use <strong>I Lost My Phone</strong> on this dashboard to unpair it immediately. Hot devices never exit funds alone: withdraw using your cold wallet (after any 90-day bond hold ends) and open a fresh bond with your replacement device.</p>
   </div>
 </div>
 
@@ -1466,8 +1464,8 @@ function switchDashRole(role, silent) {
   const lp = document.getElementById('lostPhoneDesc');
   if (lp) {
     lp.textContent = role === 'caller'
-      ? 'Unpairs your phone immediately and sweeps your caller funding outputs to your own-wallet payout address once no case is open.'
-      : 'Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) and unpairs your phone immediately. Only after the hold ends does it reach your payout address.';
+      ? 'Unpairs your phone immediately. Withdraw any idle funding output using your cold wallet once no case is open.'
+      : 'Unpairs your phone immediately. Hot devices never withdraw your bond alone — withdraw using your cold wallet once the 90-day hold ends, and start a fresh bond with your replacement device.';
   }
   const dR = document.getElementById('deskResponder');
   const dC = document.getElementById('deskCaller');
@@ -1922,8 +1920,6 @@ async function loadHomePayout() {
     const po = await res.json();
     lastPayoutMeta = po || lastPayoutMeta;
     const cur = document.getElementById('wPayoutCur');
-    const badge = document.getElementById('wQuickExitBadge');
-    const dBadge = document.getElementById('dQuickExitPill');
     if (cur) {
       cur.textContent = po.has_descriptor
         ? `Account #${po.account_index} · next index ${po.next_index} · 🔒 Encrypted at rest`
@@ -1945,15 +1941,6 @@ async function loadHomePayout() {
       qEl.textContent = po.queue_left > 0
         ? `${po.queue_left} unused derived (next: ${po.next_address.slice(0, 14)}…)`
         : (po.has_descriptor ? '0 queued — click Refill' : 'Not set yet');
-    }
-    const armed = Boolean(po.quick_exit_armed);
-    if (badge) {
-      badge.textContent = armed ? 'Quick-exit armed ✓' : 'Quick-exit: pending';
-      badge.style.color = armed ? 'var(--green)' : 'var(--orange)';
-    }
-    if (dBadge) {
-      dBadge.textContent = armed ? 'Quick-exit armed ✓' : 'Quick-exit: set payout account';
-      dBadge.className = 'pill ' + (armed ? 'ok' : 'warn');
     }
   } catch (_) {}
 }

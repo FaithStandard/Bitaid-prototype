@@ -16,6 +16,7 @@ fn main() {
             fallback_height: std::env::var("H").ok().and_then(|v| v.parse().ok()).unwrap_or(950_000),
             sats: 1_000_000,
             scoped_secret_hex: None,
+            cold_origin: None,
         };
         println!("{} {}", d.address(bitcoin::Network::Regtest).unwrap(), d.public_fallback_descriptor());
     }
