@@ -1,0 +1,1349 @@
+//! Chain-anchored bond re-lock verification & multi-hop resolution (Spec PR #60, §2.1 & B.1).
+//!
+//! Rules enforced strictly from anchored messages and confirmed chain outputs:
+//! 1. Atomic `RelockRequest`: freezes `old_op` for all new alerts, seats, and rosters starting at the
+//!    anchoring block `H_req`. Refused if any open case, alert, seat offer, or roster backed by
+//!    `old_op` (or its ancestry) is anchored at or before `H_req` (same-block ties refuse re-lock).
+//! 2. Dual-live forfeitures until confirmation: BOTH `old_op` forfeitures and moved `new_op`
+//!    forfeitures remain valid until `relock_tx` confirms; whichever outpoint is on chain is seized.
+//!    Oracle co-signs only after replaying `H_req`, only for a **confirmed** `old_op` (`conf >= 1`),
+//!    and at most once per `old_op`. Rosters and `SeatOffer`s accept `new_op` only once confirmed.
+//! 3. `verify_relock_tx`: strict v3 TRUC + 0-sat P2A anchor, single input == `old_op`,
+//!    `lock_time == 0`, non-CSV sequence, exact `old_value_sats`, same cold key, current oracle.
+//! 4. Arbitrator entry bond seizure (`§10.8`) moves on **every** arbitrator re-lock (idle or inside
+//!    hold), targeting `holding_tree(new_oracle, current_holders, cold)`.
+//! 5. Multi-hop (`op_0 -> op_1 -> op_2`): every pending forfeiture across full ancestry moves
+//!    forward, partial-forfeiture remainders route to `new_op`'s script, and every outpoint
+//!    resolves to canonical root `op_0` for holds, reviews, lookbacks, and duplicate checks.
+//! 6. Cooldown: `144` blocks between re-locks of one stake, waived on pool `oracle_key` rotation.
+
+use crate::arb::{self, Bond, Replay};
+use crate::chain::Rpc;
+use crate::external_bond::{build_relock_tx, verify_relock_tx, ExternalBondDescriptor};
+use crate::wire::{self, Envelope, Hex32, MovedForfeit, Msg, RelockBondDesc};
+use bitaid_core::outputs::bond_leaf;
+use bitaid_core::txbuild;
+use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey};
+use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+
+/// Minimum blocks between consecutive re-locks of the same stake unless pool `oracle_key` rotated.
+pub const RELOCK_COOLDOWN_BLOCKS: u32 = 144;
+
+/// Active cooldown in blocks (defaults to `RELOCK_COOLDOWN_BLOCKS`, overridable for regtest).
+pub fn cooldown_blocks() -> u32 {
+    crate::config::var("BITAID_RELOCK_COOLDOWN_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(RELOCK_COOLDOWN_BLOCKS)
+}
+
+impl RelockBondDesc {
+    pub fn from_external(d: &ExternalBondDescriptor) -> Self {
+        Self {
+            scoped_keys: d.scoped_keys.clone(),
+            scoped_threshold: d.scoped_threshold,
+            cold_key: d.cold_key.clone(),
+            oracle_key: d.oracle_key.clone(),
+            fallback_height: d.fallback_height,
+        }
+    }
+
+    pub fn from_bond(b: &Bond, oracle_key: &str) -> Self {
+        Self {
+            scoped_keys: vec![hex::encode(b.scoped.serialize())],
+            scoped_threshold: 1,
+            cold_key: hex::encode(b.cold.serialize()),
+            oracle_key: oracle_key.to_string(),
+            fallback_height: b.fallback,
+        }
+    }
+
+    pub fn to_external_desc(&self, sats: u64) -> ExternalBondDescriptor {
+        ExternalBondDescriptor {
+            scoped_keys: self.scoped_keys.clone(),
+            scoped_threshold: self.scoped_threshold,
+            cold_key: self.cold_key.clone(),
+            oracle_key: self.oracle_key.clone(),
+            fallback_height: self.fallback_height,
+            sats,
+            scoped_secret_hex: None,
+            cold_origin: None,
+        }
+    }
+
+    pub fn oracle_xonly(&self) -> Result<XOnlyPublicKey, String> {
+        wire::xonly(&self.oracle_key).ok_or_else(|| "invalid relock oracle_key".to_string())
+    }
+
+    pub fn cold_xonly(&self) -> Result<XOnlyPublicKey, String> {
+        wire::xonly(&self.cold_key).ok_or_else(|| "invalid relock cold_key".to_string())
+    }
+
+    pub fn script_pubkey(&self) -> Result<ScriptBuf, String> {
+        self.to_external_desc(0).script_pubkey()
+    }
+
+    pub fn to_bond(&self, op: OutPoint, value: u64, payout: ScriptBuf) -> Result<Bond, String> {
+        if self.scoped_keys.is_empty() || self.scoped_threshold == 0 || self.scoped_threshold > self.scoped_keys.len() {
+            return Err("invalid relock scoped key policy".into());
+        }
+        // Validate full policy tree first (even for multi-key 2-of-2 descriptors).
+        let _ = self.to_external_desc(value).build_tree()?;
+        if self.scoped_threshold != 1 || self.scoped_keys.len() != 1 {
+            return Err("forfeiture digests require a single scoped key in Bond (threshold 1)".into());
+        }
+        let scoped = wire::xonly(&self.scoped_keys[0]).ok_or("invalid relock scoped key")?;
+        let cold = self.cold_xonly()?;
+        Ok(Bond {
+            op,
+            value,
+            scoped,
+            cold,
+            fallback: self.fallback_height,
+            payout,
+        })
+    }
+}
+
+/// One validated, chain-anchored bond re-lock hop (`old_op -> new_op`).
+#[derive(Clone, Debug)]
+pub struct RelockHop {
+    pub old_op: OutPoint,
+    pub new_op: OutPoint,
+    pub owner: String,
+    pub request_height: u32,
+    pub old_value_sats: u64,
+    pub old_desc: RelockBondDesc,
+    pub new_desc: RelockBondDesc,
+    pub payout_spk: ScriptBuf,
+    pub moved_forfeits: HashMap<(String, u32), Vec<String>>,
+    pub is_entry_bond: bool,
+    pub entry_seizure: Option<String>,
+    pub holders: Vec<XOnlyPublicKey>,
+}
+
+impl RelockHop {
+    pub fn new_bond(&self) -> Option<Bond> {
+        self.new_desc
+            .to_bond(self.new_op, self.old_value_sats, self.payout_spk.clone())
+            .ok()
+    }
+
+    pub fn new_oracle(&self) -> Option<XOnlyPublicKey> {
+        self.new_desc.oracle_xonly().ok()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SeedBondInfo {
+    owner: Option<String>,
+    desc: RelockBondDesc,
+    payout_spk: ScriptBuf,
+    is_entry_bond: bool,
+    holders: Vec<XOnlyPublicKey>,
+}
+
+/// Full re-lock DAG / chain reconstructed deterministically from the anchored log + chain.
+#[derive(Clone, Debug, Default)]
+pub struct RelockChain {
+    pub hops_by_old: HashMap<OutPoint, RelockHop>,
+    pub hops_by_new: HashMap<OutPoint, RelockHop>,
+    pub frozen_at: HashMap<OutPoint, u32>,
+    pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
+    pub rejected_requests: HashMap<OutPoint, Vec<String>>,
+}
+
+fn parse_op(s: &str) -> Option<OutPoint> {
+    OutPoint::from_str(s.trim()).ok()
+}
+
+/// Extracts `(cosign_oracle_key, pool_id)` from a `Msg::Alert`'s embedded `Registration`.
+fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
+    let Msg::Alert { registration, .. } = msg else {
+        return None;
+    };
+    let raw = wire::unb64(registration)?;
+    let reg = wire::verify(&raw).ok()?;
+    let Msg::Registration {
+        oracle_key,
+        attest_key,
+        ..
+    } = reg.msg
+    else {
+        return None;
+    };
+    let pool_id = crate::case::pool_id(&oracle_key, &attest_key);
+    Some((oracle_key, pool_id))
+}
+
+fn decode_alert(env: &Envelope, rpc: &Rpc) -> Option<crate::case::Alerted> {
+    let (_, pool_id) = alert_oracle_pair(&env.msg)?;
+    crate::case::Alerted::check(&env.sender, &env.msg, |op| rpc.output(op), &pool_id).ok()
+}
+
+/// Signs a single-key `FORFEIT` leaf spend or digest with `sk_bytes` (for worker helpers and tests).
+pub fn sign_forfeit_leaf_digest(sk: &bitcoin::secp256k1::Keypair, digest: &[u8; 32]) -> [u8; 64] {
+    let secp = Secp256k1::new();
+    *secp
+        .sign_schnorr(&Message::from_digest(*digest), sk)
+        .as_ref()
+}
+
+/// Computes the Taproot script-spend digest on the `FORFEIT` leaf of `old_desc` for `relock_tx`.
+pub fn relock_tx_digest(
+    old_desc: &ExternalBondDescriptor,
+    old_value_sats: u64,
+    relock_tx: &Transaction,
+) -> Result<[u8; 32], String> {
+    let tree = old_desc.build_tree()?;
+    Ok(txbuild::scriptspend_digest(
+        relock_tx,
+        0,
+        &[txbuild::txout(old_value_sats, tree.script_pubkey())],
+        &tree.scripts[bond_leaf::FORFEIT],
+    ))
+}
+
+/// Attaches the 1-of-1 scoped signature + oracle co-signature onto `relock_tx` (FORFEIT leaf).
+pub fn complete_relock_witness(
+    old_desc: &ExternalBondDescriptor,
+    tx: &mut Transaction,
+    scoped_sig: &[u8; 64],
+    oracle_sig: &[u8; 64],
+) -> Result<(), String> {
+    let tree = old_desc.build_tree()?;
+    if old_desc.scoped_threshold != 1 || old_desc.scoped_keys.len() != 1 {
+        return Err("complete_relock_witness currently supports 1-of-1 scoped bonds".into());
+    }
+    tx.input[0].witness = bitcoin::Witness::from_slice(&[
+        oracle_sig.to_vec(),
+        scoped_sig.to_vec(),
+        tree.scripts[bond_leaf::FORFEIT].to_bytes(),
+        tree.control(bond_leaf::FORFEIT).serialize(),
+    ]);
+    Ok(())
+}
+
+/// Extracts initial bond descriptor, owner, entry-bond flag, and archivist holders from history.
+fn find_seed_bond_info(
+    hist: &[Envelope],
+    op: &OutPoint,
+    case_oracles: &HashMap<String, String>,
+    default_oracle: &str,
+) -> Option<SeedBondInfo> {
+    let reg = arb::registry_case();
+    let mut info: Option<SeedBondInfo> = None;
+    for e in hist {
+        match &e.msg {
+            Msg::SeatOffer {
+                case_id,
+                bond,
+                bond_scoped,
+                bond_cold,
+                bond_fallback,
+                payout_spk,
+                ..
+            } if parse_op(bond).as_ref() == Some(op) => {
+                let oracle_key = case_oracles
+                    .get(case_id)
+                    .cloned()
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| default_oracle.to_string());
+                if oracle_key.is_empty() {
+                    continue;
+                }
+                let spk = ScriptBuf::from_hex(payout_spk).ok()?;
+                let desc = RelockBondDesc {
+                    scoped_keys: vec![bond_scoped.clone()],
+                    scoped_threshold: 1,
+                    cold_key: bond_cold.clone(),
+                    oracle_key,
+                    fallback_height: *bond_fallback,
+                };
+                let is_reg = *case_id == reg;
+                info.get_or_insert(SeedBondInfo {
+                    owner: Some(e.sender.clone()),
+                    desc,
+                    payout_spk: spk,
+                    is_entry_bond: is_reg,
+                    holders: vec![],
+                });
+                if is_reg {
+                    if let Some(s) = info.as_mut() {
+                        s.is_entry_bond = true;
+                    }
+                }
+            }
+            Msg::Accept {
+                case_id,
+                bond,
+                bond_scoped,
+                bond_cold,
+                bond_fallback,
+                payout_spk,
+                ..
+            } if parse_op(bond).as_ref() == Some(op) => {
+                let oracle_key = case_oracles
+                    .get(case_id)
+                    .cloned()
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| default_oracle.to_string());
+                if oracle_key.is_empty() {
+                    continue;
+                }
+                let spk = ScriptBuf::from_hex(payout_spk).ok()?;
+                let desc = RelockBondDesc {
+                    scoped_keys: vec![bond_scoped.clone()],
+                    scoped_threshold: 1,
+                    cold_key: bond_cold.clone(),
+                    oracle_key,
+                    fallback_height: *bond_fallback,
+                };
+                info.get_or_insert(SeedBondInfo {
+                    owner: Some(e.sender.clone()),
+                    desc,
+                    payout_spk: spk,
+                    is_entry_bond: false,
+                    holders: vec![],
+                });
+            }
+            Msg::Forfeits {
+                case_id,
+                stake,
+                holders,
+                ..
+            } if *case_id == reg && parse_op(stake).as_ref() == Some(op) => {
+                let hx: Vec<XOnlyPublicKey> = holders.iter().filter_map(|h| wire::xonly(h)).collect();
+                if let Some(s) = info.as_mut() {
+                    s.is_entry_bond = true;
+                    if !hx.is_empty() {
+                        s.holders = hx;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Checks if a non-registry case `c` is closed as of height `as_of` and returns its close height.
+fn case_close_height_at(
+    hist: &[Envelope],
+    case_id: &str,
+    rpc: &Rpc,
+    as_of: u32,
+) -> Option<u32> {
+    let sub: Vec<Envelope> = hist
+        .iter()
+        .filter(|e| e.msg.case_id() == Some(case_id) && e.height <= as_of)
+        .cloned()
+        .collect();
+    // 1. Deadlock anchored/logged at <= as_of
+    if let Some(h) = sub.iter().find_map(|e| match &e.msg {
+        Msg::Deadlock { .. } => Some(e.height),
+        _ => None,
+    }) {
+        return Some(h);
+    }
+    let alert_env = sub.iter().find(|e| matches!(&e.msg, Msg::Alert { .. }))?;
+    let a = decode_alert(alert_env, rpc)?;
+    let r = arb::pinned_roster(&sub, &a, rpc)?;
+    // If any non-review escalation is currently open (no commit and not lapsed by as_of), case is OPEN.
+    let rp = Replay::build_core_with_relock(&sub, &a, &r, rpc, None)?;
+    if let Some((max_k, max_t)) = rp.tiers.iter().next_back() {
+        let tier_closed = max_t.commit_txid.as_ref().and_then(|t| rpc.tx_height(t)).is_some_and(|h| h <= as_of)
+            || max_t.lapsed_at.is_some_and(|l| l + a.template.dispute_blocks <= as_of);
+        if !tier_closed {
+            return None;
+        }
+        // Only if the final ruling's tier commit (or attestation) is anchored at <= as_of.
+        if let Some((_, _)) = rp.final_ruling() {
+            if let Some(h) = rp
+                .tiers
+                .values()
+                .filter_map(|t| t.commit_txid.as_ref().and_then(|x| rpc.tx_height(x)))
+                .filter(|h| *h <= as_of)
+                .max()
+            {
+                return Some(h);
+            }
+        }
+        let _ = max_k;
+    }
+    // Check pool attestation anchored/logged at <= as_of (for settled deemed-consent or tier rulings).
+    if let Some(h) = sub
+        .iter()
+        .filter_map(|e| match &e.msg {
+            Msg::AttestShare { .. } => Some(e.height),
+            _ => None,
+        })
+        .min()
+    {
+        return Some(h);
+    }
+    // Attending vote settled and dispute window expired before as_of with no open escalation.
+    let mine: Vec<&Envelope> = sub.iter().collect();
+    if let Some(v) = arb::attending_vote(&mine, &a, &r, rpc) {
+        if let Some(close_f) = v.close {
+            if close_f + a.template.dispute_blocks <= as_of && rp.tiers.is_empty() {
+                return Some(close_f);
+            }
+        }
+    }
+    None
+}
+
+/// Checks if any case / alert / offer / roster backed by `ancestry` is still open at height <= `req_height`.
+/// Same-block ties (`height <= req_height`) go AGAINST the re-lock.
+fn has_open_exposure_at(
+    hist: &[Envelope],
+    ancestry: &[OutPoint],
+    rpc: &Rpc,
+    req_height: u32,
+) -> bool {
+    let reg = arb::registry_case();
+    let anc_set: HashSet<OutPoint> = ancestry.iter().copied().collect();
+    let mut touched_cases: HashMap<String, (Vec<(String, u32)>, Vec<(u32, String, u32)>)> = HashMap::new();
+    for e in hist {
+        if e.height > req_height {
+            continue;
+        }
+        match &e.msg {
+            Msg::Accept { case_id, bond, .. } if *case_id != reg => {
+                if let Some(op) = parse_op(bond) {
+                    if anc_set.contains(&op) {
+                        touched_cases
+                            .entry(case_id.clone())
+                            .or_default()
+                            .0
+                            .push((e.sender.clone(), e.height));
+                    }
+                }
+            }
+            Msg::SeatOffer { case_id, tier, bond, .. } if *case_id != reg => {
+                if let Some(op) = parse_op(bond) {
+                    if anc_set.contains(&op) {
+                        touched_cases
+                            .entry(case_id.clone())
+                            .or_default()
+                            .1
+                            .push((*tier, e.sender.clone(), e.height));
+                    }
+                }
+            }
+            Msg::Forfeits { case_id, tier, stake, .. } if *case_id != reg => {
+                if let Some(op) = parse_op(stake) {
+                    if anc_set.contains(&op) {
+                        touched_cases
+                            .entry(case_id.clone())
+                            .or_default()
+                            .1
+                            .push((*tier, e.sender.clone(), e.height));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (case_id, (accepts, offers)) in touched_cases {
+        // Check if case is closed by req_height.
+        if case_close_height_at(hist, &case_id, rpc, req_height).is_some() {
+            continue;
+        }
+        // Check responder accepts: open unless caller replaced them out of an already-pinned roster, or funding spent with no roster.
+        for (sender, _h) in accepts {
+            let sub: Vec<Envelope> = hist
+                .iter()
+                .filter(|e| e.msg.case_id() == Some(case_id.as_str()) && e.height <= req_height)
+                .cloned()
+                .collect();
+            let excluded_cleanly = (|| -> Option<bool> {
+                let alert_env = sub.iter().find(|e| matches!(&e.msg, Msg::Alert { .. }))?;
+                let a = decode_alert(alert_env, rpc)?;
+                if let Some(r) = arb::pinned_roster(&sub, &a, rpc) {
+                    let confirmed = rpc.tx_height(&r.incident_txid.to_string()).is_some_and(|h| h <= req_height);
+                    return Some(confirmed && !r.seats.contains(&sender));
+                }
+                // Alert's funding spent without any confirmed roster (e.g. caller withdrew/refunded): case never started.
+                Some(rpc.utxo(&a.funding).is_none() && rpc.tx_height(&a.funding.txid.to_string()).is_some())
+            })()
+            .unwrap_or(false);
+            if !excluded_cleanly {
+                return true;
+            }
+        }
+        // Check open arbitration tier offers: open unless another panel without sender was seated & finalized on that tier, or tier lapsed.
+        for (tier, sender, _h) in offers {
+            if arb::is_review(tier) {
+                continue;
+            }
+            let tier_passed_without_sender = hist.iter().any(|e| {
+                e.height <= req_height
+                    && e.msg.case_id() == Some(case_id.as_str())
+                    && match &e.msg {
+                        Msg::Seated { tier: kt, seats, .. } if *kt == tier => !seats.contains(&sender),
+                        Msg::TierCommitted { tier: kt, .. } if *kt == tier => true,
+                        _ => false,
+                    }
+            });
+            if !tier_passed_without_sender {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates that all pending forfeitures (closed cases in hold/review + arbitrator entry bond) across
+/// `ancestry` have valid `MovedForfeit` / `entry_seizure` counterparts targeting `new_bond`.
+fn verify_pending_forfeitures_moved(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    ancestry: &[OutPoint],
+    owner: &str,
+    new_bond: &Bond,
+    new_oracle: &XOnlyPublicKey,
+    req_height: u32,
+    moved_forfeits: &[MovedForfeit],
+    is_entry_bond: bool,
+    prior_holders: &[XOnlyPublicKey],
+    entry_seizure: Option<&str>,
+    holders: &[Hex32],
+    announced_archivists: &HashSet<String>,
+) -> Result<(HashMap<(String, u32), Vec<String>>, Vec<XOnlyPublicKey>), String> {
+    let reg = arb::registry_case();
+    let anc_set: HashSet<OutPoint> = ancestry.iter().copied().collect();
+    let mut moved_map: HashMap<(String, u32), Vec<String>> = HashMap::new();
+    for mf in moved_forfeits {
+        moved_map.insert((mf.case_id.clone(), mf.tier), mf.sigs.clone());
+    }
+
+    // 1. Arbitrator entry bond seizure must move on EVERY re-lock (idle OR inside hold).
+    let mut active_holders = Vec::new();
+    if is_entry_bond {
+        let sig = entry_seizure.ok_or("arbitrator entry-bond re-lock requires moved entry_seizure signature")?;
+        if holders.is_empty() {
+            return Err("arbitrator entry-bond re-lock requires non-empty archivist holders".into());
+        }
+        if !announced_archivists.is_empty() {
+            if !holders.iter().all(|h| announced_archivists.contains(h)) {
+                return Err("relock entry_seizure holders must belong to known archivists".into());
+            }
+        } else if !prior_holders.is_empty() {
+            let hx: Vec<XOnlyPublicKey> = holders.iter().filter_map(|h| wire::xonly(h)).collect();
+            if hx != prior_holders {
+                return Err("relock entry_seizure holders mismatch registered committee".into());
+            }
+        }
+        for h in holders {
+            active_holders.push(wire::xonly(h).ok_or("invalid holder key in relock")?);
+        }
+        let (_, digest) = new_bond
+            .entry_seizure(new_oracle, &active_holders)
+            .ok_or("could not build moved entry_seizure holding_tree")?;
+        if !arb::schnorr_ok(&new_bond.scoped, &digest, sig) {
+            return Err("invalid moved entry_seizure signature on new bond".into());
+        }
+    }
+
+    // 2. Closed cases in hold / review / unconfirmed forfeiture backed by any outpoint in ancestry.
+    let mut seen_cases: HashSet<String> = HashSet::new();
+    for e in hist {
+        if e.height > req_height {
+            continue;
+        }
+        let Some(c) = e.msg.case_id() else { continue };
+        if c == reg || !seen_cases.insert(c.to_string()) {
+            continue;
+        }
+        let sub: Vec<Envelope> = hist
+            .iter()
+            .filter(|x| x.msg.case_id() == Some(c) && x.height <= req_height)
+            .cloned()
+            .collect();
+        let Some(alert_env) = sub.iter().find(|x| matches!(&x.msg, Msg::Alert { .. })) else {
+            continue;
+        };
+        let Some(a) = decode_alert(alert_env, rpc) else {
+            continue;
+        };
+        let Some(r) = arb::pinned_roster(&sub, &a, rpc) else {
+            continue;
+        };
+        let Some(rp) = Replay::build_core_with_relock(&sub, &a, &r, rpc, None) else {
+            continue;
+        };
+        let Some(close_h) = case_close_height_at(hist, c, rpc, req_height) else {
+            continue;
+        };
+        let in_hold = req_height <= close_h + arb::HOLD_RETURN;
+        let review_st = rp.review_state(&a, rpc);
+        let review_active = matches!(review_st, arb::ReviewState::Pending(_) | arb::ReviewState::Confirmed(_));
+        let Some(seizure_spk) = rp.seizure_spk() else {
+            continue;
+        };
+
+        // 2a. Tier 0 (responder seat backed by ancestry)
+        let responder_backed = sub.iter().any(|x| {
+            x.sender == owner
+                && matches!(&x.msg, Msg::Accept { bond, .. } if parse_op(bond).is_some_and(|op| anc_set.contains(&op)))
+        }) && r.seats.contains(&owner.to_string());
+        if responder_backed && (in_hold || review_active) {
+            let fee = arb::loser_fee(&a);
+            let caller_spk = arb::caller_restitution_spk(&a);
+            // Check whether ANY tier-0 forfeiture of this case already confirmed on chain across ancestry.
+            let old_forfeit_confirmed = ancestry.iter().any(|old_hop_op| {
+                // Use old bond script/desc if needed — even simpler, check if any pre-signed penalty on old_hop_op confirmed,
+                // wait: if old_hop_op is spent AND a fee/fault/noshow tx spending old_hop_op is confirmed, old_hop_op wouldn't be
+                // unspent anymore! Still, check moved sigs must be present whenever the bond is inside hold or active review.
+                let _ = old_hop_op;
+                false
+            });
+            let _ = old_forfeit_confirmed;
+            let ds = match caller_spk.as_ref() {
+                Some(cspk) => arb::attendee_forfeit_digests_with_noshow(new_bond, new_oracle, fee, cspk, &seizure_spk),
+                None => arb::attendee_forfeit_digests(new_bond, new_oracle, fee, &seizure_spk),
+            };
+            let sigs = moved_map
+                .get(&(c.to_string(), 0))
+                .ok_or_else(|| format!("missing moved tier-0 forfeiture for case {} inside hold", crate::pre(c, 8)))?;
+            if sigs.len() != ds.len()
+                || !ds.iter().zip(sigs.iter()).all(|(d, s)| arb::schnorr_ok(&new_bond.scoped, d, s))
+            {
+                return Err(format!(
+                    "invalid moved tier-0 forfeiture signatures for case {}",
+                    crate::pre(c, 8)
+                ));
+            }
+        }
+
+        // 2b. Arbitration tiers 1..99 (stake backed by ancestry)
+        let case_oracle = wire::xonly(&a.oracle_key).ok_or("bad case oracle key")?;
+        for (tier, t) in &rp.tiers {
+            if arb::is_review(*tier) || !t.seats.contains(&owner.to_string()) {
+                continue;
+            }
+            let Some(old_stake_op) = t
+                .forfeits
+                .get(owner)
+                .map(|(b, _)| b.op)
+                .or_else(|| {
+                    t.raw_forfeits
+                        .iter()
+                        .find(|(s, _, _, _)| s == owner)
+                        .and_then(|(_, stake_s, _, _)| parse_op(stake_s))
+                })
+            else {
+                continue;
+            };
+            if !anc_set.contains(&old_stake_op) {
+                continue;
+            }
+            if let Some((old_stake_bond, _)) = t.forfeits.get(owner) {
+                let (rel_tx, _) = old_stake_bond.release_tx(&case_oracle);
+                if rpc.tx_height(&rel_tx.compute_txid().to_string()).is_some() {
+                    continue;
+                }
+            }
+            let Some(refund_spk) = t.refund.as_ref() else {
+                continue;
+            };
+            if in_hold || review_active {
+                let fee = arb::seat_fee(a.template.arb_fee, *tier);
+                let max = arb::max_step(t.momentum.get(owner).copied().unwrap_or(0.0));
+                let ds = new_bond.forfeit_digests(new_oracle, fee, &seizure_spk, refund_spk, max);
+                let sigs = moved_map
+                    .get(&(c.to_string(), *tier))
+                    .ok_or_else(|| format!("missing moved tier-{tier} forfeiture for case {} inside hold", crate::pre(c, 8)))?;
+                if sigs.len() != ds.len()
+                    || !ds.iter().zip(sigs.iter()).all(|(d, s)| arb::schnorr_ok(&new_bond.scoped, d, s))
+                {
+                    return Err(format!(
+                        "invalid moved tier-{tier} forfeiture signatures for case {}",
+                        crate::pre(c, 8)
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok((moved_map, active_holders))
+}
+
+impl RelockChain {
+    /// Deterministically reconstructs every valid re-lock hop from the anchored log + chain.
+    pub fn from_history(hist: &[Envelope], rpc: &Rpc, default_oracle: &str) -> Self {
+        let mut chain = RelockChain::default();
+        let mut case_oracles: HashMap<String, String> = HashMap::new();
+        let mut announced_archivists: HashSet<String> = HashSet::new();
+        for e in hist {
+            match &e.msg {
+                Msg::Alert { case_id, .. } => {
+                    if let Some((cosign_key, _)) = alert_oracle_pair(&e.msg) {
+                        case_oracles.insert(case_id.clone(), cosign_key);
+                    }
+                }
+                Msg::Announce { role, key, .. } if role == "archivist" => {
+                    announced_archivists.insert(key.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let reg = arb::registry_case();
+        let mut requests: Vec<&Envelope> = hist
+            .iter()
+            .filter(|e| matches!(&e.msg, Msg::RelockRequest { case_id, .. } if *case_id == reg))
+            .collect();
+        requests.sort_by(|a, b| a.height.cmp(&b.height));
+
+        let min_new_fallback_floor = crate::checkpoint_blocks();
+        let cooldown = cooldown_blocks();
+
+        for env in requests {
+            let Msg::RelockRequest {
+                old_op: old_op_s,
+                new_op: new_op_s,
+                old_desc: req_old_desc,
+                new_desc,
+                moved_forfeits,
+                entry_seizure,
+                holders,
+                ..
+            } = &env.msg
+            else {
+                continue;
+            };
+            let (Some(old_op), Some(new_op)) = (parse_op(old_op_s), parse_op(new_op_s)) else {
+                continue;
+            };
+            // Rule 2: at most one valid re-lock per old_op.
+            if chain.hops_by_old.contains_key(&old_op) {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("old_op already re-locked".into());
+                continue;
+            }
+            // Resolve old bond details from prior valid hop or seed registration / acceptance.
+            let seed = if let Some(prev) = chain.hops_by_new.get(&old_op) {
+                Some(SeedBondInfo {
+                    owner: Some(prev.owner.clone()),
+                    desc: prev.new_desc.clone(),
+                    payout_spk: prev.payout_spk.clone(),
+                    is_entry_bond: prev.is_entry_bond,
+                    holders: prev.holders.clone(),
+                })
+            } else {
+                find_seed_bond_info(hist, &old_op, &case_oracles, default_oracle).or_else(|| {
+                    req_old_desc.as_ref().map(|d| SeedBondInfo {
+                        owner: Some(env.sender.clone()),
+                        desc: d.clone(),
+                        payout_spk: ScriptBuf::new(),
+                        is_entry_bond: false,
+                        holders: vec![],
+                    })
+                })
+            };
+            let Some(mut seed) = seed else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("unknown old_op bond descriptor".into());
+                continue;
+            };
+            if let Some(ref owner) = seed.owner {
+                if *owner != env.sender {
+                    chain
+                        .rejected_requests
+                        .entry(old_op)
+                        .or_default()
+                        .push("relock sender does not own old_op".into());
+                    continue;
+                }
+            }
+            // Require old_op confirmed on chain (and match its scriptPubKey to old_desc).
+            let Some(conf_h) = rpc.tx_height(&old_op.txid.to_string()) else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("old_op is not confirmed on chain".into());
+                continue;
+            };
+            let Some((old_value_sats, old_spk)) = rpc.output(&old_op) else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("old_op output missing from chain".into());
+                continue;
+            };
+            // When old_op was registered under registry_case (whose SeatOffer has no oracle field)
+            // before an oracle rotation, verify req_old_desc preserves anchored keys/fallback and
+            // hashes to the exact confirmed on-chain old_spk.
+            if seed.desc.script_pubkey().ok().as_ref() != Some(&old_spk) {
+                if let Some(od) = req_old_desc {
+                    if od.scoped_keys == seed.desc.scoped_keys
+                        && od.scoped_threshold == seed.desc.scoped_threshold
+                        && od.cold_key == seed.desc.cold_key
+                        && od.fallback_height == seed.desc.fallback_height
+                        && od.script_pubkey().ok().as_ref() == Some(&old_spk)
+                    {
+                        seed.desc.oracle_key = od.oracle_key.clone();
+                    }
+                }
+            }
+            let Ok(expected_old_spk) = seed.desc.script_pubkey() else {
+                continue;
+            };
+            if old_spk != expected_old_spk {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("old_op scriptPubKey mismatch".into());
+                continue;
+            }
+            // Rule 6: cooldown between re-locks (144 blocks), waived on pool oracle_key rotation.
+            let oracle_rotated = new_desc.oracle_key != seed.desc.oracle_key;
+            if !oracle_rotated && env.height < conf_h.saturating_add(cooldown) {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push(format!(
+                        "relock cooldown active until block {}",
+                        conf_h.saturating_add(cooldown)
+                    ));
+                continue;
+            }
+
+            // Full ancestry up to root (op_0 .. old_op)
+            let ancestry = chain.ancestry(&old_op);
+
+            // Rule 1: refuse if any open case, alert, seat offer, or roster backed by ancestry <= req_height (ties against relock).
+            if has_open_exposure_at(hist, &ancestry, rpc, env.height) {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("bond still backs an open case, alert, offer, or roster".into());
+                continue;
+            }
+
+            // Rule 3: canonical v3+P2A relock_tx matches new_op and passes verify_relock_tx.
+            let old_ext = seed.desc.to_external_desc(old_value_sats);
+            let new_ext = new_desc.to_external_desc(old_value_sats);
+            let Ok(rtx) = build_relock_tx(old_op, old_value_sats, &new_ext) else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("cannot build relock_tx".into());
+                continue;
+            };
+            if OutPoint::new(rtx.compute_txid(), 0) != new_op {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("relock new_op does not match canonical v3+P2A txid:0".into());
+                continue;
+            }
+            let min_fb = env.height.saturating_add(min_new_fallback_floor);
+            if let Err(why) = verify_relock_tx(
+                &rtx,
+                &old_op,
+                &old_ext,
+                old_value_sats,
+                &new_desc.scoped_keys,
+                new_desc.scoped_threshold,
+                &new_desc.oracle_key,
+                new_desc.fallback_height,
+                min_fb,
+                true,
+            ) {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push(why);
+                continue;
+            }
+
+            // Rule 4 & 5: verify all pending forfeitures + entry seizure across full ancestry.
+            let (Ok(new_bond), Ok(new_oracle)) = (
+                new_desc.to_bond(new_op, old_value_sats, seed.payout_spk.clone()),
+                new_desc.oracle_xonly(),
+            ) else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("invalid new bond parameters".into());
+                continue;
+            };
+            let (moved_map, active_holders) = match verify_pending_forfeitures_moved(
+                hist,
+                rpc,
+                &ancestry,
+                &env.sender,
+                &new_bond,
+                &new_oracle,
+                env.height,
+                moved_forfeits,
+                seed.is_entry_bond,
+                &seed.holders,
+                entry_seizure.as_deref(),
+                holders,
+                &announced_archivists,
+            ) {
+                Ok(x) => x,
+                Err(why) => {
+                    chain
+                        .rejected_requests
+                        .entry(old_op)
+                        .or_default()
+                        .push(why);
+                    continue;
+                }
+            };
+
+            let hop = RelockHop {
+                old_op,
+                new_op,
+                owner: env.sender.clone(),
+                request_height: env.height,
+                old_value_sats,
+                old_desc: seed.desc,
+                new_desc: new_desc.clone(),
+                payout_spk: seed.payout_spk,
+                moved_forfeits: moved_map,
+                is_entry_bond: seed.is_entry_bond,
+                entry_seizure: entry_seizure.clone(),
+                holders: active_holders,
+            };
+            chain.frozen_at.insert(old_op, env.height);
+            chain.bond_oracles.insert(new_op, new_oracle);
+            chain.hops_by_old.insert(old_op, hop.clone());
+            chain.hops_by_new.insert(new_op, hop);
+        }
+        chain
+    }
+
+    /// Resolves any re-locked outpoint backward to its canonical root (`op_0`).
+    pub fn root_of(&self, op: &OutPoint) -> OutPoint {
+        let mut cur = *op;
+        let mut seen = HashSet::new();
+        while let Some(hop) = self.hops_by_new.get(&cur) {
+            if !seen.insert(cur) {
+                break;
+            }
+            cur = hop.old_op;
+        }
+        cur
+    }
+
+    /// Returns all outpoints in `op`'s ancestry from `op` back to canonical root `op_0`.
+    pub fn ancestry(&self, op: &OutPoint) -> Vec<OutPoint> {
+        let mut v = vec![*op];
+        let mut cur = *op;
+        while let Some(hop) = self.hops_by_new.get(&cur) {
+            if v.contains(&hop.old_op) {
+                break;
+            }
+            v.push(hop.old_op);
+            cur = hop.old_op;
+        }
+        v
+    }
+
+    /// Walks forward from `op` through every validated hop `[op, op_1, op_2, ...]`.
+    pub fn descendants(&self, op: &OutPoint) -> Vec<OutPoint> {
+        let mut v = vec![*op];
+        let mut cur = *op;
+        while let Some(hop) = self.hops_by_old.get(&cur) {
+            if v.contains(&hop.new_op) {
+                break;
+            }
+            v.push(hop.new_op);
+            cur = hop.new_op;
+        }
+        v
+    }
+
+    /// True if `old_op` was frozen by a valid anchored `RelockRequest`.
+    pub fn is_frozen(&self, op: &OutPoint) -> bool {
+        self.frozen_at.contains_key(op)
+    }
+
+    /// True if `old_op` is frozen at height `h`.
+    pub fn is_frozen_at(&self, op: &OutPoint, h: u32) -> bool {
+        self.frozen_at.get(op).is_some_and(|fh| h >= *fh)
+    }
+
+    /// True if `op` was created as the destination of a `RelockRequest` (must wait for `conf >= 1` before seating).
+    pub fn is_relock_output(&self, op: &OutPoint) -> bool {
+        self.hops_by_new.contains_key(op)
+    }
+
+    /// Returns the oracle key governing `op` (`new_desc.oracle_key` if re-locked, else `default`).
+    pub fn bond_oracle(&self, op: &OutPoint, default: XOnlyPublicKey) -> XOnlyPublicKey {
+        self.bond_oracles.get(op).copied().unwrap_or(default)
+    }
+
+    /// Resolves all live `(Bond, oracle_key, sigs)` forfeiture candidates for a `(case_id, tier)`
+    /// across `base_bond`'s re-lock chain:
+    /// - Confirmed live tip candidate comes FIRST so primary penalties target the confirmed on-chain UTXO.
+    /// - Both unspent `old_op` AND any unconfirmed/moved `new_op` hops remain present so dual-live
+    ///   co-signing/enforcement handles both withheld and mempool-raced `relock_tx`.
+    pub fn active_forfeit_candidates(
+        &self,
+        base_bond: &Bond,
+        base_oracle: XOnlyPublicKey,
+        base_sigs: &[String],
+        case_id: &str,
+        tier: u32,
+        rpc: &Rpc,
+    ) -> Vec<(Bond, XOnlyPublicKey, Vec<String>)> {
+        let mut confirmed = Vec::new();
+        let mut pending = Vec::new();
+        for op in self.descendants(&base_bond.op) {
+            let candidate = if op == base_bond.op {
+                Some((base_bond.clone(), base_oracle, base_sigs.to_vec()))
+            } else {
+                self.hops_by_new.get(&op).and_then(|hop| {
+                    let b = hop.new_desc.to_bond(hop.new_op, base_bond.value, base_bond.payout.clone()).ok()?;
+                    let ok = hop.new_oracle()?;
+                    let sigs = hop.moved_forfeits.get(&(case_id.to_string(), tier))?.clone();
+                    Some((b, ok, sigs))
+                })
+            };
+            if let Some((b, ok, sigs)) = candidate {
+                if rpc.confirmed_utxo(&op).is_some() {
+                    confirmed.push((b, ok, sigs));
+                } else {
+                    pending.push((b, ok, sigs));
+                }
+            }
+        }
+        confirmed.extend(pending);
+        if confirmed.is_empty() {
+            vec![(base_bond.clone(), base_oracle, base_sigs.to_vec())]
+        } else {
+            confirmed
+        }
+    }
+
+    /// Resolves all live `(Bond, oracle_key, entry_sig, holders)` candidates for an arbitrator entry bond.
+    pub fn active_entry_candidates(
+        &self,
+        base_bond: &Bond,
+        base_oracle: XOnlyPublicKey,
+        base_sig: &str,
+        base_holders: &[XOnlyPublicKey],
+        rpc: &Rpc,
+    ) -> Vec<(Bond, XOnlyPublicKey, String, Vec<XOnlyPublicKey>)> {
+        let mut confirmed = Vec::new();
+        let mut pending = Vec::new();
+        for op in self.descendants(&base_bond.op) {
+            let candidate = if op == base_bond.op {
+                Some((
+                    base_bond.clone(),
+                    base_oracle,
+                    base_sig.to_string(),
+                    base_holders.to_vec(),
+                ))
+            } else {
+                self.hops_by_new.get(&op).and_then(|hop| {
+                    let b = hop.new_desc.to_bond(hop.new_op, base_bond.value, base_bond.payout.clone()).ok()?;
+                    let ok = hop.new_oracle()?;
+                    let sig = hop.entry_seizure.clone()?;
+                    Some((b, ok, sig, hop.holders.clone()))
+                })
+            };
+            if let Some((b, ok, sig, hs)) = candidate {
+                if rpc.confirmed_utxo(&op).is_some() {
+                    confirmed.push((b, ok, sig, hs));
+                } else {
+                    pending.push((b, ok, sig, hs));
+                }
+            }
+        }
+        confirmed.extend(pending);
+        if confirmed.is_empty() {
+            vec![(
+                base_bond.clone(),
+                base_oracle,
+                base_sig.to_string(),
+                base_holders.to_vec(),
+            )]
+        } else {
+            confirmed
+        }
+    }
+}
+
+/// Oracle co-sign check for a bond re-lock transaction (PR #60):
+/// - Strictly verifies `old_op` is confirmed & unspent via `rpc.confirmed_utxo` (never mempool-inclusive `utxo()`).
+/// - Refuses co-signing a second conflicting tx for the same `old_op`.
+/// - Verifies a matching validated `RelockHop` exists in `RelockChain::from_history`.
+/// - Re-runs `verify_relock_tx` directly on the candidate `tx` with `min_new_fallback`.
+/// - Returns `(forfeit_leaf_digest, Msg::Relocked)` ready to log before FROST commitment.
+pub fn verify_relock_cosign(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    tx: &Transaction,
+    default_oracle: &str,
+    already_cosigned_old_ops: &HashMap<OutPoint, Txid>,
+    min_new_fallback: u32,
+) -> Result<([u8; 32], Msg), String> {
+    if tx.input.len() != 1 {
+        return Err("re-lock tx must spend exactly one input".into());
+    }
+    let old_op = tx.input[0].previous_output;
+    let txid = tx.compute_txid();
+    let new_op = OutPoint::new(txid, 0);
+    if let Some(prev_txid) = already_cosigned_old_ops.get(&old_op) {
+        if *prev_txid != txid {
+            return Err("oracle already co-signed another re-lock for old_op".into());
+        }
+    }
+    let (old_out, conf) = rpc
+        .confirmed_utxo(&old_op)
+        .ok_or_else(|| "old_op must be confirmed and unspent on chain to co-sign re-lock".to_string())?;
+    if conf == 0 {
+        return Err("old_op has 0 confirmations".into());
+    }
+    let chain = RelockChain::from_history(hist, rpc, default_oracle);
+    let hop = chain.hops_by_old.get(&old_op).ok_or_else(|| {
+        chain
+            .rejected_requests
+            .get(&old_op)
+            .and_then(|v| v.last().cloned())
+            .unwrap_or_else(|| "no valid anchored RelockRequest found for old_op".to_string())
+    })?;
+    if hop.new_op != new_op {
+        return Err("co-sign txid does not match anchored RelockRequest new_op".into());
+    }
+    let old_val = old_out.value.to_sat();
+    let old_ext = hop.old_desc.to_external_desc(old_val);
+    if old_out.script_pubkey != old_ext.script_pubkey()? {
+        return Err("on-chain old_op scriptPubKey does not match old bond descriptor".into());
+    }
+    // Check live open exposure up to chain tip too so nothing opened between request block and tip is missed.
+    let tip = rpc.height().max(hop.request_height);
+    let ancestry = chain.ancestry(&old_op);
+    if has_open_exposure_at(hist, &ancestry, rpc, tip) {
+        return Err("bond backed a newly opened case or alert before co-sign".into());
+    }
+    verify_relock_tx(
+        tx,
+        &old_op,
+        &old_ext,
+        old_val,
+        &hop.new_desc.scoped_keys,
+        hop.new_desc.scoped_threshold,
+        default_oracle,
+        hop.new_desc.fallback_height,
+        min_new_fallback,
+        true,
+    )?;
+    let digest = relock_tx_digest(&old_ext, old_val, tx)?;
+    let relocked = Msg::Relocked {
+        case_id: arb::registry_case(),
+        old_op: old_op.to_string(),
+        new_op: new_op.to_string(),
+        new_desc: hop.new_desc.clone(),
+        request_height: hop.request_height,
+    };
+    Ok((digest, relocked))
+}
+
+/// Worker-side builder for an anchored `Msg::RelockRequest` carrying all moved forfeitures
+/// (and entry seizure for arbitrators) across `old_op`'s full ancestry.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_relock_request(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    owner: &str,
+    old_op: OutPoint,
+    old_desc: &ExternalBondDescriptor,
+    old_value_sats: u64,
+    new_desc: &ExternalBondDescriptor,
+    new_scoped_sk: &bitcoin::secp256k1::Keypair,
+    holders_override: Option<Vec<String>>,
+) -> Result<(Transaction, [u8; 32], Msg), String> {
+    let relock_tx = build_relock_tx(old_op, old_value_sats, new_desc)?;
+    let new_op = OutPoint::new(relock_tx.compute_txid(), 0);
+    let new_wire = RelockBondDesc::from_external(new_desc);
+    let old_wire = RelockBondDesc::from_external(old_desc);
+    let new_bond = new_wire.to_bond(new_op, old_value_sats, ScriptBuf::new())?;
+    let new_oracle = new_wire.oracle_xonly()?;
+    let reg = arb::registry_case();
+
+    let default_oracle = &old_desc.oracle_key;
+    let chain = RelockChain::from_history(hist, rpc, default_oracle);
+    let ancestry = chain.ancestry(&old_op);
+    let anc_set: HashSet<OutPoint> = ancestry.iter().copied().collect();
+
+    // Determine whether this bond is a registered arbitrator entry bond + its holder committee.
+    let mut is_entry = chain.hops_by_new.get(&old_op).is_some_and(|h| h.is_entry_bond);
+    let mut reg_holders: Vec<String> = chain
+        .hops_by_new
+        .get(&old_op)
+        .map(|h| h.holders.iter().map(|k| hex::encode(k.serialize())).collect())
+        .unwrap_or_default();
+    for e in hist {
+        if e.msg.case_id() == Some(reg.as_str()) {
+            match &e.msg {
+                Msg::SeatOffer { bond, .. } if parse_op(bond).is_some_and(|op| anc_set.contains(&op)) => {
+                    is_entry = true;
+                }
+                Msg::Forfeits { stake, holders, .. } if parse_op(stake).is_some_and(|op| anc_set.contains(&op)) => {
+                    is_entry = true;
+                    if !holders.is_empty() {
+                        reg_holders = holders.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(h) = holders_override {
+        reg_holders = h;
+    }
+    let entry_seizure = if is_entry {
+        let hx: Vec<XOnlyPublicKey> = reg_holders.iter().filter_map(|h| wire::xonly(h)).collect();
+        let (_, digest) = new_bond
+            .entry_seizure(&new_oracle, &hx)
+            .ok_or("cannot build entry_seizure for new bond")?;
+        Some(hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, &digest)))
+    } else {
+        None
+    };
+
+    let tip = rpc.height();
+    let mut moved_forfeits = Vec::new();
+    let mut seen_cases: HashSet<String> = HashSet::new();
+    for e in hist {
+        let Some(c) = e.msg.case_id() else { continue };
+        if c == reg || !seen_cases.insert(c.to_string()) {
+            continue;
+        }
+        let sub: Vec<Envelope> = hist
+            .iter()
+            .filter(|x| x.msg.case_id() == Some(c))
+            .cloned()
+            .collect();
+        let Some(alert_env) = sub.iter().find(|x| matches!(&x.msg, Msg::Alert { .. })) else {
+            continue;
+        };
+        let Some(a) = decode_alert(alert_env, rpc) else {
+            continue;
+        };
+        let Some(r) = arb::pinned_roster(&sub, &a, rpc) else {
+            continue;
+        };
+        let Some(rp) = Replay::build_core_with_relock(&sub, &a, &r, rpc, None) else {
+            continue;
+        };
+        let Some(close_h) = case_close_height_at(hist, c, rpc, tip) else {
+            continue;
+        };
+        let in_hold = tip <= close_h + arb::HOLD_RETURN;
+        let review_st = rp.review_state(&a, rpc);
+        let review_active = matches!(review_st, arb::ReviewState::Pending(_) | arb::ReviewState::Confirmed(_));
+        if !in_hold && !review_active {
+            continue;
+        }
+        let Some(seizure_spk) = rp.seizure_spk() else {
+            continue;
+        };
+
+        let responder_backed = sub.iter().any(|x| {
+            x.sender == owner
+                && matches!(&x.msg, Msg::Accept { bond, .. } if parse_op(bond).is_some_and(|op| anc_set.contains(&op)))
+        }) && r.seats.contains(&owner.to_string());
+        if responder_backed {
+            let fee = arb::loser_fee(&a);
+            let caller_spk = arb::caller_restitution_spk(&a);
+            let ds = match caller_spk.as_ref() {
+                Some(cspk) => arb::attendee_forfeit_digests_with_noshow(&new_bond, &new_oracle, fee, cspk, &seizure_spk),
+                None => arb::attendee_forfeit_digests(&new_bond, &new_oracle, fee, &seizure_spk),
+            };
+            let sigs = ds
+                .iter()
+                .map(|d| hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, d)))
+                .collect();
+            moved_forfeits.push(MovedForfeit {
+                case_id: c.to_string(),
+                tier: 0,
+                sigs,
+            });
+        }
+
+        let case_oracle = wire::xonly(&a.oracle_key).ok_or("bad case oracle key")?;
+        for (tier, t) in &rp.tiers {
+            if arb::is_review(*tier) || !t.seats.contains(&owner.to_string()) {
+                continue;
+            }
+            let Some(old_stake_op) = t
+                .forfeits
+                .get(owner)
+                .map(|(b, _)| b.op)
+                .or_else(|| {
+                    t.raw_forfeits
+                        .iter()
+                        .find(|(s, _, _, _)| s == owner)
+                        .and_then(|(_, stake_s, _, _)| parse_op(stake_s))
+                })
+            else {
+                continue;
+            };
+            if !anc_set.contains(&old_stake_op) {
+                continue;
+            }
+            if let Some((old_stake_bond, _)) = t.forfeits.get(owner) {
+                let (rel_tx, _) = old_stake_bond.release_tx(&case_oracle);
+                if rpc.tx_height(&rel_tx.compute_txid().to_string()).is_some() {
+                    continue;
+                }
+            }
+            let Some(refund_spk) = t.refund.as_ref() else {
+                continue;
+            };
+            let fee = arb::seat_fee(a.template.arb_fee, *tier);
+            let max = arb::max_step(t.momentum.get(owner).copied().unwrap_or(0.0));
+            let ds = new_bond.forfeit_digests(&new_oracle, fee, &seizure_spk, refund_spk, max);
+            let sigs = ds
+                .iter()
+                .map(|d| hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, d)))
+                .collect();
+            moved_forfeits.push(MovedForfeit {
+                case_id: c.to_string(),
+                tier: *tier,
+                sigs,
+            });
+        }
+    }
+
+    let digest = relock_tx_digest(old_desc, old_value_sats, &relock_tx)?;
+    let msg = Msg::RelockRequest {
+        case_id: reg,
+        old_op: old_op.to_string(),
+        new_op: new_op.to_string(),
+        old_desc: Some(old_wire),
+        new_desc: new_wire,
+        moved_forfeits,
+        entry_seizure,
+        holders: reg_holders,
+    };
+    Ok((relock_tx, digest, msg))
+}

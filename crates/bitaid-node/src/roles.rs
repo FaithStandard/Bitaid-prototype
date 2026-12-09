@@ -1038,6 +1038,7 @@ fn pool_member(mut n: Node) -> i32 {
     let mut released: std::collections::HashSet<String> = Default::default();
     const RELEASE_BLOCKS: u32 = 144;
     let mut done: std::collections::HashSet<String> = Default::default();
+    let mut relocked_ops: HashMap<OutPoint, bitcoin::Txid> = HashMap::new();
     let mut stalled_once = false;
     let mut retried: std::collections::HashSet<(String, u32)> = Default::default();
     // messages to look at again later: (when, message)
@@ -1679,6 +1680,10 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                 }
             }
+            Msg::RelockRequest { .. } | Msg::Relocked { .. } => {
+                due_arb.clear();
+                later_due.clear();
+            }
             Msg::Resolve { case_id, .. } => {
                 let valid = alerts.get(case_id).is_some_and(|a| a.caller == s)
                     || rosters.get(case_id).is_some_and(|r| r.seats.contains(&s));
@@ -1825,11 +1830,20 @@ fn pool_member(mut n: Node) -> i32 {
                     // an acceptance not yet seen here: look again shortly
                     later!();
                 }
+                let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
                 if let Err(e) = case::check_roster(
                     a,
                     &r,
                     acc,
-                    |op| n.rpc.utxo(op),
+                    |op| {
+                        if rc.is_frozen(op) {
+                            return None;
+                        }
+                        if rc.is_relock_output(op) {
+                            return n.rpc.confirmed_utxo(op).map(|x| x.0);
+                        }
+                        n.rpc.utxo(op)
+                    },
                     n.rpc.height(),
                     case::exposure_bond(a, crate::sats(BOND_FLOOR)),
                     fallback_blocks() / 2,
@@ -1945,10 +1959,11 @@ fn pool_member(mut n: Node) -> i32 {
                     )),
                     _ => {}
                 }
-                // a bond backs one open case at a time: a second pre-signed forfeiture of the same
-                // output would be void once the first is taken (review N6)
+                // a bond backs one open case at a time (resolved to canonical root op_0 across re-locks, PR #60):
+                // a second pre-signed forfeiture of the same output would be void once the first is taken (review N6)
                 let busy = r.seats.iter().any(|w| {
                     let Some(mine_b) = acc.get(w).map(|x| x.bond.clone()) else { return false };
+                    let mine_root = OutPoint::from_str(&mine_b).ok().map(|op| rc.root_of(&op));
                     accepted.iter().any(|(other, m)| {
                         other != case_id
                             && cosigned.contains(other)
@@ -1960,7 +1975,11 @@ fn pool_member(mut n: Node) -> i32 {
                                     && due_arb.get(other).is_some_and(|l| {
                                         l.iter().any(|x| n.rpc.confirmations(&x.0) == 0)
                                     })))
-                            && m.values().any(|x| x.bond == mine_b)
+                            && m.values().any(|x| {
+                                x.bond == mine_b
+                                    || mine_root.is_some()
+                                        && OutPoint::from_str(&x.bond).ok().map(|op| rc.root_of(&op)) == mine_root
+                            })
                     })
                 });
                 if busy {
@@ -1994,6 +2013,96 @@ fn pool_member(mut n: Node) -> i32 {
                 tx,
                 input,
             } => {
+                if *case_id == arb::registry_case() {
+                    let Ok(t) = deserialize_hex::<Transaction>(tx) else {
+                        continue;
+                    };
+                    if *input != 0 || crate::ledger::record_of(&t).is_some() {
+                        n.log("re-lock co-signature refused: invalid input or unexpected OP_RETURN");
+                        continue;
+                    }
+                    let key = (case_id.clone(), *session);
+                    let d = if let Some((d, _)) = approved
+                        .get(&(case_id.clone(), t.compute_txid(), *input))
+                        .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS)
+                    {
+                        *d
+                    } else {
+                        let old_op_opt = t.input.first().map(|i| i.previous_output);
+                        let req_h = old_op_opt.and_then(|oop| {
+                            n.history.iter().rev().find_map(|e| match &e.msg {
+                                Msg::RelockRequest { case_id: rc_id, old_op, .. }
+                                    if *rc_id == *case_id && OutPoint::from_str(old_op).ok() == Some(oop) =>
+                                {
+                                    Some(e.height)
+                                }
+                                _ => None,
+                            })
+                        });
+                        if let Some(rh) = req_h {
+                            if n.rpc.height() < rh || n.unexplained_anchors(rh.saturating_sub(16), rh) > 0 {
+                                n.log(&format!("re-lock co-sign deferred until block {rh} replays cleanly"));
+                                later!();
+                            }
+                        }
+                        match crate::relock::verify_relock_cosign(
+                            &n.history,
+                            &n.rpc,
+                            &t,
+                            &okey,
+                            &relocked_ops,
+                            n.rpc.height() + fallback_blocks() / 2,
+                        ) {
+                            Ok((d, relocked_msg)) => {
+                                let old_op = t.input[0].previous_output;
+                                relocked_ops.entry(old_op).or_insert_with(|| t.compute_txid());
+                                n.send_case(case_id, &[], relocked_msg, false);
+                                n.log(&format!(
+                                    "co-signing bond re-lock {} -> {}",
+                                    old_op,
+                                    OutPoint::new(t.compute_txid(), 0)
+                                ));
+                                d
+                            }
+                            Err(why) => {
+                                n.log(&format!("re-lock co-signature refused: {why}"));
+                                continue;
+                            }
+                        }
+                    };
+                    approved.insert((case_id.clone(), t.compute_txid(), *input), (d, n.tip()));
+                    if let Some(prev) = digests.get(&key) {
+                        if *prev != d {
+                            n.log("co-signature refused: this session is already for another transaction");
+                            continue;
+                        }
+                        if let Some(commitment) = session_commits.get(&key).cloned() {
+                            n.send_case(
+                                case_id,
+                                std::slice::from_ref(&s),
+                                Msg::PoolCommit { case_id: case_id.clone(), session: *session, member: me, commitment },
+                                false,
+                            );
+                        }
+                        continue;
+                    }
+                    digests.insert(key.clone(), d);
+                    let (nonces, commitment) = m.commit();
+                    session_commits.insert(key, commitment.clone());
+                    sessions.insert((case_id.clone(), *session), nonces);
+                    n.send_case(
+                        case_id,
+                        std::slice::from_ref(&s),
+                        Msg::PoolCommit {
+                            case_id: case_id.clone(),
+                            session: *session,
+                            member: me,
+                            commitment,
+                        },
+                        false,
+                    );
+                    continue;
+                }
                 let (Some(a), Some(r)) = (alerts.get(case_id), rosters.get(case_id)) else {
                     continue;
                 };
@@ -2018,15 +2127,24 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 }
                 if is_incident && !cosigned.contains(case_id) {
-                    // checked again now, not only when the roster came: a bond spent or a fallback
-                    // come near since then would leave pots no bond answers for
+                    // checked again now, not only when the roster came: a bond spent, frozen by re-lock,
+                    // or a fallback come near since then would leave pots no bond answers for
                     let tip = n.rpc.height();
                     let empty = HashMap::new();
+                    let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
                     let again = case::check_roster(
                         a,
                         r,
                         accepted.get(case_id).unwrap_or(&empty),
-                        |op| n.rpc.utxo(op),
+                        |op| {
+                            if rc.is_frozen(op) {
+                                return None;
+                            }
+                            if rc.is_relock_output(op) {
+                                return n.rpc.confirmed_utxo(op).map(|x| x.0);
+                            }
+                            n.rpc.utxo(op)
+                        },
                         roster_at.get(case_id).copied().unwrap_or(tip).min(tip),
                         case::exposure_bond(a, crate::sats(BOND_FLOOR)),
                         fallback_blocks() / 2,
@@ -2061,7 +2179,15 @@ fn pool_member(mut n: Node) -> i32 {
                             let ok = (|| {
                                 let acc = acc_map.get(*w)?;
                                 let op: OutPoint = acc.bond.parse().ok()?;
-                                let value = n.rpc.utxo(&op)?.value.to_sat();
+                                if rc.is_frozen(&op) {
+                                    return None;
+                                }
+                                let u = if rc.is_relock_output(&op) {
+                                    n.rpc.confirmed_utxo(&op)?.0
+                                } else {
+                                    n.rpc.utxo(&op)?
+                                };
+                                let value = u.value.to_sat();
                                 let b = arb::Bond {
                                     op,
                                     value,
@@ -2070,7 +2196,11 @@ fn pool_member(mut n: Node) -> i32 {
                                     fallback: acc.bond_fallback,
                                     payout: bitcoin::ScriptBuf::from_hex(&acc.payout_spk).ok()?,
                                 };
-                                let ds = arb::attendee_forfeit_digests_for_case(a, &b, &wire::xonly(&a.oracle_key)?, fee, seizure.as_ref()?);
+                                let case_oracle = wire::xonly(&a.oracle_key)?;
+                                if u.script_pubkey != b.tree(&case_oracle).script_pubkey() {
+                                    return None;
+                                }
+                                let ds = arb::attendee_forfeit_digests_for_case(a, &b, &case_oracle, fee, seizure.as_ref()?);
                                 n.history.iter().rev().find_map(|e| match &e.msg {
                                     Msg::Forfeits { case_id: cc, tier: 0, sigs, .. }
                                         if cc == case_id && e.sender == **w && sigs.len() == ds.len() =>
@@ -2158,14 +2288,19 @@ fn pool_member(mut n: Node) -> i32 {
                     // after the case is final: a forfeiture or the seizure distribution, only if this
                     // member's own replay of the log calls for exactly that transaction
                     let tip = n.tip();
+                    let id = t.compute_txid();
+                    let missing_from_cache = due_arb
+                        .get(case_id)
+                        .is_none_or(|l| !l.iter().any(|x| x.0 == id && x.1 == *input as usize))
+                        && due_arb_at.get(case_id).is_none_or(|h| tip > *h);
                     if !due_arb.contains_key(case_id)
                         || due_arb_at.get(case_id).is_none_or(|h| tip > h + REUSE_BLOCKS)
+                        || missing_from_cache
                     {
                         let list = arb_due(&n, a, r);
                         due_arb.insert(case_id.clone(), list);
                         due_arb_at.insert(case_id.clone(), tip);
                     }
-                    let id = t.compute_txid();
                     match due_arb[case_id]
                         .iter()
                         .find(|x| x.0 == id && x.1 == *input as usize)
@@ -2277,7 +2412,7 @@ fn pool_member(mut n: Node) -> i32 {
                 package,
             } => {
                 let (Some(_), Some(d)) = (
-                    alerts.get(case_id),
+                    alerts.get(case_id).map(|_| ()).or_else(|| (*case_id == arb::registry_case()).then_some(())),
                     digests.get(&(case_id.clone(), *session)),
                 ) else {
                     continue;
@@ -2455,9 +2590,18 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 };
                 let secp = Secp256k1::verification_only();
+                let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
+                let op_parsed = OutPoint::from_str(bond).ok();
                 let ok = (|| {
-                    let op = OutPoint::from_str(bond).ok()?;
-                    let u = n.rpc.utxo(&op)?;
+                    let op = op_parsed?;
+                    if rc.is_frozen(&op) {
+                        return None;
+                    }
+                    let u = if rc.is_relock_output(&op) {
+                        n.rpc.confirmed_utxo(&op)?.0
+                    } else {
+                        n.rpc.utxo(&op)?
+                    };
                     let t = outputs::bond(
                         &secp,
                         &wire::xonly(bond_scoped)?,
@@ -2478,12 +2622,17 @@ fn pool_member(mut n: Node) -> i32 {
                     .then_some(())
                 })()
                 .is_some();
-                // one offer per bond per tier, the first (as the replay and the escalator count them)
+                // one offer per bond root per tier, the first (as the replay and the escalator count them)
                 let m = offers.entry((case_id.clone(), *tier)).or_default();
                 if m.contains_key(&s) {
                     continue;
                 }
-                let dup = m.values().any(|x| x.3 == *bond);
+                let root_op = op_parsed.map(|op| rc.root_of(&op));
+                let dup = m.values().any(|x| {
+                    x.3 == *bond
+                        || root_op.is_some()
+                            && OutPoint::from_str(&x.3).ok().map(|o| rc.root_of(&o)) == root_op
+                });
                 m.insert(s.clone(), (ok && !dup, payout_spk.clone(), env.height, bond.clone()));
             }
             Msg::Seated {
@@ -5328,6 +5477,7 @@ fn arb_due(n: &Node, a: &Alerted, r: &Rostered) -> Vec<(bitcoin::Txid, usize, [u
             }
         }
     }
+    out.extend(rp.alternate_forfeit_due());
     out
 }
 

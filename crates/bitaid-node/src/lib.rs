@@ -199,6 +199,7 @@ pub mod scene;
 pub mod secrets;
 pub mod external_bond;
 pub mod home_policy;
+pub mod relock;
 pub mod settle;
 pub mod wire;
 

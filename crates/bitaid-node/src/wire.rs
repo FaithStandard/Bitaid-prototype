@@ -187,6 +187,25 @@ impl Ballot {
     }
 }
 
+/// Full public bond descriptor recorded on chain/log when a bond is re-locked (PR #60, B.1).
+/// Allows verifiers to rebuild `bond_with(...)` and Taproot control blocks even after scoped-key or oracle rotation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelockBondDesc {
+    pub scoped_keys: Vec<Hex32>,
+    pub scoped_threshold: usize,
+    pub cold_key: Hex32,
+    pub oracle_key: Hex32,
+    pub fallback_height: u32,
+}
+
+/// One pending case forfeiture re-signed against the new bond outpoint during a re-lock (PR #60, B.1).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MovedForfeit {
+    pub case_id: Hex32,
+    pub tier: u32,
+    pub sigs: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Msg {
     /// A service announcing itself: the oracle its attestation key, an archivist its Blossom URL.
@@ -740,6 +759,31 @@ pub enum Msg {
         ok: bool,
         detail: String,
     },
+    /// Anchored bond re-lock request (PR #60, B.1): atomically freezes `old_op` for new cases/offers
+    /// from the anchoring block onward, commits `new_desc`, and carries re-signed moved forfeitures
+    /// for all pending cases/tiers + entry-bond seizure (if arbitrator). Timed: anchored on chain.
+    RelockRequest {
+        case_id: Hex32,
+        old_op: String,
+        new_op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_desc: Option<RelockBondDesc>,
+        new_desc: RelockBondDesc,
+        #[serde(default)]
+        moved_forfeits: Vec<MovedForfeit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry_seizure: Option<String>,
+        #[serde(default)]
+        holders: Vec<Hex32>,
+    },
+    /// Oracle pool's log record written when a valid `RelockRequest` passes verification before co-signing.
+    Relocked {
+        case_id: Hex32,
+        old_op: String,
+        new_op: String,
+        new_desc: RelockBondDesc,
+        request_height: u32,
+    },
 }
 
 /// Hard bounds on `LightAsk` / `LightAnswer` payloads so a hostile peer cannot exhaust memory or
@@ -921,7 +965,11 @@ impl Msg {
     /// a pointer to its posting, which the chain already times.
     pub fn timed(&self) -> bool {
         match self {
-            Msg::SeatOffer { .. } | Msg::VerdictCommit { .. } | Msg::ReviewAnswer { .. } | Msg::Flag { .. } => true,
+            Msg::SeatOffer { .. }
+            | Msg::VerdictCommit { .. }
+            | Msg::ReviewAnswer { .. }
+            | Msg::Flag { .. }
+            | Msg::RelockRequest { .. } => true,
             // the attending vote (§9): a ballot's commitment and its reveal each count within a
             // window the chain measures from resolution (on-scene majority, post-arrival caller
             // safe, or template endpoint); on-scene arrival and resolution are anchored too (§11.5)
@@ -1007,6 +1055,8 @@ impl Msg {
             Msg::LightAnswer { .. } => "light-answer",
             Msg::PairRequest { .. } => "pair-request",
             Msg::PairReply { .. } => "pair-reply",
+            Msg::RelockRequest { .. } => "relock-request",
+            Msg::Relocked { .. } => "relocked",
         }
     }
     pub fn case_id(&self) -> Option<&str> {
@@ -1069,7 +1119,9 @@ impl Msg {
             | Msg::Flag { case_id, .. }
             | Msg::ReviewSeats { case_id, .. }
             | Msg::SeizureRequest { case_id, .. }
-            | Msg::SeizureSig { case_id, .. } => Some(case_id),
+            | Msg::SeizureSig { case_id, .. }
+            | Msg::RelockRequest { case_id, .. }
+            | Msg::Relocked { case_id, .. } => Some(case_id),
         }
     }
 }
@@ -1134,7 +1186,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {
