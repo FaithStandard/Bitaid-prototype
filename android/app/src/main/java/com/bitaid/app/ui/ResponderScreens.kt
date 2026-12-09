@@ -270,7 +270,8 @@ fun ResponderHomeBody(
         val ctx = LocalContext.current
         val qrBitmap = remember(b.address, b.sats) {
             runCatching {
-                val uri = "bitcoin:${b.address}?amount=${"%.8f".format(b.sats / 1e8)}"
+                // BIP21 needs a dot decimal whatever the phone's language
+                val uri = "bitcoin:${b.address}?amount=${java.math.BigDecimal.valueOf(b.sats, 8).toPlainString()}"
                 val matrix = QRCodeWriter().encode(uri, BarcodeFormat.QR_CODE, 220, 220)
                 Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565).apply {
                     for (x in 0 until matrix.width) {

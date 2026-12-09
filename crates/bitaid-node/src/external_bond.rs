@@ -51,6 +51,7 @@ pub const P2A_SCRIPT_HEX: &str = "51024e73";
 #[allow(clippy::too_many_arguments)]
 pub fn verify_relock_tx(
     tx: &bitcoin::Transaction,
+    old_outpoint: &bitcoin::OutPoint,
     old_bond: &ExternalBondDescriptor,
     old_value_sats: u64,
     new_scoped_keys: &[String],
@@ -62,6 +63,11 @@ pub fn verify_relock_tx(
 ) -> Result<(), String> {
     if !hold_clear {
         return Err("bond hold or review still active".into());
+    }
+    // Exactly one input, the old bond itself. Otherwise a second bond of the same owner, co-signed
+    // against this same check, could be spent alongside into one output and its value burnt as fee.
+    if tx.input.len() != 1 || tx.input[0].previous_output != *old_outpoint {
+        return Err("re-lock tx must spend exactly the old bond outpoint and nothing else".into());
     }
     if new_fallback_height < min_new_fallback {
         return Err(format!(
@@ -301,11 +307,22 @@ mod tests {
         assert_eq!(pub_desc.matches(&expected_key).count(), 2, "origin must appear in cold+oracle and fallback leaves");
     }
 
+    fn old_op() -> bitcoin::OutPoint {
+        bitcoin::OutPoint { txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([7u8; 32])), vout: 0 }
+    }
+
     fn dummy_relock_tx(version: i32, outs: Vec<(u64, ScriptBuf)>) -> bitcoin::Transaction {
+        dummy_relock_tx_in(version, vec![old_op()], outs)
+    }
+
+    fn dummy_relock_tx_in(version: i32, ins: Vec<bitcoin::OutPoint>, outs: Vec<(u64, ScriptBuf)>) -> bitcoin::Transaction {
         bitcoin::Transaction {
             version: bitcoin::transaction::Version(version),
             lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![],
+            input: ins
+                .into_iter()
+                .map(|previous_output| bitcoin::TxIn { previous_output, ..Default::default() })
+                .collect(),
             output: outs
                 .into_iter()
                 .map(|(s, spk)| bitcoin::TxOut {
@@ -343,11 +360,11 @@ mod tests {
         let spk = new_desc.script_pubkey().unwrap();
 
         let tx1 = dummy_relock_tx(2, vec![(1_000_000, spk.clone())]);
-        assert!(verify_relock_tx(&tx1, &old, 1_000_000, &new_scoped, 2, &new_oracle, 1_002_560, 1_000_000, true).is_ok());
+        assert!(verify_relock_tx(&tx1, &old_op(), &old, 1_000_000, &new_scoped, 2, &new_oracle, 1_002_560, 1_000_000, true).is_ok());
 
         let p2a = ScriptBuf::from_hex(P2A_SCRIPT_HEX).unwrap();
         let tx_v3 = dummy_relock_tx(3, vec![(1_000_000, spk), (0, p2a)]);
-        assert!(verify_relock_tx(&tx_v3, &old, 1_000_000, &new_scoped, 2, &new_oracle, 1_002_560, 1_000_000, true).is_ok());
+        assert!(verify_relock_tx(&tx_v3, &old_op(), &old, 1_000_000, &new_scoped, 2, &new_oracle, 1_002_560, 1_000_000, true).is_ok());
     }
 
     #[test]
@@ -377,7 +394,7 @@ mod tests {
             cold_origin: None,
         };
         let tx_swap = dummy_relock_tx(2, vec![(1_000_000, swapped.script_pubkey().unwrap())]);
-        assert!(verify_relock_tx(&tx_swap, &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
+        assert!(verify_relock_tx(&tx_swap, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
 
         // Valid cold key, but value shaved by 1,000 sats
         let valid = ExternalBondDescriptor {
@@ -386,10 +403,19 @@ mod tests {
         };
         let valid_spk = valid.script_pubkey().unwrap();
         let tx_shave = dummy_relock_tx(2, vec![(999_000, valid_spk.clone())]);
-        assert!(verify_relock_tx(&tx_shave, &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
+        assert!(verify_relock_tx(&tx_shave, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
 
         // Inside hold refused even with full value and same cold key
-        let tx_hold = dummy_relock_tx(2, vec![(1_000_000, valid_spk)]);
-        assert!(verify_relock_tx(&tx_hold, &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, false).is_err());
+        let tx_hold = dummy_relock_tx(2, vec![(1_000_000, valid_spk.clone())]);
+        assert!(verify_relock_tx(&tx_hold, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, false).is_err());
+
+        // A second input (e.g. another bond of the same owner) spent alongside: refused, else its
+        // value could be burnt as fee while this check passes for each input.
+        let other = bitcoin::OutPoint { vout: 1, ..old_op() };
+        let tx_two = dummy_relock_tx_in(2, vec![old_op(), other], vec![(1_000_000, valid_spk.clone())]);
+        assert!(verify_relock_tx(&tx_two, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
+        // Spending some other outpoint: refused.
+        let tx_wrong = dummy_relock_tx_in(2, vec![other], vec![(1_000_000, valid_spk)]);
+        assert!(verify_relock_tx(&tx_wrong, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
     }
 }

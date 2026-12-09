@@ -9681,10 +9681,18 @@ fn responder(mut n: Node) -> i32 {
                     }
                 };
                 let home_arg = arg("--bond-home-key").or_else(|| crate::config::var("BITAID_BOND_HOME_KEY").ok());
-                let (scoped_keys, scoped_threshold) = match home_arg.as_deref().and_then(|s| wire::xonly(s.trim())) {
-                    Some(hx) => (vec![sc_xo.to_string(), hx.to_string()], 2),
-                    None => (vec![sc_xo.to_string()], 1),
-                };
+                // 2-of-2 (phone + Home Node) is the target, but acceptance, the roster's bond check and
+                // forfeiture pre-signing still assume one scoped key: a 2-of-2 bond would be funded and
+                // then never seated. Refuse it until those carry the policy.
+                if home_arg.is_some() {
+                    n.check(
+                        "bond descriptor",
+                        false,
+                        "--bond-home-key: 2-of-2 bonds are not yet accepted by acceptance/roster/forfeitures; not creating a bond that could never be seated",
+                    );
+                    return n.summary();
+                }
+                let (scoped_keys, scoped_threshold) = (vec![sc_xo.to_string()], 1);
                 let cold_origin = arg("--bond-cold-origin")
                     .or_else(|| crate::config::var("BITAID_BOND_COLD_ORIGIN").ok())
                     .map(|s| s.trim().to_string())
