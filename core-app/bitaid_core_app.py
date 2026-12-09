@@ -870,7 +870,6 @@ echo "BITAID_NODE_BUILT"
             "kdf": "",
             "account_index": 0,
             "next_index": 0,
-            "quick_exit_armed": False,
             "queue_left": 0,
             "next_address": "",
             "updated_at": 0,
@@ -888,7 +887,6 @@ echo "BITAID_NODE_BUILT"
                         "account_index": int(loaded.get("account_index", 0)),
                         "next_index": int(loaded.get("next_index", 0)),
                         "desc_fp": str(loaded.get("desc_fp", "")),
-                        "quick_exit_armed": has_ct,
                         "updated_at": int(loaded.get("updated_at", 0)),
                     })
             except Exception:
@@ -1061,16 +1059,16 @@ echo "BITAID_NODE_BUILT"
                 env = json.loads(out.strip())
                 if env.get("ct_b64") and env.get("tag_b64"):
                     if not passphrase or decrypt_payout_blob(env, passphrase) is None:
-                        return False, "Passphrase verification failed — enter your payout encryption passphrase (or hardware key) to authorize unpair + quick-exit."
+                        return False, "Local lock password verification failed — enter your local lock password to authorize unpair."
             except Exception:
                 pass
         is_caller = str(role).strip().lower() == "caller"
         if is_caller:
-            log_msg = "LOST_PHONE_SWEEP (caller): phone unpaired; funding outputs sweep to own-wallet payout address when no case is open"
-            reply = "Phone unpaired. Your caller funding outputs will sweep to your own-wallet payout address once no case is open. Online phone will be notified."
+            log_msg = "LOST_PHONE_UNPAIRED (caller): phone unpaired; withdraw idle funding output with your cold wallet once no case is open"
+            reply = "Phone unpaired immediately. Withdraw any idle funding output with your cold wallet once no case is open."
         else:
-            log_msg = "LOST_PHONE_REKEY (responder): phone unpaired; bond re-keyed to fresh keys (same seizure terms, stays locked until 90-day hold ends; reaches payout address only after hold)"
-            reply = "Phone unpaired. Moves your bond to new keys (it stays locked until the 90-day hold ends, under the same seizure terms) — reaches your payout address only after the hold. Online phone will be notified."
+            log_msg = "LOST_PHONE_UNPAIRED (responder): phone unpaired; bond stays locked under cold key — withdraw with cold wallet after 90-day hold and fund fresh bond with replacement device"
+            reply = "Phone unpaired immediately. Hot devices cannot exit your bond alone: withdraw with your cold wallet after the 90-day hold (and open a fresh bond with your replacement device)."
         # Clear all paired keys in own.keys and log a loud LOST_PHONE event for audit & online phone notification.
         cmd = (
             'mkdir -p "$HOME/.bitaid-home" && : > "$HOME/.bitaid-home/own.keys" && '
@@ -1092,6 +1090,7 @@ echo "BITAID_NODE_BUILT"
             "p_home": "",
             "p_phone": "",
             "p_cold": "",
+            "cold_origin": "",
             "p_oracle": "",
             "fallback_height": 0,
             "fallback_descriptor": "",
@@ -1116,7 +1115,7 @@ echo "BITAID_NODE_BUILT"
                 try:
                     bd = json.loads(blob)
                     if isinstance(bd, dict):
-                        for k in ("address", "p_cold", "p_oracle", "fallback_descriptor"):
+                        for k in ("address", "p_cold", "cold_origin", "p_oracle", "fallback_descriptor"):
                             if bd.get(k):
                                 out[k] = str(bd[k])
                         if bd.get("fallback_height"):

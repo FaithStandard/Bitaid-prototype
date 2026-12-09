@@ -9680,14 +9680,32 @@ fn responder(mut n: Node) -> i32 {
                         xo(&cold_sc).to_string()
                     }
                 };
+                let home_arg = arg("--bond-home-key").or_else(|| crate::config::var("BITAID_BOND_HOME_KEY").ok());
+                // 2-of-2 (phone + Home Node) is the target, but acceptance, the roster's bond check and
+                // forfeiture pre-signing still assume one scoped key: a 2-of-2 bond would be funded and
+                // then never seated. Refuse it until those carry the policy.
+                if home_arg.is_some() {
+                    n.check(
+                        "bond descriptor",
+                        false,
+                        "--bond-home-key: 2-of-2 bonds are not yet accepted by acceptance/roster/forfeitures; not creating a bond that could never be seated",
+                    );
+                    return n.summary();
+                }
+                let (scoped_keys, scoped_threshold) = (vec![sc_xo.to_string()], 1);
+                let cold_origin = arg("--bond-cold-origin")
+                    .or_else(|| crate::config::var("BITAID_BOND_COLD_ORIGIN").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let created = crate::external_bond::ExternalBondDescriptor {
-                    scoped_keys: vec![sc_xo.to_string()],
-                    scoped_threshold: 1,
+                    scoped_keys,
+                    scoped_threshold,
                     cold_key: cold_hex,
                     oracle_key: wire::xonly(&okey).map(|x| x.to_string()).unwrap_or_else(|| okey.clone()),
                     fallback_height: tip_now + fallback_blocks(),
                     sats: amt("--bond", RESPONDER_BOND),
                     scoped_secret_hex: Some(hex::encode(sc.serialize())),
+                    cold_origin,
                 };
                 if let Err(e) = created.save(&secret_name, &fallback_path) {
                     n.check("bond descriptor", false, &format!("save failed: {e}"));
@@ -9732,6 +9750,8 @@ fn responder(mut n: Node) -> i32 {
                 let pub_meta = serde_json::json!({
                     "address": bond_addr,
                     "p_cold": desc.cold_key,
+                    "cold_origin": desc.cold_origin,
+                    "scoped_threshold": desc.scoped_threshold,
                     "p_oracle": desc.oracle_key,
                     "fallback_height": bf,
                     "fallback_descriptor": fb_desc,
@@ -9743,6 +9763,7 @@ fn responder(mut n: Node) -> i32 {
 
         let explicit_op: Option<OutPoint> = arg("--bond-outpoint").and_then(|s| s.parse().ok());
         let mut emitted_wait = false;
+        let wait_started = Instant::now();
         let op = loop {
             if crate::commands::pending(|c| matches!(c, crate::commands::Command::OffDuty)) {
                 n.log("OffDuty requested while awaiting external bond funding");
@@ -9771,7 +9792,14 @@ fn responder(mut n: Node) -> i32 {
                     fallback_descriptor: fb_desc.clone(),
                 });
             }
-            for _ in 0..12 {
+            // Poll every 3 s for the first minute (fast regtest UX), then back off to 30 s so
+            // `scantxoutset` doesn't churn signet/mainnet bitcoind.
+            let poll_ticks = if wait_started.elapsed() < Duration::from_secs(60) {
+                12
+            } else {
+                120
+            };
+            for _ in 0..poll_ticks {
                 if crate::commands::pending(|c| matches!(c, crate::commands::Command::OffDuty)) {
                     return 0;
                 }
