@@ -759,7 +759,7 @@
             Keys &amp; fallback height will appear here once paired with your phone, payout xpub, and pool Oracle key.
           </div>
           <div style="font-size:11px;color:var(--muted);margin-bottom:8px;">
-            <strong>Unilateral 365-day fallback recovery:</strong> The fallback leaf (<code>after(h) &amp; pk(P_cold)</code>) is a custom tapscript spend. Sparrow cannot spend custom tapscript leaves today; import the public descriptor below into Bitcoin Core (or any miniscript-capable wallet) to recover with your own cold key without Bitaid.
+            <strong>Unilateral 365-day fallback recovery:</strong> The fallback leaf (<code>after(h) &amp; pk(P_cold)</code>) is a custom tapscript spend. Sparrow cannot spend custom tapscript leaves today; import the public descriptor below into Bitcoin Core (or any miniscript-capable wallet) to recover with your own cold key without Bitaid. If Bitcoin Core says the sweep is incomplete right at the fallback height, wait a few blocks (anti-fee-sniping sets <code>nLockTime</code> slightly below the tip).
           </div>
           <div id="bondFallbackDescBox" style="display:none;" class="kv">
             <div><div class="kv-k">Public Fallback Recovery Descriptor (Bitcoin Core)</div><div class="kv-v" id="bondFallbackDesc" style="font-size:10px;">—</div></div>

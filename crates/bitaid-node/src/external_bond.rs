@@ -30,6 +30,9 @@ pub struct ExternalBondDescriptor {
     pub fallback_height: u32,
     /// Minimum bond value in sats (e.g. `1_000_000` = 0.01 BTC responder floor).
     pub sats: u64,
+    /// Persisted scoped secret scalar hex for this responder bond (never exported in public JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_secret_hex: Option<String>,
 }
 
 fn parse_xonly(hex_str: &str, label: &str) -> Result<XOnlyPublicKey, String> {
@@ -122,6 +125,25 @@ impl ExternalBondDescriptor {
         Ok(val)
     }
 
+    /// Verifies an externally funded outpoint via the light client (`ChainSource::verified_utxo`):
+    /// confirmed, unspent, PoW + Merkle-proven, matching `bond_with(...)`, and `>= self.sats`.
+    pub fn verify_outpoint_light(
+        &self,
+        light: &dyn crate::light_client::ChainSource,
+        op: &OutPoint,
+    ) -> Result<u64, String> {
+        let expected_spk = self.script_pubkey()?;
+        let out = light.verified_utxo(op)?;
+        if out.script_pubkey != expected_spk {
+            return Err("outpoint script_pubkey does not match Taproot bond contract".into());
+        }
+        let val = out.value.to_sat();
+        if val < self.sats {
+            return Err(format!("bond value {val} sats is below required {} sats", self.sats));
+        }
+        Ok(val)
+    }
+
     pub fn load(secret_name: &str, fallback_path: &str) -> Result<Option<Self>, String> {
         let Some(raw) = crate::secrets::read(secret_name, fallback_path).map_err(|e| e.to_string())? else {
             return Ok(None);
@@ -158,6 +180,7 @@ mod tests {
             oracle_key: test_xonly(0x44),
             fallback_height: 950_000,
             sats: 1_000_000,
+            scoped_secret_hex: None,
         };
         let a1 = desc.address(Network::Regtest).expect("regtest p2tr address");
         let a2 = desc.address(Network::Regtest).expect("deterministic recompute");
@@ -180,6 +203,7 @@ mod tests {
             oracle_key: test_xonly(0x44),
             fallback_height: 100,
             sats: 1_000_000,
+            scoped_secret_hex: None,
         };
         assert!(bad.build_tree().is_err());
     }

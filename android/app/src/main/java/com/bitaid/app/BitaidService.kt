@@ -338,6 +338,11 @@ class BitaidService : Service() {
             if (cfg.coreKey.isNotBlank()) {
                 put("BITAID_CHAIN", "core")
                 put("BITAID_CORE_KEY", cfg.coreKey.trim())
+                val isPairedHome = getSharedPreferences("bitaid_ui_prefs", Context.MODE_PRIVATE)
+                    .getBoolean("phone_paired", false)
+                if (isPairedHome) {
+                    put("BITAID_OWN_CORE", "1")
+                }
                 if (cfg.peerOnion.isNotBlank()) {
                     put("BITAID_CORE_PEER", cfg.peerOnion.trim())
                 }
