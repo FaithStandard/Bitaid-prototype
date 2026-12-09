@@ -510,6 +510,19 @@ class BitaidService : Service() {
                                 approximate = isApprox,
                             )
                         }
+                        "BondNeedsFunding" -> {
+                            // The bond is the user's to fund from their own wallet: show where and how much.
+                            runCatching {
+                                val o = JSONObject(json)
+                                val addr = o.optString("address")
+                                val sats = o.optLong("sats")
+                                val note = "[app] Fund your responder bond: send $sats sats to $addr (fallback height ${o.optLong("fallback_height")})"
+                                BitaidState.update { cur ->
+                                    cur.copy(statusDetail = "Waiting for your bond: $sats sats to $addr", logs = (cur.logs + note).takeLast(300))
+                                }
+                                updateNotification("Fund your bond to go on duty — $sats sats")
+                            }
+                        }
                         "AlertWithdrawn" -> {
                             ringingCaseId = null
                             EmergencyAlarm.stop(this@BitaidService)

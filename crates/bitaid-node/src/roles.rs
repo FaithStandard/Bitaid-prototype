@@ -9653,17 +9653,31 @@ fn responder(mut n: Node) -> i32 {
             Ok(None) => {
                 let sc = random_scalar();
                 let sc_xo = xo(&sc);
-                let cold_hex = match arg("--bond-cold-key") {
-                    Some(ck) => match wire::xonly(&ck) {
+                // The cold key must be the user's own wallet key (their fallback and withdrawal path).
+                let cold_arg = arg("--bond-cold-key").or_else(|| crate::config::var("BITAID_BOND_COLD_KEY").ok());
+                let cold_hex = match cold_arg {
+                    Some(ck) => match wire::xonly(ck.trim()) {
                         Some(x) => x.to_string(),
                         None => {
                             n.check("bond descriptor", false, "invalid --bond-cold-key (expected 64-hex x-only pubkey)");
                             return n.summary();
                         }
                     },
+                    None if n.rpc.network() == bitcoin::Network::Bitcoin => {
+                        n.check(
+                            "bond descriptor",
+                            false,
+                            "no cold key: set --bond-cold-key to a key from your own wallet (refused on mainnet)",
+                        );
+                        return n.summary();
+                    }
                     None => {
-                        n.log("bond: no --bond-cold-key provided; deriving a fallback public key for this bond");
-                        xo(&random_scalar()).to_string()
+                        // Test chains only: a stand-in cold key, kept with the scoped key in the
+                        // reclaim ledger so `--role reclaim` can still take the bond back.
+                        let cold_sc = random_scalar();
+                        keep_keys("bond", &who, &sc, &cold_sc, &okey, tip_now + fallback_blocks());
+                        n.log("bond: no --bond-cold-key; test-chain stand-in cold key kept for reclaim");
+                        xo(&cold_sc).to_string()
                     }
                 };
                 let created = crate::external_bond::ExternalBondDescriptor {

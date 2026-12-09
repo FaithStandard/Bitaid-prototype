@@ -1265,6 +1265,19 @@ impl Gossip {
         demand: Option<Demand>,
         cred: Option<Credential>,
     ) -> std::io::Result<Gossip> {
+        Self::start_with_own(listen, peers, socks, demand, cred, None)
+    }
+
+    /// As `start_with`, and `own` = (address of the owner's own Core, the paired identity
+    /// credential with no stake): that one dial proves with `own`; every other dial with `cred`.
+    pub fn start_with_own(
+        listen: Option<&str>,
+        peers: &[String],
+        socks: Option<&str>,
+        demand: Option<Demand>,
+        cred: Option<Credential>,
+        own: Option<(String, Credential)>,
+    ) -> std::io::Result<Gossip> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = channel();
         let (ask_tx, ask_rx) = channel();
@@ -1314,7 +1327,10 @@ impl Gossip {
                 answer_tx.clone(),
                 p.clone(),
                 socks.map(String::from),
-                cred.clone(),
+                match &own {
+                    Some((addr, oc)) if addr == p => Some(oc.clone()),
+                    _ => cred.clone(),
+                },
             );
             // keep the link up: redial with backoff whenever it drops
             std::thread::spawn(move || {
