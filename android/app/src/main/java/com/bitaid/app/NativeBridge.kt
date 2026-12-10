@@ -102,7 +102,13 @@ object NativeBridge {
         misuse: Boolean,
     ): Boolean
     external fun sendOffDuty()
-    external fun sendPosition(lat: Double, lon: Double, accuracyM: Float, atEpochSecs: Long)
+    external fun sendPosition(
+        lat: Double,
+        lon: Double,
+        accuracyM: Float,
+        atEpochSecs: Long,
+        stationarySinceFix: Boolean = false,
+    )
     external fun sendCallerUpdate(kind: String, body: String)
     external fun fetchFiatPrices(currency: String): String
     external fun reachCellPolygons(lat: Double, lon: Double, reachM: Long): String

@@ -18,6 +18,8 @@ pub enum Event {
     Fatal { node: String, text: String },
     /// a non-fatal security or operational warning (e.g. Core distrusted; signing disabled while alerts stay active)
     Warning { node: String, text: String },
+    /// a valid in-reach alert arrived; sent before sealed Place round-trip so the app can wake GPS
+    AlertIncoming { node: String, case: String },
     /// an alert in the responder's cells passed its checks: the app shows it, and with
     /// `--ask-accept` the role waits for Accept or Decline
     Alert {

@@ -742,6 +742,7 @@ pub fn handle_forfeit_cosign_request(
         alert_raw,
         roster_raw,
         has_2fa_attestation,
+        twofa_sig,
         ..
     } = req
     else {
@@ -809,6 +810,18 @@ pub fn handle_forfeit_cosign_request(
         let ll = h3o::LatLng::from(cell);
         Some(crate::scene::haversine_m(hlat, hlon, ll.lat(), ll.lng()) / 1000.0)
     });
+    // The phone's word (`has_2fa_attestation`) is never trusted; verify a real BIP-340 signature
+    // from the enrolled independent `policy.twofa_pubkey` over `(case_id, sha256(roster_raw))`.
+    let _ = has_2fa_attestation;
+    let core_pub_hex = hex::encode(core_keys.x_only_public_key().0.serialize());
+    let verified_2fa = crate::home_policy::verify_twofa_cosign_sig(
+        policy,
+        &a.case_id,
+        roster_raw,
+        twofa_sig.as_deref(),
+        sender,
+        &core_pub_hex,
+    )?;
     let cs_req = crate::home_policy::CoSignRequest {
         case_id: a.case_hex.clone(),
         role: crate::home_policy::CoSignRole::Responder,
@@ -820,12 +833,8 @@ pub fn handle_forfeit_cosign_request(
         now_secs,
         has_log_match,
         is_roster_commit: true,
-        // The phone's word is not a second factor: a hacked phone would just say yes. Until the
-        // Home Node verifies a signed approval from the user's 2FA device itself, it counts none,
-        // so a 2FA tier refuses the roster co-sign rather than being silently bypassed.
-        has_2fa_attestation: false,
+        has_2fa_attestation: verified_2fa,
     };
-    let _ = has_2fa_attestation;
     let decision = tracker.evaluate(policy, &cs_req);
     crate::say!(
         "{}",

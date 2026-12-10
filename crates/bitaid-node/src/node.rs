@@ -1952,6 +1952,7 @@ impl Node {
                 lon,
                 accuracy_m,
                 at,
+                stationary_since_fix: _,
             }) = crate::commands::take(Duration::ZERO, |x| {
                 matches!(x, crate::commands::Command::Position { .. })
             }) {

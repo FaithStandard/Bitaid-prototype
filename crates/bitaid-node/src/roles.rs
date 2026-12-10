@@ -368,6 +368,7 @@ pub(crate) fn evaluate_auto_accept(
     lon: f64,
     accuracy_m: f64,
     pos_age_secs: Option<u64>,
+    stationary_since_fix: bool,
     target: Option<(f64, f64)>,
     max_distance_m: u64,
     pots: [u64; 3],
@@ -387,7 +388,8 @@ pub(crate) fn evaluate_auto_accept(
     let Some(age) = pos_age_secs else {
         return Err("position age unknown".into());
     };
-    if age > AUTO_ACCEPT_MAX_POS_AGE_SECS {
+    let effective_age = if stationary_since_fix { 0 } else { age };
+    if effective_age > AUTO_ACCEPT_MAX_POS_AGE_SECS {
         return Err(format!(
             "position fix is stale ({age} s > {AUTO_ACCEPT_MAX_POS_AGE_SECS} s)"
         ));
@@ -9183,6 +9185,7 @@ fn caller(mut n: Node) -> i32 {
             lon: nlon,
             accuracy_m,
             at,
+            stationary_since_fix: _,
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::Position { .. })
         }) {
@@ -10528,6 +10531,7 @@ fn responder(mut n: Node) -> i32 {
             .as_secs()
     };
     let mut pos_at_secs = num("--pos-at", 0u64);
+    let mut pos_stationary_since_fix = false;
     let mut max_distance_m = num("--max-distance-m", 0u64);
     let reach_m = num(
         "--reach-m",
@@ -10607,6 +10611,7 @@ fn responder(mut n: Node) -> i32 {
             lon: nlon,
             accuracy_m,
             at,
+            stationary_since_fix: st,
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::Position { .. })
         }) {
@@ -10621,6 +10626,7 @@ fn responder(mut n: Node) -> i32 {
                 lon = nlon;
                 pos_accuracy_m = accuracy_m as f64;
                 pos_at_secs = at;
+                pos_stationary_since_fix = st;
                 // Re-centre alert cells only on a real move (> 200 m and > accuracy) and at most
                 // once every 2 min, preventing subscription jitter on stationary ±100 m fixes.
                 let moved_m = crate::scene::haversine_m(
@@ -10702,6 +10708,7 @@ fn responder(mut n: Node) -> i32 {
             lon: nlon,
             accuracy_m,
             at,
+            stationary_since_fix: st,
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::Position { .. })
         }) {
@@ -10716,6 +10723,7 @@ fn responder(mut n: Node) -> i32 {
                 lon = nlon;
                 pos_accuracy_m = accuracy_m as f64;
                 pos_at_secs = at;
+                pos_stationary_since_fix = st;
             }
         }
         let t_check = Instant::now();
@@ -10770,13 +10778,29 @@ fn responder(mut n: Node) -> i32 {
                     a.cell,
                     t_check.elapsed().as_secs_f64()
                 ));
-                // Speed first (Batch J): in manual prompt mode, emit the approximate prompt and
-                // start ringing IMMEDIATELY after alert checks pass — before the ~2.6 s sealed
-                // location round trip. Once Place verifies, emit an updated Alert with the exact
-                // distance; if Place fails its commitment check, emit AlertWithdrawn to stop the
-                // alarm and clear the prompt.
+                // Wake high-rate GPS immediately in both manual and auto-accept modes so any
+                // waiting fresh fix arrives during or shortly after the Place round-trip.
+                crate::events::emit(crate::events::Event::AlertIncoming {
+                    node: n.name.clone(),
+                    case: a.case_hex.clone(),
+                });
+                // Speed first (Batch J): emit the approximate prompt IMMEDIATELY in manual mode
+                // OR when auto-accept is already guaranteed to fail before Place (distrusted Core,
+                // pots below minimums, poor accuracy, or cell edge beyond max_distance_m).
                 let mut early_prompted = false;
-                if flag("--ask-accept") && !auto_accept {
+                let distrusted_early = light.as_ref().is_some_and(|cl| cl.is_distrusted());
+                let auto_impossible_pre_place = auto_accept
+                    && (distrusted_early
+                        || max_distance_m == 0
+                        || !pos_accuracy_m.is_finite()
+                        || pos_accuracy_m < 0.0
+                        || pos_accuracy_m > AUTO_ACCEPT_MAX_ACCURACY_M
+                        || a.template.pots[0] < min_deposit
+                        || a.template.pots[1] < min_reward
+                        || a.template.pots[2] < min_bounty
+                        || min_distance_to_cell_m(lat, lon, &a.cell)
+                            .is_some_and(|d| d + pos_accuracy_m > max_distance_m as f64));
+                if flag("--ask-accept") && (!auto_accept || auto_impossible_pre_place) {
                     let pos_age_early = position_age_secs(now_epoch(), pos_at_secs);
                     let acc_pad_early = if pos_accuracy_m.is_finite() { pos_accuracy_m } else { 0.0 };
                     let approx_dist_m = min_distance_to_cell_m(lat, lon, &a.cell)
@@ -10907,7 +10931,31 @@ fn responder(mut n: Node) -> i32 {
                         continue;
                     }
                 }
-                let pos_age = position_age_secs(now_epoch(), pos_at_secs);
+                // Drain any fresh Command::Position that arrived during the Place round trip.
+                while let Some(crate::commands::Command::Position {
+                    lat: nlat,
+                    lon: nlon,
+                    accuracy_m,
+                    at,
+                    stationary_since_fix: st,
+                }) = crate::commands::take(Duration::ZERO, |x| {
+                    matches!(x, crate::commands::Command::Position { .. })
+                }) {
+                    if nlat.is_finite()
+                        && nlon.is_finite()
+                        && (-90.0..=90.0).contains(&nlat)
+                        && (-180.0..=180.0).contains(&nlon)
+                        && accuracy_m.is_finite()
+                        && accuracy_m >= 0.0
+                    {
+                        lat = nlat;
+                        lon = nlon;
+                        pos_accuracy_m = accuracy_m as f64;
+                        pos_at_secs = at;
+                        pos_stationary_since_fix = st;
+                    }
+                }
+                let mut pos_age = position_age_secs(now_epoch(), pos_at_secs);
                 if auto_accept {
                     // Check OffDuty one last time before auto-accepting.
                     if crate::commands::take(Duration::ZERO, |x| matches!(x, crate::commands::Command::OffDuty)).is_some() {
@@ -10915,20 +10963,98 @@ fn responder(mut n: Node) -> i32 {
                         return n.summary();
                     }
                     let distrusted = light.as_ref().is_some_and(|cl| cl.is_distrusted());
-                    match evaluate_auto_accept(
+                    let mut aa_res = evaluate_auto_accept(
                         true,
                         distrusted,
                         lat,
                         lon,
                         pos_accuracy_m,
                         pos_age,
+                        pos_stationary_since_fix,
                         sealed_point,
                         max_distance_m,
                         a.template.pots,
                         min_deposit,
                         min_reward,
                         min_bounty,
-                    ) {
+                    );
+                    // If auto-accept failed only because the fix age is stale/unknown while
+                    // high-rate GPS is waking from AlertIncoming, wait up to 8 s for a fresh fix.
+                    let only_age_failed = aa_res.is_err()
+                        && !pos_stationary_since_fix
+                        && pos_age.is_none_or(|age| age > AUTO_ACCEPT_MAX_POS_AGE_SECS)
+                        && evaluate_auto_accept(
+                            true,
+                            distrusted,
+                            lat,
+                            lon,
+                            pos_accuracy_m,
+                            Some(0),
+                            true,
+                            sealed_point,
+                            max_distance_m,
+                            a.template.pots,
+                            min_deposit,
+                            min_reward,
+                            min_bounty,
+                        )
+                        .is_ok();
+                    if only_age_failed {
+                        let prompt_secs = (a.template.joining_window as u64).max(HUMAN_PROMPT_SECS);
+                        let rem = Duration::from_secs(prompt_secs).saturating_sub(got.elapsed());
+                        let wait_cap = Duration::from_secs(8).min(rem.saturating_sub(Duration::from_secs(2)));
+                        let wait_until = Instant::now() + wait_cap;
+                        while Instant::now() < wait_until && aa_res.is_err() {
+                            if crate::commands::take(Duration::ZERO, |x| matches!(x, crate::commands::Command::OffDuty)).is_some() {
+                                n.log("off duty");
+                                return n.summary();
+                            }
+                            let slice = Duration::from_millis(250).min(wait_until.saturating_duration_since(Instant::now()));
+                            if slice.is_zero() {
+                                break;
+                            }
+                            if let Some(crate::commands::Command::Position {
+                                lat: nlat,
+                                lon: nlon,
+                                accuracy_m,
+                                at,
+                                stationary_since_fix: st,
+                            }) = crate::commands::take(slice, |x| {
+                                matches!(x, crate::commands::Command::Position { .. })
+                            }) {
+                                if nlat.is_finite()
+                                    && nlon.is_finite()
+                                    && (-90.0..=90.0).contains(&nlat)
+                                    && (-180.0..=180.0).contains(&nlon)
+                                    && accuracy_m.is_finite()
+                                    && accuracy_m >= 0.0
+                                {
+                                    lat = nlat;
+                                    lon = nlon;
+                                    pos_accuracy_m = accuracy_m as f64;
+                                    pos_at_secs = at;
+                                    pos_stationary_since_fix = st;
+                                    pos_age = position_age_secs(now_epoch(), pos_at_secs);
+                                    aa_res = evaluate_auto_accept(
+                                        true,
+                                        distrusted,
+                                        lat,
+                                        lon,
+                                        pos_accuracy_m,
+                                        pos_age,
+                                        pos_stationary_since_fix,
+                                        sealed_point,
+                                        max_distance_m,
+                                        a.template.pots,
+                                        min_deposit,
+                                        min_reward,
+                                        min_bounty,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    match aa_res {
                         Ok(dist_m) => {
                             let max_d = dist_m.round() as u32;
                             n.log(&format!(
@@ -11419,6 +11545,7 @@ fn responder(mut n: Node) -> i32 {
                         alert_raw: alert_raw.clone(),
                         roster_raw: roster_raw.clone(),
                         has_2fa_attestation: false,
+                        twofa_sig: None,
                     };
                     let signed_req = wire::sign(&n.keys, 0, cosign_req);
                     let core_peer = crate::config::var("BITAID_CORE_PEER").ok();
@@ -12375,32 +12502,36 @@ mod auto_accept_tests {
         let pots = [100_000, 200_000, 50_000];
 
         // Positive: 109 m + 15 m accuracy = 124 m <= 200 m -> auto-accepts!
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        // Stationary since fix: an 837 s fix is fresh while stationary, but accuracy > 100 m or None age still fails.
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(837), true, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 150.0, Some(837), true, target, 500, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, None, true, target, 200, pots, 0, 0, 0).is_err());
 
         // Negative: 109 m > 100 m limit -> rejects even inside home cell.
-        assert!(evaluate_auto_accept(true, false, lat, lon, 0.0, Some(10), target, 100, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 0.0, Some(10), false, target, 100, pots, 0, 0, 0).is_err());
 
         // Negative: accuracy pushes 109 + 15 = 124 m > 120 m limit -> rejects.
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 120, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 120, pots, 0, 0, 0).is_err());
 
         // Negative: deposit, reward, or bounty below minimum.
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 100_001, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 0, 200_001, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), target, 200, pots, 0, 0, 50_001).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 100_001, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 0, 200_001, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 0, 0, 50_001).is_err());
 
         // Negative: unknown age (None -> "position age unknown"), stale (>120 s), inaccurate (>100 m / INFINITY).
-        let err_unk = evaluate_auto_accept(true, false, lat, lon, 15.0, None, target, 200, pots, 0, 0, 0).unwrap_err();
+        let err_unk = evaluate_auto_accept(true, false, lat, lon, 15.0, None, false, target, 200, pots, 0, 0, 0).unwrap_err();
         assert_eq!(err_unk, "position age unknown");
-        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(121), target, 200, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 101.0, Some(10), target, 500, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, f64::INFINITY, Some(10), target, 500, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(121), false, target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 101.0, Some(10), false, target, 500, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, f64::INFINITY, Some(10), false, target, 500, pots, 0, 0, 0).is_err());
 
         // Negative: moved 5 km away, Core distrusted, disabled, max_distance_m == 0, or no verified target.
-        assert!(evaluate_auto_accept(true, false, lat + 0.045, lon, 10.0, Some(5), target, 3_000, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, true, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, Some(10), target, 200, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), target, 0, pots, 0, 0, 0).is_err());
-        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), None, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat + 0.045, lon, 10.0, Some(5), false, target, 3_000, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, true, lat, lon, 10.0, Some(10), false, target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, Some(10), false, target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), false, target, 0, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), false, None, 200, pots, 0, 0, 0).is_err());
     }
 
     #[test]
