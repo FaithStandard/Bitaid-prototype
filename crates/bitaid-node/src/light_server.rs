@@ -721,6 +721,7 @@ pub fn handle_forfeit_cosign_request(
     rpc: &Rpc,
     sender: &str,
     is_own: bool,
+    has_log_match: bool,
     req: &Msg,
     policy: &crate::home_policy::HomePolicy,
     tracker: &mut crate::home_policy::PolicyTracker,
@@ -817,7 +818,7 @@ pub fn handle_forfeit_cosign_request(
         distance_km,
         minute_of_day: ((now_secs % 86_400) / 60) as u16,
         now_secs,
-        has_log_match: true,
+        has_log_match,
         is_roster_commit: true,
         // The phone's word is not a second factor: a hacked phone would just say yes. Until the
         // Home Node verifies a signed approval from the user's 2FA device itself, it counts none,
@@ -956,8 +957,10 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                     }
                     continue;
                 }
-                if let Msg::ForfeitCosignRequest { id, .. } = &env.msg {
+                if let Msg::ForfeitCosignRequest { id, alert_raw, roster_raw, .. } = &env.msg {
                     let is_own = sched.is_own(&env.sender);
+                    let has_log_match = link.has_logged_envelope_except(alert_raw, link_id, &env.sender)
+                        && link.has_logged_envelope_except(roster_raw, link_id, &env.sender);
                     let pol = crate::home_policy::load_policy_from_env();
                     let home_ll = home_lat_lon_from_policy_or_env(&pol);
                     let now_secs = std::time::SystemTime::now()
@@ -969,6 +972,7 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                         &rpc,
                         &env.sender,
                         is_own,
+                        has_log_match,
                         &env.msg,
                         &pol,
                         &mut policy_tracker,

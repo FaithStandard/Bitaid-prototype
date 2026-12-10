@@ -2180,10 +2180,10 @@ private fun SettingsTabBody(
         PlainField("Starting block (optional)", "Recent block trusted as starting point (height:hash).", form.anchor) {
             onFormChange(form.copy(anchor = it))
         }
-        PlainField("Bond cold key (from Home Node /2/0)", "64-hex un-tweaked x-only pubkey for unilateral fallback & withdrawal.", form.bondColdKey) {
+        PlainField("Bond cold key (from Home Node /0/i)", "64-hex un-tweaked x-only pubkey from your dedicated Taproot cold account.", form.bondColdKey) {
             onFormChange(form.copy(bondColdKey = it))
         }
-        PlainField("Bond cold origin (optional)", "BIP-32 origin e.g. [deadbeef/84'/1'/0'/2/0].", form.bondColdOrigin) {
+        PlainField("Bond cold origin (optional)", "BIP-32 origin e.g. [deadbeef/86'/1'/2'/0/0].", form.bondColdOrigin) {
             onFormChange(form.copy(bondColdOrigin = it))
         }
         if (phonePubkeyHex.length == 64) {

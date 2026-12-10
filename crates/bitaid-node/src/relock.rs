@@ -21,6 +21,7 @@
 //! 6. Cooldown: `144` blocks between re-locks of one stake, waived on pool `oracle_key` rotation.
 
 use crate::arb::{self, Bond, Replay};
+use crate::case::{Alerted, Rostered};
 use crate::chain::Rpc;
 use crate::external_bond::{build_relock_tx, verify_relock_tx, ExternalBondDescriptor};
 use crate::wire::{self, Envelope, Hex32, MovedForfeit, Msg, RelockBondDesc};
@@ -622,40 +623,80 @@ pub(crate) fn find_seed_bond_info(
     info
 }
 
-/// Checks if a non-registry case `c` is closed as of height `as_of` and returns its close height.
-pub(crate) fn case_close_height_at(
+/// Groups non-registry envelopes in `hist` by `case_id` in a single `O(H)` pass, preserving
+/// first-seen case order and per-case envelope order.
+pub(crate) fn group_cases_by_id(
     hist: &[Envelope],
-    case_id: &str,
+    reg: &str,
+) -> (Vec<String>, HashMap<String, Vec<Envelope>>) {
+    let mut order = Vec::new();
+    let mut map: HashMap<String, Vec<Envelope>> = HashMap::new();
+    for e in hist {
+        let Some(c) = e.msg.case_id() else { continue };
+        if c == reg {
+            continue;
+        }
+        if let Some(bucket) = map.get_mut(c) {
+            bucket.push(e.clone());
+        } else {
+            order.push(c.to_string());
+            map.insert(c.to_string(), vec![e.clone()]);
+        }
+    }
+    (order, map)
+}
+
+/// Fast pre-filter before running a full `Replay`: returns `true` iff any envelope in `sub`
+/// references an outpoint in `anc_set` or names `owner` as sender or seated party.
+pub(crate) fn case_touches_bond_or_owner(
+    sub: &[Envelope],
+    anc_set: &HashSet<OutPoint>,
+    owner: Option<&str>,
+) -> bool {
+    sub.iter().any(|e| {
+        owner.is_some_and(|ow| e.sender == ow)
+            || match &e.msg {
+                Msg::Accept { bond, .. } | Msg::SeatOffer { bond, .. } => {
+                    parse_op(bond).is_some_and(|op| anc_set.contains(&op))
+                }
+                Msg::Forfeits { stake, .. } => {
+                    parse_op(stake).is_some_and(|op| anc_set.contains(&op))
+                }
+                Msg::Roster { seats, .. } | Msg::Seated { seats, .. } => {
+                    owner.is_some_and(|ow| seats.iter().any(|s| s == ow))
+                }
+                _ => false,
+            }
+    })
+}
+
+/// Computes a case's close height as of `as_of` from an already-built `Replay` (no extra history clones or replays).
+pub(crate) fn case_close_height_with_replay(
+    sub: &[Envelope],
+    a: &Alerted,
+    r: &Rostered,
+    rp: &Replay,
     rpc: &Rpc,
     as_of: u32,
 ) -> Option<u32> {
-    let sub: Vec<Envelope> = hist
-        .iter()
-        .filter(|e| e.msg.case_id() == Some(case_id) && e.height <= as_of)
-        .cloned()
-        .collect();
-    // 1. Deadlock anchored/logged at <= as_of
     if let Some(h) = sub.iter().find_map(|e| match &e.msg {
         Msg::Deadlock { .. } => Some(e.height),
         _ => None,
     }) {
         return Some(h);
     }
-    let alert_env = sub.iter().find(|e| matches!(&e.msg, Msg::Alert { .. }))?;
-    let a = decode_alert(alert_env, rpc)?;
-    let r = arb::pinned_roster(&sub, &a, rpc)?;
-    // If any non-review escalation is currently open (no commit and not lapsed by as_of), case is OPEN.
-    // the replay filters to this case itself; the rest of the history is what it counts the
-    // network's registered arbitrators from (the review pool), so it gets all of it up to as_of
-    let upto: Vec<Envelope> = hist.iter().filter(|e| e.height <= as_of).cloned().collect();
-    let rp = Replay::build_core_with_relock(&upto, &a, &r, rpc, None)?;
     if let Some((max_k, max_t)) = rp.tiers.iter().next_back() {
-        let tier_closed = max_t.commit_txid.as_ref().and_then(|t| rpc.tx_height(t)).is_some_and(|h| h <= as_of)
-            || max_t.lapsed_at.is_some_and(|l| l + a.template.dispute_blocks <= as_of);
+        let tier_closed = max_t
+            .commit_txid
+            .as_ref()
+            .and_then(|t| rpc.tx_height(t))
+            .is_some_and(|h| h <= as_of)
+            || max_t
+                .lapsed_at
+                .is_some_and(|l| l + a.template.dispute_blocks <= as_of);
         if !tier_closed {
             return None;
         }
-        // Only if the final ruling's tier commit (or attestation) is anchored at <= as_of.
         if let Some((_, _)) = rp.final_ruling() {
             if let Some(h) = rp
                 .tiers
@@ -669,7 +710,6 @@ pub(crate) fn case_close_height_at(
         }
         let _ = max_k;
     }
-    // Check pool attestation anchored/logged at <= as_of (for settled deemed-consent or tier rulings).
     if let Some(h) = sub
         .iter()
         .filter_map(|e| match &e.msg {
@@ -680,9 +720,8 @@ pub(crate) fn case_close_height_at(
     {
         return Some(h);
     }
-    // Attending vote settled and dispute window expired before as_of with no open escalation.
     let mine: Vec<&Envelope> = sub.iter().collect();
-    if let Some(v) = arb::attending_vote(&mine, &a, &r, rpc) {
+    if let Some(v) = arb::attending_vote(&mine, a, r, rpc) {
         if let Some(close_f) = v.close {
             if close_f + a.template.dispute_blocks <= as_of && rp.tiers.is_empty() {
                 return Some(close_f);
@@ -690,6 +729,26 @@ pub(crate) fn case_close_height_at(
         }
     }
     None
+}
+
+/// Computes a case's close height using pre-grouped `sub` and pre-filtered `upto`.
+pub(crate) fn case_close_height_for_sub(
+    sub: &[Envelope],
+    upto: &[Envelope],
+    rpc: &Rpc,
+    as_of: u32,
+) -> Option<u32> {
+    if let Some(h) = sub.iter().find_map(|e| match &e.msg {
+        Msg::Deadlock { .. } => Some(e.height),
+        _ => None,
+    }) {
+        return Some(h);
+    }
+    let alert_env = sub.iter().find(|e| matches!(&e.msg, Msg::Alert { .. }))?;
+    let a = decode_alert(alert_env, rpc)?;
+    let r = arb::pinned_roster(sub, &a, rpc)?;
+    let rp = Replay::build_core_with_relock(upto, &a, &r, rpc, None)?;
+    case_close_height_with_replay(sub, &a, &r, &rp, rpc, as_of)
 }
 
 /// Checks if any case / alert / offer / roster backed by `ancestry` is still open at height <= `req_height`.
@@ -744,22 +803,23 @@ pub(crate) fn has_open_exposure_at(
             _ => {}
         }
     }
+    if touched_cases.is_empty() {
+        return false;
+    }
+    let upto: Vec<Envelope> = hist.iter().filter(|e| e.height <= req_height).cloned().collect();
+    let (_order, by_case) = group_cases_by_id(&upto, &reg);
     for (case_id, (accepts, offers)) in touched_cases {
+        let sub = by_case.get(&case_id).map(Vec::as_slice).unwrap_or(&[]);
         // Check if case is closed by req_height.
-        if case_close_height_at(hist, &case_id, rpc, req_height).is_some() {
+        if case_close_height_for_sub(sub, &upto, rpc, req_height).is_some() {
             continue;
         }
         // Check responder accepts: open unless caller replaced them out of an already-pinned roster, or funding spent with no roster.
         for (sender, _h) in accepts {
-            let sub: Vec<Envelope> = hist
-                .iter()
-                .filter(|e| e.msg.case_id() == Some(case_id.as_str()) && e.height <= req_height)
-                .cloned()
-                .collect();
             let excluded_cleanly = (|| -> Option<bool> {
                 let alert_env = sub.iter().find(|e| matches!(&e.msg, Msg::Alert { .. }))?;
                 let a = decode_alert(alert_env, rpc)?;
-                if let Some(r) = arb::pinned_roster(&sub, &a, rpc) {
+                if let Some(r) = arb::pinned_roster(sub, &a, rpc) {
                     let confirmed = rpc.tx_height(&r.incident_txid.to_string()).is_some_and(|h| h <= req_height);
                     return Some(confirmed && !r.seats.contains(&sender));
                 }
@@ -776,14 +836,12 @@ pub(crate) fn has_open_exposure_at(
             if arb::is_review(tier) {
                 continue;
             }
-            let tier_passed_without_sender = hist.iter().any(|e| {
-                e.height <= req_height
-                    && e.msg.case_id() == Some(case_id.as_str())
-                    && match &e.msg {
-                        Msg::Seated { tier: kt, seats, .. } if *kt == tier => !seats.contains(&sender),
-                        Msg::TierCommitted { tier: kt, .. } if *kt == tier => true,
-                        _ => false,
-                    }
+            let tier_passed_without_sender = sub.iter().any(|e| {
+                match &e.msg {
+                    Msg::Seated { tier: kt, seats, .. } if *kt == tier => !seats.contains(&sender),
+                    Msg::TierCommitted { tier: kt, .. } if *kt == tier => true,
+                    _ => false,
+                }
             });
             if !tier_passed_without_sender {
                 return true;
@@ -846,37 +904,29 @@ fn verify_pending_forfeitures_moved(
     }
 
     // 2. Closed cases in hold / review / unconfirmed forfeiture backed by any outpoint in ancestry.
-    let mut seen_cases: HashSet<String> = HashSet::new();
-    for e in hist {
-        if e.height > req_height {
+    let upto: Vec<Envelope> = hist.iter().filter(|e| e.height <= req_height).cloned().collect();
+    let (case_order, by_case) = group_cases_by_id(&upto, &reg);
+    for c in &case_order {
+        let sub = &by_case[c];
+        if !case_touches_bond_or_owner(sub, &anc_set, Some(owner)) {
             continue;
         }
-        let Some(c) = e.msg.case_id() else { continue };
-        if c == reg || !seen_cases.insert(c.to_string()) {
-            continue;
-        }
-        let sub: Vec<Envelope> = hist
-            .iter()
-            .filter(|x| x.msg.case_id() == Some(c) && x.height <= req_height)
-            .cloned()
-            .collect();
         let Some(alert_env) = sub.iter().find(|x| matches!(&x.msg, Msg::Alert { .. })) else {
             continue;
         };
         let Some(a) = decode_alert(alert_env, rpc) else {
             continue;
         };
-        let Some(r) = arb::pinned_roster(&sub, &a, rpc) else {
+        let Some(r) = arb::pinned_roster(sub, &a, rpc) else {
             continue;
         };
         // whole history up to the request: the replay filters to the case, and counts the review
         // pool from every registered arbitrator (a case's own messages alone undercount it, so a
         // drawn review would read as one that cannot be seated)
-        let upto: Vec<Envelope> = hist.iter().filter(|e| e.height <= req_height).cloned().collect();
         let Some(rp) = Replay::build_core_with_relock(&upto, &a, &r, rpc, None) else {
             continue;
         };
-        let Some(close_h) = case_close_height_at(hist, c, rpc, req_height) else {
+        let Some(close_h) = case_close_height_with_replay(sub, &a, &r, &rp, rpc, req_height) else {
             continue;
         };
         let in_hold = req_height <= close_h + arb::HOLD_RETURN;
@@ -1707,30 +1757,25 @@ pub fn prepare_relock_request_with_signers(
 
     let tip = rpc.height();
     let mut moved_forfeits = Vec::new();
-    let mut seen_cases: HashSet<String> = HashSet::new();
-    for e in hist {
-        let Some(c) = e.msg.case_id() else { continue };
-        if c == reg || !seen_cases.insert(c.to_string()) {
+    let (case_order, by_case) = group_cases_by_id(hist, &reg);
+    for c in &case_order {
+        let sub = &by_case[c];
+        if !case_touches_bond_or_owner(sub, &anc_set, Some(owner)) {
             continue;
         }
-        let sub: Vec<Envelope> = hist
-            .iter()
-            .filter(|x| x.msg.case_id() == Some(c))
-            .cloned()
-            .collect();
         let Some(alert_env) = sub.iter().find(|x| matches!(&x.msg, Msg::Alert { .. })) else {
             continue;
         };
         let Some(a) = decode_alert(alert_env, rpc) else {
             continue;
         };
-        let Some(r) = arb::pinned_roster(&sub, &a, rpc) else {
+        let Some(r) = arb::pinned_roster(sub, &a, rpc) else {
             continue;
         };
         let Some(rp) = Replay::build_core_with_relock(hist, &a, &r, rpc, None) else {
             continue;
         };
-        let Some(close_h) = case_close_height_at(hist, c, rpc, tip) else {
+        let Some(close_h) = case_close_height_with_replay(sub, &a, &r, &rp, rpc, tip) else {
             continue;
         };
         let in_hold = tip <= close_h + arb::HOLD_RETURN;
@@ -1965,5 +2010,58 @@ mod tests {
         assert!(!expired.can_take_new_cases);
         assert!(expired.relock_recommended);
         assert!(expired.blocks_until_cutoff < 0);
+    }
+
+    #[test]
+    fn group_cases_and_touch_prefilter_exact() {
+        let k1 = Keypair::new(&Secp256k1::new(), &mut rand::thread_rng());
+        let k2 = Keypair::new(&Secp256k1::new(), &mut rand::thread_rng());
+        let owner_hex = hex::encode(k1.x_only_public_key().0.serialize());
+        let op1: OutPoint = "1111111111111111111111111111111111111111111111111111111111111111:0"
+            .parse()
+            .unwrap();
+        let op_other: OutPoint = "2222222222222222222222222222222222222222222222222222222222222222:1"
+            .parse()
+            .unwrap();
+        let reg = arb::registry_case();
+        let hist = vec![
+            wire::verify(&wire::sign(&k2, 10, Msg::Deadlock { case_id: reg.clone() })).unwrap(),
+            wire::verify(&wire::sign(&k2, 11, Msg::SeatOffer {
+                case_id: "case_bond".into(),
+                tier: 1,
+                bond: op1.to_string(),
+                bond_scoped: "aa".repeat(32),
+                bond_cold: "bb".repeat(32),
+                bond_fallback: 500,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
+                bond_value: 1_000_000,
+                payout_spk: "00".into(),
+            })).unwrap(),
+            wire::verify(&wire::sign(&k1, 12, Msg::VerdictReveal {
+                case_id: "case_owner".into(),
+                tier: 1,
+                verdict: wire::Ballot { acts: vec![], outcome_achieved: true, misuse: false, faults: vec![] },
+                salt: "cc".repeat(32),
+            })).unwrap(),
+            wire::verify(&wire::sign(&k2, 13, Msg::SeatOffer {
+                case_id: "case_unrelated".into(),
+                tier: 1,
+                bond: op_other.to_string(),
+                bond_scoped: "aa".repeat(32),
+                bond_cold: "bb".repeat(32),
+                bond_fallback: 500,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
+                bond_value: 1_000_000,
+                payout_spk: "00".into(),
+            })).unwrap(),
+        ];
+        let (order, by_case) = group_cases_by_id(&hist, &reg);
+        assert_eq!(order, vec!["case_bond", "case_owner", "case_unrelated"]);
+        let anc = HashSet::from([op1]);
+        assert!(case_touches_bond_or_owner(&by_case["case_bond"], &anc, Some(&owner_hex)));
+        assert!(case_touches_bond_or_owner(&by_case["case_owner"], &anc, Some(&owner_hex)));
+        assert!(!case_touches_bond_or_owner(&by_case["case_unrelated"], &anc, Some(&owner_hex)));
     }
 }

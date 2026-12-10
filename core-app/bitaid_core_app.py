@@ -245,14 +245,24 @@ def _normalize_xpub_version(xpub: str) -> str:
 
 def parse_cold_key_descriptor_parts(descriptor: str, index: int = 0) -> Tuple[str, str]:
     """
-    Build `(rawtr_desc, cold_origin)` for the dedicated bond cold-key branch `.../2/<index>`
-    from any pasted account descriptor or extended public key. Never reuses payout branch `/0/*`.
+    Build `(rawtr_desc, cold_origin)` on standard BIP-86 receive branch `/0/<index>` from a
+    dedicated watch-only Taproot account (`m/86'/0'/M'` or `m/86'/1'/M'`). Hardware wallets
+    routinely refuse non-standard branches like `/2/*`, so bond cold keys always use `/0/i`
+    on their own separate Taproot account (never reusing the payout account).
     """
     if index < 0 or index >= (1 << 31):
         raise ValueError("Invalid unhardened child index")
     s = re.sub(r"#[0-9a-zA-Z]{8}$", "", descriptor.strip())
+    if not s:
+        raise ValueError("Empty Taproot account descriptor or xpub/tpub")
+    low = s.lower()
+    if any(low.startswith(p) for p in ("wpkh(", "sh(", "wsh(", "pkh(", "combo(")):
+        raise ValueError(
+            "Hardware wallets require a dedicated Taproot account (m/86'/0'/M' or m/86'/1'/M') "
+            "on standard /0/i receive paths — do not paste a SegWit wpkh/sh descriptor."
+        )
     while True:
-        m = re.match(r"^(?:sh|wsh|wpkh|tr|rawtr|pkh|combo)\((.+)\)$", s, re.IGNORECASE)
+        m = re.match(r"^(?:tr|rawtr)\((.+)\)$", s, re.IGNORECASE)
         if not m:
             break
         s = m.group(1).strip()
@@ -261,14 +271,29 @@ def parse_cold_key_descriptor_parts(descriptor: str, index: int = 0) -> Tuple[st
     if om:
         origin_bracket = om.group(1).strip()
         s = om.group(2).strip()
-    # Strip payout/change wildcard suffixes (/0/*, /1/*, /<0;1>/*, /*, /0, /1).
+    if origin_bracket and re.search(r"/(?:44|49|84)['h]", origin_bracket, re.IGNORECASE):
+        raise ValueError(
+            "Use a dedicated Taproot account (m/86'/c'/M'), not an m/84' or m/49' SegWit account."
+        )
+    # Strip wildcard suffixes (/0/*, /1/*, /<0;1>/*, /*, /0, /1).
     base_xpub = re.sub(r"(?:/(?:<[^>]+>|0|1|\*))?(?:/\*)?$", "", s).strip()
-    base_xpub = _normalize_xpub_version(base_xpub)
-    if not base_xpub:
-        raise ValueError("Empty extended public key")
-    cold_origin = f"[{origin_bracket[1:-1].strip()}/2/{index}]" if origin_bracket else ""
-    rawtr_desc = f"rawtr({origin_bracket}{base_xpub}/2/{index})"
+    if base_xpub.startswith(("zpub", "vpub", "ypub", "upub")):
+        raise ValueError(
+            "Hardware wallets require a Taproot account xpub/tpub (m/86'/c'/M'), not a SLIP-132 SegWit zpub/vpub/ypub."
+        )
+    if not base_xpub.startswith(("xpub", "tpub")):
+        raise ValueError("Expected a Taproot watch-only xpub/tpub or tr(...) descriptor")
+    cold_origin = f"[{origin_bracket[1:-1].strip()}/0/{index}]" if origin_bracket else ""
+    rawtr_desc = f"rawtr({origin_bracket}{base_xpub}/0/{index})"
     return rawtr_desc, cold_origin
+
+
+def _cold_account_base_fp(descriptor: str) -> str:
+    rawtr_desc, _ = parse_cold_key_descriptor_parts(descriptor, index=0)
+    # rawtr([fp/path]xpub/0/0) -> strip wrapper and /0/0 so descriptor formatting variants match.
+    inner = rawtr_desc[len("rawtr("):-1]
+    base = re.sub(r"/0/0$", "", inner)
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
 
 
 def compute_fallback_status(
@@ -965,12 +990,12 @@ echo "BITAID_NODE_BUILT"
                         pass
         return []
 
-    def _derive_cold_key_via_bitcoind(self, descriptor: str, index: int = 0) -> Dict[str, Any]:
-        # Derives un-tweaked x-only P_cold on dedicated branch .../2/<index> via Bitcoin Core `rawtr(...)`.
+    def _derive_cold_key_via_bitcoind(self, descriptor: str, index: int = 0) -> Tuple[Dict[str, Any], str]:
+        # Derives un-tweaked x-only P_cold on standard BIP-86 branch /0/<index> via Bitcoin Core `rawtr(...)`.
         try:
             rawtr_desc, cold_origin = parse_cold_key_descriptor_parts(descriptor, index=index)
-        except ValueError:
-            return {}
+        except ValueError as exc:
+            return {}, str(exc)
         req_json = json.dumps({"desc": rawtr_desc})
         py_code = (
             'import json, os, subprocess, sys\n'
@@ -993,10 +1018,14 @@ echo "BITAID_NODE_BUILT"
             'else: base += ["-regtest", "-rpcconnect=127.0.0.1", "-rpcport=18443", "-rpcuser=bitaid", "-rpcpassword=regtest"]\n'
             'try:\n'
             '    r1 = subprocess.run(base + ["getdescriptorinfo"], input=desc + "\\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=6)\n'
-            '    if r1.returncode != 0: sys.exit(0)\n'
+            '    if r1.returncode != 0:\n'
+            '        print("COLD_ERR:" + (r1.stderr.strip() or "getdescriptorinfo failed"))\n'
+            '        sys.exit(0)\n'
             '    full_desc = json.loads(r1.stdout).get("descriptor", desc)\n'
             '    r2 = subprocess.run(base + ["deriveaddresses"], input=full_desc + "\\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=6)\n'
-            '    if r2.returncode != 0: sys.exit(0)\n'
+            '    if r2.returncode != 0:\n'
+            '        print("COLD_ERR:" + (r2.stderr.strip() or "deriveaddresses failed"))\n'
+            '        sys.exit(0)\n'
             '    addrs = json.loads(r2.stdout)\n'
             '    if not addrs: sys.exit(0)\n'
             '    r3 = subprocess.run(base + ["validateaddress"], input=str(addrs[0]) + "\\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=6)\n'
@@ -1004,11 +1033,12 @@ echo "BITAID_NODE_BUILT"
             '    spk = str(json.loads(r3.stdout).get("scriptPubKey", ""))\n'
             '    if spk.startswith("5120") and len(spk) == 68:\n'
             '        print("COLD_JSON:" + json.dumps({"p_cold": spk[4:], "address": addrs[0]}))\n'
-            'except Exception:\n'
-            '    pass\n'
+            'except Exception as exc:\n'
+            '    print("COLD_ERR:" + str(exc))\n'
         )
         cmd = f"python3 -c {shlex.quote(py_code)} <<'BITAID_COLD_EOF'\n{req_json}\nBITAID_COLD_EOF"
         rc, out = self._run_sh(cmd, timeout=10)
+        err_msg = "Bitcoin Core node must be running to derive P_cold from descriptor"
         if rc == 0:
             for line in reversed(out.splitlines()):
                 if line.startswith("COLD_JSON:"):
@@ -1019,12 +1049,78 @@ echo "BITAID_NODE_BUILT"
                             return {
                                 "p_cold": p_cold,
                                 "cold_origin": cold_origin,
-                                "branch": f"2/{index}",
+                                "branch": f"0/{index}",
                                 "index": index,
-                            }
+                            }, ""
                     except json.JSONDecodeError:
                         pass
-        return {}
+                elif line.startswith("COLD_ERR:"):
+                    err_msg = line[len("COLD_ERR:"):].strip() or err_msg
+        return {}, err_msg
+
+    def save_home_bond_cold_key(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        desc = str(body.get("descriptor", "")).strip()
+        if not desc:
+            return False, "Paste a dedicated watch-only Taproot account descriptor or xpub/tpub (m/86'/c'/M').", {}
+        if any(bad in desc.lower() for bad in ("xprv", "tprv", "zprv", "vprv", "uprv", "yprv")) or re.search(
+            r"(?<![1-9A-HJ-NP-Za-km-z])[5KLc9][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])", desc
+        ):
+            return False, "Refused: never enter a private key (xprv/tprv/WIF) — use a watch-only Taproot xpub/tpub descriptor.", {}
+        if not re.match(r"^[a-zA-Z0-9\[\]/'()*#<>;,_-]{20,260}$", desc):
+            return False, "Invalid Taproot descriptor format", {}
+        try:
+            index = int(body.get("index", 0))
+        except (TypeError, ValueError):
+            return False, "Bond child index i must be an integer (0..1000)", {}
+        if index < 0 or index > 1000:
+            return False, "Bond child index i must be between 0 and 1000", {}
+        try:
+            acct_fp = _cold_account_base_fp(desc)
+        except ValueError as exc:
+            return False, str(exc), {}
+
+        # Never allow reusing the exact same xpub/account as the payout descriptor!
+        payout_cur = self.get_home_payout()
+        payout_desc_fp = str(payout_cur.get("desc_fp", "")).strip()
+        raw_desc_fp = hashlib.sha256(desc.encode("utf-8")).hexdigest()[:16]
+        rc_p, out_p = self._run_sh('cat "$HOME/.bitaid-home/payout.enc" 2>/dev/null || true', timeout=5)
+        payout_base_fp = ""
+        if rc_p == 0 and out_p.strip():
+            try:
+                payout_base_fp = str(json.loads(out_p.strip()).get("base_fp", "")).strip()
+            except Exception:
+                pass
+        if (payout_desc_fp and payout_desc_fp == raw_desc_fp) or (payout_base_fp and payout_base_fp == acct_fp):
+            return (
+                False,
+                "Refused: use a separate Taproot account (e.g. m/86'/0'/2') for your bond cold key, not the same xpub as your payout account.",
+                {},
+            )
+
+        derived, err = self._derive_cold_key_via_bitcoind(desc, index=index)
+        if not derived.get("p_cold"):
+            return False, err or "Failed to derive bond cold key via Bitcoin Core", {}
+        payload = {
+            "p_cold": derived["p_cold"],
+            "cold_origin": derived.get("cold_origin", ""),
+            "branch": derived.get("branch", f"0/{index}"),
+            "index": index,
+            "account_fp": acct_fp,
+            "updated_at": int(time.time()),
+        }
+        c_b64 = base64.b64encode(json.dumps(payload, indent=2).encode("utf-8")).decode("ascii")
+        rc, _ = self._run_sh(
+            f'mkdir -p "$HOME/.bitaid-home" && '
+            f'(umask 077; printf %s {shlex.quote(c_b64)} | base64 -d > "$HOME/.bitaid-home/cold_key.json")',
+            timeout=6,
+        )
+        if rc != 0:
+            return False, "Failed to save ~/.bitaid-home/cold_key.json", {}
+        return (
+            True,
+            f"Derived bond cold key ({payload['branch']}): {payload['p_cold'][:14]}… (zero xpub written to disk).",
+            payload,
+        )
 
     def get_home_payout(self) -> Dict[str, Any]:
         # Reads ~/.bitaid-home/payout.enc metadata + unused payout_queue.json ONLY (zero xpub in plaintext!).
@@ -1076,7 +1172,7 @@ echo "BITAID_NODE_BUILT"
             data = {"version": 1, "account_index": next_acc, "next_index": 0, "updated_at": int(time.time())}
             b64 = base64.b64encode(json.dumps(data, indent=2).encode("utf-8")).decode("ascii")
             rc, _ = self._run_sh(
-                f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" "$HOME/.bitaid-home/cold_key.json" && '
+                f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
                 f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc")',
                 timeout=6,
             )
@@ -1126,38 +1222,32 @@ echo "BITAID_NODE_BUILT"
         # Encrypt directly in Python memory; ONLY ciphertext ever crosses to WSL/disk (never write plaintext first!).
         envelope = encrypt_payout_blob(desc, passphrase)
         envelope["desc_fp"] = desc_fp
+        base_expr = re.sub(r"#[0-9a-zA-Z]{8}$", "", desc.strip())
+        while True:
+            bm = re.match(r"^(?:sh|wsh|wpkh|tr|rawtr|pkh|combo)\((.+)\)$", base_expr, re.IGNORECASE)
+            if not bm:
+                break
+            base_expr = bm.group(1).strip()
+        base_expr = re.sub(r"(?:/(?:<[^>]+>|0|1|\*))?(?:/\*)?$", "", base_expr).strip()
+        envelope["base_fp"] = hashlib.sha256(base_expr.encode("utf-8")).hexdigest()[:16]
         envelope["account_index"] = int(body.get("account_index", 0))
         envelope["next_index"] = start_idx
         envelope["updated_at"] = int(time.time())
         b64 = base64.b64encode(json.dumps(envelope, indent=2).encode("utf-8")).decode("ascii")
-        # Derive a fresh batch of 20 unused payout addresses (/0/*) and dedicated bond cold key (/2/0)
-        # via local bitcoind (zero xpub ever touches disk in plaintext!).
+        # Derive a fresh batch of 20 unused payout addresses (/0/*) via local bitcoind (zero xpub stored in queue!).
+        # Bond cold keys stay cleanly isolated on their own Taproot account via /api/home/bond/cold-key.
         script_type = str(body.get("script_type", "p2wpkh")).strip().lower()
         derived = self._derive_queue_via_bitcoind(desc, start_idx, 20, script_type=script_type)
-        derived_cold = self._derive_cold_key_via_bitcoind(desc, index=0)
-        cold_save_cmd = ""
-        if derived_cold.get("p_cold"):
-            cold_payload = dict(derived_cold)
-            cold_payload["updated_at"] = int(time.time())
-            c_b64 = base64.b64encode(json.dumps(cold_payload, indent=2).encode("utf-8")).decode("ascii")
-            cold_save_cmd = f'; printf %s {shlex.quote(c_b64)} | base64 -d > "$HOME/.bitaid-home/cold_key.json"'
         q_b64 = base64.b64encode(json.dumps({"addresses": derived, "start_index": start_idx}, indent=2).encode("utf-8")).decode("ascii")
         rc, _ = self._run_sh(
             f'mkdir -p "$HOME/.bitaid-home" && rm -f "$HOME/.bitaid-home/payout.json" && '
             f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/payout.enc"; '
-            f'printf %s {shlex.quote(q_b64)} | base64 -d > "$HOME/.bitaid-home/payout_queue.json"{cold_save_cmd})',
+            f'printf %s {shlex.quote(q_b64)} | base64 -d > "$HOME/.bitaid-home/payout_queue.json")',
             timeout=6,
         )
         if rc == 0:
-            res_po = self.get_home_payout()
-            if derived_cold.get("p_cold"):
-                res_po["cold_key"] = derived_cold["p_cold"]
-                res_po["cold_origin"] = derived_cold.get("cold_origin", "")
-                res_po["cold_branch"] = derived_cold.get("branch", "2/0")
             extra = f" Derived {len(derived)} real unused addresses ({derived[0][:14]}…)." if derived else ""
-            if derived_cold.get("p_cold"):
-                extra += f" Bond cold key ({derived_cold.get('branch', '2/0')}): {derived_cold['p_cold'][:12]}…."
-            return True, f"Encrypted & saved locally (~/.bitaid-home/payout.enc).{extra}", res_po
+            return True, f"Encrypted & saved locally (~/.bitaid-home/payout.enc).{extra}", self.get_home_payout()
         return False, "Failed to save encrypted payout descriptor", {}
 
     def _startup_bat_path(self) -> Optional[Path]:
@@ -1882,6 +1972,11 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/payout":
                 ok, msg, po = ctrl.save_home_payout(body)
                 self._send_json({"ok": ok, "message": msg, "payout": po}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/bond/cold-key":
+                ok, msg, data = ctrl.save_home_bond_cold_key(body)
+                self._send_json({"ok": ok, "message": msg, "cold": data}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/bond/reclaim":

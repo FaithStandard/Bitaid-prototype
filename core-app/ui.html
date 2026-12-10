@@ -614,13 +614,13 @@
             <summary>Optional hardware 2FA (NFC card / hardware wallet — never delays Accept) ▾</summary>
             <div class="exp-body">
               <div class="field">
-                <label for="wTwoFaTier">2FA Mode (opt-in; recommended for multi-bond or team setups)</label>
+                <label for="wTwoFaTier">2FA Mode (opt-in; fails closed until hardware 2FA key enrollment is added)</label>
                 <select id="wTwoFaTier">
                   <option value="none" selected>Default — Area, hours &amp; exposure caps (fastest)</option>
-                  <option value="nfc">NFC key tap during roster confirmation</option>
-                  <option value="hww">Hardware wallet screen confirmation (Trezor / Jade / Coldcard)</option>
+                  <option value="nfc">NFC key tap (currently blocks Home Node co-sign — fails closed)</option>
+                  <option value="hww">Hardware wallet confirmation (currently blocks Home Node co-sign — fails closed)</option>
                 </select>
-                <span class="conseq">Never blocks tapping Accept — runs after the joining window so help isn't slowed down.</span>
+                <span class="conseq">Note: Selecting NFC or Hardware Wallet currently blocks 2-of-2 roster co-signing outright (phone claims alone are never trusted) until signed 2FA device-key verification is implemented.</span>
               </div>
             </div>
           </details>
@@ -684,12 +684,18 @@
           </div>
         </div>
 
-        <!-- 2. Your bond (status only — no hot wallet contradiction!) -->
+        <!-- 2. Your bond cold key (dedicated Taproot account m/86'/c'/M' -> /0/i) + status -->
         <div style="background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;">
-          <strong style="font-size:13px;display:block;margin-bottom:4px;">2. Your bond (funded from your own wallet)</strong>
+          <strong style="font-size:13px;display:block;margin-bottom:4px;">2. Your bond (dedicated Taproot cold account)</strong>
           <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">
-            You fund your bond directly from your own external wallet or cold storage — neither your phone nor this Home Node can exit it alone. Withdrawals and 365-day fallback recovery always require your cold key.
+            You fund your bond directly from your own external wallet or cold storage — neither your phone nor this Home Node can exit it alone. Paste a <strong>separate Taproot account</strong> (e.g. <code>m/86'/0'/2'</code> or <code>m/86'/1'/2'</code>, never your payout account) so hardware wallets (Ledger, Trezor, Coldcard, Jade, BitBox) can sign annual re-locks and withdrawals on standard <code>/0/i</code> paths.
           </p>
+          <div id="wBondColdCur" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:6px;">Cold key not derived yet (branch 0/0)</div>
+          <div class="row" style="gap:6px;margin-bottom:8px;flex-wrap:wrap;">
+            <input id="wBondColdDescIn" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" placeholder="Paste Taproot account descriptor or xpub/tpub (e.g. tr([fp/86'/1'/2']tpub.../0/*))" style="flex:1;min-width:240px;font-family:var(--mono);font-size:11px;" />
+            <input id="wBondColdIndexIn" type="number" min="0" max="1000" value="0" title="Key index i (/0/i) — increment only if holding multiple bonds" style="width:92px;font-family:var(--mono);font-size:11px;" />
+            <button class="btn btn-primary btn-sm" onclick="saveHomeBondColdKey()">Derive Cold Key (/0/i)</button>
+          </div>
           <div class="check-item" style="margin-bottom:0;background:var(--card);">
             <span>Bond status</span>
             <span id="wBondStatus" style="color:var(--green);">Idle — ready to fund from your wallet</span>
@@ -1591,12 +1597,12 @@ async function refreshExternalBondStatus(toastOnMissing) {
     }
 
     if (addrEl) {
-      addrEl.textContent = b.address || 'Waiting for paired phone + payout xpub + pool Oracle key';
+      addrEl.textContent = b.address || 'Waiting for paired phone + bond cold account + pool Oracle key';
     }
     if (metaEl) {
       const pHome = b.p_home ? `${b.p_home.slice(0, 14)}…` : 'not ready';
       const pPhone = b.p_phone ? `${b.p_phone.slice(0, 14)}…` : 'pair phone in Step 4';
-      const pCold = b.p_cold ? `${b.p_cold.slice(0, 14)}… (${b.cold_branch || '2/0'})` : 'set own-wallet xpub in Step 6';
+      const pCold = b.p_cold ? `${b.p_cold.slice(0, 14)}… (${b.cold_branch || '0/0'})` : 'set Taproot bond account in Step 6';
       const pOracle = b.p_oracle ? `${b.p_oracle.slice(0, 14)}…` : 'connect to a pool';
       const fb = b.fallback_height
         ? `block #${b.fallback_height}${fbs.active ? ` (${fbs.days_until_cutoff}d until #${fbs.cutoff_height} cutoff)` : ''}`
@@ -2024,8 +2030,8 @@ function renderLimitsSummary(p) {
     el.textContent = `Co-signs ${p.max_open_cases || 1} case at a time, at most ${Number(p.max_24h_noshow_sats || 1000000).toLocaleString()} sats (${fmtSats(p.max_24h_noshow_sats || 1000000)}) of no-show risk per 24 h, within ${p.area_radius_km || 15} km of home, ${hrs}${minStr}.`;
     const tierMap = {
       none: '2FA: Default (area, hours & exposure caps)',
-      nfc: '2FA: NFC card tap at roster confirmation (never delays Accept)',
-      hww: '2FA: Hardware wallet confirmation at roster confirmation (never delays Accept)',
+      nfc: '2FA: NFC mode active — blocks Home Node co-signing (fails closed until 2FA key enrollment)',
+      hww: '2FA: Hardware wallet mode active — blocks Home Node co-signing (fails closed until 2FA key enrollment)',
     };
     if (t2) t2.textContent = tierMap[p.twofa_tier || 'none'] || tierMap.none;
   }
@@ -2076,7 +2082,34 @@ async function loadHomePayout() {
         ? `${po.queue_left} unused derived (next: ${po.next_address.slice(0, 14)}…)`
         : (po.has_descriptor ? '0 queued — click Refill' : 'Not set yet');
     }
+    const bRes = await fetch('/api/home/bond');
+    const b = await bRes.json();
+    const bc = document.getElementById('wBondColdCur');
+    if (bc) {
+      if (b && b.p_cold) {
+        bc.style.color = 'var(--green)';
+        bc.textContent = `Derived P_cold (${b.cold_branch || '0/0'}): ${b.p_cold}${b.cold_origin ? ` · origin ${b.cold_origin}` : ''}`;
+      } else {
+        bc.style.color = 'var(--muted)';
+        bc.textContent = 'Cold key not derived yet (branch 0/0)';
+      }
+    }
   } catch (_) {}
+}
+
+function saveHomeBondColdKey() {
+  const inp = document.getElementById('wBondColdDescIn');
+  const idx = document.getElementById('wBondColdIndexIn');
+  if (!inp) return;
+  const indexVal = idx ? parseInt(idx.value || '0', 10) : 0;
+  apiPost('/api/home/bond/cold-key', { descriptor: inp.value.trim(), index: isNaN(indexVal) ? 0 : indexVal }, (d) => {
+    if (d && d.ok) {
+      inp.value = '';
+      try { if (navigator.clipboard) navigator.clipboard.writeText('').catch(() => {}); } catch (e) {}
+      loadHomePayout();
+      refreshHomeBond(false);
+    }
+  });
 }
 
 function saveHomePayout() {
