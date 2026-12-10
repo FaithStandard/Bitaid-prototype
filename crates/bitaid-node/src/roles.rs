@@ -10245,6 +10245,9 @@ fn responder(mut n: Node) -> i32 {
     let external_bond_mode = flag("--external-bond")
         || arg("--bond-outpoint").is_some()
         || arg("--bond-cold-key").is_some()
+        || crate::config::var("BITAID_BOND_COLD_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
         || (crate::events::attached()
             && !flag("--fund-bond-from-rpc")
             && crate::config::var("BITAID_FUND_BOND_FROM_RPC").ok().as_deref() != Some("1"));
@@ -10308,10 +10311,29 @@ fn responder(mut n: Node) -> i32 {
                     }
                     None => (vec![sc_xo.to_string()], 1),
                 };
-                let cold_origin = arg("--bond-cold-origin")
+                let raw_cold_origin = arg("--bond-cold-origin")
                     .or_else(|| crate::config::var("BITAID_BOND_COLD_ORIGIN").ok())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let cold_origin = match raw_cold_origin {
+                    Some(orig) => {
+                        if let Err(e) = crate::withdraw::parse_key_origin(&orig) {
+                            n.check(
+                                "bond descriptor",
+                                false,
+                                &format!("invalid --bond-cold-origin: {e}"),
+                            );
+                            return n.summary();
+                        }
+                        let inner = orig
+                            .strip_prefix('[')
+                            .and_then(|x| x.strip_suffix(']'))
+                            .unwrap_or(&orig)
+                            .trim();
+                        Some(format!("[{inner}]"))
+                    }
+                    None => None,
+                };
                 let created = crate::external_bond::ExternalBondDescriptor {
                     scoped_keys,
                     scoped_threshold,

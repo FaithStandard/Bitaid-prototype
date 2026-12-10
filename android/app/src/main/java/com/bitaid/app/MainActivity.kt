@@ -780,6 +780,8 @@ class MainActivity : AppCompatActivity() {
         var corePeer = ""
         var walletUrl = ""
         var pairToken = ""
+        var bondColdKey = ""
+        var bondColdOrigin = ""
 
         val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.size == 1 && raw.contains('|')) {
@@ -801,6 +803,8 @@ class MainActivity : AppCompatActivity() {
                     lower.startsWith("wallet:") -> walletUrl = line.substringAfter(':').trim()
                     lower.startsWith("pair:") -> pairToken = line.substringAfter(':').trim()
                     lower.startsWith("pair=") -> pairToken = line.substringAfter('=').trim()
+                    lower.startsWith("bond cold key:") -> bondColdKey = line.substringAfter(':').trim()
+                    lower.startsWith("bond cold origin:") -> bondColdOrigin = line.substringAfter(':').trim()
                 }
             }
         }
@@ -821,6 +825,14 @@ class MainActivity : AppCompatActivity() {
         }
         if (anchor.isNotEmpty()) {
             next = next.copy(anchor = anchor)
+            filled++
+        }
+        if (bondColdKey.isNotEmpty()) {
+            next = next.copy(bondColdKey = bondColdKey)
+            filled++
+        }
+        if (bondColdOrigin.isNotEmpty()) {
+            next = next.copy(bondColdOrigin = bondColdOrigin)
             filled++
         }
         if (walletUrl.isNotEmpty()) {
@@ -1070,6 +1082,8 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_CORE_KEY, f.coreKey.trim())
             putExtra(BitaidService.EXTRA_TIP_SOURCES, f.tipSources.trim())
             putExtra(BitaidService.EXTRA_ANCHOR, f.anchor.trim())
+            putExtra(BitaidService.EXTRA_BOND_COLD_KEY, f.bondColdKey.trim())
+            putExtra(BitaidService.EXTRA_BOND_COLD_ORIGIN, f.bondColdOrigin.trim())
             putExtra(BitaidService.EXTRA_WALLET, f.wallet.trim().ifEmpty { "w" })
             putExtra(BitaidService.EXTRA_POOL, f.pool.trim().ifEmpty { "bitaid" })
             putExtra(BitaidService.EXTRA_SAT_SCALE, f.satScale.trim().ifEmpty { "1" })
@@ -1388,6 +1402,8 @@ class MainActivity : AppCompatActivity() {
             coreKey = p.getString("core_key", "").orEmpty(),
             tipSources = p.getString("tip_sources", "").orEmpty(),
             anchor = p.getString("anchor", "").orEmpty(),
+            bondColdKey = p.getString("bond_cold_key", "").orEmpty(),
+            bondColdOrigin = p.getString("bond_cold_origin", "").orEmpty(),
             wallet = p.getString("wallet", "w").orEmpty(),
             pool = p.getString("pool", "bitaid").orEmpty(),
             satScale = p.getString("sat_scale", "1").orEmpty(),
@@ -1461,6 +1477,8 @@ class MainActivity : AppCompatActivity() {
             .putString("core_key", f.coreKey.trim())
             .putString("tip_sources", f.tipSources.trim())
             .putString("anchor", f.anchor.trim())
+            .putString("bond_cold_key", f.bondColdKey.trim())
+            .putString("bond_cold_origin", f.bondColdOrigin.trim())
             .putString("wallet", f.wallet.trim())
             .putString("pool", f.pool.trim())
             .putString("sat_scale", f.satScale.trim())

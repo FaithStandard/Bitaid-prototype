@@ -48,6 +48,8 @@ class BitaidBootReceiver : BroadcastReceiver() {
             putExtra(BitaidService.EXTRA_CORE_KEY, obj.optString("core_key", ""))
             putExtra(BitaidService.EXTRA_TIP_SOURCES, obj.optString("tip_sources", ""))
             putExtra(BitaidService.EXTRA_ANCHOR, obj.optString("anchor", ""))
+            putExtra(BitaidService.EXTRA_BOND_COLD_KEY, obj.optString("bond_cold_key", ""))
+            putExtra(BitaidService.EXTRA_BOND_COLD_ORIGIN, obj.optString("bond_cold_origin", ""))
             putExtra(BitaidService.EXTRA_WALLET, obj.optString("wallet", "w"))
             putExtra(BitaidService.EXTRA_POOL, obj.optString("pool", "bitaid"))
             putExtra(BitaidService.EXTRA_SAT_SCALE, obj.optString("sat_scale", "1"))

@@ -742,8 +742,9 @@
       </div>
       <div id="bondDetailDrawer" style="display:none;margin-top:8px;padding:14px 16px;border-radius:14px;background:var(--card);border:1px solid var(--border);">
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
-          Responder bond floor: <strong>0.01 BTC</strong>. Hot devices (2-of-2 phone + Home Node) only sign case transactions and yearly re-locks; withdrawals and fallback recovery always require your cold key (after any 90-day post-case hold).
+          Responder bond floor: <strong>0.01 BTC</strong>. Hot devices (2-of-2 phone + Home Node) only sign case transactions; yearly re-locks, withdrawals, and fallback recovery always require your cold key (after any 90-day post-case hold).
         </div>
+        <div id="bondFallbackWarn" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;"></div>
         <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Fund Bond (Taproot Contract)</button>
           <button class="btn btn-outline btn-sm" onclick="solicitBondReclaim()">Solicit Reclaim</button>
@@ -1542,7 +1543,7 @@ async function refreshExternalBondStatus(toastOnMissing) {
     const floor = wizRole === 'arbitrator' ? 0.1 : 0.01;
     const amtEl = document.getElementById('dBondAmount');
     const stEl = document.getElementById('dBondState');
-    const dotEl = document.getElementById('bondBarDot');
+    const warnEl = document.getElementById('bondFallbackWarn');
     const addrEl = document.getElementById('bondFundAddr');
     const metaEl = document.getElementById('bondContractMeta');
     const fbBox = document.getElementById('bondFallbackDescBox');
@@ -1550,10 +1551,19 @@ async function refreshExternalBondStatus(toastOnMissing) {
 
     const confBtc = Number(b.confirmed_btc || 0);
     const unconfBtc = Number(b.unconfirmed_btc || 0);
+    const fbs = b.fallback_status || {};
     if (amtEl) amtEl.textContent = `${confBtc.toFixed(4)} BTC`;
     if (confBtc >= floor) {
-      if (dotEl) dotEl.className = 'dot on';
-      if (stEl) stEl.textContent = `· Confirmed on-chain · Idle: not at stake`;
+      if (dotEl) dotEl.className = fbs.expired_for_new_cases ? 'dot off' : (fbs.relock_recommended ? 'dot warn' : 'dot on');
+      if (stEl) {
+        if (fbs.active && fbs.expired_for_new_cases) {
+          stEl.textContent = `· Re-lock required before new cases (cutoff block #${fbs.cutoff_height})`;
+        } else if (fbs.active && fbs.relock_recommended) {
+          stEl.textContent = `· Confirmed · Re-lock soon (${fbs.days_until_cutoff}d / ${fbs.blocks_until_cutoff} blk left)`;
+        } else {
+          stEl.textContent = `· Confirmed on-chain · Idle: not at stake`;
+        }
+      }
     } else if (unconfBtc > 0) {
       if (dotEl) dotEl.className = 'dot warn';
       if (stEl) stEl.textContent = `· +${unconfBtc.toFixed(4)} BTC unconfirmed (0/1) — waiting for 1 block`;
@@ -1562,22 +1572,43 @@ async function refreshExternalBondStatus(toastOnMissing) {
       if (stEl) stEl.textContent = `· Needs funding (${floor} BTC floor)`;
     }
 
+    if (warnEl) {
+      if (fbs.active && fbs.expired_for_new_cases) {
+        warnEl.style.display = 'block';
+        warnEl.style.background = 'rgba(239,68,68,0.12)';
+        warnEl.style.border = '1px solid rgba(239,68,68,0.45)';
+        warnEl.style.color = '#fca5a5';
+        warnEl.textContent = `Past 90-day pre-fallback cutoff (block #${fbs.cutoff_height}): peers will refuse new cases on this bond until you sign a cold-wallet re-lock PSBT.`;
+      } else if (fbs.active && fbs.relock_recommended) {
+        warnEl.style.display = 'block';
+        warnEl.style.background = 'rgba(247,147,26,0.12)';
+        warnEl.style.border = '1px solid rgba(247,147,26,0.45)';
+        warnEl.style.color = '#fdba74';
+        warnEl.textContent = `Annual re-lock due soon: ${fbs.days_until_cutoff} days (${fbs.blocks_until_cutoff} blocks) until block #${fbs.cutoff_height} cutoff. Connect your cold wallet to sign a re-lock PSBT.`;
+      } else {
+        warnEl.style.display = 'none';
+      }
+    }
+
     if (addrEl) {
       addrEl.textContent = b.address || 'Waiting for paired phone + payout xpub + pool Oracle key';
     }
     if (metaEl) {
       const pHome = b.p_home ? `${b.p_home.slice(0, 14)}…` : 'not ready';
       const pPhone = b.p_phone ? `${b.p_phone.slice(0, 14)}…` : 'pair phone in Step 4';
-      const pCold = b.p_cold ? `${b.p_cold.slice(0, 14)}…` : 'set own-wallet xpub in Step 6';
+      const pCold = b.p_cold ? `${b.p_cold.slice(0, 14)}… (${b.cold_branch || '2/0'})` : 'set own-wallet xpub in Step 6';
       const pOracle = b.p_oracle ? `${b.p_oracle.slice(0, 14)}…` : 'connect to a pool';
-      const fb = b.fallback_height ? `block #${b.fallback_height}` : 'pending';
+      const fb = b.fallback_height
+        ? `block #${b.fallback_height}${fbs.active ? ` (${fbs.days_until_cutoff}d until #${fbs.cutoff_height} cutoff)` : ''}`
+        : 'pending';
       metaEl.textContent =
         `Policy: KeyPolicy::threshold(2, [P_phone, P_home]) + P_oracle (tapscript, no MuSig2)\n` +
-        `P_home:   ${pHome}\n` +
-        `P_phone:  ${pPhone}\n` +
-        `P_cold:   ${pCold}\n` +
-        `P_oracle: ${pOracle}\n` +
-        `Fallback: ${fb}`;
+        `P_home:      ${pHome}\n` +
+        `P_phone:     ${pPhone}\n` +
+        `P_cold:      ${pCold}\n` +
+        (b.cold_origin ? `Cold origin: ${b.cold_origin}\n` : '') +
+        `P_oracle:    ${pOracle}\n` +
+        `Fallback:    ${fb}`;
     }
     if (fbBox && fbEl) {
       if (b.fallback_descriptor) {
@@ -2149,13 +2180,6 @@ async function fetchHomeStatus() {
     document.getElementById('tBtcDot').className = 'dot ' + (s.bitcoind_ok && !s.ibd ? 'on' : (s.bitcoind_ok ? 'warn' : ''));
     document.getElementById('tBtcVal').textContent = s.bitcoind_ok ? (s.ibd ? 'Syncing…' : `Block #${s.blocks}`) : 'Offline';
     document.getElementById('tBtcSub').textContent = s.bitcoind_ok ? `${s.chain} · verified by your own node` : 'Connect Bitcoin Core';
-    const isReg = (s.chain === 'regtest' || s.configured_chain === 'regtest');
-    const bAf = document.getElementById('btnRegtestAutofund');
-    const bMn = document.getElementById('btnRegtestMine');
-    const bSh = document.getElementById('regtestSparrowHint');
-    if (bAf) bAf.style.display = isReg ? 'inline-flex' : 'none';
-    if (bMn) bMn.style.display = isReg ? 'inline-flex' : 'none';
-    if (bSh) bSh.style.display = isReg ? 'block' : 'none';
 
     document.getElementById('tTorDot').className = 'dot ' + (s.tor_running && s.onion ? 'on' : '');
     document.getElementById('tTorVal').textContent = s.tor_running && s.onion ? 'Reachable' : 'Offline';
