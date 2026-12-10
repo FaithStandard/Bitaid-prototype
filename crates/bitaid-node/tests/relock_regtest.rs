@@ -124,8 +124,7 @@ impl RegtestNode {
         self.rpc
             .wcall("generatetoaddress", json!([n, self.mine_addr]))
             .expect("generatetoaddress");
-        // Clear the 2-second sync cooldown so ledger/tx index see the newly mined block right away.
-        let _ = self.rpc.tx_height("00");
+        self.rpc.sync_force();
         self.rpc.height()
     }
 }
@@ -423,16 +422,7 @@ fn setup_closed_responder_case(
             }],
             outcome_achieved: true,
             misuse: false,
-            faults: if settle_loser_pays {
-                // Deliberately report wrong fault seat mismatch vs caller or fail reveal so loser_pays / fault triggers
-                vec![Fault {
-                    seat: 0,
-                    severity: Severity::Misconduct,
-                    harmed: None,
-                }]
-            } else {
-                vec![]
-            },
+            faults: vec![],
         };
         let ballot_caller = Ballot {
             acts: vec![Act {
@@ -452,18 +442,9 @@ fn setup_closed_responder_case(
         let rh = ch + 1;
         history.push(env_at(resp_id_kp, ch, Msg::BallotCommit { case_id: case_id.clone(), commitment: hex::encode(c_r) }));
         history.push(env_at(caller_kp, ch, Msg::BallotCommit { case_id: case_id.clone(), commitment: hex::encode(c_c) }));
-        if settle_loser_pays {
-            let disputed_resp = Ballot {
-                acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
-                outcome_achieved: true,
-                misuse: false,
-                faults: vec![],
-            };
-            history.push(env_at(caller_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: ballot_caller, salt: hex::encode(salt_c) }));
-            history.push(env_at(resp_id_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: disputed_resp, salt: hex::encode(salt_r) }));
-        } else {
-            history.push(env_at(caller_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: ballot_caller, salt: hex::encode(salt_c) }));
-            history.push(env_at(resp_id_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: ballot_resp, salt: hex::encode(salt_r) }));
+        history.push(env_at(caller_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: ballot_caller, salt: hex::encode(salt_c) }));
+        history.push(env_at(resp_id_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: ballot_resp, salt: hex::encode(salt_r) }));
+        if !settle_loser_pays {
             close_height = rt.mine(tmpl.dispute_blocks + 3);
             history.push(env_at(
                 oracle_kp,
@@ -650,10 +631,11 @@ fn t01_relock_inside_hold_moves_forfeiture_and_pays_out_on_new_bond() {
         kp(1), kp(2), kp(3), kp(4), kp(5), kp(6), kp(7), kp(8),
     );
     let mut fx = setup_closed_responder_case(&rt, 11, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
-    // Dispute vote with mismatched reveals triggers loser_pays (1 * panel * fee = 50,000 sats) without even needing tier 1!
-    // Verify Replay calls for a penalty on responder_bond_op first.
+    // Verify attending vote counted cleanly and Tier 1 calls for the penalty on old_op BEFORE any re-lock.
     let rp_before = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
-    assert_eq!(rp_before.penalties().len(), 1, "expected tier-0 loser_pays penalty");
+    assert_eq!(rp_before.ballots.len(), 1);
+    assert_eq!(rp_before.final_ruling().map(|x| x.0), Some(1));
+    assert_eq!(rp_before.penalties().len(), 1, "expected tier-0 fault penalty on old bond before relock");
     assert_eq!(rp_before.penalties()[0].bond.op, fx.responder_bond_op);
 
     // Advance past 144-block relock cooldown (still well inside 12,960-block hold!)
@@ -723,6 +705,10 @@ fn t02_relock_missing_forfeiture_refused_and_old_bond_stays_seizable() {
         kp(11), kp(12), kp(13), kp(14), kp(15), kp(16), kp(17), kp(18),
     );
     let mut fx = setup_closed_responder_case(&rt, 21, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    let rp_pre = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_pre.ballots.len(), 1);
+    assert_eq!(rp_pre.penalties().len(), 1);
+    assert_eq!(rp_pre.penalties()[0].bond.op, fx.responder_bond_op);
     rt.mine(145);
 
     let new_desc = ExternalBondDescriptor {
@@ -1054,6 +1040,10 @@ fn t07_withheld_and_mempool_raced_relock_both_seizable_and_double_or_unconfirmed
         kp(61), kp(62), kp(63), kp(64), kp(60), kp(65), kp(66), kp(67), kp(68),
     );
     let mut fx = setup_closed_responder_case(&rt, 71, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    let rp_pre = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_pre.ballots.len(), 1);
+    assert_eq!(rp_pre.penalties().len(), 1);
+    assert_eq!(rp_pre.penalties()[0].bond.op, fx.responder_bond_op);
     rt.mine(145);
 
     let new_desc = ExternalBondDescriptor {
@@ -1170,6 +1160,10 @@ fn t09_two_hop_relock_preserves_case1_forfeiture_and_partial_change_to_op2_scrip
         kp(81), kp(82), kp(83), kp(84), kp(89), kp(85), kp(86), kp(87), kp(88),
     );
     let mut fx = setup_closed_responder_case(&rt, 91, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    let rp_pre = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_pre.ballots.len(), 1);
+    assert_eq!(rp_pre.penalties().len(), 1);
+    assert_eq!(rp_pre.penalties()[0].bond.op, fx.responder_bond_op);
     rt.mine(145);
 
     // Hop 1: op_0 -> op_1

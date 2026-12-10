@@ -558,6 +558,12 @@ impl Rpc {
         self.sync_now();
     }
 
+    /// Forces an immediate chain/ledger sync, bypassing the 2-second rate limit (for regtest helpers).
+    pub fn sync_force(&self) {
+        *self.synced.lock().unwrap() = None;
+        self.sync_now();
+    }
+
     /// A follower thread for an app: keeps the chain read every 2 s while the node lives.
     pub fn follow(rpc: &std::sync::Arc<Rpc>) {
         let w = std::sync::Arc::downgrade(rpc);
