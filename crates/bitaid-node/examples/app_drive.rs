@@ -92,7 +92,7 @@ fn main() {
                     Event::Listening { .. } => {
                         if let Some((lat, lon)) = move_to {
                             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                            commands::send(Command::Position { lat, lon, accuracy_m: 10.0, at });
+                            commands::send(Command::Position { lat, lon, accuracy_m: 10.0, at, stationary_since_fix: false });
                         }
                     }
                     Event::Alert { case, .. } => {

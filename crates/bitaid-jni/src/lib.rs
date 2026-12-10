@@ -177,6 +177,10 @@ enum WireEvent {
         node: String,
         text: String,
     },
+    AlertIncoming {
+        node: String,
+        case: String,
+    },
     Alert {
         node: String,
         case: String,
@@ -357,6 +361,7 @@ impl From<Event> for WireEvent {
             },
             Event::Fatal { node, text } => WireEvent::Fatal { node, text },
             Event::Warning { node, text } => WireEvent::Warning { node, text },
+            Event::AlertIncoming { node, case } => WireEvent::AlertIncoming { node, case },
             Event::Alert {
                 node,
                 case,
@@ -1082,6 +1087,7 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendPosition(
     lon: jdouble,
     accuracy_m: jni::sys::jfloat,
     at_epoch_secs: jni::sys::jlong,
+    stationary_since_fix: jni::sys::jboolean,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if lat.is_finite() && lon.is_finite() && accuracy_m.is_finite() && at_epoch_secs >= 0 {
@@ -1090,6 +1096,7 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendPosition(
                 lon,
                 accuracy_m,
                 at: at_epoch_secs as u64,
+                stationary_since_fix: stationary_since_fix != 0,
             });
         }
     }));

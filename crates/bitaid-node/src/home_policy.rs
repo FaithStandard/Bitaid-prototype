@@ -15,6 +15,8 @@ pub struct HomePolicy {
     pub cosign_mode: String,
     pub caller_key_policy: String,
     pub twofa_tier: String,
+    #[serde(default)]
+    pub twofa_pubkey: String,
     pub max_open_cases: u32,
     pub max_24h_noshow_sats: u64,
     pub min_offer_sats: u64,
@@ -35,6 +37,7 @@ impl Default for HomePolicy {
             cosign_mode: "auto_within_limits".to_string(),
             caller_key_policy: "2of3".to_string(),
             twofa_tier: "none".to_string(),
+            twofa_pubkey: String::new(),
             max_open_cases: 1,
             max_24h_noshow_sats: 1_000_000,
             min_offer_sats: 0,
@@ -263,6 +266,57 @@ pub fn in_active_hours(minute_of_day: u16, start: &str, end: &str) -> bool {
     }
 }
 
+/// Tagged BIP-340 digest signed by an enrolled 2FA device key to approve Home Node roster
+/// forfeiture co-signing for `(case_id, sha256(roster_raw))`.
+pub fn twofa_cosign_digest(case_id: &[u8; 32], roster_raw: &[u8]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash};
+    let roster_hash = sha256::Hash::hash(roster_raw).to_byte_array();
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(case_id);
+    buf[32..].copy_from_slice(&roster_hash);
+    bitaid_core::hashes::tagged("Bitaid/2fa-cosign", &buf)
+}
+
+/// Verifies a signed 2FA roster approval against `policy.twofa_pubkey` when a 2FA tier is active.
+/// Refuses non-independent keys (matching `phone_sender` or `core_pubkey_hex`) and missing enrollment
+/// keys; returns `Ok(true)` only when a valid BIP-340 Schnorr signature matches the enrolled key.
+pub fn verify_twofa_cosign_sig(
+    policy: &HomePolicy,
+    case_id: &[u8; 32],
+    roster_raw: &[u8],
+    sig_hex: Option<&str>,
+    phone_sender: &str,
+    core_pubkey_hex: &str,
+) -> Result<bool, String> {
+    if policy.twofa_tier.eq_ignore_ascii_case("none") {
+        return Ok(false);
+    }
+    let pk_trim = policy.twofa_pubkey.trim();
+    let twofa_xo = crate::wire::xonly(pk_trim).ok_or_else(|| {
+        format!(
+            "2FA tier '{}' active without valid enrolled twofa_pubkey in policy.json",
+            policy.twofa_tier
+        )
+    })?;
+    if pk_trim.eq_ignore_ascii_case(phone_sender.trim())
+        || pk_trim.eq_ignore_ascii_case(core_pubkey_hex.trim())
+    {
+        return Err("2FA pubkey must be independent from paired phone and Home Node keys".into());
+    }
+    let Some(raw_sig_hex) = sig_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let Ok(sig_bytes) = hex::decode(raw_sig_hex) else {
+        return Ok(false);
+    };
+    let Ok(sig) = bitcoin::secp256k1::schnorr::Signature::from_slice(&sig_bytes) else {
+        return Ok(false);
+    };
+    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    let msg = bitcoin::secp256k1::Message::from_digest(twofa_cosign_digest(case_id, roster_raw));
+    Ok(secp.verify_schnorr(&sig, &msg, &twofa_xo).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +417,41 @@ mod tests {
         assert!(matches!(dec, CoSignDecision::Refused(_)));
         let line = dec.audit_line(&req.case_id, "caller alert");
         assert!(line.starts_with("co-sign refused: case=abcdef123456 reason="));
+    }
+
+    #[test]
+    fn signed_2fa_cosign_verification_checks_key_independence_and_digest() {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
+        let secp = Secp256k1::new();
+        let kp_2fa = Keypair::from_seckey_slice(&secp, &[0x31; 32]).unwrap();
+        let kp_other = Keypair::from_seckey_slice(&secp, &[0x32; 32]).unwrap();
+        let twofa_hex = hex::encode(kp_2fa.x_only_public_key().0.serialize());
+        let phone_hex = "aa".repeat(32);
+        let core_hex = "bb".repeat(32);
+        let cid = [0x44u8; 32];
+        let roster = b"roster-v0-bytes";
+        let sig = secp.sign_schnorr(
+            &Message::from_digest(twofa_cosign_digest(&cid, roster)),
+            &kp_2fa,
+        );
+        let sig_hex = hex::encode(sig.as_ref());
+
+        // Active 2FA tier with no key enrolled errors cleanly (fails closed).
+        let no_key = HomePolicy { twofa_tier: "nfc".into(), ..Default::default() };
+        assert!(verify_twofa_cosign_sig(&no_key, &cid, roster, Some(&sig_hex), &phone_hex, &core_hex).is_err());
+
+        // Enrolled key matching phone or core is refused.
+        let phone_dup = HomePolicy { twofa_tier: "nfc".into(), twofa_pubkey: phone_hex.clone(), ..Default::default() };
+        assert!(verify_twofa_cosign_sig(&phone_dup, &cid, roster, Some(&sig_hex), &phone_hex, &core_hex).is_err());
+        let core_dup = HomePolicy { twofa_tier: "hww".into(), twofa_pubkey: core_hex.clone(), ..Default::default() };
+        assert!(verify_twofa_cosign_sig(&core_dup, &cid, roster, Some(&sig_hex), &phone_hex, &core_hex).is_err());
+
+        // Independent enrolled key rejects missing/wrong sig/tampered roster, accepts exact sig.
+        let pol = HomePolicy { twofa_tier: "nfc".into(), twofa_pubkey: twofa_hex, ..Default::default() };
+        assert!(!verify_twofa_cosign_sig(&pol, &cid, roster, None, &phone_hex, &core_hex).unwrap());
+        let wrong_sig = hex::encode(secp.sign_schnorr(&Message::from_digest(twofa_cosign_digest(&cid, roster)), &kp_other).as_ref());
+        assert!(!verify_twofa_cosign_sig(&pol, &cid, roster, Some(&wrong_sig), &phone_hex, &core_hex).unwrap());
+        assert!(!verify_twofa_cosign_sig(&pol, &cid, b"tampered-roster", Some(&sig_hex), &phone_hex, &core_hex).unwrap());
+        assert!(verify_twofa_cosign_sig(&pol, &cid, roster, Some(&sig_hex), &phone_hex, &core_hex).unwrap());
     }
 }

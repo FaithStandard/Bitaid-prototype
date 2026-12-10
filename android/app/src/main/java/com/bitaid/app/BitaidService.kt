@@ -95,6 +95,16 @@ class BitaidService : Service() {
     @Volatile
     private var lastGpsAccuracyM: Float = Float.MAX_VALUE
     @Volatile
+    private var stationarySinceFix: Boolean = false
+    @Volatile
+    private var lastFixLat: Double = Double.NaN
+    @Volatile
+    private var lastFixLon: Double = Double.NaN
+    @Volatile
+    private var lastFixAccM: Float = Float.MAX_VALUE
+    @Volatile
+    private var lastFixAtSecs: Long = 0L
+    @Volatile
     private var restoredAfterBoot: Boolean = false
     private var volumeFlipDetector: VolumeFlipSosDetector? = null
 
@@ -485,6 +495,11 @@ class BitaidService : Service() {
                             stopVolumeFlipDetector()
                             startDutyLocationUpdates(highRate = true)
                             updateNotification("Emergency active — help requested")
+                        }
+                        "AlertIncoming" -> {
+                            cancelIdleKeepaliveAlarm()
+                            acquireWakeLock(10 * 60 * 1000L)
+                            startDutyLocationUpdates(highRate = true)
                         }
                         "Alert" -> {
                             BitaidState.markT4Event("alert_received")
@@ -1249,12 +1264,23 @@ class BitaidService : Service() {
                 }
                 val ageMs = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000L
                 val atSecs = ((System.currentTimeMillis() - ageMs).coerceAtLeast(0L)) / 1000L
+                lastFixLat = loc.latitude
+                lastFixLon = loc.longitude
+                lastFixAccM = loc.accuracy
+                lastFixAtSecs = atSecs
                 BitaidState.recordFix(loc.latitude, loc.longitude, loc.accuracy, atSecs)
-                NativeBridge.sendPosition(loc.latitude, loc.longitude, loc.accuracy, atSecs)
+                NativeBridge.sendPosition(
+                    loc.latitude,
+                    loc.longitude,
+                    loc.accuracy,
+                    atSecs,
+                    stationarySinceFix,
+                )
             }
         }
         try {
             if (highRate) {
+                stationarySinceFix = false
                 // High-rate GPS while reviewing an alert, en route, or active caller (5 s fused/GPS).
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)
@@ -1321,6 +1347,7 @@ class BitaidService : Service() {
         val listener = object : TriggerEventListener() {
             override fun onTrigger(event: TriggerEvent?) {
                 motionTriggerListener = null
+                stationarySinceFix = false
                 if (!wantOnDuty.get() || BitaidState.snapshot.status != ServiceStatus.ON_DUTY) return
                 // User started moving while on duty: run a 45 s high-accuracy GPS burst to refresh
                 // position & H3 cells, then return to low-power idle + re-arm significant motion.
@@ -1341,10 +1368,24 @@ class BitaidService : Service() {
         }
         motionSensorManager = sm
         motionTriggerListener = listener
-        runCatching { sm.requestTriggerSensor(listener, sig) }
+        val armed = runCatching { sm.requestTriggerSensor(listener, sig) }.getOrDefault(false)
+        if (armed) {
+            stationarySinceFix = true
+            val lat = lastFixLat
+            val lon = lastFixLon
+            val acc = lastFixAccM
+            val atSecs = lastFixAtSecs
+            if (lat.isFinite() && lon.isFinite() && atSecs > 0L) {
+                NativeBridge.sendPosition(lat, lon, acc, atSecs, true)
+            }
+        } else {
+            motionTriggerListener = null
+            stationarySinceFix = false
+        }
     }
 
     private fun cancelSignificantMotion() {
+        stationarySinceFix = false
         motionBurstStopTask?.cancel(false)
         motionBurstStopTask = null
         val l = motionTriggerListener ?: return

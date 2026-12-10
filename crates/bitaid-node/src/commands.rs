@@ -25,7 +25,7 @@ pub enum Command {
     /// stop listening for new alerts (a case already accepted runs to its end)
     OffDuty,
     /// live GPS position update while a responder is on duty (`at` is Unix epoch seconds)
-    Position { lat: f64, lon: f64, accuracy_m: f32, at: u64 },
+    Position { lat: f64, lon: f64, accuracy_m: f32, at: u64, stationary_since_fix: bool },
     /// caller one-tap triage poll answer, text note, audio hash, or duress signal
     CallerUpdate { kind: String, body: String },
     /// text post to the coordination room (seated + standby responders; <= 280 B; §5.2, PR #49)

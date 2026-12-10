@@ -837,6 +837,8 @@ pub enum Msg {
         roster_raw: Vec<u8>,
         #[serde(default)]
         has_2fa_attestation: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twofa_sig: Option<String>,
     },
     /// Link-local Home Node -> phone reply carrying Home Node's BIP-340 forfeiture co-signatures.
     ForfeitCosignReply {

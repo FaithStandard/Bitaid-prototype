@@ -614,13 +614,15 @@
             <summary>Optional hardware 2FA (NFC card / hardware wallet — never delays Accept) ▾</summary>
             <div class="exp-body">
               <div class="field">
-                <label for="wTwoFaTier">2FA Mode (opt-in; fails closed until hardware 2FA key enrollment is added)</label>
+                <label for="wTwoFaTier">2FA Mode (opt-in; checks independent BIP-340 key at roster co-sign)</label>
                 <select id="wTwoFaTier">
                   <option value="none" selected>Default — Area, hours &amp; exposure caps (fastest)</option>
-                  <option value="nfc">NFC key tap (currently blocks Home Node co-sign — fails closed)</option>
-                  <option value="hww">Hardware wallet confirmation (currently blocks Home Node co-sign — fails closed)</option>
+                  <option value="nfc">NFC key tap (BIP-340 signed approval required)</option>
+                  <option value="hww">Hardware wallet confirmation (BIP-340 signed approval required)</option>
                 </select>
-                <span class="conseq">Note: Selecting NFC or Hardware Wallet currently blocks 2-of-2 roster co-signing outright (phone claims alone are never trusted) until signed 2FA device-key verification is implemented.</span>
+                <label for="wTwoFaPubkeyIn" style="margin-top:8px;">Enrolled 2FA Public Key (64-hex x-only BIP-340, independent of phone &amp; PC)</label>
+                <input id="wTwoFaPubkeyIn" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="64-hex x-only public key (leave blank to fail closed when 2FA is active)" style="font-family:var(--mono);font-size:11px;" />
+                <span class="conseq">Home Node verifies a BIP-340 signature from this enrolled 2FA key over <code>(case_id, sha256(roster))</code> — phone claims alone are ignored, and leaving the key blank fails closed.</span>
               </div>
             </div>
           </details>
@@ -2009,6 +2011,8 @@ async function loadHomePolicy() {
     document.getElementById('wHoursStart').value = p.hours_start || '00:00';
     document.getElementById('wHoursEnd').value = p.hours_end || '23:59';
     document.getElementById('wTwoFaTier').value = p.twofa_tier || 'none';
+    const tfPk = document.getElementById('wTwoFaPubkeyIn');
+    if (tfPk) tfPk.value = p.twofa_pubkey || '';
     document.getElementById('wCallerPolicy').value = p.caller_key_policy || '2of3';
     updateAmountHints();
     renderLimitsSummary(p);
@@ -2028,12 +2032,17 @@ function renderLimitsSummary(p) {
     const hrs = (p.hours_start === '00:00' && p.hours_end === '23:59') ? 'at any hour' : `between ${p.hours_start} and ${p.hours_end}`;
     const minStr = Number(p.min_offer_sats || 0) > 0 ? `, minimum offer ${Number(p.min_offer_sats).toLocaleString()} sats` : '';
     el.textContent = `Co-signs ${p.max_open_cases || 1} case at a time, at most ${Number(p.max_24h_noshow_sats || 1000000).toLocaleString()} sats (${fmtSats(p.max_24h_noshow_sats || 1000000)}) of no-show risk per 24 h, within ${p.area_radius_km || 15} km of home, ${hrs}${minStr}.`;
-    const tierMap = {
-      none: '2FA: Default (area, hours & exposure caps)',
-      nfc: '2FA: NFC mode active — blocks Home Node co-signing (fails closed until 2FA key enrollment)',
-      hww: '2FA: Hardware wallet mode active — blocks Home Node co-signing (fails closed until 2FA key enrollment)',
-    };
-    if (t2) t2.textContent = tierMap[p.twofa_tier || 'none'] || tierMap.none;
+    const has2faKey = Boolean(p.twofa_pubkey && /^[0-9a-f]{64}$/i.test(p.twofa_pubkey));
+    const twofaTag = p.twofa_tier || 'none';
+    if (t2) {
+      if (twofaTag === 'none') {
+        t2.textContent = '2FA: Default (area, hours & exposure caps)';
+      } else if (has2faKey) {
+        t2.textContent = `2FA: ${twofaTag.toUpperCase()} verified signature required (enrolled key ${p.twofa_pubkey.slice(0, 12)}…)`;
+      } else {
+        t2.textContent = `2FA: ${twofaTag.toUpperCase()} active without enrolled key — blocks Home Node co-signing (fails closed)`;
+      }
+    }
   }
 }
 
@@ -2042,6 +2051,7 @@ function saveWizardLimitsAndNext() {
     cosign_mode: 'auto_within_limits',
     caller_key_policy: document.getElementById('wCallerPolicy').value || '2of3',
     twofa_tier: document.getElementById('wTwoFaTier').value || 'none',
+    twofa_pubkey: (document.getElementById('wTwoFaPubkeyIn') ? document.getElementById('wTwoFaPubkeyIn').value.trim().toLowerCase() : ''),
     max_open_cases: parseInt(document.getElementById('wMaxOpenCases').value, 10) || 1,
     max_24h_noshow_sats: parseInt(document.getElementById('wMax24hSats').value, 10) || 1000000,
     min_offer_sats: parseInt(document.getElementById('wMinOfferSats').value, 10) || 0,

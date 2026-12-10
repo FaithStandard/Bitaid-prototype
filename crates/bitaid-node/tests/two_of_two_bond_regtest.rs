@@ -15,7 +15,7 @@ use bitaid_node::arb::{self, Bond, Replay};
 use bitaid_node::case::{self, AcceptInfo, Alerted, Rostered};
 use bitaid_node::chain::Rpc;
 use bitaid_node::external_bond::ExternalBondDescriptor;
-use bitaid_node::home_policy::{HomePolicy, PolicyTracker};
+use bitaid_node::home_policy::{twofa_cosign_digest, HomePolicy, PolicyTracker};
 use bitaid_node::light_server::handle_forfeit_cosign_request;
 use bitaid_node::relock::{
     attach_oracle_sig_to_relock_psbt, build_relock_psbt, extract_cold_sig_from_relock_psbt,
@@ -647,6 +647,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         alert_raw: fx.alert_raw.clone(),
         roster_raw: fx.roster_raw.clone(),
         has_2fa_attestation: false,
+        twofa_sig: None,
     };
 
     let mut tracker = PolicyTracker::new();
@@ -685,12 +686,13 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         1_700_000_000,
     ).is_err());
 
-    // 2FA tier fails closed even if phone claims has_2fa_attestation = true (bcf784e).
+    // 2FA tier fails closed even if phone claims has_2fa_attestation = true (bcf784e),
+    // refuses non-independent keys, and approves only with a valid BIP-340 sig from enrolled 2FA key.
     let mut cosign_req_fake_2fa = cosign_req.clone();
     if let Msg::ForfeitCosignRequest { ref mut has_2fa_attestation, .. } = cosign_req_fake_2fa {
         *has_2fa_attestation = true;
     }
-    let twofa_policy = HomePolicy {
+    let twofa_no_key = HomePolicy {
         twofa_tier: "nfc".into(),
         ..good_policy.clone()
     };
@@ -701,11 +703,69 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         true,
         true,
         &cosign_req_fake_2fa,
-        &twofa_policy,
+        &twofa_no_key,
         &mut tracker,
         Some((13.6929, -89.2182)),
         1_700_000_000,
     ).is_err());
+
+    let twofa_kp = kp(99);
+    let twofa_digest = twofa_cosign_digest(&fx.alerted.case_id, &fx.roster_raw);
+    let twofa_sig_valid = hex::encode(schnorr_sign(&twofa_kp, &twofa_digest));
+    let mut cosign_req_bad_2fa_sig = cosign_req.clone();
+    if let Msg::ForfeitCosignRequest { ref mut twofa_sig, .. } = cosign_req_bad_2fa_sig {
+        *twofa_sig = Some(hex::encode(schnorr_sign(&p_phone, &twofa_digest)));
+    }
+    let twofa_enrolled = HomePolicy {
+        twofa_tier: "nfc".into(),
+        twofa_pubkey: h32(&twofa_kp),
+        ..good_policy.clone()
+    };
+    // Enrolled key rejecting signature from phone key:
+    assert!(handle_forfeit_cosign_request(
+        &p_home,
+        &rt.rpc,
+        &h32(&resp_id),
+        true,
+        true,
+        &cosign_req_bad_2fa_sig,
+        &twofa_enrolled,
+        &mut tracker,
+        Some((13.6929, -89.2182)),
+        1_700_000_000,
+    ).is_err());
+    // Enrolled key equal to phone or home node rejected:
+    assert!(handle_forfeit_cosign_request(
+        &p_home,
+        &rt.rpc,
+        &h32(&resp_id),
+        true,
+        true,
+        &cosign_req_bad_2fa_sig,
+        &HomePolicy { twofa_tier: "nfc".into(), twofa_pubkey: h32(&resp_id), ..good_policy.clone() },
+        &mut tracker,
+        Some((13.6929, -89.2182)),
+        1_700_000_000,
+    ).is_err());
+    // Valid independent 2FA signature passes policy and signs, while leaving tracker clean for next check:
+    let mut tr_2fa = PolicyTracker::new();
+    let mut cosign_req_good_2fa = cosign_req.clone();
+    if let Msg::ForfeitCosignRequest { ref mut twofa_sig, .. } = cosign_req_good_2fa {
+        *twofa_sig = Some(twofa_sig_valid);
+    }
+    let home_sigs_2fa = handle_forfeit_cosign_request(
+        &p_home,
+        &rt.rpc,
+        &h32(&resp_id),
+        true,
+        true,
+        &cosign_req_good_2fa,
+        &twofa_enrolled,
+        &mut tr_2fa,
+        Some((13.6929, -89.2182)),
+        1_700_000_000,
+    ).expect("valid enrolled 2FA BIP-340 signature must satisfy twofa_tier");
+    assert!(!home_sigs_2fa.is_empty());
 
     // Manual confirmation mode refused.
     let manual_policy = HomePolicy {
