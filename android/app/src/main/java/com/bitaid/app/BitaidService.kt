@@ -96,6 +96,8 @@ class BitaidService : Service() {
     private var lastGpsAccuracyM: Float = Float.MAX_VALUE
     @Volatile
     private var stationarySinceFix: Boolean = false
+    // Whether the latest fix showed the phone moving (speed, or displacement beyond its accuracy).
+    private var lastFixMoving: Boolean = true
     @Volatile
     private var lastFixLat: Double = Double.NaN
     @Volatile
@@ -1264,6 +1266,15 @@ class BitaidService : Service() {
                 }
                 val ageMs = ((SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos).coerceAtLeast(0L)) / 1_000_000L
                 val atSecs = ((System.currentTimeMillis() - ageMs).coerceAtLeast(0L)) / 1000L
+                // A fix that shows movement ends "stationary since fix" at once, without waiting for
+                // the significant-motion sensor (which can lag a walk or a smooth drive).
+                val moved = (loc.hasSpeed() && loc.speed > 0.7f) || (lastFixLat.isFinite() && lastFixLon.isFinite() && run {
+                    val d = FloatArray(1)
+                    android.location.Location.distanceBetween(lastFixLat, lastFixLon, loc.latitude, loc.longitude, d)
+                    d[0] > maxOf(loc.accuracy, 15f)
+                })
+                lastFixMoving = moved
+                if (moved) stationarySinceFix = false
                 lastFixLat = loc.latitude
                 lastFixLon = loc.longitude
                 lastFixAccM = loc.accuracy
@@ -1369,7 +1380,9 @@ class BitaidService : Service() {
         motionSensorManager = sm
         motionTriggerListener = listener
         val armed = runCatching { sm.requestTriggerSensor(listener, sig) }.getOrDefault(false)
-        if (armed) {
+        if (armed && !lastFixMoving) {
+            // Re-armed after a burst that ended on a timer: count as stationary only if the last fix
+            // showed the phone still, otherwise the next fix or the sensor decides.
             stationarySinceFix = true
             val lat = lastFixLat
             val lon = lastFixLon
@@ -1378,6 +1391,8 @@ class BitaidService : Service() {
             if (lat.isFinite() && lon.isFinite() && atSecs > 0L) {
                 NativeBridge.sendPosition(lat, lon, acc, atSecs, true)
             }
+        } else if (armed) {
+            stationarySinceFix = false
         } else {
             motionTriggerListener = null
             stationarySinceFix = false
