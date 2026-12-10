@@ -669,6 +669,13 @@ impl Rpc {
         f(&self.ledger.lock().unwrap())
     }
 
+    /// Broadcasts a signed transaction via `sendrawtransaction` and records it for confirmation tracking.
+    pub fn send_raw(&self, tx: &Transaction) -> Result<Txid, String> {
+        let v = self.call("sendrawtransaction", json!([serialize_hex(tx)]))?;
+        self.note_sent(v.as_str());
+        Txid::from_str(v.as_str().unwrap_or("")).map_err(|e| e.to_string())
+    }
+
     /// Funds `spk` with `sats` in a wallet transaction that also carries `record` in an OP_RETURN
     /// output; the funded output comes first. Returns it.
     /// Publishes a record alone (an anchor): one OP_RETURN output and the wallet's change.

@@ -39,6 +39,17 @@ pub fn cooldown_blocks() -> u32 {
         .unwrap_or(RELOCK_COOLDOWN_BLOCKS)
 }
 
+/// Active post-case hold in blocks (`arb::HOLD_RETURN` in production, overridable for regtest).
+pub fn hold_blocks() -> u32 {
+    if crate::production() {
+        return arb::HOLD_RETURN;
+    }
+    crate::config::var("BITAID_HOLD_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(arb::HOLD_RETURN)
+}
+
 impl RelockBondDesc {
     pub fn from_external(d: &ExternalBondDescriptor) -> Self {
         Self {
@@ -137,12 +148,12 @@ impl RelockHop {
 }
 
 #[derive(Clone, Debug)]
-struct SeedBondInfo {
-    owner: Option<String>,
-    desc: RelockBondDesc,
-    payout_spk: ScriptBuf,
-    is_entry_bond: bool,
-    holders: Vec<XOnlyPublicKey>,
+pub(crate) struct SeedBondInfo {
+    pub(crate) owner: Option<String>,
+    pub(crate) desc: RelockBondDesc,
+    pub(crate) payout_spk: ScriptBuf,
+    pub(crate) is_entry_bond: bool,
+    pub(crate) holders: Vec<XOnlyPublicKey>,
 }
 
 /// Full re-lock DAG / chain reconstructed deterministically from the anchored log + chain.
@@ -151,16 +162,17 @@ pub struct RelockChain {
     pub hops_by_old: HashMap<OutPoint, RelockHop>,
     pub hops_by_new: HashMap<OutPoint, RelockHop>,
     pub frozen_at: HashMap<OutPoint, u32>,
+    pub withdrawn_at: HashMap<OutPoint, u32>,
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
     pub rejected_requests: HashMap<OutPoint, Vec<String>>,
 }
 
-fn parse_op(s: &str) -> Option<OutPoint> {
+pub(crate) fn parse_op(s: &str) -> Option<OutPoint> {
     OutPoint::from_str(s.trim()).ok()
 }
 
 /// Extracts `(cosign_oracle_key, pool_id)` from a `Msg::Alert`'s embedded `Registration`.
-fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
+pub(crate) fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
     let Msg::Alert { registration, .. } = msg else {
         return None;
     };
@@ -178,7 +190,7 @@ fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
     Some((oracle_key, pool_id))
 }
 
-fn decode_alert(env: &Envelope, rpc: &Rpc) -> Option<crate::case::Alerted> {
+pub(crate) fn decode_alert(env: &Envelope, rpc: &Rpc) -> Option<crate::case::Alerted> {
     let (_, pool_id) = alert_oracle_pair(&env.msg)?;
     crate::case::Alerted::check(&env.sender, &env.msg, |op| rpc.output(op), &pool_id).ok()
 }
@@ -227,7 +239,7 @@ pub fn complete_relock_witness(
 }
 
 /// Extracts initial bond descriptor, owner, entry-bond flag, and archivist holders from history.
-fn find_seed_bond_info(
+pub(crate) fn find_seed_bond_info(
     hist: &[Envelope],
     op: &OutPoint,
     case_oracles: &HashMap<String, String>,
@@ -330,7 +342,7 @@ fn find_seed_bond_info(
 }
 
 /// Checks if a non-registry case `c` is closed as of height `as_of` and returns its close height.
-fn case_close_height_at(
+pub(crate) fn case_close_height_at(
     hist: &[Envelope],
     case_id: &str,
     rpc: &Rpc,
@@ -401,7 +413,7 @@ fn case_close_height_at(
 
 /// Checks if any case / alert / offer / roster backed by `ancestry` is still open at height <= `req_height`.
 /// Same-block ties (`height <= req_height`) go AGAINST the re-lock.
-fn has_open_exposure_at(
+pub(crate) fn has_open_exposure_at(
     hist: &[Envelope],
     ancestry: &[OutPoint],
     rpc: &Rpc,
@@ -712,14 +724,50 @@ impl RelockChain {
         let reg = arb::registry_case();
         let mut requests: Vec<&Envelope> = hist
             .iter()
-            .filter(|e| matches!(&e.msg, Msg::RelockRequest { case_id, .. } if *case_id == reg))
+            .filter(|e| {
+                matches!(
+                    &e.msg,
+                    Msg::RelockRequest { case_id, .. } | Msg::WithdrawalRequest { case_id, .. }
+                        if *case_id == reg
+                )
+            })
             .collect();
-        requests.sort_by(|a, b| a.height.cmp(&b.height));
+        requests.sort_by_key(|e| {
+            (
+                e.height,
+                if matches!(&e.msg, Msg::WithdrawalRequest { .. }) {
+                    0u8
+                } else {
+                    1u8
+                },
+            )
+        });
 
         let min_new_fallback_floor = crate::checkpoint_blocks();
         let cooldown = cooldown_blocks();
 
         for env in requests {
+            if matches!(&env.msg, Msg::WithdrawalRequest { .. }) {
+                match crate::withdraw::validate_anchored_withdrawal_request(
+                    env,
+                    hist,
+                    &chain,
+                    rpc,
+                    &case_oracles,
+                    default_oracle,
+                ) {
+                    Ok(op) => {
+                        chain.withdrawn_at.entry(op).or_insert(env.height);
+                        chain.frozen_at.entry(op).or_insert(env.height);
+                    }
+                    Err((maybe_op, why)) => {
+                        if let Some(op) = maybe_op {
+                            chain.rejected_requests.entry(op).or_default().push(why);
+                        }
+                    }
+                }
+                continue;
+            }
             let Msg::RelockRequest {
                 old_op: old_op_s,
                 new_op: new_op_s,
@@ -736,6 +784,14 @@ impl RelockChain {
             let (Some(old_op), Some(new_op)) = (parse_op(old_op_s), parse_op(new_op_s)) else {
                 continue;
             };
+            if chain.withdrawn_at.contains_key(&old_op) {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("old_op already frozen for withdrawal".into());
+                continue;
+            }
             // Rule 2: at most one valid re-lock per old_op.
             if chain.hops_by_old.contains_key(&old_op) {
                 chain
@@ -994,9 +1050,14 @@ impl RelockChain {
         v
     }
 
-    /// True if `old_op` was frozen by a valid anchored `RelockRequest`.
+    /// True if `old_op` was frozen by a valid anchored `RelockRequest` or `WithdrawalRequest`.
     pub fn is_frozen(&self, op: &OutPoint) -> bool {
         self.frozen_at.contains_key(op)
+    }
+
+    /// True if `op` was frozen by a valid anchored `WithdrawalRequest`.
+    pub fn is_withdrawn(&self, op: &OutPoint) -> bool {
+        self.withdrawn_at.contains_key(op)
     }
 
     /// True if `old_op` is frozen at height `h`.

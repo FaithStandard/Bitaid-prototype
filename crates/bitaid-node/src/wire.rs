@@ -198,6 +198,13 @@ pub struct RelockBondDesc {
     pub fallback_height: u32,
 }
 
+/// Kind of Taproot output being withdrawn via cold/wallet + oracle PSBT (§2.1, §3.1, B.1).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WithdrawKind {
+    Bond,
+    Funding,
+}
+
 /// One pending case forfeiture re-signed against the new bond outpoint during a re-lock (PR #60, B.1).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MovedForfeit {
@@ -784,6 +791,30 @@ pub enum Msg {
         new_desc: RelockBondDesc,
         request_height: u32,
     },
+    /// Anchored withdrawal request (cold wallet + oracle PSBT, §2.1 / §3.1 / B.1): atomically freezes
+    /// `op` for all new alerts, seats, rosters, and re-locks from the anchoring block onward.
+    WithdrawalRequest {
+        case_id: Hex32,
+        op: String,
+        txid: Hex32,
+        kind: WithdrawKind,
+        desc: RelockBondDesc,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_sig: Option<String>,
+        /// Optional unsigned transaction hex (Order B / lost-devices cold-first flow): allows pool and
+        /// verifiers to check `auth_sig` as a BIP340 script-spend signature by `desc.cold_key` over
+        /// the `WITHDRAW` leaf digest without requiring a separate custom message signature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cold_tx_hex: Option<String>,
+    },
+    /// Oracle pool's log record written before emitting a FROST co-signature commitment for `WithdrawalRequest`.
+    WithdrawalAuth {
+        case_id: Hex32,
+        op: String,
+        txid: Hex32,
+        kind: WithdrawKind,
+        request_height: u32,
+    },
 }
 
 /// Hard bounds on `LightAsk` / `LightAnswer` payloads so a hostile peer cannot exhaust memory or
@@ -969,7 +1000,8 @@ impl Msg {
             | Msg::VerdictCommit { .. }
             | Msg::ReviewAnswer { .. }
             | Msg::Flag { .. }
-            | Msg::RelockRequest { .. } => true,
+            | Msg::RelockRequest { .. }
+            | Msg::WithdrawalRequest { .. } => true,
             // the attending vote (§9): a ballot's commitment and its reveal each count within a
             // window the chain measures from resolution (on-scene majority, post-arrival caller
             // safe, or template endpoint); on-scene arrival and resolution are anchored too (§11.5)
@@ -1057,6 +1089,8 @@ impl Msg {
             Msg::PairReply { .. } => "pair-reply",
             Msg::RelockRequest { .. } => "relock-request",
             Msg::Relocked { .. } => "relocked",
+            Msg::WithdrawalRequest { .. } => "withdrawal-request",
+            Msg::WithdrawalAuth { .. } => "withdrawal-auth",
         }
     }
     pub fn case_id(&self) -> Option<&str> {
@@ -1121,7 +1155,9 @@ impl Msg {
             | Msg::SeizureRequest { case_id, .. }
             | Msg::SeizureSig { case_id, .. }
             | Msg::RelockRequest { case_id, .. }
-            | Msg::Relocked { case_id, .. } => Some(case_id),
+            | Msg::Relocked { case_id, .. }
+            | Msg::WithdrawalRequest { case_id, .. }
+            | Msg::WithdrawalAuth { case_id, .. } => Some(case_id),
         }
     }
 }

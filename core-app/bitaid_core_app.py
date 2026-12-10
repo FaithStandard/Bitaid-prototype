@@ -1171,57 +1171,152 @@ echo "BITAID_NODE_BUILT"
                 pass
         return {"pending": False}
 
-    def solicit_bond_reclaim(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
-        # Never claim delivery when no Oracle pool is connected!
+    def _resolve_node_shell_prefix(self) -> str:
+        # Resolve bitaid-node binary & ~/.bitaid-home/config.env RPC settings safely in WSL.
+        local_repo_wsl = win_to_wsl_path(self.repo_dir)
+        return (
+            'HOME_DIR="${BITAID_HOME_DIR:-$HOME/.bitaid-home}"; '
+            'CONF="$HOME_DIR/config.env"; [ -f "$CONF" ] && . "$CONF"; '
+            'CHAIN="${CHAIN:-regtest}"; RPC_URL="${RPC_URL:-}"; TIP_SOURCES="${TIP_SOURCES:-}"; '
+            'if [ -z "$RPC_URL" ]; then '
+            '  if [ "$CHAIN" = "public" ]; then '
+            '    WCONF="/mnt/c/Users/alber/bitaid-signet/bitcoin.conf"; '
+            '    PASS=$(sed -n "s/^rpcpassword=//p" "$WCONF" 2>/dev/null | tr -d "\\r" | head -1); '
+            '    USER=$(sed -n "s/^rpcuser=//p" "$WCONF" 2>/dev/null | tr -d "\\r" | head -1); '
+            '    [ -z "$USER" ] && USER="bitaid"; '
+            '    RPC_URL="http://$USER:$PASS@127.0.0.1:38332"; '
+            '  else '
+            '    RPC_URL="http://bitaid:regtest@127.0.0.1:18443"; '
+            '  fi; '
+            'fi; '
+            f'NB={shlex.quote(local_repo_wsl)}/target/release/bitaid-node; '
+            '[ -x "$NB" ] || NB="$HOME/Bitaid-prototype/target/release/bitaid-node"; '
+            f'[ -x "$NB" ] || NB={shlex.quote(local_repo_wsl)}/target/debug/bitaid-node; '
+            '[ -x "$NB" ] || NB="target/release/bitaid-node"; '
+        )
+
+    def request_bond_withdraw_psbt(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        dest = str(body.get("dest", "")).strip()
+        if not dest:
+            po = self.get_home_payout()
+            dest = str(po.get("next_address") or "").strip()
+        if not dest or not re.fullmatch(r"[a-zA-Z0-9]{20,90}", dest):
+            return False, "Enter a valid destination Bitcoin address (or save your payout xpub first).", {"ok": False}
+
+        try:
+            fee_sats = int(body.get("fee_sats", 500))
+        except (TypeError, ValueError):
+            return False, "fee_sats must be an integer", {"ok": False}
+        if fee_sats < 200 or fee_sats > 500_000:
+            return False, "fee_sats must be between 200 and 500,000 sats", {"ok": False}
+
+        kind = str(body.get("kind", "bond")).strip().lower()
+        if kind not in ("bond", "funding"):
+            return False, "Invalid withdrawal kind", {"ok": False}
+
+        pool_name = str(body.get("pool", "bitaid")).strip() or "bitaid"
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", pool_name):
+            return False, "Invalid pool name", {"ok": False}
+
         rc_ora, out_ora = self._run_sh(
-            'pgrep -f "bitaid-node --role oracle" >/dev/null 2>&1 && echo "ORACLE_UP" || echo "ORACLE_DOWN"',
+            'pgrep -f "bitaid-node --role (oracle|pool-member)" >/dev/null 2>&1 || '
+            '[ -n "$(cat "$HOME/.bitaid-home/config.env" 2>/dev/null | grep TIP_SOURCES || true)" ] && echo "POOL_REACHABLE" || echo "NO_POOL"',
             timeout=5,
         )
-        if rc_ora != 0 or "ORACLE_UP" not in out_ora:
-            return (
-                False,
-                "No Oracle pool connected — reclaim request not sent. Connect to a live pool (or start Test Lab PC_20) first.",
-                {"pending": False, "status": "no_oracle_connected"},
-            )
-        po = self.get_home_payout()
-        dest = str(po.get("next_address") or "").strip()
-        acct = int(po.get("account_index", 0))
-        next_idx = int(po.get("next_index", 0))
-        # Check whether any case closed in the last 90 days (from home_core.log / settle history)
-        rc_log, log_out = self._run_sh('tail -n 300 "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=5)
-        has_recent_case = rc_log == 0 and any(
-            k in log_out.lower() for k in ("case settled", "case closed", "co-sign approved")
-        )
-        hold_days = 90 if has_recent_case else 0
-        req_obj = {
-            "pending": True,
-            "requested_at": int(time.time()),
-            "destination_address": dest,
-            "account_index": acct,
-            "next_index": next_idx,
-            "has_descriptor": bool(po.get("has_descriptor")),
-            "hold_days": hold_days,
-            "immediate": hold_days == 0,
-            "status": "submitted_to_oracle",
-        }
-        b64 = base64.b64encode(json.dumps(req_obj, indent=2).encode("utf-8")).decode("ascii")
-        dest_log = dest if dest else f"account#{acct}/idx#{next_idx}"
+        if rc_ora != 0 or "NO_POOL" in out_ora:
+            msg = "No Oracle pool peers reachable — start your pool connection (or Test Lab PC_20) first."
+            return False, msg, {"ok": False, "message": msg}
+
+        prefix = self._resolve_node_shell_prefix()
         cmd = (
-            f'mkdir -p "$HOME/.bitaid-home" && '
-            f'(umask 077; printf %s {shlex.quote(b64)} | base64 -d > "$HOME/.bitaid-home/reclaim_request.json") && '
-            f'printf "[%s] BOND_RECLAIM_REQUESTED: dest=%s hold_days=%d status=submitted_to_oracle\\n" '
-            f'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" {shlex.quote(dest_log)} {hold_days} '
-            f'>> "$HOME/.bitaid-home/home_core.log" && echo "RECLAIM_OK"'
+            prefix
+            + '[ -f "$HOME_DIR/bond_external.json" ] || { echo \'{"ok":false,"message":"No bond_external.json found in ~/.bitaid-home/"}\'; exit 1; }; '
+            '[ -x "$NB" ] || { echo \'{"ok":false,"message":"bitaid-node binary not built yet"}\'; exit 1; }; '
+            'PEER_ARGS=""; '
+            'if pgrep -f "bitaid-node --role core" >/dev/null 2>&1; then PEER_ARGS="$PEER_ARGS --peer 127.0.0.1:7700"; fi; '
+            'for tp in $(echo "$TIP_SOURCES" | tr "," " "); do '
+            '  case "$tp" in ws://*|wss://*) PEER_ARGS="$PEER_ARGS --relay $tp";; ?*) PEER_ARGS="$PEER_ARGS --peer $tp";; esac; '
+            'done; '
+            '[ -n "$PEER_ARGS" ] || PEER_ARGS="--peer 127.0.0.1:7700"; '
+            'BITAID_RPC="$RPC_URL" BITAID_SECRET_FILE="$HOME_DIR/core.sec" '
+            'BITAID_SOCKS="127.0.0.1:${TOR_SOCKS:-9160}" '
+            f'"$NB" --role withdraw --action request --kind {shlex.quote(kind)} '
+            f'--bond-file "$HOME_DIR/bond_external.json" --dest {shlex.quote(dest)} '
+            f'--fee-sats {fee_sats} --pool {shlex.quote(pool_name)} $PEER_ARGS '
+            '--out-psbt "$HOME_DIR/withdraw_req.psbt"'
         )
-        rc, out = self._run_sh(cmd, timeout=8)
-        if rc == 0 and "RECLAIM_OK" in out:
-            timing = (
-                "No cases in the last 90 days — Oracle release proceeds with no delay."
-                if hold_days == 0
-                else "90-day hold counted from your last case's close (extended only during an open audit)."
+        rc, out = self._run_sh(cmd, timeout=90)
+        parsed: Dict[str, Any] = {}
+        for ln in reversed(out.splitlines()):
+            s = ln.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                    break
+                except json.JSONDecodeError:
+                    pass
+        if rc == 0 and parsed.get("ok"):
+            meta_b64 = base64.b64encode(json.dumps({
+                "txid": parsed.get("txid"),
+                "outpoint": parsed.get("outpoint"),
+                "dest": parsed.get("dest"),
+                "amount_sats": parsed.get("amount_sats"),
+                "fee_sats": parsed.get("fee_sats"),
+                "requested_at": int(time.time()),
+                "status": "oracle_cosigned_psbt",
+            }, indent=2).encode("utf-8")).decode("ascii")
+            self._run_sh(
+                f'(umask 077; printf %s {shlex.quote(meta_b64)} | base64 -d > "$HOME/.bitaid-home/withdraw_psbt.json"); '
+                f'printf "[%s] BOND_WITHDRAW_PSBT_ISSUED: txid=%s outpoint=%s dest=%s\\n" '
+                f'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" {shlex.quote(str(parsed.get("txid", "")))} '
+                f'{shlex.quote(str(parsed.get("outpoint", "")))} {shlex.quote(dest)} >> "$HOME/.bitaid-home/home_core.log"',
+                timeout=6,
             )
-            return True, f"Reclaim request sent to Oracle ({dest_log}). {timing}", req_obj
-        return False, out.strip()[:200] or "Failed to record reclaim request", {}
+            return True, f"Oracle co-signed PSBT ready for {dest} ({parsed.get('amount_sats')} sats). Sign with your cold wallet.", parsed
+        err_msg = str(parsed.get("message") or out.strip()[:240] or "Oracle refused withdrawal PSBT request")
+        return False, err_msg, {"ok": False, "message": err_msg}
+
+    def broadcast_bond_withdraw_psbt(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        psbt_b64 = re.sub(r"\s+", "", str(body.get("psbt_b64", "")))
+        if not psbt_b64 or len(psbt_b64) > 200_000 or not re.fullmatch(r"[A-Za-z0-9+/=]+", psbt_b64):
+            return False, "Invalid base64 signed PSBT.", {"ok": False}
+        kind = str(body.get("kind", "bond")).strip().lower()
+        if kind not in ("bond", "funding"):
+            return False, "Invalid withdrawal kind", {"ok": False}
+
+        prefix = self._resolve_node_shell_prefix()
+        cmd = (
+            prefix
+            + '[ -f "$HOME_DIR/bond_external.json" ] || { echo \'{"ok":false,"message":"No bond_external.json found in ~/.bitaid-home/"}\'; exit 1; }; '
+            '[ -x "$NB" ] || { echo \'{"ok":false,"message":"bitaid-node binary not built yet"}\'; exit 1; }; '
+            f'(umask 077; printf %s {shlex.quote(psbt_b64)} > "$HOME_DIR/pending_signed.psbt"); '
+            'BITAID_RPC="$RPC_URL" '
+            f'"$NB" --role withdraw --action finalize --kind {shlex.quote(kind)} '
+            '--bond-file "$HOME_DIR/bond_external.json" --psbt-file "$HOME_DIR/pending_signed.psbt" --broadcast; '
+            'rm -f "$HOME_DIR/pending_signed.psbt"'
+        )
+        rc, out = self._run_sh(cmd, timeout=30)
+        parsed: Dict[str, Any] = {}
+        for ln in reversed(out.splitlines()):
+            s = ln.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                    break
+                except json.JSONDecodeError:
+                    pass
+        if rc == 0 and parsed.get("ok"):
+            txid = str(parsed.get("txid", ""))
+            self._run_sh(
+                f'printf "[%s] BOND_WITHDRAWN: txid=%s\\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" {shlex.quote(txid)} >> "$HOME/.bitaid-home/home_core.log"',
+                timeout=6,
+            )
+            return True, f"Withdrawal broadcast cleanly! txid={txid}", parsed
+        err_msg = str(parsed.get("message") or out.strip()[:240] or "Failed to finalize/broadcast signed PSBT")
+        return False, err_msg, {"ok": False, "message": err_msg}
+
+    def solicit_bond_reclaim(self, body: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
+        return self.request_bond_withdraw_psbt(body)
 
     def parse_home_activity(self) -> Dict[str, Any]:
         rc, out = self._run_sh('tail -n 250 "$HOME/.bitaid-home/home_core.log" 2>/dev/null || true', timeout=5)
@@ -1670,6 +1765,22 @@ def make_handler(ctrl: CoreController, port: int):
             if path == "/api/home/bond/reclaim":
                 ok, msg, rec = ctrl.solicit_bond_reclaim(body)
                 self._send_json({"ok": ok, "message": msg, "reclaim": rec}, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/bond/withdraw/psbt":
+                ok, msg, data = ctrl.request_bond_withdraw_psbt(body)
+                payload = dict(data)
+                payload["ok"] = ok
+                payload["message"] = msg
+                self._send_json(payload, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/home/bond/withdraw/broadcast":
+                ok, msg, data = ctrl.broadcast_bond_withdraw_psbt(body)
+                payload = dict(data)
+                payload["ok"] = ok
+                payload["message"] = msg
+                self._send_json(payload, HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/home/system":

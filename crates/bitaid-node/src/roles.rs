@@ -837,6 +837,320 @@ fn reclaim() -> i32 {
     0
 }
 
+fn parse_withdraw_kind() -> crate::wire::WithdrawKind {
+    match arg("--kind").as_deref().unwrap_or("bond") {
+        "funding" => crate::wire::WithdrawKind::Funding,
+        "bond" => crate::wire::WithdrawKind::Bond,
+        other => panic!("unknown --kind {other} (expected bond|funding)"),
+    }
+}
+
+fn parse_scoped_from_fallback_desc(fb: &str) -> Option<(Vec<String>, usize)> {
+    if let Some(rest) = fb.split("multi_a(").nth(1) {
+        let inside = rest.split(')').next()?;
+        let mut parts = inside.split(',').map(|s| s.trim().to_string());
+        let thresh: usize = parts.next()?.parse().ok()?;
+        let keys: Vec<String> = parts.filter(|s| s.len() == 64).collect();
+        if !keys.is_empty() && thresh >= 1 && thresh <= keys.len() {
+            return Some((keys, thresh));
+        }
+    }
+    if let Some(rest) = fb.split("and_v(v:pk(").nth(1) {
+        let k = rest.split(')').next()?.trim().to_string();
+        if k.len() == 64 {
+            return Some((vec![k], 1));
+        }
+    }
+    None
+}
+
+fn load_descriptor_for_withdraw(path: &str) -> Result<crate::external_bond::ExternalBondDescriptor, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if let Ok(d) = serde_json::from_str::<crate::external_bond::ExternalBondDescriptor>(&raw) {
+        return Ok(d);
+    }
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {path}: {e}"))?;
+    let cold_key = v["p_cold"]
+        .as_str()
+        .or_else(|| v["cold_key"].as_str())
+        .ok_or("descriptor JSON missing p_cold / cold_key")?
+        .to_string();
+    let oracle_key = v["p_oracle"]
+        .as_str()
+        .or_else(|| v["oracle_key"].as_str())
+        .ok_or("descriptor JSON missing p_oracle / oracle_key")?
+        .to_string();
+    let fallback_height = v["fallback_height"]
+        .as_u64()
+        .ok_or("descriptor JSON missing fallback_height")? as u32;
+    let sats = v["sats"].as_u64().unwrap_or(RESPONDER_BOND);
+    let cold_origin = v["cold_origin"].as_str().map(String::from);
+    let (scoped_keys, scoped_threshold) = if let Some(arr) = v["scoped_keys"].as_array() {
+        let keys: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        let thresh = v["scoped_threshold"].as_u64().unwrap_or(1) as usize;
+        (keys, thresh)
+    } else if let Some(fb) = v["fallback_descriptor"].as_str() {
+        parse_scoped_from_fallback_desc(fb)
+            .ok_or("cannot infer scoped_keys from fallback_descriptor in bond JSON")?
+    } else {
+        return Err("descriptor JSON missing scoped_keys and fallback_descriptor".into());
+    };
+    Ok(crate::external_bond::ExternalBondDescriptor {
+        scoped_keys,
+        scoped_threshold,
+        cold_key,
+        oracle_key,
+        fallback_height,
+        sats,
+        scoped_secret_hex: v["scoped_secret_hex"].as_str().map(String::from),
+        cold_origin,
+    })
+}
+
+fn withdraw_finalize() -> i32 {
+    let run = || -> Result<serde_json::Value, String> {
+        let bond_file = arg("--bond-file").ok_or("--bond-file is required")?;
+        let desc = load_descriptor_for_withdraw(&bond_file)?;
+        let kind = parse_withdraw_kind();
+        let psbt_b64 = if let Some(b64_s) = arg("--psbt-b64") {
+            b64_s
+        } else if let Some(path) = arg("--psbt-file") {
+            std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?
+        } else {
+            return Err("--psbt-file or --psbt-b64 is required".into());
+        };
+        let psbt = crate::withdraw::psbt_from_base64(&psbt_b64)?;
+        let tx = crate::withdraw::finalize_withdrawal_psbt(&psbt, kind, &desc)?;
+        let raw_hex = serialize_hex(&tx);
+        let mut txid = tx.compute_txid();
+        let do_broadcast = flag("--broadcast");
+        if do_broadcast {
+            txid = Rpc::from_env().send_raw(&tx)?;
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "txid": txid.to_string(),
+            "raw_hex": raw_hex,
+            "broadcast": do_broadcast,
+        }))
+    };
+    match run() {
+        Ok(val) => {
+            println!("{val}");
+            0
+        }
+        Err(why) => {
+            let err_json = serde_json::json!({"ok": false, "message": why});
+            println!("{err_json}");
+            eprintln!("{why}");
+            1
+        }
+    }
+}
+
+fn withdraw_request(mut n: Node) -> i32 {
+    let mut run = || -> Result<serde_json::Value, String> {
+        let bond_file = arg("--bond-file").ok_or("--bond-file is required")?;
+        let mut desc = load_descriptor_for_withdraw(&bond_file)?;
+        let kind = parse_withdraw_kind();
+        let dest_str = arg("--dest").ok_or("--dest ADDRESS is required")?;
+        let fee_sats: u64 = num("--fee-sats", 500u64);
+        let net = n.rpc.network();
+        let dest_addr = bitcoin::Address::from_str(dest_str.trim())
+            .map_err(|e| format!("invalid --dest address: {e}"))?
+            .require_network(net)
+            .map_err(|e| format!("destination address wrong network for {net:?}: {e}"))?;
+        let dest_spk = dest_addr.script_pubkey();
+
+        n.subscribe("svc", vec![Filter::kinds(&[kind::ANNOUNCE]).recent(3600)]);
+        n.subscribe("all", vec![Filter::kinds(&[kind::CASE]).recent(86_400)]);
+        let pool_name = arg("--pool").unwrap_or_else(|| "bitaid".into());
+        let view = pool::discover(&mut n, &pool_name, secs(num("--setup-wait", 120u64)))
+            .ok_or_else(|| format!("oracle pool '{pool_name}' not found"))?;
+        if view.key_hex() != desc.oracle_key {
+            return Err("descriptor oracle_key does not match connected pool".into());
+        }
+
+        let (tree, _) = crate::withdraw::build_tree_for(kind, &desc)?;
+        let contract_addr = bitcoin::Address::from_script(&tree.script_pubkey(), net)
+            .map_err(|e| format!("cannot derive contract address: {e}"))?;
+
+        let (op, op_val) = if let Some(cold_path) = arg("--cold-psbt") {
+            let b64_s = std::fs::read_to_string(&cold_path)
+                .map_err(|e| format!("cannot read {cold_path}: {e}"))?;
+            let cpsbt = crate::withdraw::psbt_from_base64(&b64_s)?;
+            let tx = cpsbt.unsigned_tx.clone();
+            let op = tx.input.first().ok_or("cold PSBT has no inputs")?.previous_output;
+            let (out, conf) = n
+                .rpc
+                .confirmed_utxo(&op)
+                .ok_or_else(|| format!("outpoint {op} not confirmed/unspent on chain"))?;
+            if conf == 0 {
+                return Err(format!("outpoint {op} has 0 confirmations"));
+            }
+            if out.script_pubkey != tree.script_pubkey() {
+                return Err(format!("outpoint {op} script mismatches descriptor"));
+            }
+            let val = out.value.to_sat();
+            desc.sats = val;
+            let csig = crate::withdraw::extract_cold_sig_from_psbt(&cpsbt, kind, &desc)?
+                .ok_or("cold PSBT does not contain a valid cold signature")?;
+            let reg = arb::registry_case();
+            let txid = tx.compute_txid();
+            let req = Msg::WithdrawalRequest {
+                case_id: reg.clone(),
+                op: op.to_string(),
+                txid: txid.to_string(),
+                kind,
+                desc: crate::wire::RelockBondDesc::from_external(&desc),
+                auth_sig: Some(hex::encode(csig.to_vec())),
+                cold_tx_hex: Some(serialize_hex(&tx)),
+            };
+            let id = n.send_case(&reg, &view.identities(), req, false);
+            n.wait_anchored(&id, secs(crate::slow(1800)))
+                .ok_or("WithdrawalRequest was not anchored on chain in time")?;
+            let digest = crate::withdraw::withdraw_tx_digest(
+                kind,
+                &desc,
+                val,
+                &tx,
+                bitcoin::sighash::TapSighashType::Default,
+            )?;
+            let sess = 200_000u32 + (rand::random::<u16>() as u32);
+            let (osig, _, _) =
+                pool::cosign(&mut n, &view, &reg, &serialize_hex(&tx), 0, &digest, sess)?;
+            let mut out_psbt =
+                crate::withdraw::build_withdrawal_psbt(kind, &desc, op, val, tx.clone(), Some(osig))?;
+            let lh = bitcoin::taproot::TapLeafHash::from_script(
+                &tree.scripts[if kind == crate::wire::WithdrawKind::Bond {
+                    bitaid_core::outputs::bond_leaf::WITHDRAW
+                } else {
+                    funding_leaf::WITHDRAW
+                }],
+                bitcoin::taproot::LeafVersion::TapScript,
+            );
+            let cold_x = wire::xonly(&desc.cold_key).ok_or("invalid cold_key")?;
+            out_psbt.inputs[0].tap_script_sigs.insert((cold_x, lh), csig);
+            let b64_out = crate::withdraw::psbt_to_base64(&out_psbt);
+            if let Some(out_path) = arg("--out-psbt") {
+                std::fs::write(&out_path, &b64_out)
+                    .map_err(|e| format!("cannot write {out_path}: {e}"))?;
+            }
+            return Ok(serde_json::json!({
+                "ok": true,
+                "psbt_b64": b64_out,
+                "txid": txid.to_string(),
+                "outpoint": op.to_string(),
+                "dest": dest_addr.to_string(),
+                "amount_sats": val - fee_sats,
+                "input_sats": val,
+                "fee_sats": fee_sats,
+                "fallback_descriptor": desc.public_fallback_descriptor(),
+            }));
+        } else if let Some(op_s) = arg("--outpoint") {
+            let op = OutPoint::from_str(op_s.trim())
+                .map_err(|e| format!("invalid --outpoint: {e}"))?;
+            let (out, conf) = n
+                .rpc
+                .confirmed_utxo(&op)
+                .ok_or_else(|| format!("outpoint {op} not confirmed/unspent on chain"))?;
+            if conf == 0 {
+                return Err(format!("outpoint {op} has 0 confirmations"));
+            }
+            if out.script_pubkey != tree.script_pubkey() {
+                return Err(format!("outpoint {op} script mismatches descriptor"));
+            }
+            (op, out.value.to_sat())
+        } else {
+            let found = n
+                .rpc
+                .find_utxo_by_address(&contract_addr.to_string(), 1)?
+                .ok_or_else(|| format!("no confirmed unspent output found at {contract_addr}"))?;
+            found
+        };
+
+        let tx = crate::withdraw::build_withdrawal_tx(op, op_val, dest_spk, fee_sats)?;
+        let txid = tx.compute_txid();
+        let auth_sig = if desc.scoped_keys.contains(&n.me()) || desc.cold_key == n.me() {
+            let d = crate::withdraw::withdraw_auth_digest(&op, &txid);
+            let sig = Secp256k1::new().sign_schnorr(
+                &bitcoin::secp256k1::Message::from_digest(d),
+                &n.keys,
+            );
+            Some(hex::encode(sig.serialize()))
+        } else if let Some(sk_hex) = desc.scoped_secret_hex.as_deref() {
+            if let Some(sc) = scalar_from(sk_hex) {
+                let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(&Secp256k1::new(), &sc.serialize())
+                    .map_err(|e| format!("invalid scoped_secret_hex: {e}"))?;
+                let d = crate::withdraw::withdraw_auth_digest(&op, &txid);
+                let sig = Secp256k1::new().sign_schnorr(
+                    &bitcoin::secp256k1::Message::from_digest(d),
+                    &kp,
+                );
+                Some(hex::encode(sig.serialize()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let reg = arb::registry_case();
+        let req = Msg::WithdrawalRequest {
+            case_id: reg.clone(),
+            op: op.to_string(),
+            txid: txid.to_string(),
+            kind,
+            desc: crate::wire::RelockBondDesc::from_external(&desc),
+            auth_sig,
+            cold_tx_hex: None,
+        };
+        let id = n.send_case(&reg, &view.identities(), req, false);
+        n.wait_anchored(&id, secs(crate::slow(1800)))
+            .ok_or("WithdrawalRequest was not anchored on chain in time")?;
+
+        let digest = crate::withdraw::withdraw_tx_digest(
+            kind,
+            &desc,
+            op_val,
+            &tx,
+            bitcoin::sighash::TapSighashType::Default,
+        )?;
+        let sess = 200_000u32 + (rand::random::<u16>() as u32);
+        let (osig, _, _) =
+            pool::cosign(&mut n, &view, &reg, &serialize_hex(&tx), 0, &digest, sess)?;
+        let psbt = crate::withdraw::build_withdrawal_psbt(kind, &desc, op, op_val, tx, Some(osig))?;
+        let b64_out = crate::withdraw::psbt_to_base64(&psbt);
+        if let Some(out_path) = arg("--out-psbt") {
+            std::fs::write(&out_path, &b64_out)
+                .map_err(|e| format!("cannot write {out_path}: {e}"))?;
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "psbt_b64": b64_out,
+            "txid": txid.to_string(),
+            "outpoint": op.to_string(),
+            "dest": dest_addr.to_string(),
+            "amount_sats": op_val - fee_sats,
+            "input_sats": op_val,
+            "fee_sats": fee_sats,
+            "fallback_descriptor": desc.public_fallback_descriptor(),
+        }))
+    };
+    match run() {
+        Ok(val) => {
+            println!("{val}");
+            0
+        }
+        Err(why) => {
+            let err_json = serde_json::json!({"ok": false, "message": why});
+            println!("{err_json}");
+            eprintln!("{why}");
+            1
+        }
+    }
+}
+
 /// Runs one role to its end, as the binary does from its command line, and returns its exit code.
 /// `args` is the command line, the program name first (M4: the library entry the app calls).
 pub fn run(args: Vec<String>) -> i32 {
@@ -881,6 +1195,9 @@ fn main_inner() -> i32 {
     let role = arg("--role").expect("--role caller|responder|oracle|archivist");
     if role == "reclaim" {
         return reclaim();
+    }
+    if role == "withdraw" && arg("--action").as_deref() == Some("finalize") {
+        return withdraw_finalize();
     }
     let relays = args_all("--relay");
     let peers = args_all("--peer");
@@ -951,6 +1268,7 @@ fn main_inner() -> i32 {
         "hostile" => hostile(node),
         "caller" => caller(node),
         "responder" => responder(node),
+        "withdraw" => withdraw_request(node),
         r => panic!("unknown role {r}"),
     };
     code
@@ -1038,7 +1356,8 @@ fn pool_member(mut n: Node) -> i32 {
     let mut released: std::collections::HashSet<String> = Default::default();
     const RELEASE_BLOCKS: u32 = 144;
     let mut done: std::collections::HashSet<String> = Default::default();
-    let mut relocked_ops: HashMap<OutPoint, bitcoin::Txid> = HashMap::new();
+    let mut exit_store = pool::ExitStore::open(&m.cosign_key)
+        .unwrap_or_else(|e| crate::stop(1, format!("pool exit store unreadable: {e}")));
     let mut stalled_once = false;
     let mut retried: std::collections::HashSet<(String, u32)> = Default::default();
     // messages to look at again later: (when, message)
@@ -1409,7 +1728,11 @@ fn pool_member(mut n: Node) -> i32 {
         // bounded: only messages of a case with a checked alert are deferred at all (a funded case
         // costs money, a fresh key does not), each case holds at most MAX_DEFERRED_CASE, and past
         // MAX_DEFERRED the case holding the most loses its oldest first
-        deferred.retain(|x| x.1.msg.case_id().is_some_and(|c| alerts.contains_key(c)));
+        deferred.retain(|x| {
+            x.1.msg
+                .case_id()
+                .is_some_and(|c| alerts.contains_key(c) || c == arb::registry_case())
+        });
         let mut per: HashMap<String, usize> = HashMap::new();
         for x in deferred.iter() {
             *per.entry(x.1.msg.case_id().unwrap_or_default().to_string()).or_default() += 1;
@@ -1462,6 +1785,14 @@ fn pool_member(mut n: Node) -> i32 {
         match &env.msg {
             Msg::Alert { .. } => match Alerted::check(&s, &env.msg, chain_view(&n.rpc), &opid) {
                 Ok(a) => {
+                    let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
+                    if rc.is_frozen(&a.funding) {
+                        n.log(&format!(
+                            "alert {} ignored: funding output is frozen (re-lock or withdrawal)",
+                            crate::pre(&a.case_hex, 8)
+                        ));
+                        continue;
+                    }
                     alert_seen_at.entry(a.case_hex.clone()).or_insert_with(Instant::now);
                     n.log(&format!(
                         "alert {} in cell {} checked",
@@ -1547,6 +1878,10 @@ fn pool_member(mut n: Node) -> i32 {
                     .any(|other| other != case_id && alerts.get(other).is_some_and(|o| o.funding == a.funding));
                 if reused {
                     n.log(&format!("nonces for {} refused: its funding output already backs another case", crate::pre(&case_id, 8)));
+                    continue;
+                }
+                if crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey).is_frozen(&a.funding) {
+                    n.log(&format!("nonces for {} refused: its funding output is frozen for withdrawal/re-lock", crate::pre(&case_id, 8)));
                     continue;
                 }
                 // the funding output must stay locked well past the case: a caller whose wallet-alone
@@ -1680,7 +2015,10 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                 }
             }
-            Msg::RelockRequest { .. } | Msg::Relocked { .. } => {
+            Msg::RelockRequest { .. }
+            | Msg::Relocked { .. }
+            | Msg::WithdrawalRequest { .. }
+            | Msg::WithdrawalAuth { .. } => {
                 due_arb.clear();
                 later_due.clear();
             }
@@ -2018,7 +2356,7 @@ fn pool_member(mut n: Node) -> i32 {
                         continue;
                     };
                     if *input != 0 || crate::ledger::record_of(&t).is_some() {
-                        n.log("re-lock co-signature refused: invalid input or unexpected OP_RETURN");
+                        n.log("bond exit co-signature refused: invalid input or unexpected OP_RETURN");
                         continue;
                     }
                     let key = (case_id.clone(), *session);
@@ -2029,44 +2367,110 @@ fn pool_member(mut n: Node) -> i32 {
                         *d
                     } else {
                         let old_op_opt = t.input.first().map(|i| i.previous_output);
-                        let req_h = old_op_opt.and_then(|oop| {
-                            n.history.iter().rev().find_map(|e| match &e.msg {
-                                Msg::RelockRequest { case_id: rc_id, old_op, .. }
-                                    if *rc_id == *case_id && OutPoint::from_str(old_op).ok() == Some(oop) =>
-                                {
-                                    Some(e.height)
-                                }
-                                _ => None,
-                            })
-                        });
-                        if let Some(rh) = req_h {
-                            if n.rpc.height() < rh || n.unexplained_anchors(rh.saturating_sub(16), rh) > 0 {
-                                n.log(&format!("re-lock co-sign deferred until block {rh} replays cleanly"));
+                        let txid = t.compute_txid();
+                        if let Some((req_h, wkind)) = old_op_opt
+                            .and_then(|op| crate::withdraw::find_matching_request(&n.history, &op, &txid))
+                        {
+                            if n.rpc.height() < req_h
+                                || n.unexplained_anchors(req_h.saturating_sub(16), req_h) > 0
+                            {
+                                n.log(&format!(
+                                    "withdrawal co-sign deferred until block {req_h} replays cleanly"
+                                ));
                                 later!();
                             }
-                        }
-                        match crate::relock::verify_relock_cosign(
-                            &n.history,
-                            &n.rpc,
-                            &t,
-                            &okey,
-                            &relocked_ops,
-                            n.rpc.height() + fallback_blocks() / 2,
-                        ) {
-                            Ok((d, relocked_msg)) => {
-                                let old_op = t.input[0].previous_output;
-                                relocked_ops.entry(old_op).or_insert_with(|| t.compute_txid());
-                                n.send_case(case_id, &[], relocked_msg, false);
-                                n.log(&format!(
-                                    "co-signing bond re-lock {} -> {}",
-                                    old_op,
-                                    OutPoint::new(t.compute_txid(), 0)
-                                ));
-                                d
-                            }
-                            Err(why) => {
-                                n.log(&format!("re-lock co-signature refused: {why}"));
+                            if wkind == crate::wire::WithdrawKind::Funding
+                                && assigned.keys().any(|c| {
+                                    !released.contains(c)
+                                        && alerts.get(c).is_some_and(|a| Some(a.funding) == old_op_opt)
+                                })
+                            {
+                                n.log("withdrawal co-signature refused: live nonce reservations exist for funding output");
                                 continue;
+                            }
+                            match crate::withdraw::verify_withdrawal_cosign(
+                                &n.history,
+                                &n.rpc,
+                                &t,
+                                &okey,
+                                &exit_store.relocked,
+                                1,
+                            ) {
+                                Ok((d, auth_msg)) => {
+                                    let op = t.input[0].previous_output;
+                                    if let Err(why) = exit_store.record_withdraw(op, txid) {
+                                        n.log(&format!(
+                                            "withdrawal co-signature refused (exit store): {why}"
+                                        ));
+                                        continue;
+                                    }
+                                    n.send_case(case_id, &[], auth_msg, false);
+                                    n.log(&format!(
+                                        "co-signing {wkind:?} withdrawal {op} -> {txid}"
+                                    ));
+                                    d
+                                }
+                                Err(why) => {
+                                    n.log(&format!("withdrawal co-signature refused: {why}"));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let req_h = old_op_opt.and_then(|oop| {
+                                n.history.iter().rev().find_map(|e| match &e.msg {
+                                    Msg::RelockRequest { case_id: rc_id, old_op, .. }
+                                        if *rc_id == *case_id
+                                            && OutPoint::from_str(old_op).ok() == Some(oop) =>
+                                    {
+                                        Some(e.height)
+                                    }
+                                    _ => None,
+                                })
+                            });
+                            if let Some(rh) = req_h {
+                                if n.rpc.height() < rh
+                                    || n.unexplained_anchors(rh.saturating_sub(16), rh) > 0
+                                {
+                                    n.log(&format!(
+                                        "re-lock co-sign deferred until block {rh} replays cleanly"
+                                    ));
+                                    later!();
+                                }
+                            }
+                            match crate::relock::verify_relock_cosign(
+                                &n.history,
+                                &n.rpc,
+                                &t,
+                                &okey,
+                                &exit_store.relocked,
+                                n.rpc.height() + fallback_blocks() / 2,
+                            ) {
+                                Ok((d, relocked_msg)) => {
+                                    let old_op = t.input[0].previous_output;
+                                    if exit_store.withdrawn.contains_key(&old_op) {
+                                        n.log("re-lock co-signature refused: oracle already authorized withdrawal for old_op");
+                                        continue;
+                                    }
+                                    if let Err(why) =
+                                        exit_store.record_relock(old_op, t.compute_txid())
+                                    {
+                                        n.log(&format!(
+                                            "re-lock co-signature refused (exit store): {why}"
+                                        ));
+                                        continue;
+                                    }
+                                    n.send_case(case_id, &[], relocked_msg, false);
+                                    n.log(&format!(
+                                        "co-signing bond re-lock {} -> {}",
+                                        old_op,
+                                        OutPoint::new(t.compute_txid(), 0)
+                                    ));
+                                    d
+                                }
+                                Err(why) => {
+                                    n.log(&format!("re-lock co-signature refused: {why}"));
+                                    continue;
+                                }
                             }
                         }
                     };
@@ -2132,7 +2536,10 @@ fn pool_member(mut n: Node) -> i32 {
                     let tip = n.rpc.height();
                     let empty = HashMap::new();
                     let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
-                    let again = case::check_roster(
+                    let again = (!rc.is_frozen(&a.funding))
+                        .then_some(())
+                        .ok_or_else(|| "the funding output is frozen for withdrawal or re-lock".to_string())
+                        .and_then(|_| case::check_roster(
                         a,
                         r,
                         accepted.get(case_id).unwrap_or(&empty),
@@ -2148,7 +2555,7 @@ fn pool_member(mut n: Node) -> i32 {
                         roster_at.get(case_id).copied().unwrap_or(tip).min(tip),
                         case::exposure_bond(a, crate::sats(BOND_FLOOR)),
                         fallback_blocks() / 2,
-                    )
+                    ))
                     .and_then(|_| {
                         // the bonds' fallbacks, against the chain now
                         let acc = accepted.get(case_id).unwrap_or(&empty);
@@ -9901,6 +10308,7 @@ fn responder(mut n: Node) -> i32 {
                     "address": bond_addr,
                     "p_cold": desc.cold_key,
                     "cold_origin": desc.cold_origin,
+                    "scoped_keys": desc.scoped_keys,
                     "scoped_threshold": desc.scoped_threshold,
                     "p_oracle": desc.oracle_key,
                     "fallback_height": bf,
