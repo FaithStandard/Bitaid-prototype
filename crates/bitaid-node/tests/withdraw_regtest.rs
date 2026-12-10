@@ -973,6 +973,7 @@ fn w05_relocked_bond_lineage_enforces_hold_and_withdraws_tip() {
         1_000_000,
         &new_desc,
         &s1,
+        Some(&cold),
         None,
     )
     .unwrap();
@@ -981,8 +982,8 @@ fn w05_relocked_bond_lineage_enforces_hold_and_withdraws_tip() {
     let (chk_d, _) = verify_relock_cosign(&fx.history, &rt.rpc, &relock_tx, &pool.oracle_hex, &HashMap::new(), h_req + 100).unwrap();
     assert_eq!(chk_d, relock_digest);
     let osig_relock = pool.cosign(&relock_digest);
-    let ssig_relock = sign_forfeit_leaf_digest(&s0, &relock_digest);
-    complete_relock_witness(&fx.responder_desc, &mut relock_tx, &ssig_relock, &osig_relock).unwrap();
+    let csig_relock = sign_forfeit_leaf_digest(&cold, &relock_digest);
+    complete_relock_witness(&fx.responder_desc, &mut relock_tx, &csig_relock, &osig_relock).unwrap();
     rt.rpc.package(&relock_tx).unwrap();
     rt.mine(1);
     let op_1 = OutPoint::new(relock_tx.compute_txid(), 0);
@@ -1088,7 +1089,7 @@ fn w06_withdrawal_freezes_bond_and_blocks_new_case_and_relock_allows_rbf() {
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let (rtx, _, rreq) = prepare_relock_request(&hist, &rt.rpc, &h32(&resp_id), op, &desc, 1_000_000, &next_desc, &s_next, None).unwrap();
+    let (rtx, _, rreq) = prepare_relock_request(&hist, &rt.rpc, &h32(&resp_id), op, &desc, 1_000_000, &next_desc, &s_next, Some(&cold), None).unwrap();
     hist.push(env_at(&resp_id, h1, rreq));
     let err_rl = verify_relock_cosign(&hist, &rt.rpc, &rtx, &pool.oracle_hex, &HashMap::new(), h1 + 100).unwrap_err();
     assert!(err_rl.contains("withdrawal"), "err: {err_rl}");

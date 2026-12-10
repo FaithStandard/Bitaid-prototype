@@ -4,21 +4,29 @@
 //! P2A packages (`Rpc::package` / `submitpackage`), real block confirmations, and chain-anchored
 //! log resolution across all 10 scenarios required by PR #60.
 
-use bitaid_core::outputs::{funding, funding_leaf};
+use bitaid_core::outputs::{bond_leaf, funding, funding_leaf};
 use bitaid_core::txbuild;
 use bitaid_node::arb::{self, Bond, Replay};
 use bitaid_node::case::{self, AcceptInfo, Alerted, Rostered};
 use bitaid_node::chain::Rpc;
 use bitaid_node::external_bond::{build_relock_tx, ExternalBondDescriptor};
 use bitaid_node::relock::{
-    complete_relock_witness, prepare_relock_request, sign_forfeit_leaf_digest, verify_relock_cosign,
-    RelockChain,
+    attach_oracle_sig_to_relock_psbt, build_relock_psbt, complete_relock_witness,
+    extract_cold_sig_from_relock_psbt, finalize_relock_psbt, prepare_relock_request,
+    sign_forfeit_leaf_digest, verify_relock_cosign, RelockChain,
 };
 use bitaid_node::wire::{
-    self, Act, Ballot, Class, Envelope, Fault, Msg, Severity, Template,
+    self, Act, Ballot, Class, Envelope, Fault, Msg, RelockBondDesc, Severity, Template,
+    WithdrawKind,
 };
+use bitaid_node::withdraw::{
+    build_withdrawal_tx, psbt_from_base64, psbt_to_base64, verify_withdrawal_cosign,
+};
+use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
+use bitcoin::{
+    Amount, Network, OutPoint, PrivateKey, ScriptBuf, Sequence, Transaction, TxIn, Witness,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -29,6 +37,7 @@ use std::time::{Duration, Instant};
 struct RegtestNode {
     child: Child,
     dir: PathBuf,
+    url: String,
     rpc: Rpc,
     mine_addr: String,
 }
@@ -115,6 +124,7 @@ impl RegtestNode {
         RegtestNode {
             child,
             dir,
+            url,
             rpc,
             mine_addr,
         }
@@ -126,6 +136,36 @@ impl RegtestNode {
             .expect("generatetoaddress");
         self.rpc.sync_force();
         self.rpc.height()
+    }
+
+    fn create_cold_wallet(&self, name: &str, desc_str: &str, cold_sk: &Keypair) -> Rpc {
+        self.rpc
+            .call("createwallet", json!([name, false, true]))
+            .expect("create blank descriptor wallet");
+        let wrpc = Rpc::new(&self.url, name);
+        let cold_x = hex::encode(xo(cold_sk).serialize());
+        let wif = PrivateKey::new(cold_sk.secret_key(), Network::Regtest).to_wif();
+        let priv_desc = desc_str.replace(&format!("pk({cold_x})"), &format!("pk({wif})"));
+        let info = wrpc
+            .call("getdescriptorinfo", json!([priv_desc]))
+            .expect("getdescriptorinfo");
+        let checksum = info["checksum"]
+            .as_str()
+            .expect("descriptor checksum");
+        let checked = format!("{priv_desc}#{checksum}");
+        let imp = wrpc
+            .wcall(
+                "importdescriptors",
+                json!([[{
+                    "desc": checked,
+                    "timestamp": 0,
+                    "active": false,
+                    "watchonly": false
+                }]]),
+            )
+            .expect("importdescriptors");
+        assert_eq!(imp[0]["success"], json!(true), "importdescriptors failed: {imp}");
+        wrpc
     }
 }
 
@@ -665,6 +705,7 @@ fn t01_relock_inside_hold_moves_forfeiture_and_pays_out_on_new_bond() {
         fx.responder_bond.value,
         &new_desc,
         &s1,
+        Some(&cold),
         None,
     )
     .unwrap();
@@ -679,7 +720,7 @@ fn t01_relock_inside_hold_moves_forfeiture_and_pays_out_on_new_bond() {
     complete_relock_witness(
         &fx.responder_desc,
         &mut rtx,
-        &schnorr_sign(&s0, &cosign_d),
+        &schnorr_sign(&cold, &cosign_d),
         &schnorr_sign(&oracle, &cosign_d),
     )
     .unwrap();
@@ -735,13 +776,14 @@ fn t02_relock_missing_forfeiture_refused_and_old_bond_stays_seizable() {
         fx.responder_bond.value,
         &new_desc,
         &s1,
+        Some(&cold),
         None,
     )
     .unwrap();
     // Strip moved_forfeits!
     let bad_req = match req_msg {
-        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, entry_seizure, holders, .. } => {
-            Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits: vec![], entry_seizure, holders }
+        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, entry_seizure, holders, cold_auth_sig, .. } => {
+            Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits: vec![], entry_seizure, holders, cold_auth_sig }
         }
         _ => unreachable!(),
     };
@@ -823,6 +865,7 @@ fn t03_relock_while_case_open_refused() {
         fx.responder_bond.value,
         &new_desc,
         &s1,
+        Some(&cold),
         None,
     )
     .unwrap();
@@ -855,7 +898,7 @@ fn t04_relock_swapped_cold_key_shaved_value_and_extra_input_refused_e2e() {
         cold_origin: None,
     };
     let (good_tx, _, good_req) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &good_new, &s1, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &good_new, &s1, Some(&cold), None,
     ).unwrap();
     let h_req = rt.rpc.height();
     let mut h_good = fx.history.clone();
@@ -878,7 +921,7 @@ fn t04_relock_swapped_cold_key_shaved_value_and_extra_input_refused_e2e() {
         ..good_new
     };
     let (tx_swap, _, swap_req) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &swap_new, &s1, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &swap_new, &s1, Some(&cold), None,
     ).unwrap();
     fx.history.push(env_at(&resp_id, h_req, swap_req));
     assert!(verify_relock_cosign(&fx.history, &rt.rpc, &tx_swap, &h32(&oracle), &cosigned, h_req + 100).is_err());
@@ -904,14 +947,14 @@ fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond()
         cold_origin: None,
     };
     let (mut rtx, _, req_msg) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, Some(&cold), None,
     ).unwrap();
     let h_req = rt.rpc.height();
     fx.history.push(env_at(&resp_id, h_req, req_msg));
     let cosigned = HashMap::new();
     let (cd, relocked) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).unwrap();
     fx.history.push(env_at(&oracle, h_req, relocked));
-    complete_relock_witness(&fx.responder_desc, &mut rtx, &schnorr_sign(&s0, &cd), &schnorr_sign(&oracle, &cd)).unwrap();
+    complete_relock_witness(&fx.responder_desc, &mut rtx, &schnorr_sign(&cold, &cd), &schnorr_sign(&oracle, &cd)).unwrap();
 
     // Broadcast relock_tx into mempool (0 confs): before confirmation, confirmed_utxo is None so seating MUST refuse!
     rt.rpc.package(&rtx).unwrap();
@@ -979,7 +1022,7 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
         cold_origin: None,
     };
     let (rtx, _, req_msg) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, Some(&cold), None,
     ).unwrap();
 
     // Part A: Same-block tie (Accept on a new case B at EXACT same block height as RelockRequest).
@@ -1062,7 +1105,7 @@ fn t07_withheld_and_mempool_raced_relock_both_seizable_and_double_or_unconfirmed
         cold_origin: None,
     };
     let (mut rtx, cd, req_msg) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, Some(&cold), None,
     ).unwrap();
     let h_req = rt.rpc.height();
     fx.history.push(env_at(&resp_id, h_req, req_msg));
@@ -1087,7 +1130,7 @@ fn t07_withheld_and_mempool_raced_relock_both_seizable_and_double_or_unconfirmed
         ..new_desc.clone()
     };
     let (rtx_unconf, _, req_unconf) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), new_op, &new_desc, fx.responder_bond.value, &desc_s2, &s2, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), new_op, &new_desc, fx.responder_bond.value, &desc_s2, &s2, Some(&cold), None,
     ).unwrap();
     let mut h_unconf = fx.history.clone();
     h_unconf.push(env_at(&resp_id, h_req + 1, req_unconf));
@@ -1099,7 +1142,7 @@ fn t07_withheld_and_mempool_raced_relock_both_seizable_and_double_or_unconfirmed
     assert!(!rp_withheld.alternate_forfeit_due().is_empty(), "moved forfeiture must also be pre-authorized");
 
     // Case 7B: Now worker broadcasts relock_tx and wins the block first -> new_op confirms, old_op spent -> moved forfeiture confirms on new_op!
-    complete_relock_witness(&fx.responder_desc, &mut rtx, &schnorr_sign(&s0, &d1), &schnorr_sign(&oracle, &d1)).unwrap();
+    complete_relock_witness(&fx.responder_desc, &mut rtx, &schnorr_sign(&cold, &d1), &schnorr_sign(&oracle, &d1)).unwrap();
     rt.rpc.package(&rtx).unwrap();
     rt.mine(1);
     let rp_raced = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
@@ -1132,7 +1175,7 @@ fn t08_relock_nonzero_locktime_csv_sequence_and_v2_refused() {
         cold_origin: None,
     };
     let (good_tx, _, req_msg) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, Some(&cold), None,
     ).unwrap();
     let h_req = rt.rpc.height();
     fx.history.push(env_at(&resp_id, h_req, req_msg));
@@ -1183,7 +1226,7 @@ fn t09_two_hop_relock_preserves_case1_forfeiture_and_partial_change_to_op2_scrip
         cold_origin: None,
     };
     let (mut rtx1, _, req1) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &desc1, &s1, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &desc1, &s1, Some(&cold), None,
     ).unwrap();
     let h1 = rt.rpc.height();
     fx.history.push(env_at(&resp_id, h1, req1));
@@ -1191,7 +1234,7 @@ fn t09_two_hop_relock_preserves_case1_forfeiture_and_partial_change_to_op2_scrip
     let (d1, rl1) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx1, &h32(&oracle), &cosigned, h1 + 100).unwrap();
     cosigned.insert(fx.responder_bond_op, rtx1.compute_txid());
     fx.history.push(env_at(&oracle, h1, rl1));
-    complete_relock_witness(&fx.responder_desc, &mut rtx1, &schnorr_sign(&s0, &d1), &schnorr_sign(&oracle, &d1)).unwrap();
+    complete_relock_witness(&fx.responder_desc, &mut rtx1, &schnorr_sign(&cold, &d1), &schnorr_sign(&oracle, &d1)).unwrap();
     rt.rpc.package(&rtx1).unwrap();
     rt.mine(1);
     let op_1 = OutPoint::new(rtx1.compute_txid(), 0);
@@ -1211,13 +1254,13 @@ fn t09_two_hop_relock_preserves_case1_forfeiture_and_partial_change_to_op2_scrip
         cold_origin: None,
     };
     let (mut rtx2, _, req2) = prepare_relock_request(
-        &fx.history, &rt.rpc, &h32(&resp_id), op_1, &desc1, fx.responder_bond.value, &desc2, &s2, None,
+        &fx.history, &rt.rpc, &h32(&resp_id), op_1, &desc1, fx.responder_bond.value, &desc2, &s2, Some(&cold), None,
     ).unwrap();
     let h2 = rt.rpc.height();
     fx.history.push(env_at(&resp_id, h2, req2));
     let (d2, rl2) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx2, &h32(&oracle), &cosigned, h2 + 100).unwrap();
     fx.history.push(env_at(&oracle, h2, rl2));
-    complete_relock_witness(&desc1, &mut rtx2, &schnorr_sign(&s1, &d2), &schnorr_sign(&oracle, &d2)).unwrap();
+    complete_relock_witness(&desc1, &mut rtx2, &schnorr_sign(&cold, &d2), &schnorr_sign(&oracle, &d2)).unwrap();
     rt.rpc.package(&rtx2).unwrap();
     rt.mine(1);
     let op_2 = OutPoint::new(rtx2.compute_txid(), 0);
@@ -1307,7 +1350,7 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
         ..desc0.clone()
     };
     let (rtx_cd, _, req_cd) = prepare_relock_request(
-        &history, &rt.rpc, &h32(&arb_id), op_e, &desc0, val, &desc_same_oracle, &s1, None,
+        &history, &rt.rpc, &h32(&arb_id), op_e, &desc0, val, &desc_same_oracle, &s1, Some(&cold), None,
     ).unwrap();
     let h_now = rt.mine(2);
     let mut h_cd = history.clone();
@@ -1324,11 +1367,11 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
         ..desc0.clone()
     };
     let (mut rtx_rot, _, req_rot) = prepare_relock_request(
-        &history, &rt.rpc, &h32(&arb_id), op_e, &desc0, val, &desc_rot, &s1, None,
+        &history, &rt.rpc, &h32(&arb_id), op_e, &desc0, val, &desc_rot, &s1, Some(&cold), None,
     ).unwrap();
     let bad_no_entry = match req_rot.clone() {
-        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, holders, .. } => {
-            Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, entry_seizure: None, holders }
+        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, holders, cold_auth_sig, .. } => {
+            Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, entry_seizure: None, holders, cold_auth_sig }
         }
         _ => unreachable!(),
     };
@@ -1341,7 +1384,7 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
     history.push(env_at(&arb_id, h_now, req_rot));
     let (d_rot, rl_rot) = verify_relock_cosign(&history, &rt.rpc, &rtx_rot, &h32(&oracle2), &cosigned, h_now + 100).unwrap();
     history.push(env_at(&oracle1, h_now, rl_rot));
-    complete_relock_witness(&desc0, &mut rtx_rot, &schnorr_sign(&s0, &d_rot), &schnorr_sign(&oracle1, &d_rot)).unwrap();
+    complete_relock_witness(&desc0, &mut rtx_rot, &schnorr_sign(&cold, &d_rot), &schnorr_sign(&oracle1, &d_rot)).unwrap();
     rt.rpc.package(&rtx_rot).expect("broadcast rotated entry bond relock");
     rt.mine(1);
     let op_e2 = OutPoint::new(rtx_rot.compute_txid(), 0);
@@ -1416,7 +1459,7 @@ fn t11_relock_refused_while_review_open() {
     };
     let prepared = prepare_relock_request(
         &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc,
-        fx.responder_bond.value, &new_desc, &s1, None,
+        fx.responder_bond.value, &new_desc, &s1, Some(&cold), None,
     );
     let err = match prepared {
         Err(e) => e,
@@ -1430,4 +1473,195 @@ fn t11_relock_refused_while_review_open() {
     assert!(err.contains("review"), "refusal names the review: {err}");
     // and the old bond is untouched
     assert!(rt.rpc.confirmed_utxo(&fx.responder_bond_op).is_some());
+}
+
+#[test]
+fn t12_cold_wallet_psbt_relock_and_hot_hijacker_refused() {
+    let rt = RegtestNode::start("t12");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(101), kp(102), kp(103), kp(104), kp(105), kp(106), kp(107), kp(108),
+    );
+    let mut fx = setup_closed_responder_case(
+        &rt,
+        121,
+        &caller,
+        &resp_id,
+        &s0,
+        &cold,
+        &oracle,
+        &attest,
+        &arch,
+        None,
+        true,
+        false,
+    );
+    rt.mine(145);
+
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+
+    // Build unsigned re-lock request (NO cold key on hot node!).
+    let (rtx, relock_d, base_req) = prepare_relock_request(
+        &fx.history,
+        &rt.rpc,
+        &h32(&resp_id),
+        fx.responder_bond_op,
+        &fx.responder_desc,
+        fx.responder_bond.value,
+        &new_desc,
+        &s1,
+        None,
+        None,
+    )
+    .unwrap();
+    let cosigned = HashMap::new();
+    let h_req = rt.rpc.height();
+
+    // Part A: Hot-device hijacker (`resp_id` + `s0`, NO `cold`) cannot freeze `old_op` or create a hop!
+    let mut hist_hijack_missing = fx.history.clone();
+    hist_hijack_missing.push(env_at(&resp_id, h_req, base_req.clone()));
+    let rc_missing = RelockChain::from_history(&hist_hijack_missing, &rt.rpc, &h32(&oracle));
+    assert!(!rc_missing.is_frozen(&fx.responder_bond_op), "missing cold_auth_sig must not freeze old_op");
+    assert!(rc_missing.hops_by_old.is_empty());
+    assert!(verify_relock_cosign(&hist_hijack_missing, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    let forged_req = match base_req.clone() {
+        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, entry_seizure, holders, .. } => {
+            Msg::RelockRequest {
+                case_id,
+                old_op,
+                new_op,
+                old_desc,
+                new_desc,
+                moved_forfeits,
+                entry_seizure,
+                holders,
+                cold_auth_sig: Some(hex::encode(schnorr_sign(&s0, &relock_d))),
+            }
+        }
+        _ => unreachable!(),
+    };
+    let mut hist_hijack_hot = fx.history.clone();
+    hist_hijack_hot.push(env_at(&resp_id, h_req, forged_req));
+    let rc_forged = RelockChain::from_history(&hist_hijack_hot, &rt.rpc, &h32(&oracle));
+    assert!(!rc_forged.is_frozen(&fx.responder_bond_op), "hot-signed RelockRequest must not freeze old_op");
+    assert!(rc_forged.hops_by_old.is_empty());
+    assert!(verify_relock_cosign(&hist_hijack_hot, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    // Hijacker spam did NOT block withdrawal state on `old_op` (any refusal is strictly the post-case hold, not re-lock).
+    let w_tx = build_withdrawal_tx(fx.responder_bond_op, fx.responder_bond.value, p2tr_spk(&caller), 500).unwrap();
+    let mut hist_with_w = hist_hijack_hot.clone();
+    hist_with_w.push(env_at(
+        &resp_id,
+        h_req,
+        Msg::WithdrawalRequest {
+            case_id: arb::registry_case(),
+            op: fx.responder_bond_op.to_string(),
+            txid: w_tx.compute_txid().to_string(),
+            kind: WithdrawKind::Bond,
+            desc: RelockBondDesc::from_external(&fx.responder_desc),
+            auth_sig: None,
+            cold_tx_hex: None,
+        },
+    ));
+    let w_err = verify_withdrawal_cosign(&hist_with_w, &rt.rpc, &w_tx, &h32(&oracle), &cosigned, 1).unwrap_err();
+    assert!(w_err.contains("hold"), "unexpected non-hold error after refused hijacker relock: {w_err}");
+
+    // Part B: Real Bitcoin Core 31.1 blank descriptor wallet (ONLY `cold`'s key) signs v3+P2A re-lock PSBT.
+    let psbt_unsigned = build_relock_psbt(
+        &fx.responder_desc,
+        fx.responder_bond_op,
+        fx.responder_bond.value,
+        rtx.clone(),
+        None,
+    )
+    .unwrap();
+    let cold_wallet = rt.create_cold_wallet("cold_relock_t12", &fx.responder_desc.public_fallback_descriptor(), &cold);
+    let proc_res = cold_wallet
+        .wcall("walletprocesspsbt", json!([psbt_to_base64(&psbt_unsigned), true, "DEFAULT"]))
+        .expect("Bitcoin Core walletprocesspsbt on v3+P2A relock PSBT");
+    let signed_b64 = proc_res["psbt"].as_str().expect("processed psbt");
+    let mut psbt_cold_signed = psbt_from_base64(signed_b64).unwrap();
+    let cold_sig = extract_cold_sig_from_relock_psbt(&psbt_cold_signed, &fx.responder_desc)
+        .unwrap()
+        .expect("Core cold wallet must have signed bond_leaf::WITHDRAW");
+
+    let authed_req = match base_req {
+        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, entry_seizure, holders, .. } => {
+            Msg::RelockRequest {
+                case_id,
+                old_op,
+                new_op,
+                old_desc,
+                new_desc,
+                moved_forfeits,
+                entry_seizure,
+                holders,
+                cold_auth_sig: Some(hex::encode(cold_sig.to_vec())),
+            }
+        }
+        _ => unreachable!(),
+    };
+    fx.history.push(env_at(&resp_id, h_req, authed_req));
+
+    let (cosign_d, relocked_msg) =
+        verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).unwrap();
+    assert_eq!(cosign_d, relock_d);
+    fx.history.push(env_at(&oracle, h_req, relocked_msg));
+    let osig = schnorr_sign(&oracle, &cosign_d);
+
+    attach_oracle_sig_to_relock_psbt(&mut psbt_cold_signed, &fx.responder_desc, &osig).unwrap();
+    let finalized_rust = finalize_relock_psbt(&psbt_cold_signed, &fx.responder_desc).unwrap();
+    let fin_core = cold_wallet
+        .call("finalizepsbt", json!([psbt_to_base64(&psbt_cold_signed)]))
+        .expect("Bitcoin Core finalizepsbt on v3+P2A relock PSBT");
+    assert_eq!(fin_core["complete"], json!(true), "Core finalizepsbt incomplete: {fin_core}");
+    assert_eq!(serialize_hex(&finalized_rust), fin_core["hex"].as_str().unwrap());
+
+    // Part C: Tampered witness attempting to spend bond_leaf::FORFEIT with `s0` + `oracle`'s WITHDRAW co-sig is rejected by bitcoind!
+    let tree = fx.responder_desc.build_tree().unwrap();
+    let mut bad_forfeit_rtx = rtx.clone();
+    bad_forfeit_rtx.input[0].witness = Witness::from_slice(&[
+        osig.to_vec(),
+        schnorr_sign(&s0, &cosign_d).to_vec(),
+        tree.scripts[bond_leaf::FORFEIT].to_bytes(),
+        tree.control(bond_leaf::FORFEIT).serialize(),
+    ]);
+    assert!(
+        rt.rpc.package(&bad_forfeit_rtx).is_err(),
+        "hot-key FORFEIT witness must be rejected on chain"
+    );
+
+    // Broadcast the genuine cold+oracle WITHDRAW-leaf v3+P2A package and verify moved forfeiture settles on new_op!
+    rt.rpc.package(&finalized_rust).expect("broadcast cold-signed v3+P2A relock package");
+    rt.mine(1);
+    let new_op = OutPoint::new(finalized_rust.compute_txid(), 0);
+    let (new_out, new_conf) = rt.rpc.confirmed_utxo(&new_op).expect("new_op confirmed on chain");
+    assert!(new_conf >= 1);
+    assert_eq!(new_out.value.to_sat(), fx.responder_bond.value);
+    assert_eq!(new_out.script_pubkey, new_desc.script_pubkey().unwrap());
+
+    let rp_after = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let pens = rp_after.penalties();
+    assert_eq!(pens.len(), 1);
+    assert_eq!(pens[0].bond.op, new_op);
+    let mut pen_tx = pens[0].tx.clone();
+    pens[0].bond.witness(
+        &xo(&oracle),
+        &mut pen_tx,
+        &hex::decode(&pens[0].pre).unwrap(),
+        &schnorr_sign(&oracle, &pens[0].digest),
+    );
+    let pen_txid = rt.rpc.package(&pen_tx).expect("broadcast moved forfeiture on cold-relocked new_op");
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&pen_txid.to_string()).is_some());
+    assert!(rt.rpc.received(&fx.seizure_spk) >= pens[0].amount);
 }

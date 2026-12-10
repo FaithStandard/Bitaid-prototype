@@ -766,9 +766,12 @@ pub enum Msg {
         ok: bool,
         detail: String,
     },
-    /// Anchored bond re-lock request (PR #60, B.1): atomically freezes `old_op` for new cases/offers
-    /// from the anchoring block onward, commits `new_desc`, and carries re-signed moved forfeitures
-    /// for all pending cases/tiers + entry-bond seizure (if arbitrator). Timed: anchored on chain.
+    /// Anchored bond re-lock request (PR #60, §B.1, §B.4): atomically freezes `old_op` for new
+    /// cases/offers from the anchoring block onward, commits `new_desc`, carries re-signed moved
+    /// forfeitures for all pending cases/tiers + entry-bond seizure (if arbitrator), and MUST carry
+    /// `cold_auth_sig` signed by `old_desc.cold_key` on `bond_leaf::WITHDRAW` over the canonical
+    /// v3+P2A `relock_tx` (`TapSighashType::Default` 64B or `TapSighashType::All` 65B). Timed:
+    /// anchored on chain.
     RelockRequest {
         case_id: Hex32,
         old_op: String,
@@ -782,6 +785,11 @@ pub enum Msg {
         entry_seizure: Option<String>,
         #[serde(default)]
         holders: Vec<Hex32>,
+        /// Cold-key BIP-340 Taproot script-spend signature over the canonical v3+P2A `relock_tx`'s
+        /// `bond_leaf::WITHDRAW` leaf (`Default` or `All`). Required so compromised hot devices
+        /// cannot freeze `old_op`, block withdrawals, or spam re-lock requests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cold_auth_sig: Option<String>,
     },
     /// Oracle pool's log record written when a valid `RelockRequest` passes verification before co-signing.
     Relocked {
