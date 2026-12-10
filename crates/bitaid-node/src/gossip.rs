@@ -193,6 +193,8 @@ struct Link {
     stream: Option<TcpStream>,
     /// proved its stake (or one we dialled): only these are sent messages
     authed: bool,
+    /// store admission source label (`key` once proven, otherwise `label`) for this link
+    src_label: String,
 }
 
 /// The log of recent messages, accounted per source. A message is held by every link that brought
@@ -579,6 +581,40 @@ impl LocalLink {
                 return Some(got);
             }
         }
+    }
+
+    /// Returns true when the exact signed `raw_envelope` is in the local gossip store AND was
+    /// delivered by at least one source other than `exclude_sender` or `exclude_link_id`
+    /// (`stakes.get(&link_id)` / `links.get(&link_id).peer`). Prevents a compromised phone from
+    /// satisfying `HomePolicy::require_log_match` merely by echoing its own request payload.
+    pub fn has_logged_envelope_except(
+        &self,
+        raw_envelope: &[u8],
+        exclude_link_id: u64,
+        exclude_sender: &str,
+    ) -> bool {
+        let want = crate::wire::b64(raw_envelope);
+        let g = self.shared.lock().unwrap();
+        let link_key = g.stakes.get(&exclude_link_id).map(|(xo, _)| xo.to_string());
+        let link_peer = g
+            .links
+            .get(&exclude_link_id)
+            .map(|l| l.peer.as_str())
+            .filter(|s| !s.is_empty());
+        let link_src = g
+            .links
+            .get(&exclude_link_id)
+            .map(|l| l.src_label.as_str())
+            .filter(|s| !s.is_empty());
+        g.store.items.values().any(|(ev, _, owners)| {
+            ev.content == want
+                && owners.iter().any(|o| {
+                    o != exclude_sender
+                        && link_key.as_deref() != Some(o.as_str())
+                        && link_peer != Some(o.as_str())
+                        && link_src != Some(o.as_str())
+                })
+        })
     }
 }
 
@@ -1007,6 +1043,7 @@ fn run_link(
                 useful: 0,
                 stream: s.try_clone().ok(),
                 authed: !must_prove,
+                src_label: label.clone(),
             },
         );
         id
@@ -1107,6 +1144,7 @@ fn run_link(
             replay(&g, &otx, &format!("{}#{peer_boot}", key.as_deref().unwrap_or("")));
             if let Some(l) = g.links.get_mut(&id) {
                 l.authed = true;
+                l.src_label = key.clone().unwrap_or_else(|| label.clone());
             }
             drop(g);
             crate::say!("gossip: link up ({label}), key {}", crate::pre(key.as_deref().unwrap_or(""), 16));
@@ -1618,7 +1656,7 @@ mod tests {
             far.push(f);
             let (out, _rx) = std::sync::mpsc::sync_channel(1);
             let mut g = sh.lock().unwrap();
-            g.links.insert(id, Link { out, incoming: true, peer: String::new(), since: Instant::now(), useful: 0, stream: Some(near), authed: true });
+            g.links.insert(id, Link { out, incoming: true, peer: String::new(), since: Instant::now(), useful: 0, stream: Some(near), authed: true, src_label: String::new() });
             g.stakes.insert(id, (k, stake.into()));
             std::mem::forget(_rx);
         }
@@ -1716,5 +1754,24 @@ mod tests {
         assert_eq!(phone.store_len(), 0);
         assert_eq!(core.store_len(), 0);
         assert!(bystander.next_event(Duration::from_millis(300)).is_none());
+
+        // has_logged_envelope_except rejects events only delivered by the excluded phone link/sender,
+        // and accepts once an independent peer (bystander) delivers the same signed envelope.
+        let dummy_raw = b"signed-alert-payload-bytes";
+        let phone_id = hex::encode(phone_kp.x_only_public_key().0.serialize());
+        let ev = Event::new(&phone_kp, crate::nostr::kind::CASE, vec![], crate::wire::b64(dummy_raw));
+        phone.publish(&ev);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !core_local.has_logged_envelope_except(dummy_raw, link_id, &phone_id),
+            "envelope seen only from phone must not pass require_log_match"
+        );
+        let ev2 = Event::new(&core_kp, crate::nostr::kind::CASE, vec![], crate::wire::b64(dummy_raw));
+        bystander.publish(&ev2);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            core_local.has_logged_envelope_except(dummy_raw, link_id, &phone_id),
+            "envelope also observed from independent mesh peer must pass require_log_match"
+        );
     }
 }

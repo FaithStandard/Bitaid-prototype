@@ -13,8 +13,8 @@ use crate::arb::{self, Replay};
 use crate::chain::Rpc;
 use crate::external_bond::ExternalBondDescriptor;
 use crate::relock::{
-    self, alert_oracle_pair, case_close_height_at, decode_alert, find_seed_bond_info,
-    has_open_exposure_at, parse_op, RelockChain, SeedBondInfo,
+    self, alert_oracle_pair, decode_alert, find_seed_bond_info, has_open_exposure_at, parse_op,
+    RelockChain, SeedBondInfo,
 };
 use crate::wire::{self, Envelope, Msg, RelockBondDesc, WithdrawKind};
 use bitaid_core::hashes::tagged;
@@ -589,18 +589,15 @@ pub fn withdrawal_eligible_at(
                     _ => {}
                 }
             }
+            let (_order, by_case) = relock::group_cases_by_id(&upto, &reg);
             for (case_id, (alert_env, a)) in alerts {
-                let sub: Vec<Envelope> = upto
-                    .iter()
-                    .filter(|e| e.msg.case_id() == Some(case_id.as_str()))
-                    .cloned()
-                    .collect();
-                if let Some(r) = arb::pinned_roster(&sub, &a, rpc) {
+                let sub = by_case.get(&case_id).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(r) = arb::pinned_roster(sub, &a, rpc) {
                     if rpc.tx_height(&r.incident_txid.to_string()).is_some_and(|h| h <= as_of) {
                         continue; // Incident tx spent funding; only open if somehow unspent.
                     }
                 }
-                if case_close_height_at(&upto, &case_id, rpc, as_of).is_some() {
+                if relock::case_close_height_for_sub(sub, &upto, rpc, as_of).is_some() {
                     continue;
                 }
                 let caller_cancelled = cancels
@@ -625,24 +622,19 @@ pub fn withdrawal_eligible_at(
                 return Err("bond still backs an open case, alert, offer, or roster".into());
             }
             let hold = relock::hold_blocks();
-            let mut seen_cases: HashSet<String> = HashSet::new();
-            for e in &upto {
-                let Some(c) = e.msg.case_id() else { continue };
-                if c == reg || !seen_cases.insert(c.to_string()) {
+            let (case_order, by_case) = relock::group_cases_by_id(&upto, &reg);
+            for c in &case_order {
+                let sub = &by_case[c];
+                if !relock::case_touches_bond_or_owner(sub, &anc_set, owner) {
                     continue;
                 }
-                let sub: Vec<Envelope> = upto
-                    .iter()
-                    .filter(|x| x.msg.case_id() == Some(c))
-                    .cloned()
-                    .collect();
                 let Some(alert_env) = sub.iter().find(|x| matches!(&x.msg, Msg::Alert { .. })) else {
                     continue;
                 };
                 let Some(a) = decode_alert(alert_env, rpc) else {
                     continue;
                 };
-                let Some(r) = arb::pinned_roster(&sub, &a, rpc) else {
+                let Some(r) = arb::pinned_roster(sub, &a, rpc) else {
                     continue;
                 };
                 // Always pass full history (`upto`) so Replay sizes the review pool accurately.
@@ -684,7 +676,7 @@ pub fn withdrawal_eligible_at(
                     continue;
                 }
 
-                let Some(close_h) = case_close_height_at(&upto, c, rpc, as_of) else {
+                let Some(close_h) = relock::case_close_height_with_replay(sub, &a, &r, &rp, rpc, as_of) else {
                     return Err(format!("case {} backed by bond is not closed", crate::pre(c, 8)));
                 };
                 if backed_by_unit && as_of <= close_h.saturating_add(hold) {

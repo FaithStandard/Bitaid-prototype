@@ -663,8 +663,45 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &rt.rpc,
         &h32(&resp_id),
         false,
+        true,
         &cosign_req,
         &good_policy,
+        &mut tracker,
+        Some((13.6929, -89.2182)),
+        1_700_000_000,
+    ).is_err());
+
+    // Missing independent gossip log match refused when require_log_match = true.
+    assert!(handle_forfeit_cosign_request(
+        &p_home,
+        &rt.rpc,
+        &h32(&resp_id),
+        true,
+        false,
+        &cosign_req,
+        &good_policy,
+        &mut tracker,
+        Some((13.6929, -89.2182)),
+        1_700_000_000,
+    ).is_err());
+
+    // 2FA tier fails closed even if phone claims has_2fa_attestation = true (bcf784e).
+    let mut cosign_req_fake_2fa = cosign_req.clone();
+    if let Msg::ForfeitCosignRequest { ref mut has_2fa_attestation, .. } = cosign_req_fake_2fa {
+        *has_2fa_attestation = true;
+    }
+    let twofa_policy = HomePolicy {
+        twofa_tier: "nfc".into(),
+        ..good_policy.clone()
+    };
+    assert!(handle_forfeit_cosign_request(
+        &p_home,
+        &rt.rpc,
+        &h32(&resp_id),
+        true,
+        true,
+        &cosign_req_fake_2fa,
+        &twofa_policy,
         &mut tracker,
         Some((13.6929, -89.2182)),
         1_700_000_000,
@@ -679,6 +716,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &p_home,
         &rt.rpc,
         &h32(&resp_id),
+        true,
         true,
         &cosign_req,
         &manual_policy,
@@ -699,6 +737,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &rt.rpc,
         &h32(&resp_id),
         true,
+        true,
         &cosign_req,
         &tight_policy,
         &mut tracker,
@@ -706,11 +745,12 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         1_700_000_000,
     ).is_err());
 
-    // Valid paired + within limits approved & returns Home Node signatures!
+    // Valid paired + log match + within limits approved & returns Home Node signatures!
     let home_sigs = handle_forfeit_cosign_request(
         &p_home,
         &rt.rpc,
         &h32(&resp_id),
+        true,
         true,
         &cosign_req,
         &good_policy,
