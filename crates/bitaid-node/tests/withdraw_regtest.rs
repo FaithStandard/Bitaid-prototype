@@ -404,6 +404,8 @@ fn setup_responder_case(
         bond_scoped: bond_desc.scoped_keys[0].clone(),
         bond_cold: bond_desc.cold_key.clone(),
         bond_fallback: bond_desc.fallback_height,
+        bond_scoped_keys: vec![],
+        bond_scoped_threshold: None,
         payout_spk: payout_spk.to_hex_string(),
         mode: "walk".into(),
         claimed_eta_secs: 60,
@@ -477,14 +479,14 @@ fn setup_responder_case(
     .0
     .script_pubkey();
 
-    let resp_bond = Bond {
-        op: bond_op,
-        value: 1_000_000,
-        scoped: xo(resp_scoped_kp),
-        cold: xo(resp_cold_kp),
-        fallback: bf,
-        payout: payout_spk.clone(),
-    };
+    let resp_bond = Bond::single(
+        bond_op,
+        1_000_000,
+        xo(resp_scoped_kp),
+        xo(resp_cold_kp),
+        bf,
+        payout_spk.clone(),
+    );
     let ds = arb::attendee_forfeit_digests_for_case(
         &alerted,
         &resp_bond,
@@ -809,6 +811,8 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
                 bond_scoped: h32(&ab_kp),
                 bond_cold: h32(&ac_kp),
                 bond_fallback: desc.fallback_height,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
                 bond_value: bitaid_node::sats(arb::ENTRY_BOND),
                 payout_spk: pspk.to_hex_string(),
             },
@@ -913,6 +917,8 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
             bond_scoped: h32(&k),
             bond_cold: h32(&kp(0xb0 + i)),
             bond_fallback: h_pool + 60_000,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
             bond_value: bitaid_node::sats(arb::ENTRY_BOND),
             payout_spk: p2tr_spk(&k).to_hex_string(),
         }));

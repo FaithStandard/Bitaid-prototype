@@ -699,6 +699,8 @@ mod tests {
             bond_scoped: String::new(),
             bond_cold: String::new(),
             bond_fallback: 0,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
             payout_spk: String::new(),
             mode: "walk".into(),
             claimed_eta_secs: eta,

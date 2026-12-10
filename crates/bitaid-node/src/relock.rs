@@ -108,9 +108,10 @@ impl RelockBondDesc {
     }
 
     pub fn from_bond(b: &Bond, oracle_key: &str) -> Self {
+        let pol = b.policy();
         Self {
-            scoped_keys: vec![hex::encode(b.scoped.serialize())],
-            scoped_threshold: 1,
+            scoped_keys: pol.devices.iter().map(|k| hex::encode(k.serialize())).collect(),
+            scoped_threshold: pol.threshold,
             cold_key: hex::encode(b.cold.serialize()),
             oracle_key: oracle_key.to_string(),
             fallback_height: b.fallback,
@@ -146,21 +147,26 @@ impl RelockBondDesc {
         if self.scoped_keys.is_empty() || self.scoped_threshold == 0 || self.scoped_threshold > self.scoped_keys.len() {
             return Err("invalid relock scoped key policy".into());
         }
-        // Validate full policy tree first (even for multi-key 2-of-2 descriptors).
         let _ = self.to_external_desc(value).build_tree()?;
-        if self.scoped_threshold != 1 || self.scoped_keys.len() != 1 {
-            return Err("forfeiture digests require a single scoped key in Bond (threshold 1)".into());
+        let mut devices = Vec::with_capacity(self.scoped_keys.len());
+        let mut seen = HashSet::with_capacity(self.scoped_keys.len());
+        for k in &self.scoped_keys {
+            let x = wire::xonly(k).ok_or("invalid relock scoped key")?;
+            if !seen.insert(x) {
+                return Err("duplicate relock scoped key".into());
+            }
+            devices.push(x);
         }
-        let scoped = wire::xonly(&self.scoped_keys[0]).ok_or("invalid relock scoped key")?;
+        let pol = bitaid_core::scripts::KeyPolicy::of(self.scoped_threshold, devices);
         let cold = self.cold_xonly()?;
-        Ok(Bond {
+        Ok(Bond::with_policy(
             op,
             value,
-            scoped,
+            pol,
             cold,
-            fallback: self.fallback_height,
+            self.fallback_height,
             payout,
-        })
+        ))
     }
 }
 
@@ -512,6 +518,8 @@ pub(crate) fn find_seed_bond_info(
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 payout_spk,
                 ..
             } if parse_op(bond).as_ref() == Some(op) => {
@@ -523,10 +531,17 @@ pub(crate) fn find_seed_bond_info(
                 if oracle_key.is_empty() {
                     continue;
                 }
+                let Some(pol) = wire::bond_policy_from_fields(
+                    bond_scoped,
+                    bond_scoped_keys,
+                    *bond_scoped_threshold,
+                ) else {
+                    continue;
+                };
                 let spk = ScriptBuf::from_hex(payout_spk).ok()?;
                 let desc = RelockBondDesc {
-                    scoped_keys: vec![bond_scoped.clone()],
-                    scoped_threshold: 1,
+                    scoped_keys: pol.devices.iter().map(|k| hex::encode(k.serialize())).collect(),
+                    scoped_threshold: pol.threshold,
                     cold_key: bond_cold.clone(),
                     oracle_key,
                     fallback_height: *bond_fallback,
@@ -551,6 +566,8 @@ pub(crate) fn find_seed_bond_info(
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 payout_spk,
                 ..
             } if parse_op(bond).as_ref() == Some(op) => {
@@ -562,10 +579,17 @@ pub(crate) fn find_seed_bond_info(
                 if oracle_key.is_empty() {
                     continue;
                 }
+                let Some(pol) = wire::bond_policy_from_fields(
+                    bond_scoped,
+                    bond_scoped_keys,
+                    *bond_scoped_threshold,
+                ) else {
+                    continue;
+                };
                 let spk = ScriptBuf::from_hex(payout_spk).ok()?;
                 let desc = RelockBondDesc {
-                    scoped_keys: vec![bond_scoped.clone()],
-                    scoped_threshold: 1,
+                    scoped_keys: pol.devices.iter().map(|k| hex::encode(k.serialize())).collect(),
+                    scoped_threshold: pol.threshold,
                     cold_key: bond_cold.clone(),
                     oracle_key,
                     fallback_height: *bond_fallback,
@@ -816,7 +840,7 @@ fn verify_pending_forfeitures_moved(
         let (_, digest) = new_bond
             .entry_seizure(new_oracle, &active_holders)
             .ok_or("could not build moved entry_seizure holding_tree")?;
-        if !arb::schnorr_ok(&new_bond.scoped, &digest, sig) {
+        if !new_bond.verify_forfeit_sig(&digest, sig) {
             return Err("invalid moved entry_seizure signature on new bond".into());
         }
     }
@@ -893,7 +917,7 @@ fn verify_pending_forfeitures_moved(
                 .get(&(c.to_string(), 0))
                 .ok_or_else(|| format!("missing moved tier-0 forfeiture for case {} inside hold", crate::pre(c, 8)))?;
             if sigs.len() != ds.len()
-                || !ds.iter().zip(sigs.iter()).all(|(d, s)| arb::schnorr_ok(&new_bond.scoped, d, s))
+                || !ds.iter().zip(sigs.iter()).all(|(d, s)| new_bond.verify_forfeit_sig(d, s))
             {
                 return Err(format!(
                     "invalid moved tier-0 forfeiture signatures for case {}",
@@ -944,7 +968,7 @@ fn verify_pending_forfeitures_moved(
                     .get(&(c.to_string(), *tier))
                     .ok_or_else(|| format!("missing moved tier-{tier} forfeiture for case {} inside hold", crate::pre(c, 8)))?;
                 if sigs.len() != ds.len()
-                    || !ds.iter().zip(sigs.iter()).all(|(d, s)| arb::schnorr_ok(&new_bond.scoped, d, s))
+                    || !ds.iter().zip(sigs.iter()).all(|(d, s)| new_bond.verify_forfeit_sig(d, s))
                 {
                     return Err(format!(
                         "invalid moved tier-{tier} forfeiture signatures for case {}",
@@ -1562,9 +1586,8 @@ pub fn verify_relock_cosign(
 /// Worker-side builder for an anchored `Msg::RelockRequest` carrying all moved forfeitures
 /// (and entry seizure for arbitrators) across `old_op`'s full ancestry.
 ///
-/// When `cold_sk` is `Some`, attaches `cold_auth_sig` over `bond_leaf::WITHDRAW` directly;
-/// when `None` (cold-wallet PSBT workflow), callers attach `cold_auth_sig` from
-/// `extract_cold_sig_from_relock_psbt` after the offline wallet signs.
+/// Supports single-device (`1-of-1`) and multi-device (`k-of-n`) `new_desc.scoped_keys` via
+/// [`prepare_relock_request_with_signers`].
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_relock_request(
     hist: &[Envelope],
@@ -1575,6 +1598,61 @@ pub fn prepare_relock_request(
     old_value_sats: u64,
     new_desc: &ExternalBondDescriptor,
     new_scoped_sk: &bitcoin::secp256k1::Keypair,
+    cold_sk: Option<&bitcoin::secp256k1::Keypair>,
+    holders_override: Option<Vec<String>>,
+) -> Result<(Transaction, [u8; 32], Msg), String> {
+    prepare_relock_request_with_signers(
+        hist,
+        rpc,
+        owner,
+        old_op,
+        old_desc,
+        old_value_sats,
+        new_desc,
+        &[new_scoped_sk],
+        cold_sk,
+        holders_override,
+    )
+}
+
+fn sign_policy_digest(
+    bond: &Bond,
+    signers: &[&bitcoin::secp256k1::Keypair],
+    digest: &[u8; 32],
+) -> Result<String, String> {
+    let pol = bond.policy();
+    let mut signed = 0usize;
+    let mut slots: Vec<Option<[u8; 64]>> = Vec::with_capacity(pol.devices.len());
+    for dev in &pol.devices {
+        if signed < pol.threshold {
+            if let Some(kp) = signers.iter().find(|kp| kp.x_only_public_key().0 == *dev) {
+                slots.push(Some(sign_forfeit_leaf_digest(kp, digest)));
+                signed += 1;
+                continue;
+            }
+        }
+        slots.push(None);
+    }
+    if signed < pol.threshold {
+        return Err(format!(
+            "need {} scoped signers for new bond, only {signed} matched",
+            pol.threshold
+        ));
+    }
+    Ok(Bond::encode_policy_sigs(&slots))
+}
+
+/// Multi-signer builder for `Msg::RelockRequest` (for 1-of-1, 2-of-2, or k-of-n bonds).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_relock_request_with_signers(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    owner: &str,
+    old_op: OutPoint,
+    old_desc: &ExternalBondDescriptor,
+    old_value_sats: u64,
+    new_desc: &ExternalBondDescriptor,
+    new_scoped_sks: &[&bitcoin::secp256k1::Keypair],
     cold_sk: Option<&bitcoin::secp256k1::Keypair>,
     holders_override: Option<Vec<String>>,
 ) -> Result<(Transaction, [u8; 32], Msg), String> {
@@ -1622,7 +1700,7 @@ pub fn prepare_relock_request(
         let (_, digest) = new_bond
             .entry_seizure(&new_oracle, &hx)
             .ok_or("cannot build entry_seizure for new bond")?;
-        Some(hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, &digest)))
+        Some(sign_policy_digest(&new_bond, new_scoped_sks, &digest)?)
     } else {
         None
     };
@@ -1678,8 +1756,8 @@ pub fn prepare_relock_request(
             };
             let sigs = ds
                 .iter()
-                .map(|d| hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, d)))
-                .collect();
+                .map(|d| sign_policy_digest(&new_bond, new_scoped_sks, d))
+                .collect::<Result<Vec<_>, _>>()?;
             moved_forfeits.push(MovedForfeit {
                 case_id: c.to_string(),
                 tier: 0,
@@ -1722,8 +1800,8 @@ pub fn prepare_relock_request(
             let ds = new_bond.forfeit_digests(&new_oracle, fee, &seizure_spk, refund_spk, max);
             let sigs = ds
                 .iter()
-                .map(|d| hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, d)))
-                .collect();
+                .map(|d| sign_policy_digest(&new_bond, new_scoped_sks, d))
+                .collect::<Result<Vec<_>, _>>()?;
             moved_forfeits.push(MovedForfeit {
                 case_id: c.to_string(),
                 tier: *tier,

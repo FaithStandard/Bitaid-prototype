@@ -19,6 +19,10 @@ pub struct HomePolicy {
     pub max_24h_noshow_sats: u64,
     pub min_offer_sats: u64,
     pub max_amount_sats: u64,
+    #[serde(default)]
+    pub area_lat: Option<f64>,
+    #[serde(default)]
+    pub area_lon: Option<f64>,
     pub area_radius_km: f64,
     pub hours_start: String,
     pub hours_end: String,
@@ -35,6 +39,8 @@ impl Default for HomePolicy {
             max_24h_noshow_sats: 1_000_000,
             min_offer_sats: 0,
             max_amount_sats: 1_000_000,
+            area_lat: None,
+            area_lon: None,
             area_radius_km: 15.0,
             hours_start: "00:00".to_string(),
             hours_end: "23:59".to_string(),
@@ -134,7 +140,9 @@ impl PolicyTracker {
 
     /// Evaluates a co-sign request against `policy` and updates tracker on approval.
     pub fn evaluate(&mut self, policy: &HomePolicy, req: &CoSignRequest) -> CoSignDecision {
-        if policy.cosign_mode.eq_ignore_ascii_case("manual") {
+        if policy.cosign_mode.eq_ignore_ascii_case("manual")
+            || policy.cosign_mode.eq_ignore_ascii_case("manual_confirm")
+        {
             return CoSignDecision::Refused("manual approval mode enabled".to_string());
         }
         if policy.require_log_match && !req.has_log_match {

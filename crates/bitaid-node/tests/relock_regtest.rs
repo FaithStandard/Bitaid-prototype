@@ -335,6 +335,8 @@ fn setup_closed_responder_case(
         bond_scoped: bond_desc.scoped_keys[0].clone(),
         bond_cold: bond_desc.cold_key.clone(),
         bond_fallback: bond_desc.fallback_height,
+        bond_scoped_keys: vec![],
+        bond_scoped_threshold: None,
         payout_spk: payout_spk.to_hex_string(),
         mode: "walk".into(),
         claimed_eta_secs: 60,
@@ -409,14 +411,14 @@ fn setup_closed_responder_case(
     .0
     .script_pubkey();
 
-    let resp_bond = Bond {
-        op: bond_op,
-        value: val,
-        scoped: wire::xonly(&bond_desc.scoped_keys[0]).unwrap(),
-        cold: wire::xonly(&bond_desc.cold_key).unwrap(),
-        fallback: bond_desc.fallback_height,
-        payout: payout_spk.clone(),
-    };
+    let resp_bond = Bond::single(
+        bond_op,
+        val,
+        wire::xonly(&bond_desc.scoped_keys[0]).unwrap(),
+        wire::xonly(&bond_desc.cold_key).unwrap(),
+        bond_desc.fallback_height,
+        payout_spk.clone(),
+    );
     let ds = arb::attendee_forfeit_digests_for_case(
         &alerted,
         &resp_bond,
@@ -570,6 +572,8 @@ fn add_tier1_fault_ruling(
                 bond_scoped: h32(&ab_kp),
                 bond_cold: h32(&ac_kp),
                 bond_fallback: desc.fallback_height,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
                 bond_value: bitaid_node::sats(arb::ENTRY_BOND),
                 payout_spk: pspk.to_hex_string(),
             },
@@ -989,6 +993,8 @@ fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond()
             bond_scoped: h32(&s1),
             bond_cold: h32(&cold),
             bond_fallback: fx2.responder_desc.fallback_height,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
         },
     )]);
     assert!(case::check_roster(
@@ -1039,6 +1045,8 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             bond_scoped: h32(&s0),
             bond_cold: h32(&cold),
             bond_fallback: fx.responder_desc.fallback_height,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
             payout_spk: p2tr_spk(&resp_id).to_hex_string(),
             mode: "walk".into(),
             claimed_eta_secs: 60,
@@ -1068,6 +1076,8 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             bond_scoped: h32(&s0),
             bond_cold: h32(&cold),
             bond_fallback: fx.responder_desc.fallback_height,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
         },
     )]);
     assert!(case::check_roster(
@@ -1310,14 +1320,14 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
     let op_e = rt.rpc.fund(&desc0.script_pubkey().unwrap(), val).unwrap();
     let h_reg = rt.mine(1);
 
-    let entry_bond = Bond {
-        op: op_e,
-        value: val,
-        scoped: xo(&s0),
-        cold: xo(&cold),
-        fallback: desc0.fallback_height,
-        payout: p2tr_spk(&arb_id),
-    };
+    let entry_bond = Bond::single(
+        op_e,
+        val,
+        xo(&s0),
+        xo(&cold),
+        desc0.fallback_height,
+        p2tr_spk(&arb_id),
+    );
     let holders = vec![h32(&arch)];
     let hx = vec![xo(&arch)];
     let (_, ed) = entry_bond.entry_seizure(&xo(&oracle1), &hx).unwrap();
@@ -1330,6 +1340,8 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
             bond_scoped: h32(&s0),
             bond_cold: h32(&cold),
             bond_fallback: desc0.fallback_height,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
             bond_value: val,
             payout_spk: p2tr_spk(&arb_id).to_hex_string(),
         }),
@@ -1390,14 +1402,14 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
     let op_e2 = OutPoint::new(rtx_rot.compute_txid(), 0);
 
     // 4. Verify moved entry seizure targeting holding_tree(oracle2, holders, cold) confirms cleanly on chain!
-    let new_entry = Bond {
-        op: op_e2,
-        value: val,
-        scoped: xo(&s1),
-        cold: xo(&cold),
-        fallback: desc_rot.fallback_height,
-        payout: p2tr_spk(&arb_id),
-    };
+    let new_entry = Bond::single(
+        op_e2,
+        val,
+        xo(&s1),
+        xo(&cold),
+        desc_rot.fallback_height,
+        p2tr_spk(&arb_id),
+    );
     let (mut es_tx, es_d) = new_entry.entry_seizure(&xo(&oracle2), &hx).unwrap();
     let es_sig_hex = match &history.iter().find(|e| matches!(e.msg, Msg::RelockRequest { .. })).unwrap().msg {
         Msg::RelockRequest { entry_seizure: Some(s), .. } => s.clone(),
@@ -1437,6 +1449,8 @@ fn t11_relock_refused_while_review_open() {
             bond_scoped: h32(&k),
             bond_cold: h32(&kp(0xb0 + i)),
             bond_fallback: h_pool + 60_000,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
             bond_value: bitaid_node::sats(arb::ENTRY_BOND),
             payout_spk: p2tr_spk(&k).to_hex_string(),
         }));

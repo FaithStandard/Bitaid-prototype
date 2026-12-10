@@ -229,6 +229,8 @@ pub struct AcceptInfo {
     pub bond_scoped: String,
     pub bond_cold: String,
     pub bond_fallback: u32,
+    pub bond_scoped_keys: Vec<String>,
+    pub bond_scoped_threshold: Option<u8>,
 }
 
 /// A pool member's check of a roster before it confirms it, co-signs its incident or attests under it
@@ -287,9 +289,15 @@ pub fn check_roster(
         }
         let op: OutPoint = acc.bond.parse().map_err(|_| format!("seat {i}: bond outpoint"))?;
         let out = utxo(&op).ok_or_else(|| format!("seat {i}: its bond is not an unspent output"))?;
-        let t = bitaid_core::outputs::bond(
+        let pol = wire::bond_policy_from_fields(
+            &acc.bond_scoped,
+            &acc.bond_scoped_keys,
+            acc.bond_scoped_threshold,
+        )
+        .ok_or("bond key policy")?;
+        let t = bitaid_core::outputs::bond_with(
             &secp,
-            &wire::xonly(&acc.bond_scoped).ok_or("bond key")?,
+            &pol,
             &wire::xonly(&acc.bond_cold).ok_or("bond key")?,
             &oracle,
             acc.bond_fallback,

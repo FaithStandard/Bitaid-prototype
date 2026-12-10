@@ -692,6 +692,172 @@ pub fn handle_pair_request(
     Ok(())
 }
 
+fn home_lat_lon_from_policy_or_env(policy: &crate::home_policy::HomePolicy) -> Option<(f64, f64)> {
+    let valid = |lat: f64, lon: f64| {
+        lat.is_finite()
+            && lon.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon)
+    };
+    if let (Some(lat), Some(lon)) = (policy.area_lat, policy.area_lon) {
+        if valid(lat, lon) {
+            return Some((lat, lon));
+        }
+    }
+    let lat = crate::config::var("BITAID_HOME_LAT")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())?;
+    let lon = crate::config::var("BITAID_HOME_LON")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())?;
+    valid(lat, lon).then_some((lat, lon))
+}
+
+/// Evaluates and co-signs a phone's 2-of-2 `ForfeitCosignRequest` on `core_keys` after
+/// independently verifying the signed `Alert`, `Roster`, on-chain bond UTXO, and `HomePolicy`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_forfeit_cosign_request(
+    core_keys: &Keypair,
+    rpc: &Rpc,
+    sender: &str,
+    is_own: bool,
+    req: &Msg,
+    policy: &crate::home_policy::HomePolicy,
+    tracker: &mut crate::home_policy::PolicyTracker,
+    home_lat_lon: Option<(f64, f64)>,
+    now_secs: u64,
+) -> Result<Vec<String>, String> {
+    if !is_own {
+        return Err("sender key is not a paired device of this Home Node".into());
+    }
+    let Msg::ForfeitCosignRequest {
+        case_id,
+        bond_op,
+        bond_scoped_keys,
+        bond_scoped_threshold,
+        bond_cold,
+        bond_fallback,
+        bond_payout_spk,
+        alert_raw,
+        roster_raw,
+        has_2fa_attestation,
+        ..
+    } = req
+    else {
+        return Err("expected ForfeitCosignRequest".into());
+    };
+    let a_env = wire::verify(alert_raw).map_err(|e| format!("bad alert envelope: {e}"))?;
+    let (_, pool_id) = crate::relock::alert_oracle_pair(&a_env.msg)
+        .ok_or_else(|| "alert missing registration oracle".to_string())?;
+    let a = crate::case::Alerted::check(&a_env.sender, &a_env.msg, |op| rpc.output(op), &pool_id)
+        .map_err(|e| format!("alert verification failed: {e}"))?;
+    if a.case_hex != *case_id {
+        return Err("alert case_id mismatch".into());
+    }
+    let r_env = wire::verify(roster_raw).map_err(|e| format!("bad roster envelope: {e}"))?;
+    if r_env.sender != a_env.sender {
+        return Err("roster sender does not match alert caller".into());
+    }
+    let r = crate::case::Rostered::from_msg(&r_env.msg)
+        .ok_or_else(|| "invalid Roster payload".to_string())?;
+    if r_env.msg.case_id() != Some(case_id.as_str()) {
+        return Err("roster case_id mismatch".into());
+    }
+    if !r.seats.iter().any(|s| s == sender) {
+        return Err("requesting phone identity is not seated in roster".into());
+    }
+    if crate::case::incident_tx(&a, &r).compute_txid() != r.incident_txid {
+        return Err("roster incident_txid mismatch".into());
+    }
+
+    let primary_scoped = bond_scoped_keys
+        .first()
+        .ok_or_else(|| "missing bond_scoped_keys".to_string())?;
+    let pol = wire::bond_policy_from_fields(
+        primary_scoped,
+        bond_scoped_keys,
+        Some(*bond_scoped_threshold),
+    )
+    .ok_or_else(|| "invalid bond scoped policy".to_string())?;
+    let home_xo = core_keys.x_only_public_key().0;
+    if !pol.devices.contains(&home_xo) {
+        return Err("Home Node key is not a signer in this bond policy".into());
+    }
+    let cold_xo = wire::xonly(bond_cold).ok_or_else(|| "invalid bond_cold".to_string())?;
+    let case_oracle = wire::xonly(&a.oracle_key).ok_or_else(|| "invalid case oracle_key".to_string())?;
+    let payout_spk =
+        bitcoin::ScriptBuf::from_hex(bond_payout_spk).map_err(|_| "invalid bond_payout_spk".to_string())?;
+    let op = OutPoint::from_str(bond_op).map_err(|_| "invalid bond_op".to_string())?;
+    let u = rpc
+        .utxo(&op)
+        .ok_or_else(|| "bond outpoint not found or already spent".to_string())?;
+    let bond = crate::arb::Bond::with_policy(
+        op,
+        u.value.to_sat(),
+        pol,
+        cold_xo,
+        *bond_fallback,
+        payout_spk,
+    );
+    if u.script_pubkey != bond.tree(&case_oracle).script_pubkey() {
+        return Err("on-chain bond scriptPubKey does not match stated policy".into());
+    }
+
+    let distance_km = home_lat_lon.and_then(|(hlat, hlon)| {
+        let cell = h3o::CellIndex::from_str(&a.cell).ok()?;
+        let ll = h3o::LatLng::from(cell);
+        Some(crate::scene::haversine_m(hlat, hlon, ll.lat(), ll.lng()) / 1000.0)
+    });
+    let cs_req = crate::home_policy::CoSignRequest {
+        case_id: a.case_hex.clone(),
+        role: crate::home_policy::CoSignRole::Responder,
+        noshow_sats: u.value.to_sat(),
+        offer_sats: a.template.pots[1].saturating_add(a.template.pots[2]),
+        caller_amount_sats: 0,
+        distance_km,
+        minute_of_day: ((now_secs % 86_400) / 60) as u16,
+        now_secs,
+        has_log_match: true,
+        is_roster_commit: true,
+        has_2fa_attestation: *has_2fa_attestation,
+    };
+    let decision = tracker.evaluate(policy, &cs_req);
+    crate::say!(
+        "{}",
+        decision.audit_line(
+            &a.case_hex,
+            &format!("forfeit-cosign bond={} sats={}", crate::pre(bond_op, 12), u.value.to_sat())
+        )
+    );
+    if let crate::home_policy::CoSignDecision::Refused(why) = decision {
+        return Err(why);
+    }
+
+    let (seizure_tree, _) = crate::arb::seizure_tree(
+        &r.archivists,
+        &case_oracle,
+        &crate::case::parties_key(&a, &r),
+        &crate::case::party_keys(&a, &r),
+    )
+    .ok_or_else(|| "cannot build case seizure output".to_string())?;
+    let ds = crate::arb::attendee_forfeit_digests_for_case(
+        &a,
+        &bond,
+        &case_oracle,
+        crate::arb::loser_fee(&a),
+        &seizure_tree.script_pubkey(),
+    );
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let sigs = ds
+        .iter()
+        .map(|d| {
+            let sig = secp.sign_schnorr(&bitcoin::secp256k1::Message::from_digest(*d), core_keys);
+            hex::encode(sig.as_ref())
+        })
+        .collect();
+    Ok(sigs)
+}
+
 /// Spawns a background thread that answers incoming link-local `LightAsk` messages from `rpc`
 /// (wrapped in `ProofCache` when `BITAID_PROOF_CACHE_DIR` is set) and returns each signed
 /// `LightAnswer` on the originating link, enforcing the per-link ask budget and prioritizing
@@ -714,6 +880,7 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                     }
                 });
             let mut sched = AskScheduler::from_env();
+            let mut policy_tracker = crate::home_policy::PolicyTracker::new();
             let mut last_stats = Instant::now();
             loop {
                 if last_stats.elapsed() >= Duration::from_secs(60) {
@@ -782,6 +949,43 @@ pub fn spawn(link: LocalLink, rpc: Arc<Rpc>, keys: Keypair) {
                     let reply = wire::sign(&keys, 0, Msg::PairReply { ok, detail });
                     if let Err(e) = link.send_pair_reply(link_id, &reply) {
                         crate::say!("light-server: pair reply send to link {link_id} failed ({e})");
+                    }
+                    continue;
+                }
+                if let Msg::ForfeitCosignRequest { id, .. } = &env.msg {
+                    let is_own = sched.is_own(&env.sender);
+                    let pol = crate::home_policy::load_policy_from_env();
+                    let home_ll = home_lat_lon_from_policy_or_env(&pol);
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let (ok, detail, sigs) = match handle_forfeit_cosign_request(
+                        &keys,
+                        &rpc,
+                        &env.sender,
+                        is_own,
+                        &env.msg,
+                        &pol,
+                        &mut policy_tracker,
+                        home_ll,
+                        now_secs,
+                    ) {
+                        Ok(sigs) => (true, "approved".to_string(), sigs),
+                        Err(e) => (false, e, vec![]),
+                    };
+                    let reply = wire::sign(
+                        &keys,
+                        0,
+                        Msg::ForfeitCosignReply {
+                            id: id.clone(),
+                            ok,
+                            detail,
+                            sigs,
+                        },
+                    );
+                    if let Err(e) = link.send_to(link_id, &reply) {
+                        crate::say!("light-server: forfeit cosign reply send to link {link_id} failed ({e})");
                     }
                     continue;
                 }

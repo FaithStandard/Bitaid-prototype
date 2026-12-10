@@ -390,14 +390,16 @@ enum Admit {
     Invalid,
 }
 
-/// Handle for sending and receiving link-local light messages (`LightAsk` / `LightAnswer`)
-/// over `Gossip` links without touching the gossip replay store or flooding peers.
+/// Handle for sending and receiving link-local messages (`LightAsk` / `LightAnswer`, pairing,
+/// and Home Node 2-of-2 forfeiture co-signing) over `Gossip` links without touching the gossip
+/// replay store or flooding peers.
 #[derive(Clone)]
 pub struct LocalLink {
     shared: Arc<Mutex<Shared>>,
     ask_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
     answer_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
     answer_stash: AnswerStash,
+    cosign_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
 }
 
 /// `LightAnswer`s taken off the shared answer channel by a thread waiting for a different request.
@@ -410,6 +412,13 @@ type AnswerStash = Arc<Mutex<std::collections::VecDeque<(u64, crate::wire::Envel
 fn answer_id(env: &crate::wire::Envelope) -> Option<&str> {
     match &env.msg {
         crate::wire::Msg::LightAnswer { id, .. } => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+fn cosign_reply_id(env: &crate::wire::Envelope) -> Option<&str> {
+    match &env.msg {
+        crate::wire::Msg::ForfeitCosignReply { id, .. } => Some(id.as_str()),
         _ => None,
     }
 }
@@ -551,6 +560,26 @@ impl LocalLink {
     pub fn try_recv_answer(&self) -> Option<(u64, crate::wire::Envelope)> {
         self.answer_rx.lock().unwrap().try_recv().ok()
     }
+
+    /// Receives a link-local `ForfeitCosignReply` from Home Node, waiting up to `timeout`.
+    pub fn recv_cosign_reply(&self, timeout: Duration) -> Option<(u64, crate::wire::Envelope)> {
+        self.cosign_rx.lock().unwrap().recv_timeout(timeout).ok()
+    }
+
+    /// Waits for a `ForfeitCosignReply` matching `req_id` up to `timeout`.
+    pub fn recv_cosign_reply_for(&self, req_id: &str, timeout: Duration) -> Option<(u64, crate::wire::Envelope)> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let got = self.cosign_rx.lock().unwrap().recv_timeout(left).ok()?;
+            if cosign_reply_id(&got.1) == Some(req_id) {
+                return Some(got);
+            }
+        }
+    }
 }
 
 pub struct Gossip {
@@ -560,6 +589,7 @@ pub struct Gossip {
     ask_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
     answer_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
     answer_stash: AnswerStash,
+    cosign_rx: Arc<Mutex<Receiver<(u64, crate::wire::Envelope)>>>,
     listen_addr: Option<std::net::SocketAddr>,
     subs: Vec<(String, Vec<Filter>)>,
     delivered: Bounded,
@@ -879,6 +909,7 @@ fn run_link(
     local: Sender<Event>,
     ask_tx: Sender<(u64, crate::wire::Envelope)>,
     answer_tx: Sender<(u64, crate::wire::Envelope)>,
+    cosign_tx: Sender<(u64, crate::wire::Envelope)>,
     s: TcpStream,
     label: String,
     incoming: bool,
@@ -1114,12 +1145,16 @@ fn run_link(
                 match parse_local_frame(&buf) {
                     Ok(env) => match env.msg {
                         crate::wire::Msg::LightAsk { .. }
-                        | crate::wire::Msg::PairRequest { .. } => {
+                        | crate::wire::Msg::PairRequest { .. }
+                        | crate::wire::Msg::ForfeitCosignRequest { .. } => {
                             let _ = ask_tx.send((id, env));
                         }
                         crate::wire::Msg::LightAnswer { .. }
                         | crate::wire::Msg::PairReply { .. } => {
                             let _ = answer_tx.send((id, env));
+                        }
+                        crate::wire::Msg::ForfeitCosignReply { .. } => {
+                            let _ = cosign_tx.send((id, env));
                         }
                         _ => {
                             junk += 1;
@@ -1282,6 +1317,7 @@ impl Gossip {
         let (tx, rx) = channel();
         let (ask_tx, ask_rx) = channel();
         let (answer_tx, answer_rx) = channel();
+        let (cosign_tx, cosign_rx) = channel();
         if let Some(d) = demand.clone() {
             let sh = shared.clone();
             std::thread::spawn(move || loop {
@@ -1293,11 +1329,12 @@ impl Gossip {
         if let Some(addr) = listen {
             let l = TcpListener::bind(addr)?;
             listen_addr = l.local_addr().ok();
-            let (sh, t, atx, ntx, demand) = (
+            let (sh, t, atx, ntx, ctx, demand) = (
                 shared.clone(),
                 tx.clone(),
                 ask_tx.clone(),
                 answer_tx.clone(),
+                cosign_tx.clone(),
                 demand.clone(),
             );
             std::thread::spawn(move || {
@@ -1307,24 +1344,25 @@ impl Gossip {
                         let _ = s.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
-                    let (sh, t, atx, ntx, d) =
-                        (sh.clone(), t.clone(), atx.clone(), ntx.clone(), demand.clone());
+                    let (sh, t, atx, ntx, ctx, d) =
+                        (sh.clone(), t.clone(), atx.clone(), ntx.clone(), ctx.clone(), demand.clone());
                     let label = s
                         .peer_addr()
                         .map(|a| format!("incoming {a}"))
                         .unwrap_or("incoming".into());
                     std::thread::spawn(move || {
-                        run_link(sh, t, atx, ntx, s, label, true, d, None, String::new())
+                        run_link(sh, t, atx, ntx, ctx, s, label, true, d, None, String::new())
                     });
                 }
             });
         }
         for p in peers {
-            let (sh, t, atx, ntx, p, sx, c) = (
+            let (sh, t, atx, ntx, ctx, p, sx, c) = (
                 shared.clone(),
                 tx.clone(),
                 ask_tx.clone(),
                 answer_tx.clone(),
+                cosign_tx.clone(),
                 p.clone(),
                 socks.map(String::from),
                 match &own {
@@ -1343,6 +1381,7 @@ impl Gossip {
                             t.clone(),
                             atx.clone(),
                             ntx.clone(),
+                            ctx.clone(),
                             s,
                             format!("to {p}"),
                             false,
@@ -1367,6 +1406,7 @@ impl Gossip {
             ask_rx: Arc::new(Mutex::new(ask_rx)),
             answer_rx: Arc::new(Mutex::new(answer_rx)),
             answer_stash: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            cosign_rx: Arc::new(Mutex::new(cosign_rx)),
             listen_addr,
             subs: vec![],
             delivered: Bounded::new(MAX_SEEN),
@@ -1386,6 +1426,7 @@ impl Gossip {
             ask_rx: self.ask_rx.clone(),
             answer_rx: self.answer_rx.clone(),
             answer_stash: self.answer_stash.clone(),
+            cosign_rx: self.cosign_rx.clone(),
         }
     }
 

@@ -1942,6 +1942,8 @@ fn pool_member(mut n: Node) -> i32 {
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 payout_spk,
                 claimed_eta_secs,
                 ..
@@ -1955,6 +1957,8 @@ fn pool_member(mut n: Node) -> i32 {
                         bond_scoped: bond_scoped.clone(),
                         bond_cold: bond_cold.clone(),
                         bond_fallback: *bond_fallback,
+                        bond_scoped_keys: bond_scoped_keys.clone(),
+                        bond_scoped_threshold: *bond_scoped_threshold,
                     },
                 );
                 accepted_meta
@@ -2595,14 +2599,19 @@ fn pool_member(mut n: Node) -> i32 {
                                     n.rpc.utxo(&op)?
                                 };
                                 let value = u.value.to_sat();
-                                let b = arb::Bond {
+                                let pol = wire::bond_policy_from_fields(
+                                    &acc.bond_scoped,
+                                    &acc.bond_scoped_keys,
+                                    acc.bond_scoped_threshold,
+                                )?;
+                                let b = arb::Bond::with_policy(
                                     op,
                                     value,
-                                    scoped: wire::xonly(&acc.bond_scoped)?,
-                                    cold: wire::xonly(&acc.bond_cold)?,
-                                    fallback: acc.bond_fallback,
-                                    payout: bitcoin::ScriptBuf::from_hex(&acc.payout_spk).ok()?,
-                                };
+                                    pol,
+                                    wire::xonly(&acc.bond_cold)?,
+                                    acc.bond_fallback,
+                                    bitcoin::ScriptBuf::from_hex(&acc.payout_spk).ok()?,
+                                );
                                 let case_oracle = wire::xonly(&a.oracle_key)?;
                                 if u.script_pubkey != b.tree(&case_oracle).script_pubkey() {
                                     return None;
@@ -2614,7 +2623,7 @@ fn pool_member(mut n: Node) -> i32 {
                                     {
                                         ds.iter()
                                             .zip(sigs)
-                                            .all(|(d, sg)| arb::schnorr_ok(&b.scoped, d, sg))
+                                            .all(|(d, sg)| b.verify_forfeit_sig(d, sg))
                                             .then_some(())
                                     }
                                     _ => None,
@@ -2990,6 +2999,8 @@ fn pool_member(mut n: Node) -> i32 {
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 bond_value,
                 payout_spk,
             } => {
@@ -3009,9 +3020,14 @@ fn pool_member(mut n: Node) -> i32 {
                     } else {
                         n.rpc.utxo(&op)?
                     };
-                    let t = outputs::bond(
+                    let pol = wire::bond_policy_from_fields(
+                        bond_scoped,
+                        bond_scoped_keys,
+                        *bond_scoped_threshold,
+                    )?;
+                    let t = outputs::bond_with(
                         &secp,
-                        &wire::xonly(bond_scoped)?,
+                        &pol,
                         &wire::xonly(bond_cold)?,
                         &wire::xonly(&okey)?,
                         *bond_fallback,
@@ -5424,7 +5440,9 @@ fn escalate_tier(
             let (mut tx, d) = stake.penalty_tx(&oxo, fee, &refund_spk);
             let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, session).and_then(
                 |(osig, _, _)| {
-                    stake.witness(&oxo, &mut tx, &hex::decode(&sig).unwrap_or_default(), &osig);
+                    if !stake.witness_from_pre(&oxo, &mut tx, &sig, &osig) {
+                        return Err("invalid forfeiture witness pre-signature".into());
+                    }
                     n.rpc.package(&tx)
                 },
             );
@@ -5933,14 +5951,14 @@ fn take_seat(
         return None;
     };
     let oxo = wire::xonly(&k.okey).unwrap();
-    let me_bond = arb::Bond {
-        op: k.bond,
-        value: k.bond_value,
-        scoped: xo(&k.bs),
-        cold: xo(&k.bc),
-        fallback: k.bf,
-        payout: k.payout.clone(),
-    };
+    let me_bond = arb::Bond::single(
+        k.bond,
+        k.bond_value,
+        xo(&k.bs),
+        xo(&k.bc),
+        k.bf,
+        k.payout.clone(),
+    );
     let Some((st, _)) = arb::seizure_tree(&r.archivists, &oxo, &case::parties_key(a, r), &case::party_keys(a, r)) else {
         n.log("case names no archivists; no seizure output to forfeit to");
         return None;
@@ -6877,12 +6895,9 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
             let mut tx = p.tx.clone();
             let r = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &p.digest, session).and_then(
                 |(osig, _, signers)| {
-                    p.bond.witness(
-                        &oxo,
-                        &mut tx,
-                        &hex::decode(&p.pre).unwrap_or_default(),
-                        &osig,
-                    );
+                    if !p.bond.witness_from_pre(&oxo, &mut tx, &p.pre, &osig) {
+                        return Err("invalid forfeiture witness pre-signature".into());
+                    }
                     n.rpc.package(&tx).map(|t| (t, signers))
                 },
             );
@@ -6922,7 +6937,9 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
     for (w, b, pre, mut tx, d, mut mv, d2, paid, holders) in rp.entry_seizures(a, r) {
         let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, session)
             .and_then(|(osig, _, _)| {
-                b.witness(&oxo, &mut tx, &hex::decode(&pre).unwrap_or_default(), &osig);
+                if !b.witness_from_pre(&oxo, &mut tx, &pre, &osig) {
+                    return Err("invalid entry seizure witness pre-signature".into());
+                }
                 n.rpc.package(&tx)
             })
             .and_then(|t| {
@@ -7186,6 +7203,8 @@ fn hostile(mut n: Node) -> i32 {
             bond_scoped: hex::encode(me.serialize()),
             bond_cold: hex::encode(me.serialize()),
             bond_fallback: lock,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
             bond_value: crate::sats(10_000_000),
             payout_spk: hex::encode(n.rpc.new_spk().unwrap_or_default().as_bytes()),
         },
@@ -7376,6 +7395,8 @@ fn arbitrator(mut n: Node) -> i32 {
             bond_scoped: hex::encode(xo(&bs).serialize()),
             bond_cold: hex::encode(xo(&bc).serialize()),
             bond_fallback: bf,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
             bond_value,
             payout_spk: payout.to_hex_string(),
         },
@@ -7383,14 +7404,14 @@ fn arbitrator(mut n: Node) -> i32 {
     );
     // ... and its seizure, pre-signed now: the whole entry bond into the holding output, for a fraud
     // a staged review confirms against this arbitrator, whenever it is found (§10.8, B.1)
-    let entry = arb::Bond {
-        op: bond,
-        value: bond_value,
-        scoped: xo(&bs),
-        cold: xo(&bc),
-        fallback: bf,
-        payout: payout.clone(),
-    };
+    let entry = arb::Bond::single(
+        bond,
+        bond_value,
+        xo(&bs),
+        xo(&bc),
+        bf,
+        payout.clone(),
+    );
     // the archivist committee that, with the pool, may move the bond out of the holding output once
     // seized: drawn from the archivists announced now, by the hash of the current block (§10.8, B.1)
     let archs: Vec<String> = n
@@ -7865,6 +7886,8 @@ fn arbitrator(mut n: Node) -> i32 {
                         bond_scoped: hex::encode(xo(&bs).serialize()),
                         bond_cold: hex::encode(xo(&bc).serialize()),
                         bond_fallback: bf,
+                        bond_scoped_keys: vec![],
+                        bond_scoped_threshold: None,
                         bond_value,
                         payout_spk: payout.to_hex_string(),
                     },
@@ -8999,12 +9022,19 @@ fn caller(mut n: Node) -> i32 {
     // counts against any point the responders were actually sent.
     let mut caller_trail: Vec<(f64, f64)> = vec![(lat, lon)];
     let mut last_caller_pos_push: Option<Instant> = None;
-    let mut checked_bonds: std::collections::HashSet<(String, String, String, u32)> =
+    let mut checked_bonds: std::collections::HashSet<(String, String, Vec<String>, Option<u8>, String, u32)> =
         std::collections::HashSet::new();
     let mut last_bond_miss: std::collections::HashMap<String, Instant> =
         std::collections::HashMap::new();
-    let mut verify_bond = |n: &Node, bond: &str, bs: &str, bc: &str, bf: u32| -> bool {
-        let key = (bond.to_string(), bs.to_string(), bc.to_string(), bf);
+    let mut verify_bond = |n: &Node,
+                           bond: &str,
+                           bs: &str,
+                           bsk: &[String],
+                           bst: Option<u8>,
+                           bc: &str,
+                           bf: u32|
+     -> bool {
+        let key = (bond.to_string(), bs.to_string(), bsk.to_vec(), bst, bc.to_string(), bf);
         if checked_bonds.contains(&key) {
             return true;
         }
@@ -9027,9 +9057,10 @@ fn caller(mut n: Node) -> i32 {
                 .as_ref()
                 .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
                 .unwrap_or_else(|| n.rpc.height());
-            let t = outputs::bond(
+            let pol = wire::bond_policy_from_fields(bs, bsk, bst)?;
+            let t = outputs::bond_with(
                 &secp,
-                &wire::xonly(bs)?,
+                &pol,
                 &wire::xonly(bc)?,
                 &wire::xonly(&okey)?,
                 bf,
@@ -9053,6 +9084,8 @@ fn caller(mut n: Node) -> i32 {
             who: String,
             bond: String,
             bs: String,
+            bsk: Vec<String>,
+            bst: Option<u8>,
             bc: String,
             bf: u32,
         },
@@ -9061,6 +9094,8 @@ fn caller(mut n: Node) -> i32 {
             mk: String,
             bond: String,
             bs: String,
+            bsk: Vec<String>,
+            bst: Option<u8>,
             bc: String,
             bf: u32,
             spk: String,
@@ -9236,10 +9271,14 @@ fn caller(mut n: Node) -> i32 {
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
             } if *case_id == c => Some(CallerJoinMsg::LocReq {
                 who: env.sender.clone(),
                 bond: bond.clone(),
                 bs: bond_scoped.clone(),
+                bsk: bond_scoped_keys.clone(),
+                bst: *bond_scoped_threshold,
                 bc: bond_cold.clone(),
                 bf: *bond_fallback,
             }),
@@ -9250,6 +9289,8 @@ fn caller(mut n: Node) -> i32 {
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 payout_spk,
                 claimed_eta_secs,
                 lat: acc_lat,
@@ -9260,6 +9301,8 @@ fn caller(mut n: Node) -> i32 {
                 mk: musig_key.clone(),
                 bond: bond.clone(),
                 bs: bond_scoped.clone(),
+                bsk: bond_scoped_keys.clone(),
+                bst: *bond_scoped_threshold,
                 bc: bond_cold.clone(),
                 bf: *bond_fallback,
                 spk: payout_spk.clone(),
@@ -9283,13 +9326,15 @@ fn caller(mut n: Node) -> i32 {
                 who,
                 bond,
                 bs,
+                bsk,
+                bst,
                 bc,
                 bf,
             } => {
                 if sealed_bonds.contains(&bond) {
                     continue;
                 }
-                if !verify_bond(&n, &bond, &bs, &bc, bf) {
+                if !verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf) {
                     n.log(&format!(
                         "location request from {} refused: bond missing, below floor or not a bond",
                         crate::pre(&who, 8)
@@ -9325,6 +9370,8 @@ fn caller(mut n: Node) -> i32 {
                 mk,
                 bond,
                 bs,
+                bsk,
+                bst,
                 bc,
                 bf,
                 spk,
@@ -9336,7 +9383,7 @@ fn caller(mut n: Node) -> i32 {
                 if accepts.iter().any(|x| x.0 == who) {
                     continue;
                 }
-                if !verify_bond(&n, &bond, &bs, &bc, bf) {
+                if !verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf) {
                     n.log(&format!(
                         "acceptance from {} refused: bond missing, below floor or not a bond",
                         crate::pre(&who, 8)
@@ -9810,6 +9857,8 @@ fn caller(mut n: Node) -> i32 {
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 payout_spk,
                 claimed_eta_secs,
                 lat: acc_lat,
@@ -9820,6 +9869,8 @@ fn caller(mut n: Node) -> i32 {
                 mk: musig_key.clone(),
                 bond: bond.clone(),
                 bs: bond_scoped.clone(),
+                bsk: bond_scoped_keys.clone(),
+                bst: *bond_scoped_threshold,
                 bc: bond_cold.clone(),
                 bf: *bond_fallback,
                 spk: payout_spk.clone(),
@@ -9851,6 +9902,8 @@ fn caller(mut n: Node) -> i32 {
                 mk,
                 bond,
                 bs,
+                bsk,
+                bst,
                 bc,
                 bf,
                 spk,
@@ -9861,7 +9914,7 @@ fn caller(mut n: Node) -> i32 {
                 if !released_pks.contains(&who)
                     && !accepts.iter().any(|x| x.0 == who)
                     && bitcoin::ScriptBuf::from_hex(&spk).is_ok()
-                    && verify_bond(&n, &bond, &bs, &bc, bf)
+                    && verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf)
                 {
                     if let Some(p) = point_from(&mk) {
                         let bond_sats = OutPoint::from_str(&bond)
@@ -10196,7 +10249,7 @@ fn responder(mut n: Node) -> i32 {
             && !flag("--fund-bond-from-rpc")
             && crate::config::var("BITAID_FUND_BOND_FROM_RPC").ok().as_deref() != Some("1"));
 
-    let (bond_scoped, bond_cold_xo, bf, bond) = if external_bond_mode {
+    let (bond_scoped, bond_cold_xo, bf, bond, bond_scoped_keys, bond_scoped_threshold) = if external_bond_mode {
         let who = name_of(&n);
         let secret_name = format!("bond_{who}");
         let home_dir = crate::config::var("HOME")
@@ -10237,19 +10290,24 @@ fn responder(mut n: Node) -> i32 {
                         xo(&cold_sc).to_string()
                     }
                 };
-                let home_arg = arg("--bond-home-key").or_else(|| crate::config::var("BITAID_BOND_HOME_KEY").ok());
-                // 2-of-2 (phone + Home Node) is the target, but acceptance, the roster's bond check and
-                // forfeiture pre-signing still assume one scoped key: a 2-of-2 bond would be funded and
-                // then never seated. Refuse it until those carry the policy.
-                if home_arg.is_some() {
-                    n.check(
-                        "bond descriptor",
-                        false,
-                        "--bond-home-key: 2-of-2 bonds are not yet accepted by acceptance/roster/forfeitures; not creating a bond that could never be seated",
-                    );
-                    return n.summary();
-                }
-                let (scoped_keys, scoped_threshold) = (vec![sc_xo.to_string()], 1);
+                let home_arg = arg("--bond-home-key")
+                    .or_else(|| crate::config::var("BITAID_BOND_HOME_KEY").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let (scoped_keys, scoped_threshold) = match home_arg {
+                    Some(hk) => {
+                        let Some(home_xo) = wire::xonly(&hk) else {
+                            n.check("bond descriptor", false, "invalid --bond-home-key (expected 64-hex x-only pubkey)");
+                            return n.summary();
+                        };
+                        if home_xo == sc_xo {
+                            n.check("bond descriptor", false, "--bond-home-key must differ from phone bond scoped key");
+                            return n.summary();
+                        }
+                        (vec![sc_xo.to_string(), home_xo.to_string()], 2)
+                    }
+                    None => (vec![sc_xo.to_string()], 1),
+                };
                 let cold_origin = arg("--bond-cold-origin")
                     .or_else(|| crate::config::var("BITAID_BOND_COLD_ORIGIN").ok())
                     .map(|s| s.trim().to_string())
@@ -10364,7 +10422,14 @@ fn responder(mut n: Node) -> i32 {
                 n.pull(Duration::from_millis(250));
             }
         };
-        (bond_scoped, bond_cold_xo, bf, op)
+        (
+            bond_scoped,
+            bond_cold_xo,
+            bf,
+            op,
+            desc.scoped_keys.clone(),
+            desc.scoped_threshold.clamp(1, desc.scoped_keys.len().max(1)) as u8,
+        )
     } else {
         let (bond_scoped, bond_cold) = (random_scalar(), random_scalar());
         let bf = tip_now + fallback_blocks();
@@ -10407,7 +10472,24 @@ fn responder(mut n: Node) -> i32 {
         if flag("--mine") {
             n.rpc.mine(1).ok();
         }
-        (bond_scoped, xo(&bond_cold), bf, bond)
+        (
+            bond_scoped,
+            xo(&bond_cold),
+            bf,
+            bond,
+            vec![hex::encode(xo(&bond_scoped).serialize())],
+            1u8,
+        )
+    };
+    let wire_bond_scoped_keys = if bond_scoped_keys.len() > 1 {
+        bond_scoped_keys.clone()
+    } else {
+        vec![]
+    };
+    let wire_bond_scoped_threshold = if bond_scoped_keys.len() > 1 {
+        Some(bond_scoped_threshold)
+    } else {
+        None
     };
     // ------------------------------------------------ listen to my cell and its neighbours
     let (mut lat, mut lon) = (num("--lat", 13.6929f64), num("--lon", -89.2182f64));
@@ -10467,7 +10549,7 @@ fn responder(mut n: Node) -> i32 {
     let mut last_sub_center = (lat, lon);
     let mut last_sub_at = Instant::now();
     let mut passed_alerts: u32 = 0;
-    let (a, sealed_point, loc_detail, confirm_after_ask) = loop {
+    let (a, alert_raw, sealed_point, loc_detail, confirm_after_ask) = loop {
         // Apply any live auto-accept policy updates from Settings while on duty.
         while let Some(crate::commands::Command::SetAutoAccept {
             enabled,
@@ -10553,14 +10635,19 @@ fn responder(mut n: Node) -> i32 {
             return n.summary();
         }
         let slice = Duration::from_secs(5).min(listen_until.saturating_duration_since(Instant::now()));
-        let Some((env, got, alert_sent_ms)) = n.wait(slice, |env, ev| {
+        let Some((env, alert_raw, got, alert_sent_ms)) = n.wait(slice, |env, ev| {
             if let Msg::Alert { sent_ms, .. } = &env.msg {
                 let ts_ms = if *sent_ms > 0 {
                     *sent_ms as u128
                 } else {
                     (ev.created_at as u128) * 1000
                 };
-                Some((env.clone(), crate::gossip::arrived(&ev.id).unwrap_or_else(Instant::now), ts_ms))
+                Some((
+                    env.clone(),
+                    wire::unb64(&ev.content).unwrap_or_default(),
+                    crate::gossip::arrived(&ev.id).unwrap_or_else(Instant::now),
+                    ts_ms,
+                ))
             } else {
                 None
             }
@@ -10712,6 +10799,8 @@ fn responder(mut n: Node) -> i32 {
                         bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
                         bond_cold: hex::encode(bond_cold_xo.serialize()),
                         bond_fallback: bf,
+                        bond_scoped_keys: wire_bond_scoped_keys.clone(),
+                        bond_scoped_threshold: wire_bond_scoped_threshold,
                     };
                     n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
                     n.log(&format!("LOCATION_REQUEST sent for {}", crate::pre(&cid, 8)));
@@ -10834,7 +10923,7 @@ fn responder(mut n: Node) -> i32 {
                                 bounty: a.template.pots[2],
                                 intervener_pct: a.template.intervener_pct,
                             });
-                            break (a, sealed_point, loc_detail, req_t.elapsed());
+                            break (a, alert_raw, sealed_point, loc_detail, req_t.elapsed());
                         }
                         Err(why) => {
                             n.log(&format!(
@@ -10878,7 +10967,7 @@ fn responder(mut n: Node) -> i32 {
                     window_secs: window.as_secs(),
                 });
                 if !flag("--ask-accept") {
-                    break (a, sealed_point, loc_detail, req_t.elapsed());
+                    break (a, alert_raw, sealed_point, loc_detail, req_t.elapsed());
                 }
                 // --ask-accept (the app): the responder decides; no answer within the joining window
                 // is a pass
@@ -10909,7 +10998,7 @@ fn responder(mut n: Node) -> i32 {
                 };
                 match decision {
                     Some(crate::commands::Command::Accept { .. }) => {
-                        break (a, sealed_point, loc_detail, req_t.elapsed())
+                        break (a, alert_raw, sealed_point, loc_detail, req_t.elapsed())
                     }
                     Some(crate::commands::Command::OffDuty) => {
                         n.log("off duty");
@@ -11021,6 +11110,8 @@ fn responder(mut n: Node) -> i32 {
         bond_scoped: hex::encode(xo(&bond_scoped).serialize()),
         bond_cold: hex::encode(bond_cold_xo.serialize()),
         bond_fallback: bf,
+        bond_scoped_keys: wire_bond_scoped_keys.clone(),
+        bond_scoped_threshold: wire_bond_scoped_threshold,
         payout_spk: payout.to_hex_string(),
         mode: mode.as_str().into(),
         claimed_eta_secs,
@@ -11052,7 +11143,19 @@ fn responder(mut n: Node) -> i32 {
     let coord_key: Option<[u8; 32]> = None;
     let mut scene_key: Option<[u8; 32]>;
     let mut saw_standby = false;
-    let mut pending_roster: Option<Rostered> = None;
+    let roster_case_key = n.case_keys.get(&c).copied();
+    let event_raw_bytes = |cid: &str, ck: Option<[u8; 32]>, ev: &crate::nostr::Event| -> Vec<u8> {
+        let Some(raw) = wire::unb64(&ev.content) else {
+            return vec![];
+        };
+        if ev.tag("enc") == Some("1") {
+            ck.and_then(|k| wire::decrypt(&k, cid.as_bytes(), &raw))
+                .unwrap_or_default()
+        } else {
+            raw
+        }
+    };
+    let mut pending_roster: Option<(Rostered, Vec<u8>)> = None;
     let (set, r, my_seat, inc) = loop {
         // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
         if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =
@@ -11088,12 +11191,15 @@ fn responder(mut n: Node) -> i32 {
         // first acceptance, or longer on slow links) and the pool has reserved nonces: the window
         // and then a reply's worth, never less
         let roster_wait = Duration::from_secs(3 * a.template.joining_window as u64) + secs(120);
-        let r = match pending_roster.take() {
-            Some(r) => r,
+        let (r, roster_raw) = match pending_roster.take() {
+            Some(pair) => pair,
             None => {
-                let Some(r) = n.wait(roster_wait, |env, _| {
+                let Some(pair) = n.wait(roster_wait, |env, ev| {
                     (env.sender == caller_id)
-                        .then(|| Rostered::from_msg(&env.msg))
+                        .then(|| {
+                            Rostered::from_msg(&env.msg)
+                                .map(|r| (r, event_raw_bytes(&c, roster_case_key, ev)))
+                        })
                         .flatten()
                 }) else {
                     if saw_standby {
@@ -11103,7 +11209,7 @@ fn responder(mut n: Node) -> i32 {
                     n.check("seated in a roster", false, "no roster");
                     return n.summary();
                 };
-                r
+                pair
             }
         };
         let Some(seat) = r.seats.iter().position(|s| *s == me) else {
@@ -11245,14 +11351,23 @@ fn responder(mut n: Node) -> i32 {
         // the loser pays (§9): pre-sign, before the incident, a forfeiture of one tier-1 panel fee
         // from my bond into the case's seizure output, taken only if a panel rules against my ballot
         {
-            let my_bond = arb::Bond {
-                op: bond,
-                value: amt("--bond", RESPONDER_BOND),
-                scoped: xo(&bond_scoped),
-                cold: bond_cold_xo,
-                fallback: bf,
-                payout: payout.clone(),
+            let primary_scoped_hex = hex::encode(xo(&bond_scoped).serialize());
+            let Some(my_bond_pol) = wire::bond_policy_from_fields(
+                &primary_scoped_hex,
+                &bond_scoped_keys,
+                Some(bond_scoped_threshold),
+            ) else {
+                n.check("responder bond policy valid", false, "invalid bond scoped policy");
+                return n.summary();
             };
+            let my_bond = arb::Bond::with_policy(
+                bond,
+                amt("--bond", RESPONDER_BOND),
+                my_bond_pol.clone(),
+                bond_cold_xo,
+                bf,
+                payout.clone(),
+            );
             if let Some((st, _)) =
                 arb::seizure_tree(&r.archivists, &wire::xonly(&okey).unwrap(), &case::parties_key(&a, &r), &case::party_keys(&a, &r))
             {
@@ -11260,6 +11375,94 @@ fn responder(mut n: Node) -> i32 {
                 // full exposure-bond silent no-show forfeiture (§5.2, §11.5, §12)
                 let fee = arb::loser_fee(&a);
                 let ds = arb::attendee_forfeit_digests_for_case(&a, &my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
+                let forfeit_sigs: Vec<String> = if my_bond_pol.devices.len() == 1 && my_bond_pol.threshold == 1 {
+                    ds.iter()
+                        .map(|d| hex::encode(sign_bip340(&bond_scoped, d)))
+                        .collect()
+                } else {
+                    let Some(link) = n.client.local_link() else {
+                        n.check("home node co-signed bond forfeiture", false, "2-of-2 bond requires local link to Home Node");
+                        return n.summary();
+                    };
+                    let req_id = hex::encode(rand::random::<[u8; 16]>());
+                    let cosign_req = Msg::ForfeitCosignRequest {
+                        id: req_id.clone(),
+                        case_id: c.clone(),
+                        bond_op: bond.to_string(),
+                        bond_scoped_keys: bond_scoped_keys.clone(),
+                        bond_scoped_threshold,
+                        bond_cold: hex::encode(bond_cold_xo.serialize()),
+                        bond_fallback: bf,
+                        bond_payout_spk: payout.to_hex_string(),
+                        alert_raw: alert_raw.clone(),
+                        roster_raw: roster_raw.clone(),
+                        has_2fa_attestation: false,
+                    };
+                    let signed_req = wire::sign(&n.keys, 0, cosign_req);
+                    let core_peer = crate::config::var("BITAID_CORE_PEER").ok();
+                    let peers = link.outbound_peers();
+                    let target_lid = core_peer
+                        .as_deref()
+                        .and_then(|cp| peers.iter().find(|(_, p)| p == cp).map(|(id, _)| *id));
+                    let send_res = match target_lid {
+                        Some(lid) => link.send_to(lid, &signed_req),
+                        None => link.send_outbound(&signed_req).map(|_| ()),
+                    };
+                    if let Err(e) = send_res {
+                        n.check("home node co-signed bond forfeiture", false, &format!("send ForfeitCosignRequest failed: {e}"));
+                        return n.summary();
+                    }
+                    let core_key = crate::config::var("BITAID_CORE_KEY")
+                        .ok()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s.len() == 64);
+                    let timeout = Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS);
+                    let reply_env = link.recv_cosign_reply_for(&req_id, timeout);
+                    let home_sigs = match reply_env {
+                        Some((_, env)) => {
+                            if let Some(ref ck) = core_key {
+                                if env.sender != *ck {
+                                    n.check("home node co-signed bond forfeiture", false, "unexpected ForfeitCosignReply sender");
+                                    return n.summary();
+                                }
+                            }
+                            match env.msg {
+                                Msg::ForfeitCosignReply { ok: true, sigs, .. } if sigs.len() == ds.len() => sigs,
+                                Msg::ForfeitCosignReply { ok: false, detail, .. } => {
+                                    n.check("home node co-signed bond forfeiture", false, &format!("Home Node refused: {detail}"));
+                                    return n.summary();
+                                }
+                                _ => {
+                                    n.check("home node co-signed bond forfeiture", false, "malformed ForfeitCosignReply");
+                                    return n.summary();
+                                }
+                            }
+                        }
+                        None => {
+                            n.check("home node co-signed bond forfeiture", false, "Home Node timed out waiting for ForfeitCosignReply");
+                            return n.summary();
+                        }
+                    };
+                    let mut combined = Vec::with_capacity(ds.len());
+                    for (d, hs_hex) in ds.iter().zip(home_sigs.iter()) {
+                        let Ok(hs_bytes) = hex::decode(hs_hex.trim()) else {
+                            n.check("home node co-signed bond forfeiture", false, "bad home signature hex");
+                            return n.summary();
+                        };
+                        let Ok(hs_arr) = <[u8; 64]>::try_from(hs_bytes.as_slice()) else {
+                            n.check("home node co-signed bond forfeiture", false, "bad home signature length");
+                            return n.summary();
+                        };
+                        let ps = sign_bip340(&bond_scoped, d);
+                        let enc = arb::Bond::encode_policy_sigs(&[Some(ps), Some(hs_arr)]);
+                        if !my_bond.verify_forfeit_sig(d, &enc) {
+                            n.check("home node co-signed bond forfeiture", false, "combined 2-of-2 forfeiture signature failed verification");
+                            return n.summary();
+                        }
+                        combined.push(enc);
+                    }
+                    combined
+                };
                 n.send_case(
                     &c,
                     &[],
@@ -11268,7 +11471,7 @@ fn responder(mut n: Node) -> i32 {
                         tier: 0,
                         stake: bond.to_string(),
                         value: my_bond.value,
-                        sigs: ds.iter().map(|d| hex::encode(sign_bip340(&bond_scoped, d))).collect(),
+                        sigs: forfeit_sigs,
                         holders: vec![],
                     },
                     false,
@@ -11305,10 +11508,11 @@ fn responder(mut n: Node) -> i32 {
         let expected_txid = r.incident_txid.to_string();
         enum IncOrReplace {
             Incident(String),
-            Replace(Rostered),
+            Replace((Rostered, Vec<u8>)),
             Aborted(String),
         }
-        let got_inc = n.wait(secs(1800), |env, _| {
+        let inc_ck = n.case_keys.get(&c).copied();
+        let got_inc = n.wait(secs(1800), |env, ev| {
             if env.sender != cid {
                 return None;
             }
@@ -11324,18 +11528,19 @@ fn responder(mut n: Node) -> i32 {
                 Msg::Roster { case_id, set_version, .. }
                     if *case_id == c && *set_version > cur_v =>
                 {
-                    Rostered::from_msg(&env.msg).map(IncOrReplace::Replace)
+                    Rostered::from_msg(&env.msg)
+                        .map(|nr| IncOrReplace::Replace((nr, event_raw_bytes(&c, inc_ck, ev))))
                 }
                 _ => None,
             }
         });
         let inc_txid = match got_inc {
-            Some(IncOrReplace::Replace(new_r)) => {
+            Some(IncOrReplace::Replace((new_r, new_raw))) => {
                 n.log(&format!(
                     "received replacement roster v{} before incident; re-signing",
                     new_r.set_version
                 ));
-                pending_roster = Some(new_r);
+                pending_roster = Some((new_r, new_raw));
                 continue;
             }
             Some(IncOrReplace::Incident(txid)) => Some(txid),
@@ -11418,7 +11623,8 @@ fn responder(mut n: Node) -> i32 {
                     n.log(&format!("RELEASE sent ({reason}) at height {h}"));
                     return n.summary();
                 }
-                if let Some(new_r) = n.wait(Duration::from_millis(500), |env, _| {
+                let preconf_ck = n.case_keys.get(&c).copied();
+                if let Some((new_r, new_raw)) = n.wait(Duration::from_millis(500), |env, ev| {
                     if env.sender != cid {
                         return None;
                     }
@@ -11427,6 +11633,7 @@ fn responder(mut n: Node) -> i32 {
                             if *case_id == c && *set_version > cur_v =>
                         {
                             Rostered::from_msg(&env.msg)
+                                .map(|nr| (nr, event_raw_bytes(&c, preconf_ck, ev)))
                         }
                         _ => None,
                     }
@@ -11435,7 +11642,7 @@ fn responder(mut n: Node) -> i32 {
                         "received pre-confirmation replacement roster v{}; re-signing",
                         new_r.set_version
                     ));
-                    pending_roster = Some(new_r);
+                    pending_roster = Some((new_r, new_raw));
                     replaced_preconf = true;
                     break;
                 }
@@ -11913,12 +12120,9 @@ fn collect_seizure(n: &mut Node, a: &Alerted, r: &Rostered, view: &PoolView) {
         let mut tx = p.tx.clone();
         let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &p.digest, session).and_then(
             |(osig, _, signers)| {
-                p.bond.witness(
-                    &oxo,
-                    &mut tx,
-                    &hex::decode(&p.pre).unwrap_or_default(),
-                    &osig,
-                );
+                if !p.bond.witness_from_pre(&oxo, &mut tx, &p.pre, &osig) {
+                    return Err("invalid forfeiture witness pre-signature".into());
+                }
                 n.rpc.package(&tx).map(|t| (t, signers))
             },
         );

@@ -416,18 +416,112 @@ pub struct Bond {
     pub op: OutPoint,
     pub value: u64,
     pub scoped: XOnlyPublicKey,
+    pub scoped_keys: Vec<XOnlyPublicKey>,
+    pub scoped_threshold: usize,
     pub cold: XOnlyPublicKey,
     pub fallback: u32,
     pub payout: ScriptBuf,
 }
 
 impl Bond {
+    pub fn single(
+        op: OutPoint,
+        value: u64,
+        scoped: XOnlyPublicKey,
+        cold: XOnlyPublicKey,
+        fallback: u32,
+        payout: ScriptBuf,
+    ) -> Self {
+        Self {
+            op,
+            value,
+            scoped,
+            scoped_keys: vec![scoped],
+            scoped_threshold: 1,
+            cold,
+            fallback,
+            payout,
+        }
+    }
+
+    pub fn with_policy(
+        op: OutPoint,
+        value: u64,
+        policy: KeyPolicy,
+        cold: XOnlyPublicKey,
+        fallback: u32,
+        payout: ScriptBuf,
+    ) -> Self {
+        let primary = policy.devices[0];
+        Self {
+            op,
+            value,
+            scoped: primary,
+            scoped_keys: policy.devices,
+            scoped_threshold: policy.threshold,
+            cold,
+            fallback,
+            payout,
+        }
+    }
+
+    pub fn policy(&self) -> KeyPolicy {
+        if self.scoped_keys.is_empty() {
+            KeyPolicy::single(self.scoped)
+        } else {
+            KeyPolicy::of(
+                self.scoped_threshold.clamp(1, self.scoped_keys.len()),
+                self.scoped_keys.clone(),
+            )
+        }
+    }
+
+    /// Encodes one forfeiture digest's scoped signatures (single 128-hex sig for 1-of-1;
+    /// comma-joined slot list aligned to `scoped_keys` for multi-device policies).
+    pub fn encode_policy_sigs(slots: &[Option<[u8; 64]>]) -> String {
+        if slots.len() == 1 {
+            return slots[0].map(hex::encode).unwrap_or_default();
+        }
+        slots
+            .iter()
+            .map(|s| s.map(hex::encode).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Verifies a forfeiture signature string against `self.policy()` and `digest`.
+    pub fn verify_forfeit_sig(&self, digest: &[u8; 32], sig_str: &str) -> bool {
+        let pol = self.policy();
+        let s = sig_str.trim();
+        if pol.devices.len() == 1 {
+            return !s.contains(',') && schnorr_ok(&pol.devices[0], digest, s);
+        }
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() != pol.devices.len() {
+            return false;
+        }
+        let mut count = 0usize;
+        for (dev, p) in pol.devices.iter().zip(parts.iter()) {
+            let p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if !schnorr_ok(dev, digest, p) {
+                return false;
+            }
+            count += 1;
+        }
+        count == pol.threshold
+    }
+
     pub fn from_offer(m: &Msg) -> Option<Bond> {
         let Msg::SeatOffer {
             bond,
             bond_scoped,
             bond_cold,
             bond_fallback,
+            bond_scoped_keys,
+            bond_scoped_threshold,
             bond_value,
             payout_spk,
             ..
@@ -435,19 +529,24 @@ impl Bond {
         else {
             return None;
         };
-        Some(Bond {
-            op: OutPoint::from_str(bond).ok()?,
-            value: *bond_value,
-            scoped: wire::xonly(bond_scoped)?,
-            cold: wire::xonly(bond_cold)?,
-            fallback: *bond_fallback,
-            payout: ScriptBuf::from_hex(payout_spk).ok()?,
-        })
+        let pol = wire::bond_policy_from_fields(
+            bond_scoped,
+            bond_scoped_keys,
+            *bond_scoped_threshold,
+        )?;
+        Some(Bond::with_policy(
+            OutPoint::from_str(bond).ok()?,
+            *bond_value,
+            pol,
+            wire::xonly(bond_cold)?,
+            *bond_fallback,
+            ScriptBuf::from_hex(payout_spk).ok()?,
+        ))
     }
     pub fn tree(&self, oracle: &XOnlyPublicKey) -> ScriptTree {
-        outputs::bond(
+        outputs::bond_with(
             &Secp256k1::verification_only(),
-            &self.scoped,
+            &self.policy(),
             &self.cold,
             oracle,
             self.fallback,
@@ -565,7 +664,8 @@ impl Bond {
             t.control(bond_leaf::WITHDRAW).serialize(),
         ]);
     }
-    /// Completes a forfeiture with the arbitrator's pre-signature and the oracle's co-signature.
+    /// Completes a forfeiture with the worker's pre-signature(s) (`witness_from_pre` or single
+    /// 64B slice) and the oracle's co-signature.
     pub fn witness(
         &self,
         oracle: &XOnlyPublicKey,
@@ -580,6 +680,66 @@ impl Bond {
             t.scripts[bond_leaf::FORFEIT].to_bytes(),
             t.control(bond_leaf::FORFEIT).serialize(),
         ]);
+    }
+
+    /// Completes a forfeiture witness from an encoded `Forfeits.sigs` / `Penalty.pre` string,
+    /// supporting both 1-of-1 (`two_keys`) and multi-device `CHECKSIGADD` (`policy_and`).
+    pub fn witness_from_pre(
+        &self,
+        oracle: &XOnlyPublicKey,
+        tx: &mut Transaction,
+        pre_str: &str,
+        osig: &[u8; 64],
+    ) -> bool {
+        let pol = self.policy();
+        let t = self.tree(oracle);
+        let s = pre_str.trim();
+        if pol.devices.len() == 1 {
+            let Ok(pre_bytes) = hex::decode(s) else {
+                return false;
+            };
+            if pre_bytes.len() != 64 {
+                return false;
+            }
+            tx.input[0].witness = Witness::from_slice(&[
+                osig.to_vec(),
+                pre_bytes,
+                t.scripts[bond_leaf::FORFEIT].to_bytes(),
+                t.control(bond_leaf::FORFEIT).serialize(),
+            ]);
+            return true;
+        }
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() != pol.devices.len() {
+            return false;
+        }
+        let mut items = Vec::with_capacity(parts.len() + 3);
+        items.push(osig.to_vec());
+        let mut sigs_count = 0usize;
+        // policy_and pops devices in forward order (d0 CHECKSIG, d1 CHECKSIGADD, ...), so the
+        // witness stack lists device slots in reverse order above osig.
+        for p in parts.iter().rev() {
+            let p = p.trim();
+            if p.is_empty() {
+                items.push(vec![]);
+            } else {
+                let Ok(b) = hex::decode(p) else {
+                    return false;
+                };
+                if b.len() != 64 {
+                    return false;
+                }
+                sigs_count += 1;
+                items.push(b);
+            }
+        }
+        if sigs_count != pol.threshold {
+            return false;
+        }
+        items.push(t.scripts[bond_leaf::FORFEIT].to_bytes());
+        items.push(t.control(bond_leaf::FORFEIT).serialize());
+        tx.input[0].witness = Witness::from_slice(&items);
+        true
     }
 }
 
@@ -673,7 +833,7 @@ pub fn verify_forfeits(
         && ds
             .iter()
             .zip(sigs)
-            .all(|(d, g)| schnorr_ok(&bond.scoped, d, g))
+            .all(|(d, g)| bond.verify_forfeit_sig(d, g))
         // the named output itself: under the bond script and holding exactly the declared value, or the
         // pre-signed forfeitures (whose signatures commit to that amount) would be void on chain
         && rpc.output_paying(&st.op.txid.to_string(), st.op.vout, &bond.tree(oracle).script_pubkey())
@@ -857,7 +1017,7 @@ impl Replay {
                     continue;
                 };
                 if b.op.to_string() == *stake
-                    && sigs.first().is_some_and(|g| schnorr_ok(&b.scoped, &d, g))
+                    && sigs.first().is_some_and(|g| b.verify_forfeit_sig(&d, g))
                 {
                     if !rp.entries.contains_key(&e.sender) {
                         let cands = rc.active_entry_candidates(&b, oracle, &sigs[0], &holders, rpc);
@@ -1024,7 +1184,7 @@ impl Replay {
                     // bond and the case, so any complete set is as good as any other, and neither a
                     // partial one sent first nor the order of arrival changes what the bond owes
                     let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
-                    if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| schnorr_ok(&b.scoped, d, sg)) {
+                    if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg)) {
                         if let Some(relock) = rc {
                             let cands = relock.active_forfeit_candidates(&b, oracle, sigs, &case, 0, rpc);
                             for (cb, co, _) in &cands {
@@ -1572,7 +1732,7 @@ impl Replay {
             let Some((b, pre)) = self.loser_pays.get(w) else { continue };
             let i = fault_sig_index(f.severity);
             let (tx, digest) = fault_tx(b, &self.bond_oracle(&b.op), f.severity, &spk);
-            let Some(sig) = pre.get(i).filter(|sg| schnorr_ok(&b.scoped, &digest, sg)) else { continue };
+            let Some(sig) = pre.get(i).filter(|sg| b.verify_forfeit_sig(&digest, sg)) else { continue };
             if faulted.contains(&w) {
                 continue;
             }
@@ -1629,7 +1789,7 @@ impl Replay {
                         continue;
                     };
                     let (tx, digest) = no_show_forfeit_tx(b, &self.bond_oracle(&b.op), lf, caller_spk, &spk);
-                    let Some(sig) = pre.get(3).filter(|sg| schnorr_ok(&b.scoped, &digest, sg)) else {
+                    let Some(sig) = pre.get(3).filter(|sg| b.verify_forfeit_sig(&digest, sg)) else {
                         continue;
                     };
                     faulted.push(w.as_str());
@@ -3377,17 +3537,31 @@ pub fn attendee_forfeit_digests_for_case(
 /// The bond an attendee accepted the case with, as its Accept states it and the chain shows it.
 pub fn accepted_bond(mine: &[&Envelope], who: &str, rpc: &Rpc) -> Option<Bond> {
     mine.iter().find_map(|e| match &e.msg {
-        Msg::Accept { bond, bond_scoped, bond_cold, bond_fallback, payout_spk, .. } if e.sender == who => {
+        Msg::Accept {
+            bond,
+            bond_scoped,
+            bond_cold,
+            bond_fallback,
+            bond_scoped_keys,
+            bond_scoped_threshold,
+            payout_spk,
+            ..
+        } if e.sender == who => {
             let op = OutPoint::from_str(bond).ok()?;
             let (value, _) = rpc.output(&op)?;
-            Some(Bond {
+            let pol = wire::bond_policy_from_fields(
+                bond_scoped,
+                bond_scoped_keys,
+                *bond_scoped_threshold,
+            )?;
+            Some(Bond::with_policy(
                 op,
                 value,
-                scoped: wire::xonly(bond_scoped)?,
-                cold: wire::xonly(bond_cold)?,
-                fallback: *bond_fallback,
-                payout: ScriptBuf::from_hex(payout_spk).ok()?,
-            })
+                pol,
+                wire::xonly(bond_cold)?,
+                *bond_fallback,
+                ScriptBuf::from_hex(payout_spk).ok()?,
+            ))
         }
         _ => None,
     })
@@ -3797,7 +3971,7 @@ pub fn fee0() -> u64 {
 /// The escrow a posting holds its fees in: the bond script of the poster's key (spent with the
 /// pool's co-signature to pay the seats drawn, or by the poster alone from the lock height).
 pub fn escrow(poster: &XOnlyPublicKey, lock: u32, op: OutPoint, value: u64, payout: ScriptBuf) -> Bond {
-    Bond { op, value, scoped: *poster, cold: *poster, fallback: lock, payout }
+    Bond::single(op, value, *poster, *poster, lock, payout)
 }
 
 /// Whether a posting on the ledger is one this pool's market counts: tier 1, its escrow under the
@@ -3830,14 +4004,14 @@ pub fn registered_at(l: &crate::ledger::Ledger, oracle: &XOnlyPublicKey, height:
                 && r.at.spent.is_none_or(|s| s > height)
                 && r.at.value >= crate::sats(ENTRY_BOND)
                 && r.at.spk
-                    == Bond {
-                        op: r.at.op,
-                        value: r.at.value,
-                        scoped: r.scoped,
-                        cold: r.cold,
-                        fallback: r.fallback,
-                        payout: ScriptBuf::new(),
-                    }
+                    == Bond::single(
+                        r.at.op,
+                        r.at.value,
+                        r.scoped,
+                        r.cold,
+                        r.fallback,
+                        ScriptBuf::new(),
+                    )
                     .tree(oracle)
                     .script_pubkey()
         })
@@ -4230,7 +4404,7 @@ mod record_tests {
         assert!(!queue(Some(inc(1_001, oracle))));
 
         // a registration counts as capacity only with a whole entry bond under its own keys' script
-        let bond = Bond { op: op(2), value: crate::sats(ENTRY_BOND), scoped: key(3), cold: key(4), fallback: 9_000, payout: ScriptBuf::new() };
+        let bond = Bond::single(op(2), crate::sats(ENTRY_BOND), key(3), key(4), 9_000, ScriptBuf::new());
         let reg = |value: u64, spk: ScriptBuf| Registration {
             scoped: bond.scoped,
             cold: bond.cold,
@@ -4260,14 +4434,14 @@ mod record_tests {
         let seizure_spk = ScriptBuf::new_p2tr_tweaked(
             bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(key(3)),
         );
-        let bond = Bond {
-            op: op(10),
-            value: 100_000,
-            scoped: key(4),
-            cold: key(5),
-            fallback: 9_000,
-            payout: ScriptBuf::new(),
-        };
+        let bond = Bond::single(
+            op(10),
+            100_000,
+            key(4),
+            key(5),
+            9_000,
+            ScriptBuf::new(),
+        );
 
         // Normal split: capped restitution to caller + remainder to seizure (+ P2A anchor)
         let (tx, d_ns) = no_show_forfeit_tx(&bond, &oracle, 10_000, &caller_spk, &seizure_spk);
