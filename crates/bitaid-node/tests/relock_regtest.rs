@@ -157,6 +157,11 @@ fn env_at(k: &Keypair, h: u32, msg: Msg) -> Envelope {
     wire::verify(&raw).unwrap()
 }
 
+thread_local! {
+    /// Set by a test (each runs on its own thread) to have every case drawn for review.
+    static FORCE_REVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn test_template(refund_xpub: String) -> Template {
     Template {
         pots: [100_000, 100_000, 50_000],
@@ -171,7 +176,7 @@ fn test_template(refund_xpub: String) -> Template {
         endpoint_blocks: 6,
         refund_delay: 200,
         review_delay: 2,
-        review_pct: Some(0),
+        review_pct: Some(if FORCE_REVIEW.with(|f| f.get()) { 100 } else { 0 }),
         min_labor_score: 0,
         stepdown_if_unfilled: true,
         refund_xpub,
@@ -1367,4 +1372,62 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
     assert!(rt.rpc.tx_height(&es_txid.to_string()).is_some());
     assert!(rt.rpc.tx_height(&mv_txid.to_string()).is_some());
     assert!(rt.rpc.received(&seize_spk) >= val);
+}
+
+#[test]
+fn t11_relock_refused_while_review_open() {
+    // Every case drawn for review: the closed case is under review when the owner asks to re-lock.
+    FORCE_REVIEW.with(|f| f.set(true));
+    let rt = RegtestNode::start("t11");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(1), kp(2), kp(3), kp(4), kp(5), kp(6), kp(7), kp(8),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 111, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    // enough other registered arbitrators (anyone who offered a seat) to draw a review panel from
+    let h_pool = rt.rpc.height();
+    for i in 0..(2 * arb::REVIEW_PANEL as u8) {
+        let k = kp(0x90 + i);
+        fx.history.push(env_at(&k, h_pool, Msg::SeatOffer {
+            case_id: "ee".repeat(32),
+            tier: 1,
+            bond: format!("{}:{}", "dd".repeat(32), i),
+            bond_scoped: h32(&k),
+            bond_cold: h32(&kp(0xb0 + i)),
+            bond_fallback: h_pool + 60_000,
+            bond_value: bitaid_node::sats(arb::ENTRY_BOND),
+            payout_spk: p2tr_spk(&k).to_hex_string(),
+        }));
+    }
+    rt.mine(145);
+    let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert!(
+        matches!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::Pending(_)),
+        "fixture must leave the case under review"
+    );
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let prepared = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc,
+        fx.responder_bond.value, &new_desc, &s1, None,
+    );
+    let err = match prepared {
+        Err(e) => e,
+        Ok((rtx, _, req_msg)) => {
+            let h_req = rt.rpc.height();
+            fx.history.push(env_at(&resp_id, h_req, req_msg));
+            verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &HashMap::new(), h_req + 100)
+                .expect_err("oracle must refuse a re-lock while a review of its case is open")
+        }
+    };
+    assert!(err.contains("review"), "refusal names the review: {err}");
+    // and the old bond is untouched
+    assert!(rt.rpc.confirmed_utxo(&fx.responder_bond_op).is_some());
 }

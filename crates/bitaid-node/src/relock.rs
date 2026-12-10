@@ -352,7 +352,10 @@ fn case_close_height_at(
     let a = decode_alert(alert_env, rpc)?;
     let r = arb::pinned_roster(&sub, &a, rpc)?;
     // If any non-review escalation is currently open (no commit and not lapsed by as_of), case is OPEN.
-    let rp = Replay::build_core_with_relock(&sub, &a, &r, rpc, None)?;
+    // the replay filters to this case itself; the rest of the history is what it counts the
+    // network's registered arbitrators from (the review pool), so it gets all of it up to as_of
+    let upto: Vec<Envelope> = hist.iter().filter(|e| e.height <= as_of).cloned().collect();
+    let rp = Replay::build_core_with_relock(&upto, &a, &r, rpc, None)?;
     if let Some((max_k, max_t)) = rp.tiers.iter().next_back() {
         let tier_closed = max_t.commit_txid.as_ref().and_then(|t| rpc.tx_height(t)).is_some_and(|h| h <= as_of)
             || max_t.lapsed_at.is_some_and(|l| l + a.template.dispute_blocks <= as_of);
@@ -573,7 +576,11 @@ fn verify_pending_forfeitures_moved(
         let Some(r) = arb::pinned_roster(&sub, &a, rpc) else {
             continue;
         };
-        let Some(rp) = Replay::build_core_with_relock(&sub, &a, &r, rpc, None) else {
+        // whole history up to the request: the replay filters to the case, and counts the review
+        // pool from every registered arbitrator (a case's own messages alone undercount it, so a
+        // drawn review would read as one that cannot be seated)
+        let upto: Vec<Envelope> = hist.iter().filter(|e| e.height <= req_height).cloned().collect();
+        let Some(rp) = Replay::build_core_with_relock(&upto, &a, &r, rpc, None) else {
             continue;
         };
         let Some(close_h) = case_close_height_at(hist, c, rpc, req_height) else {
@@ -582,6 +589,9 @@ fn verify_pending_forfeitures_moved(
         let in_hold = req_height <= close_h + arb::HOLD_RETURN;
         let review_st = rp.review_state(&a, rpc);
         let review_active = matches!(review_st, arb::ReviewState::Pending(_) | arb::ReviewState::Confirmed(_));
+        // No re-lock while a review of a case this stake backed is open, or while that case's review
+        // draw is not yet settled (B.1): the stake would move just when a finding is most likely.
+        let review_unsettled = review_active || (rp.final_ruling().is_some() && rp.review_draw(&a, rpc).is_none());
         let Some(seizure_spk) = rp.seizure_spk() else {
             continue;
         };
@@ -591,6 +601,9 @@ fn verify_pending_forfeitures_moved(
             x.sender == owner
                 && matches!(&x.msg, Msg::Accept { bond, .. } if parse_op(bond).is_some_and(|op| anc_set.contains(&op)))
         }) && r.seats.contains(&owner.to_string());
+        if responder_backed && review_unsettled {
+            return Err(format!("case {c}: a review is open or its draw is unsettled; re-lock after it ends"));
+        }
         if responder_backed && (in_hold || review_active) {
             let fee = arb::loser_fee(&a);
             let caller_spk = arb::caller_restitution_spk(&a);
@@ -647,6 +660,9 @@ fn verify_pending_forfeitures_moved(
                 if rpc.tx_height(&rel_tx.compute_txid().to_string()).is_some() {
                     continue;
                 }
+            }
+            if review_unsettled {
+                return Err(format!("case {c}: a review is open or its draw is unsettled; re-lock after it ends"));
             }
             let Some(refund_spk) = t.refund.as_ref() else {
                 continue;
@@ -1251,7 +1267,7 @@ pub fn prepare_relock_request(
         let Some(r) = arb::pinned_roster(&sub, &a, rpc) else {
             continue;
         };
-        let Some(rp) = Replay::build_core_with_relock(&sub, &a, &r, rpc, None) else {
+        let Some(rp) = Replay::build_core_with_relock(hist, &a, &r, rpc, None) else {
             continue;
         };
         let Some(close_h) = case_close_height_at(hist, c, rpc, tip) else {
