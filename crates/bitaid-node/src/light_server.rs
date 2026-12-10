@@ -96,7 +96,7 @@ impl AskScheduler {
         if let Some(pp) = crate::home_policy::policy_path_from_env() {
             if let Some(pol) = crate::home_policy::load_policy(&pp) {
                 eprintln!(
-                    "home_policy: loaded {} (mode={}, max_open_cases={}, max_24h_noshow_sats={}, radius_km={}, hours={}..{}, 2fa={})",
+                    "home_policy: loaded {} (mode={}, max_open_cases={}, max_24h_noshow_sats={}, radius_km={}, hours={}..{})",
                     pp.display(),
                     pol.cosign_mode,
                     pol.max_open_cases,
@@ -104,7 +104,6 @@ impl AskScheduler {
                     pol.area_radius_km,
                     pol.hours_start,
                     pol.hours_end,
-                    pol.twofa_tier
                 );
             }
         }
@@ -741,8 +740,6 @@ pub fn handle_forfeit_cosign_request(
         bond_payout_spk,
         alert_raw,
         roster_raw,
-        has_2fa_attestation,
-        twofa_sig,
         ..
     } = req
     else {
@@ -810,18 +807,6 @@ pub fn handle_forfeit_cosign_request(
         let ll = h3o::LatLng::from(cell);
         Some(crate::scene::haversine_m(hlat, hlon, ll.lat(), ll.lng()) / 1000.0)
     });
-    // The phone's word (`has_2fa_attestation`) is never trusted; verify a real BIP-340 signature
-    // from the enrolled independent `policy.twofa_pubkey` over `(case_id, sha256(roster_raw))`.
-    let _ = has_2fa_attestation;
-    let core_pub_hex = hex::encode(core_keys.x_only_public_key().0.serialize());
-    let verified_2fa = crate::home_policy::verify_twofa_cosign_sig(
-        policy,
-        &a.case_id,
-        roster_raw,
-        twofa_sig.as_deref(),
-        sender,
-        &core_pub_hex,
-    )?;
     let cs_req = crate::home_policy::CoSignRequest {
         case_id: a.case_hex.clone(),
         role: crate::home_policy::CoSignRole::Responder,
@@ -832,8 +817,6 @@ pub fn handle_forfeit_cosign_request(
         minute_of_day: ((now_secs % 86_400) / 60) as u16,
         now_secs,
         has_log_match,
-        is_roster_commit: true,
-        has_2fa_attestation: verified_2fa,
     };
     let decision = tracker.evaluate(policy, &cs_req);
     crate::say!(

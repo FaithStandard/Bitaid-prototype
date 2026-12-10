@@ -707,6 +707,7 @@ mod tests {
             lat: None,
             lon: None,
             accuracy_m: None,
+            twofa_sig: None,
         };
         let mk_release = |cid: &str, h: u32| Msg::Release {
             case_id: cid.into(),

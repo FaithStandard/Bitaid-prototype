@@ -110,6 +110,25 @@ object NativeBridge {
         stationarySinceFix: Boolean = false,
     )
     external fun sendCallerUpdate(kind: String, body: String)
+    external fun sendTwoFaSignature(caseId: String, kind: String, sigHex: String)
+    external fun enrolTwoFa(twofaPubkey: String, proof: String, coldKey: String)
+    external fun removeTwoFa(
+        newTwofaPubkey: String,
+        enrolHeight: Int,
+        auth: String,
+        newProof: String,
+    )
+    external fun twoFaEnrolDigest(
+        identityHex: String,
+        twofaPubkeyHex: String,
+        coldKeyHex: String,
+    ): String
+    external fun twoFaRemoveDigest(
+        identityHex: String,
+        currentTwofaHex: String,
+        newTwofaHex: String,
+        enrolHeight: Int,
+    ): String
     external fun fetchFiatPrices(currency: String): String
     external fun reachCellPolygons(lat: Double, lon: Double, reachM: Long): String
     external fun derivePubkeyHex(secretHex: String): String

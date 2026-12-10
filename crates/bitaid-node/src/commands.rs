@@ -58,6 +58,25 @@ pub enum Command {
         accuracy_m: f32,
         at: u64,
     },
+    /// User-supplied BIP-340 2FA signature from hardware wallet / TapSigner NFC card (§B.4, PR #62).
+    TwoFaSignature {
+        case: String,
+        kind: String,
+        sig_hex: String,
+    },
+    /// Enrol an independent opt-in 2FA public key under `registry_case()` (§B.4, PR #62).
+    EnrolTwoFa {
+        twofa_pubkey: String,
+        proof: String,
+        cold_key: Option<String>,
+    },
+    /// Remove or replace the active opt-in 2FA key under `registry_case()` (§B.4, PR #62).
+    RemoveTwoFa {
+        new_twofa_pubkey: Option<String>,
+        enrol_height: u32,
+        auth: String,
+        new_proof: Option<String>,
+    },
 }
 
 static QUEUE: Mutex<Vec<Command>> = Mutex::new(Vec::new());

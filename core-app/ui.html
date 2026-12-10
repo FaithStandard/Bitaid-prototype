@@ -610,22 +610,6 @@
             <div class="field"><label for="wHoursStart">Active From</label><input id="wHoursStart" type="text" value="00:00" /></div>
             <div class="field"><label for="wHoursEnd">Active Until</label><input id="wHoursEnd" type="text" value="23:59" /></div>
           </div>
-          <details class="explainer" style="margin-top:4px;">
-            <summary>Optional hardware 2FA (NFC card / hardware wallet — never delays Accept) ▾</summary>
-            <div class="exp-body">
-              <div class="field">
-                <label for="wTwoFaTier">2FA Mode (opt-in; checks independent BIP-340 key at roster co-sign)</label>
-                <select id="wTwoFaTier">
-                  <option value="none" selected>Default — Area, hours &amp; exposure caps (fastest)</option>
-                  <option value="nfc">NFC key tap (BIP-340 signed approval required)</option>
-                  <option value="hww">Hardware wallet confirmation (BIP-340 signed approval required)</option>
-                </select>
-                <label for="wTwoFaPubkeyIn" style="margin-top:8px;">Enrolled 2FA Public Key (64-hex x-only BIP-340, independent of phone &amp; PC)</label>
-                <input id="wTwoFaPubkeyIn" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="64-hex x-only public key (leave blank to fail closed when 2FA is active)" style="font-family:var(--mono);font-size:11px;" />
-                <span class="conseq">Home Node verifies a BIP-340 signature from this enrolled 2FA key over <code>(case_id, sha256(roster))</code> — phone claims alone are ignored, and leaving the key blank fails closed.</span>
-              </div>
-            </div>
-          </details>
         </div>
 
         <!-- Caller limits -->
@@ -1056,7 +1040,28 @@
               </tbody>
             </table>
           </div>
-          <p style="font-size:11px;color:var(--muted);margin:10px 0 0;"><em>Blind commit-reveal (§10.4):</em> Home Node + independent 2nd device co-sign your vote commitment before the cutoff block.</p>
+          <p style="font-size:11px;color:var(--muted);margin:10px 0 0;"><em>Blind commit-reveal (§10.4):</em> Your identity + optional network 2FA device sign seat offers and vote commitments before the cutoff block.</p>
+          <div style="margin-top:12px;background:var(--subtle);border:1px solid var(--border);border-radius:12px;padding:12px;">
+            <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+              <strong style="font-size:13px;">Network 2FA Protection (Spec §B.4 · Offered by default, optional)</strong>
+              <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);margin:0;">
+                <input id="arbTwoFaOptIn" type="checkbox" checked onchange="toggleArbTwoFaPanel(this.checked)" /> Require 2FA tap for SeatOffer &amp; VerdictCommit
+              </label>
+            </div>
+            <p style="font-size:11px;color:var(--muted);margin:0 0 8px;">Enrol a hardware wallet or TapSigner NFC key so the network rejects unsigned offers or verdicts. Removing or replacing requires your current 2FA key or bond cold key (<code>W_op</code>).</p>
+            <div id="arbTwoFaPanel">
+              <div class="row" style="gap:8px;margin-bottom:6px;">
+                <div class="field" style="flex:2;"><label for="arbTwoFaPubIn">2FA Public Key (64-hex BIP-340)</label><input id="arbTwoFaPubIn" type="text" placeholder="64-hex x-only pubkey" style="font-family:var(--mono);font-size:11px;" /></div>
+                <div class="field" style="flex:1;"><label for="arbTwoFaColdIn">Cold Recovery Key (optional W_op)</label><input id="arbTwoFaColdIn" type="text" placeholder="64-hex W_op" style="font-family:var(--mono);font-size:11px;" /></div>
+              </div>
+              <div class="row" style="gap:8px;align-items:flex-end;">
+                <div class="field" style="flex:1;"><label for="arbTwoFaSigIn">Enrol Proof / Removal Auth (128-hex BIP-340 sig)</label><input id="arbTwoFaSigIn" type="text" placeholder="128-hex sig over Bitaid/2fa-enrol or Bitaid/2fa-remove" style="font-family:var(--mono);font-size:11px;" /></div>
+                <button class="btn btn-primary btn-sm" onclick="submitArbTwoFaAction('enrol')">Enrol 2FA Key</button>
+                <button class="btn btn-outline btn-sm" onclick="submitArbTwoFaAction('remove')">Remove / Replace 2FA Key</button>
+              </div>
+              <div id="arbTwoFaHint" style="margin-top:6px;font-size:11px;color:var(--muted);">At SeatOffer / VerdictCommit, prompt displays <code>BITAID SEAT case:&lt;id&gt; ...</code> or <code>BITAID VERDICT case:&lt;id&gt; ...</code> on your 2FA device. CLI: <code>bitaid-node --role twofa-enrol</code> / <code>twofa-remove</code>.</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1086,10 +1091,9 @@
           <strong style="font-size:13px;color:var(--text);">Active Safety Limits</strong>
           <button class="btn btn-outline btn-sm" onclick="openWizard(5)">Edit limits</button>
         </div>
-        <div id="dLimitsSentence" style="background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:12px;color:var(--text);margin-bottom:6px;">
+        <div id="dLimitsSentence" style="background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:12px;color:var(--text);margin-bottom:12px;">
           Loading your safety limits…
         </div>
-        <div id="dTwoFaLine" style="font-size:11px;color:var(--muted);margin-bottom:12px;">2FA: Default</div>
 
         <div class="row" style="justify-content:space-between;margin-bottom:6px;">
           <strong style="font-size:13px;color:var(--text);">Co-Sign Activity</strong>
@@ -1888,6 +1892,32 @@ function gradeSampleCanon(correct) {
   }
 }
 
+function toggleArbTwoFaPanel(checked) {
+  const p = document.getElementById('arbTwoFaPanel');
+  if (p) p.style.display = checked ? 'block' : 'none';
+}
+function submitArbTwoFaAction(action) {
+  const pk = (document.getElementById('arbTwoFaPubIn')?.value || '').trim().toLowerCase();
+  const cold = (document.getElementById('arbTwoFaColdIn')?.value || '').trim().toLowerCase();
+  const sig = (document.getElementById('arbTwoFaSigIn')?.value || '').trim().toLowerCase();
+  const hint = document.getElementById('arbTwoFaHint');
+  if (action === 'enrol' && !/^[0-9a-f]{64}$/.test(pk)) {
+    showToast('Enter a valid 64-hex BIP-340 2FA public key first');
+    return;
+  }
+  if (!/^[0-9a-f]{128}$/.test(sig)) {
+    showToast('Paste the 128-hex BIP-340 signature (proof/auth) from your 2FA or cold device');
+    return;
+  }
+  if (hint) {
+    const cmd = action === 'enrol'
+      ? `bitaid-node --role twofa-enrol --twofa-pubkey ${pk} --proof ${sig}${cold ? ` --cold-key ${cold}` : ''}`
+      : `bitaid-node --role twofa-remove --enrol-height <H> --auth ${sig}${pk ? ` --new-twofa-pubkey ${pk} --new-proof <128-hex>` : ''}`;
+    hint.innerHTML = `Run with your arbitrator keys: <code>${cmd}</code>`;
+  }
+  showToast(action === 'enrol' ? '2FA enrolment command prepared' : '2FA removal/replacement command prepared');
+}
+
 function toggleAutoStart(checked) {
   apiPost('/api/home/system', { action: checked ? 'autostart_on' : 'autostart_off' }, () => refreshHome());
 }
@@ -2010,9 +2040,6 @@ async function loadHomePolicy() {
     document.getElementById('wRadiusKm').value = p.area_radius_km ?? 15;
     document.getElementById('wHoursStart').value = p.hours_start || '00:00';
     document.getElementById('wHoursEnd').value = p.hours_end || '23:59';
-    document.getElementById('wTwoFaTier').value = p.twofa_tier || 'none';
-    const tfPk = document.getElementById('wTwoFaPubkeyIn');
-    if (tfPk) tfPk.value = p.twofa_pubkey || '';
     document.getElementById('wCallerPolicy').value = p.caller_key_policy || '2of3';
     updateAmountHints();
     renderLimitsSummary(p);
@@ -2021,28 +2048,15 @@ async function loadHomePolicy() {
 
 function renderLimitsSummary(p) {
   const el = document.getElementById('dLimitsSentence');
-  const t2 = document.getElementById('dTwoFaLine');
   if (!el) return;
   if (wizRole === 'caller') {
     const polLbl = p.caller_key_policy === 'single' ? 'Single device + Oracle'
       : (p.caller_key_policy === '2of2' ? '2-of-2 (Phone + Home Node)' : '2-of-3 (Phone + Home Node + 3rd device)');
     el.textContent = `Co-signs alerts up to ${Number(p.max_amount_sats || 1000000).toLocaleString()} sats (${fmtSats(p.max_amount_sats || 1000000)}) using ${polLbl}.`;
-    if (t2) t2.textContent = 'Caller mode — emergency button stays instant.';
   } else {
     const hrs = (p.hours_start === '00:00' && p.hours_end === '23:59') ? 'at any hour' : `between ${p.hours_start} and ${p.hours_end}`;
     const minStr = Number(p.min_offer_sats || 0) > 0 ? `, minimum offer ${Number(p.min_offer_sats).toLocaleString()} sats` : '';
     el.textContent = `Co-signs ${p.max_open_cases || 1} case at a time, at most ${Number(p.max_24h_noshow_sats || 1000000).toLocaleString()} sats (${fmtSats(p.max_24h_noshow_sats || 1000000)}) of no-show risk per 24 h, within ${p.area_radius_km || 15} km of home, ${hrs}${minStr}.`;
-    const has2faKey = Boolean(p.twofa_pubkey && /^[0-9a-f]{64}$/i.test(p.twofa_pubkey));
-    const twofaTag = p.twofa_tier || 'none';
-    if (t2) {
-      if (twofaTag === 'none') {
-        t2.textContent = '2FA: Default (area, hours & exposure caps)';
-      } else if (has2faKey) {
-        t2.textContent = `2FA: ${twofaTag.toUpperCase()} verified signature required (enrolled key ${p.twofa_pubkey.slice(0, 12)}…)`;
-      } else {
-        t2.textContent = `2FA: ${twofaTag.toUpperCase()} active without enrolled key — blocks Home Node co-signing (fails closed)`;
-      }
-    }
   }
 }
 
@@ -2050,8 +2064,6 @@ function saveWizardLimitsAndNext() {
   apiPost('/api/home/policy', {
     cosign_mode: 'auto_within_limits',
     caller_key_policy: document.getElementById('wCallerPolicy').value || '2of3',
-    twofa_tier: document.getElementById('wTwoFaTier').value || 'none',
-    twofa_pubkey: (document.getElementById('wTwoFaPubkeyIn') ? document.getElementById('wTwoFaPubkeyIn').value.trim().toLowerCase() : ''),
     max_open_cases: parseInt(document.getElementById('wMaxOpenCases').value, 10) || 1,
     max_24h_noshow_sats: parseInt(document.getElementById('wMax24hSats').value, 10) || 1000000,
     min_offer_sats: parseInt(document.getElementById('wMinOfferSats').value, 10) || 0,

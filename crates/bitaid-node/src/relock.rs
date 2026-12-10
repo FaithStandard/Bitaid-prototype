@@ -2037,6 +2037,7 @@ mod tests {
                 bond_scoped_threshold: None,
                 bond_value: 1_000_000,
                 payout_spk: "00".into(),
+                twofa_sig: None,
             })).unwrap(),
             wire::verify(&wire::sign(&k1, 12, Msg::VerdictReveal {
                 case_id: "case_owner".into(),
@@ -2055,6 +2056,7 @@ mod tests {
                 bond_scoped_threshold: None,
                 bond_value: 1_000_000,
                 payout_spk: "00".into(),
+                twofa_sig: None,
             })).unwrap(),
         ];
         let (order, by_case) = group_cases_by_id(&hist, &reg);

@@ -352,6 +352,8 @@ pub(crate) fn min_distance_to_cell_m(lat: f64, lon: f64, cell_str: &str) -> Opti
 
 /// Maximum age (seconds) of a responder's GPS fix for auto-accept to act without human confirmation.
 pub(crate) const AUTO_ACCEPT_MAX_POS_AGE_SECS: u64 = 120;
+/// Maximum age (seconds) a stationary fix remains valid as age 0 (~2 hours; guards against missed motion triggers).
+pub(crate) const AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS: u64 = 7_200;
 /// Maximum horizontal GPS accuracy radius (metres) for auto-accept.
 pub(crate) const AUTO_ACCEPT_MAX_ACCURACY_M: f64 = 100.0;
 
@@ -388,7 +390,11 @@ pub(crate) fn evaluate_auto_accept(
     let Some(age) = pos_age_secs else {
         return Err("position age unknown".into());
     };
-    let effective_age = if stationary_since_fix { 0 } else { age };
+    let effective_age = if stationary_since_fix && age <= AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS {
+        0
+    } else {
+        age
+    };
     if effective_age > AUTO_ACCEPT_MAX_POS_AGE_SECS {
         return Err(format!(
             "position fix is stale ({age} s > {AUTO_ACCEPT_MAX_POS_AGE_SECS} s)"
@@ -1271,9 +1277,229 @@ fn main_inner() -> i32 {
         "caller" => caller(node),
         "responder" => responder(node),
         "withdraw" => withdraw_request(node),
+        "twofa-enrol" => twofa_enrol_cli(node),
+        "twofa-remove" => twofa_remove_cli(node),
         r => panic!("unknown role {r}"),
     };
     code
+}
+
+fn load_secret_keypair_file(path: &str) -> Option<bitcoin::secp256k1::Keypair> {
+    let hex_s = std::fs::read_to_string(path).ok()?;
+    let sk = h32(hex_s.trim())?;
+    let secp = Secp256k1::new();
+    let secret = bitcoin::secp256k1::SecretKey::from_slice(&sk).ok()?;
+    Some(bitcoin::secp256k1::Keypair::from_secret_key(&secp, &secret))
+}
+
+fn enrolled_twofa_pk(
+    n: &Node,
+    flag_pk: Option<&bitcoin::XOnlyPublicKey>,
+    local_kp: Option<&bitcoin::secp256k1::Keypair>,
+) -> Option<bitcoin::XOnlyPublicKey> {
+    local_kp
+        .map(|k| k.x_only_public_key().0)
+        .or_else(|| crate::twofa::active_key_at(&n.history, &n.me(), u32::MAX).map(|e| e.pubkey))
+        .or_else(|| flag_pk.copied())
+}
+
+fn request_or_sign_twofa(
+    n: &mut Node,
+    msg: Msg,
+    enrolled_pk: Option<&bitcoin::XOnlyPublicKey>,
+    local_kp: Option<&bitcoin::secp256k1::Keypair>,
+    display_text: String,
+    timeout: Duration,
+) -> Option<Msg> {
+    let Some(pk) = enrolled_pk
+        .copied()
+        .or_else(|| local_kp.map(|k| k.x_only_public_key().0))
+    else {
+        return Some(msg);
+    };
+    if let Some(kp) = local_kp {
+        if let Some(sig_hex) = crate::twofa::sign_msg(kp, &msg) {
+            return Some(crate::twofa::attach_sig(msg, sig_hex));
+        }
+    }
+    let case_id = msg.case_id().unwrap_or_default().to_string();
+    let kind = msg.name().to_string();
+    let digest = crate::twofa::action_digest(&msg)?;
+    let digest_hex = hex::encode(digest);
+    if crate::events::attached() {
+        crate::events::emit(crate::events::Event::TwoFaSignRequired {
+            node: n.name.clone(),
+            case: case_id.clone(),
+            kind,
+            digest_hex,
+            display_text,
+        });
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if let Some(cmd) = crate::commands::take(Duration::ZERO, |x| {
+                matches!(
+                    x,
+                    crate::commands::Command::TwoFaSignature { case, .. }
+                    | crate::commands::Command::Decline { case } if *case == case_id
+                ) || matches!(x, crate::commands::Command::OffDuty)
+            }) {
+                match cmd {
+                    crate::commands::Command::TwoFaSignature { sig_hex, .. } => {
+                        if crate::twofa::verify_sig_with_pubkey(&pk, &digest, &sig_hex) {
+                            return Some(crate::twofa::attach_sig(
+                                msg,
+                                sig_hex.trim().to_lowercase(),
+                            ));
+                        }
+                        n.log("2FA signature invalid for enrolled key; waiting for valid signature");
+                    }
+                    crate::commands::Command::Decline { .. }
+                    | crate::commands::Command::OffDuty => return None,
+                    _ => {}
+                }
+            }
+            n.pull(Duration::from_millis(200));
+        }
+        None
+    } else {
+        eprintln!(
+            "{display_text}\n2FA digest: {digest_hex}\nPaste 128-hex BIP-340 signature (or blank to abort):"
+        );
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_ok() {
+            let sig_hex = line.trim().to_lowercase();
+            if !sig_hex.is_empty() && crate::twofa::verify_sig_with_pubkey(&pk, &digest, &sig_hex) {
+                return Some(crate::twofa::attach_sig(msg, sig_hex));
+            }
+        }
+        None
+    }
+}
+
+fn twofa_enrol_cli(mut n: Node) -> i32 {
+    let reg = arb::registry_case();
+    n.subscribe(
+        "registry",
+        vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&reg))],
+    );
+    let cold_xo = arg("--cold-key").as_deref().and_then(wire::xonly);
+    let local_kp = arg("--twofa-key-file").as_deref().and_then(load_secret_keypair_file);
+    let (twofa_hex, proof) = if let Some(kp) = &local_kp {
+        let pk = hex::encode(kp.x_only_public_key().0.serialize());
+        let pr = crate::twofa::sign_enrol(kp, &n.keys.x_only_public_key().0, cold_xo.as_ref());
+        (pk, pr)
+    } else {
+        let Some(pk) = arg("--twofa-pubkey").filter(|s| wire::xonly(s).is_some()) else {
+            eprintln!("--twofa-key-file or valid --twofa-pubkey is required");
+            return 1;
+        };
+        let Some(pr) = arg("--proof").filter(|s| !s.trim().is_empty()) else {
+            eprintln!("--proof is required unless --twofa-key-file is provided");
+            return 1;
+        };
+        (pk.trim().to_lowercase(), pr.trim().to_lowercase())
+    };
+    let id = n.send_case(
+        &reg,
+        &[],
+        Msg::TwoFaEnrol {
+            case_id: reg.clone(),
+            twofa_pubkey: twofa_hex.clone(),
+            proof,
+            cold_key: cold_xo.map(|k| hex::encode(k.serialize())),
+        },
+        false,
+    );
+    let anchor_h = n.wait_anchored(&id, secs(crate::slow(1800)));
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": anchor_h.is_some(),
+            "enrol_height": anchor_h,
+            "twofa_pubkey": twofa_hex,
+            "event_id": id,
+        })
+    );
+    if anchor_h.is_some() { 0 } else { 1 }
+}
+
+fn twofa_remove_cli(mut n: Node) -> i32 {
+    let reg = arb::registry_case();
+    n.subscribe_history(
+        "registry",
+        vec![Filter::kinds(&[kind::CASE])
+            .tag('c', std::slice::from_ref(&reg))
+            .recent(86_400)],
+    );
+    let _ = n.wait(secs(num("--setup-wait", 6u64)), |_, _| None::<()>);
+    let active = crate::twofa::active_key_at(&n.history, &n.me(), u32::MAX);
+    let enrol_height = num(
+        "--enrol-height",
+        active.as_ref().map(|a| a.enrol_height).unwrap_or(0),
+    );
+    if enrol_height == 0 {
+        eprintln!("no active 2FA enrolment found; specify --enrol-height");
+        return 1;
+    }
+    let new_kp = arg("--new-twofa-key-file")
+        .as_deref()
+        .and_then(load_secret_keypair_file);
+    let (new_pk, new_proof) = if let Some(kp) = &new_kp {
+        let npk = hex::encode(kp.x_only_public_key().0.serialize());
+        let cold_ref = active.as_ref().and_then(|a| a.cold_key.as_ref());
+        let np = crate::twofa::sign_enrol(kp, &n.keys.x_only_public_key().0, cold_ref);
+        (Some(npk), Some(np))
+    } else {
+        (
+            arg("--new-twofa-pubkey").map(|s| s.trim().to_lowercase()),
+            arg("--new-proof").map(|s| s.trim().to_lowercase()),
+        )
+    };
+    let auth = if let Some(a) = arg("--auth") {
+        a.trim().to_lowercase()
+    } else if let Some(akp) = arg("--twofa-key-file")
+        .or_else(|| arg("--cold-key-file"))
+        .as_deref()
+        .and_then(load_secret_keypair_file)
+    {
+        let Some(cur) = active.as_ref() else {
+            eprintln!("cannot compute auth digest without active enrolment in history");
+            return 1;
+        };
+        let np_xo = new_pk.as_deref().and_then(wire::xonly);
+        crate::twofa::sign_remove(
+            &akp,
+            &n.keys.x_only_public_key().0,
+            &cur.pubkey,
+            np_xo.as_ref(),
+            enrol_height,
+        )
+    } else {
+        eprintln!("--auth or --twofa-key-file / --cold-key-file is required");
+        return 1;
+    };
+    let id = n.send_case(
+        &reg,
+        &[],
+        Msg::TwoFaRemove {
+            case_id: reg.clone(),
+            new_twofa_pubkey: new_pk,
+            enrol_height,
+            auth,
+            new_proof,
+        },
+        false,
+    );
+    let anchor_h = n.wait_anchored(&id, secs(crate::slow(1800)));
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": anchor_h.is_some(),
+            "remove_height": anchor_h,
+            "event_id": id,
+        })
+    );
+    if anchor_h.is_some() { 0 } else { 1 }
 }
 
 // =================================================================== services
@@ -1939,30 +2165,24 @@ fn pool_member(mut n: Node) -> i32 {
             }
             Msg::Accept {
                 case_id,
-                musig_key,
-                bond,
-                bond_scoped,
-                bond_cold,
-                bond_fallback,
-                bond_scoped_keys,
-                bond_scoped_threshold,
-                payout_spk,
                 claimed_eta_secs,
                 ..
             } => {
+                // Opt-in 2FA (Spec B.4, PR #62): check BEFORE first-wins deduplication so malware
+                // cannot pre-empt a responder's tapped Accept with an unsigned one.
+                let tip_h = n.tip();
+                if let Err(reason) = crate::twofa::verify_envelope(&n.history, &env, tip_h) {
+                    n.log(&format!(
+                        "accept from {} for {} ignored: {reason}",
+                        crate::pre(&s, 8),
+                        crate::pre(case_id, 8)
+                    ));
+                    continue;
+                }
                 // a responder's first Accept stands, as the replay reads it (review N3)
-                accepted.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(
-                    case::AcceptInfo {
-                        musig_key: musig_key.clone(),
-                        payout_spk: payout_spk.clone(),
-                        bond: bond.clone(),
-                        bond_scoped: bond_scoped.clone(),
-                        bond_cold: bond_cold.clone(),
-                        bond_fallback: *bond_fallback,
-                        bond_scoped_keys: bond_scoped_keys.clone(),
-                        bond_scoped_threshold: *bond_scoped_threshold,
-                    },
-                );
+                if let Some(info) = case::AcceptInfo::from_msg(&env.msg) {
+                    accepted.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(info);
+                }
                 accepted_meta
                     .entry(case_id.clone())
                     .or_default()
@@ -2175,6 +2395,7 @@ fn pool_member(mut n: Node) -> i32 {
                     later!();
                 }
                 let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
+                let twofa_keys = crate::twofa::active_keys_at(&n.history, n.rpc.height());
                 if let Err(e) = case::check_roster(
                     a,
                     &r,
@@ -2191,6 +2412,7 @@ fn pool_member(mut n: Node) -> i32 {
                     n.rpc.height(),
                     case::exposure_bond(a, crate::sats(BOND_FLOOR)),
                     fallback_blocks() / 2,
+                    &twofa_keys,
                 ) {
                     n.log(&format!("roster v{} for {} refused: {e}", r.set_version, crate::pre(&case_id, 8)));
                     continue;
@@ -2545,23 +2767,28 @@ fn pool_member(mut n: Node) -> i32 {
                     let again = (!rc.is_frozen(&a.funding))
                         .then_some(())
                         .ok_or_else(|| "the funding output is frozen for withdrawal or re-lock".to_string())
-                        .and_then(|_| case::check_roster(
-                        a,
-                        r,
-                        accepted.get(case_id).unwrap_or(&empty),
-                        |op| {
-                            if rc.is_frozen(op) {
-                                return None;
-                            }
-                            if rc.is_relock_output(op) {
-                                return n.rpc.confirmed_utxo(op).map(|x| x.0);
-                            }
-                            n.rpc.utxo(op)
-                        },
-                        roster_at.get(case_id).copied().unwrap_or(tip).min(tip),
-                        case::exposure_bond(a, crate::sats(BOND_FLOOR)),
-                        fallback_blocks() / 2,
-                    ))
+                        .and_then(|_| {
+                            let check_h = roster_at.get(case_id).copied().unwrap_or(tip).min(tip);
+                            let twofa_keys = crate::twofa::active_keys_at(&n.history, check_h);
+                            case::check_roster(
+                                a,
+                                r,
+                                accepted.get(case_id).unwrap_or(&empty),
+                                |op| {
+                                    if rc.is_frozen(op) {
+                                        return None;
+                                    }
+                                    if rc.is_relock_output(op) {
+                                        return n.rpc.confirmed_utxo(op).map(|x| x.0);
+                                    }
+                                    n.rpc.utxo(op)
+                                },
+                                check_h,
+                                case::exposure_bond(a, crate::sats(BOND_FLOOR)),
+                                fallback_blocks() / 2,
+                                &twofa_keys,
+                            )
+                        })
                     .and_then(|_| {
                         // the bonds' fallbacks, against the chain now
                         let acc = accepted.get(case_id).unwrap_or(&empty);
@@ -3005,10 +3232,15 @@ fn pool_member(mut n: Node) -> i32 {
                 bond_scoped_threshold,
                 bond_value,
                 payout_spk,
+                ..
             } => {
                 if !alerts.contains_key(case_id) {
                     continue;
                 };
+                if let Err(reason) = crate::twofa::verify_envelope(&n.history, &env, env.height) {
+                    n.log(&format!("tier {tier} seat offer ignored: {reason}"));
+                    continue;
+                }
                 let secp = Secp256k1::verification_only();
                 let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
                 let op_parsed = OutPoint::from_str(bond).ok();
@@ -3223,6 +3455,7 @@ fn pool_member(mut n: Node) -> i32 {
                 case_id,
                 tier,
                 commitment,
+                ..
             } => {
                 let key = (case_id.clone(), *tier);
                 if !panels.contains_key(&key) {
@@ -3232,6 +3465,10 @@ fn pool_member(mut n: Node) -> i32 {
                 // not read, links reordering the two; looked at again
                 if !panels.get(&key).is_some_and(|p| p.contains(&s)) {
                     later!();
+                }
+                if let Err(reason) = crate::twofa::verify_envelope(&n.history, &env, env.height) {
+                    n.log(&format!("tier {tier} verdict commit ignored: {reason}"));
+                    continue;
                 }
                 if panels.get(&key).map(|p| p.contains(&s)).unwrap_or(false) {
                     // a commit anchored after the seat's deadline does not count: the seat is forfeit
@@ -5065,11 +5302,11 @@ fn escalate_tier(
     let struck = if review { Default::default() } else { stake_struck(n, a, h_esc) };
     let cap = Instant::now() + secs(crate::slow(3600));
     // the offers already read first (a party carrying a tier late finds them there), then live ones
-    let mut queued: std::collections::VecDeque<(String, Msg, u32)> = n
+    let mut queued: std::collections::VecDeque<wire::Envelope> = n
         .history
         .iter()
         .filter(|e| matches!(&e.msg, Msg::SeatOffer { case_id, tier: t, .. } if *case_id == c && *t == tier))
-        .map(|e| (e.sender.clone(), e.msg.clone(), e.height))
+        .cloned()
         .collect();
     while Instant::now() < cap {
         let item = match queued.pop_front() {
@@ -5082,14 +5319,25 @@ fn escalate_tier(
                 n.wait(Duration::from_secs(2), |env, _| match &env.msg {
                     Msg::SeatOffer {
                         case_id, tier: t, ..
-                    } if *case_id == cc && *t == tier => Some((env.sender.clone(), env.msg.clone(), env.height)),
+                    } if *case_id == cc && *t == tier => Some(env.clone()),
                     _ => None,
                 })
             }
         };
-        let Some((who, offer, oh)) = item else {
+        let Some(offer_env) = item else {
             continue;
         };
+        let who = offer_env.sender.clone();
+        let oh = offer_env.height;
+        // Opt-in 2FA (Spec B.4, PR #62): drop invalid/missing 2FA BEFORE deduplicating.
+        if let Err(reason) = crate::twofa::verify_envelope(&n.history, &offer_env, oh) {
+            n.log(&format!(
+                "seat offer from {} refused: {reason}",
+                crate::pre(&who, 8)
+            ));
+            continue;
+        }
+        let offer = offer_env.msg;
         // stated at least two blocks before the draw, as every member checks (no lower bound: an offer
         // whose stated height is a little stale gains nothing, as every offer in the window counts)
         if oh + 2 > draw_h {
@@ -5334,28 +5582,35 @@ fn escalate_tier(
             .min()
             .unwrap_or(0);
         let have = committed_by.clone();
-        for who in n.collect_until(
+        for (c_env, comm) in n.collect_until(
             until,
             secs(86_400),
             |env, _| match &env.msg {
                 Msg::VerdictCommit {
                     case_id, tier: t, commitment, ..
                 } if *case_id == cc && *t == tier && ss.contains(&env.sender) => {
-                    Some((env.sender.clone(), commitment.clone()))
+                    Some((env.clone(), commitment.clone()))
                 }
                 _ => None,
             },
             |v| {
                 v.iter()
-                    .map(|x| &x.0)
+                    .map(|x| &x.0.sender)
                     .chain(have.iter())
                     .collect::<std::collections::HashSet<_>>()
                     .len()
                     >= ss.len()
             },
         ) {
-            commit_of.entry(who.0.clone()).or_insert(who.1);
-            committed_by.insert(who.0);
+            if let Err(reason) = crate::twofa::verify_envelope(&n.history, &c_env, c_env.height) {
+                n.log(&format!(
+                    "verdict commit from {} ignored: {reason}",
+                    crate::pre(&c_env.sender, 8)
+                ));
+                continue;
+            }
+            commit_of.entry(c_env.sender.clone()).or_insert(comm);
+            committed_by.insert(c_env.sender);
         }
         let tip = n.tip();
         if seats.iter().all(|x| committed_by.contains(x)) {
@@ -7209,6 +7464,7 @@ fn hostile(mut n: Node) -> i32 {
             bond_scoped_threshold: None,
             bond_value: crate::sats(10_000_000),
             payout_spk: hex::encode(n.rpc.new_spk().unwrap_or_default().as_bytes()),
+            twofa_sig: None,
         },
         false,
     );
@@ -7401,6 +7657,7 @@ fn arbitrator(mut n: Node) -> i32 {
             bond_scoped_threshold: None,
             bond_value,
             payout_spk: payout.to_hex_string(),
+            twofa_sig: None,
         },
         false,
     );
@@ -7451,6 +7708,8 @@ fn arbitrator(mut n: Node) -> i32 {
         }
     ));
     let me = n.me();
+    let local_twofa_kp = arg("--twofa-key-file").as_deref().and_then(load_secret_keypair_file);
+    let flag_twofa_pk = arg("--twofa-pubkey").as_deref().and_then(wire::xonly);
     let mut alerts: HashMap<String, Alerted> = HashMap::new();
     let mut rosters: HashMap<String, Rostered> = HashMap::new();
     let mut evidence: HashMap<String, Vec<EvidenceItem>> = HashMap::new();
@@ -7878,23 +8137,32 @@ fn arbitrator(mut n: Node) -> i32 {
                     continue;
                 }
                 // blind: the offer is made knowing the fee, tier and value, not the parties or evidence
-                n.send_case(
-                    &case_id,
-                    &[],
-                    Msg::SeatOffer {
-                        case_id: case_id.clone(),
-                        tier,
-                        bond: bond.to_string(),
-                        bond_scoped: hex::encode(xo(&bs).serialize()),
-                        bond_cold: hex::encode(xo(&bc).serialize()),
-                        bond_fallback: bf,
-                        bond_scoped_keys: vec![],
-                        bond_scoped_threshold: None,
-                        bond_value,
-                        payout_spk: payout.to_hex_string(),
-                    },
-                    false,
-                );
+                let offer_msg = Msg::SeatOffer {
+                    case_id: case_id.clone(),
+                    tier,
+                    bond: bond.to_string(),
+                    bond_scoped: hex::encode(xo(&bs).serialize()),
+                    bond_cold: hex::encode(xo(&bc).serialize()),
+                    bond_fallback: bf,
+                    bond_scoped_keys: vec![],
+                    bond_scoped_threshold: None,
+                    bond_value,
+                    payout_spk: payout.to_hex_string(),
+                    twofa_sig: None,
+                };
+                let twofa_pk = enrolled_twofa_pk(&n, flag_twofa_pk.as_ref(), local_twofa_kp.as_ref());
+                let Some(signed_offer) = request_or_sign_twofa(
+                    &mut n,
+                    offer_msg,
+                    twofa_pk.as_ref(),
+                    local_twofa_kp.as_ref(),
+                    crate::twofa::display_prompt_for_seat(&case_id, tier, bond_value),
+                    secs(crate::reply(120)),
+                ) else {
+                    n.log(&format!("seat offer on tier {tier} of {} cancelled (2FA not signed)", crate::pre(&case_id, 8)));
+                    continue;
+                };
+                n.send_case(&case_id, &[], signed_offer, false);
                 n.log(&format!(
                     "offered a seat on tier {tier} of {}",
                     crate::pre(&case_id, 8)
@@ -8237,14 +8505,29 @@ fn arbitrator(mut n: Node) -> i32 {
                     continue;
                 }
                 let salt: [u8; 32] = rand::random();
+                let commit_hex = hex::encode(verdict.commitment(&salt, &n.me()));
+                let vc_msg = Msg::VerdictCommit {
+                    case_id: case_id.clone(),
+                    tier,
+                    commitment: commit_hex.clone(),
+                    twofa_sig: None,
+                };
+                let twofa_pk = enrolled_twofa_pk(&n, flag_twofa_pk.as_ref(), local_twofa_kp.as_ref());
+                let Some(signed_vc) = request_or_sign_twofa(
+                    &mut n,
+                    vc_msg,
+                    twofa_pk.as_ref(),
+                    local_twofa_kp.as_ref(),
+                    crate::twofa::display_prompt_for_verdict(&case_id, tier, &commit_hex),
+                    secs(crate::reply(120)),
+                ) else {
+                    n.log(&format!("verdict commit on tier {tier} of {} aborted (2FA not signed)", crate::pre(&case_id, 8)));
+                    continue;
+                };
                 n.send_case(
                     &case_id,
                     &[],
-                    Msg::VerdictCommit {
-                        case_id: case_id.clone(),
-                        tier,
-                        commitment: hex::encode(verdict.commitment(&salt, &n.me())),
-                    },
+                    signed_vc,
                     // in clear: verdicts are the record every arbitrator's momentum is computed from
                     false,
                 );
@@ -8260,9 +8543,12 @@ fn arbitrator(mut n: Node) -> i32 {
                 }
                 mine.insert(key, (verdict, salt));
             }
-            Msg::VerdictCommit { case_id, tier, .. } => {
+            Msg::VerdictCommit { ref case_id, tier, .. } => {
                 let key = (case_id.clone(), tier);
                 if !seated.get(&key).map(|x| x.contains(&s)).unwrap_or(false) {
+                    continue;
+                }
+                if crate::twofa::verify_envelope(&n.history, &env, env.height).is_err() {
                     continue;
                 }
                 let set = commits.entry(key.clone()).or_default();
@@ -8579,16 +8865,18 @@ fn caller(mut n: Node) -> i32 {
             .min(Duration::from_millis(250));
         n.pull(left);
     }
+    // Always subscribe to the registry case so opt-in 2FA enrolments/removals reach the caller
+    // even when --min-arbs is 0.
+    n.subscribe_history(
+        "registry",
+        vec![Filter::kinds(&[kind::CASE])
+            .tag('c', &[arb::registry_case()])
+            .recent(86_400)],
+    );
     // --min-arbs N: wait (up to --setup-wait) until N arbitrators have registered their bonds, so an
     // escalation finds enough to seat; on a slow chain some post theirs an hour after the pool forms
     let min_arbs = num("--min-arbs", 0usize);
     if min_arbs > 0 {
-        n.subscribe_history(
-            "registry",
-            vec![Filter::kinds(&[kind::CASE])
-                .tag('c', &[arb::registry_case()])
-                .recent(86_400)],
-        );
         let end = Instant::now() + secs(num("--setup-wait", 3600u64));
         loop {
             let have = arb::registry(&n.history).len();
@@ -9092,6 +9380,7 @@ fn caller(mut n: Node) -> i32 {
             bf: u32,
         },
         Accept {
+            env: wire::Envelope,
             who: String,
             mk: String,
             bond: String,
@@ -9300,6 +9589,7 @@ fn caller(mut n: Node) -> i32 {
                 lon: acc_lon,
                 ..
             } if *case_id == c => Some(CallerJoinMsg::Accept {
+                env: env.clone(),
                 who: env.sender.clone(),
                 mk: musig_key.clone(),
                 bond: bond.clone(),
@@ -9369,6 +9659,7 @@ fn caller(mut n: Node) -> i32 {
                 }
             }
             CallerJoinMsg::Accept {
+                env,
                 who,
                 mk,
                 bond,
@@ -9384,6 +9675,14 @@ fn caller(mut n: Node) -> i32 {
                 acc_lon,
             } => {
                 if accepts.iter().any(|x| x.0 == who) {
+                    continue;
+                }
+                let tip_h = n.tip();
+                if let Err(reason) = crate::twofa::verify_envelope(&n.history, &env, tip_h) {
+                    n.log(&format!(
+                        "acceptance from {} refused: {reason}",
+                        crate::pre(&who, 8)
+                    ));
                     continue;
                 }
                 if !verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf) {
@@ -9868,6 +10167,7 @@ fn caller(mut n: Node) -> i32 {
                 lon: acc_lon,
                 ..
             } if *case_id == c => Some(CallerJoinMsg::Accept {
+                env: env.clone(),
                 who: env.sender.clone(),
                 mk: musig_key.clone(),
                 bond: bond.clone(),
@@ -9901,6 +10201,7 @@ fn caller(mut n: Node) -> i32 {
                 }
             }
             Some(CallerJoinMsg::Accept {
+                env,
                 who,
                 mk,
                 bond,
@@ -9914,8 +10215,10 @@ fn caller(mut n: Node) -> i32 {
                 accept_hash,
                 ..
             }) => {
+                let tip_h = n.tip();
                 if !released_pks.contains(&who)
                     && !accepts.iter().any(|x| x.0 == who)
+                    && crate::twofa::verify_envelope(&n.history, &env, tip_h).is_ok()
                     && bitcoin::ScriptBuf::from_hex(&spk).is_ok()
                     && verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf)
                 {
@@ -10538,6 +10841,13 @@ fn responder(mut n: Node) -> i32 {
         if max_distance_m > 0 { max_distance_m } else { 1_500u64 },
     );
     let (mut home, mut cells) = reach_cells(lat, lon, reach_m);
+    let reg_cid = arb::registry_case();
+    n.subscribe_history(
+        "registry",
+        vec![Filter::kinds(&[kind::CASE])
+            .tag('c', std::slice::from_ref(&reg_cid))
+            .recent(86_400)],
+    );
     n.subscribe(
         "alerts",
         vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
@@ -10550,11 +10860,18 @@ fn responder(mut n: Node) -> i32 {
         u8::from(home.resolution()),
     ));
     crate::events::emit(crate::events::Event::Listening { node: n.name.clone(), home: home.to_string(), cells: cells.len() });
+    let local_twofa_kp = arg("--twofa-key-file").as_deref().and_then(load_secret_keypair_file);
+    let mut flag_twofa_pk = arg("--twofa-pubkey").as_deref().and_then(wire::xonly);
     let mut min_deposit = num("--min-deposit", 0u64);
     let mut min_reward = num("--min-reward", 0u64);
     let mut min_bounty = num("--min-bounty", 1u64);
     let mut auto_accept = flag("--auto-accept");
-    let effective_auto = auto_accept && max_distance_m > 0;
+    let twofa_enrolled_now = enrolled_twofa_pk(&n, flag_twofa_pk.as_ref(), local_twofa_kp.as_ref()).is_some();
+    if twofa_enrolled_now && auto_accept {
+        auto_accept = false;
+        n.log("auto-accept disabled: 2FA key enrolled (tap required per acceptance)");
+    }
+    let effective_auto = auto_accept && max_distance_m > 0 && !twofa_enrolled_now;
     if effective_auto {
         n.log(&format!(
             "auto-accept: on, max {max_distance_m} m (min deposit {min_deposit}, reward {min_reward}, bounty {min_bounty} sats)"
@@ -10576,6 +10893,98 @@ fn responder(mut n: Node) -> i32 {
     let mut last_sub_at = Instant::now();
     let mut passed_alerts: u32 = 0;
     let (a, alert_raw, sealed_point, loc_detail, confirm_after_ask) = loop {
+        // Process any queued 2FA enrolment/removal commands from the app.
+        while let Some(cmd) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(
+                x,
+                crate::commands::Command::EnrolTwoFa { .. }
+                    | crate::commands::Command::RemoveTwoFa { .. }
+            )
+        }) {
+            match cmd {
+                crate::commands::Command::EnrolTwoFa {
+                    twofa_pubkey,
+                    proof,
+                    cold_key,
+                } => {
+                    if let Some(pk) = wire::xonly(&twofa_pubkey) {
+                        if pk != n.keys.x_only_public_key().0 {
+                            let ck = cold_key.as_deref().and_then(wire::xonly);
+                            let d = crate::twofa::enrol_digest(
+                                &n.keys.x_only_public_key().0,
+                                &pk,
+                                ck.as_ref(),
+                            );
+                            if crate::twofa::verify_sig_with_pubkey(&pk, &d, &proof) {
+                                n.send_case(
+                                    &reg_cid,
+                                    &[],
+                                    Msg::TwoFaEnrol {
+                                        case_id: reg_cid.clone(),
+                                        twofa_pubkey: twofa_pubkey.clone(),
+                                        proof,
+                                        cold_key,
+                                    },
+                                    false,
+                                );
+                                flag_twofa_pk = Some(pk);
+                                if auto_accept {
+                                    auto_accept = false;
+                                    crate::events::emit(crate::events::Event::AutoAcceptPolicy {
+                                        node: n.name.clone(),
+                                        enabled: false,
+                                        max_distance_m: 0,
+                                    });
+                                }
+                                n.log(&format!("2FA enrolment published for key {}", crate::pre(&twofa_pubkey, 12)));
+                            } else {
+                                n.log("2FA enrolment refused: proof signature invalid");
+                            }
+                        }
+                    }
+                }
+                crate::commands::Command::RemoveTwoFa {
+                    new_twofa_pubkey,
+                    enrol_height,
+                    auth,
+                    new_proof,
+                } => {
+                    let cur = crate::twofa::active_key_at(&n.history, &n.me(), u32::MAX);
+                    let eh = if enrol_height > 0 {
+                        enrol_height
+                    } else {
+                        cur.as_ref().map(|x| x.enrol_height).unwrap_or(0)
+                    };
+                    n.send_case(
+                        &reg_cid,
+                        &[],
+                        Msg::TwoFaRemove {
+                            case_id: reg_cid.clone(),
+                            new_twofa_pubkey: new_twofa_pubkey.clone(),
+                            enrol_height: eh,
+                            auth,
+                            new_proof,
+                        },
+                        false,
+                    );
+                    flag_twofa_pk = new_twofa_pubkey.as_deref().and_then(wire::xonly);
+                    n.log("2FA removal/replacement message published");
+                }
+                _ => {}
+            }
+        }
+        // If anchored registry history newly shows an active 2FA key, enforce auto_accept = false.
+        if enrolled_twofa_pk(&n, flag_twofa_pk.as_ref(), local_twofa_kp.as_ref()).is_some()
+            && auto_accept
+        {
+            auto_accept = false;
+            n.log("auto-accept disabled: 2FA key enrolled (tap required per acceptance)");
+            crate::events::emit(crate::events::Event::AutoAcceptPolicy {
+                node: n.name.clone(),
+                enabled: false,
+                max_distance_m: 0,
+            });
+        }
         // Apply any live auto-accept policy updates from Settings while on duty.
         while let Some(crate::commands::Command::SetAutoAccept {
             enabled,
@@ -10586,13 +10995,16 @@ fn responder(mut n: Node) -> i32 {
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::SetAutoAccept { .. })
         }) {
-            auto_accept = enabled;
+            let twofa_on = enrolled_twofa_pk(&n, flag_twofa_pk.as_ref(), local_twofa_kp.as_ref()).is_some();
+            auto_accept = enabled && !twofa_on;
             max_distance_m = md;
             min_deposit = dep;
             min_reward = rew;
             min_bounty = bnt;
             let eff = auto_accept && max_distance_m > 0;
-            if eff {
+            if twofa_on && enabled {
+                n.log("auto-accept ignored: 2FA key enrolled (tap required per acceptance)");
+            } else if eff {
                 n.log(&format!(
                     "auto-accept updated live: on, max {max_distance_m} m (min deposit {min_deposit}, reward {min_reward}, bounty {min_bounty} sats)"
                 ));
@@ -10602,7 +11014,7 @@ fn responder(mut n: Node) -> i32 {
             crate::events::emit(crate::events::Event::AutoAcceptPolicy {
                 node: n.name.clone(),
                 enabled: eff,
-                max_distance_m,
+                max_distance_m: if eff { max_distance_m } else { 0 },
             });
         }
         // Drain any live position updates from the app and re-centre cells if we moved a cell+.
@@ -10981,7 +11393,8 @@ fn responder(mut n: Node) -> i32 {
                     // If auto-accept failed only because the fix age is stale/unknown while
                     // high-rate GPS is waking from AlertIncoming, wait up to 8 s for a fresh fix.
                     let only_age_failed = aa_res.is_err()
-                        && !pos_stationary_since_fix
+                        && (!pos_stationary_since_fix
+                            || pos_age.is_none_or(|age| age > AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS))
                         && pos_age.is_none_or(|age| age > AUTO_ACCEPT_MAX_POS_AGE_SECS)
                         && evaluate_auto_accept(
                             true,
@@ -11251,7 +11664,7 @@ fn responder(mut n: Node) -> i32 {
         })
         .unwrap_or(1_000.0);
     let claimed_eta_secs = crate::seat_rank::estimate_eta_secs(est_dist_m, mode);
-    let acc = Msg::Accept {
+    let acc_unsigned = Msg::Accept {
         case_id: c.clone(),
         musig_key: point_hex(&(sk * G)),
         bond: bond.to_string(),
@@ -11270,6 +11683,36 @@ fn responder(mut n: Node) -> i32 {
         } else {
             None
         },
+        twofa_sig: None,
+    };
+    let active_twofa = enrolled_twofa_pk(&n, flag_twofa_pk.as_ref(), local_twofa_kp.as_ref());
+    let acc = if active_twofa.is_some() {
+        let bond_sats = n
+            .rpc
+            .output(&bond)
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| crate::sats(RESPONDER_BOND));
+        let dist_m = sealed_point
+            .map(|(tl, tlo)| crate::scene::haversine_m(lat, lon, tl, tlo).round().max(0.0) as u32);
+        let Some(signed_acc) = request_or_sign_twofa(
+            &mut n,
+            acc_unsigned,
+            active_twofa.as_ref(),
+            local_twofa_kp.as_ref(),
+            crate::twofa::display_prompt_for_accept(&c, dist_m, bond_sats),
+            Duration::from_secs((a.template.joining_window as u64).max(HUMAN_PROMPT_SECS)),
+        ) else {
+            crate::events::emit(crate::events::Event::AlertPassed {
+                node: n.name.clone(),
+                case: c.clone(),
+                timed_out: false,
+            });
+            n.log("ACCEPT aborted: 2FA confirmation declined or timed out");
+            return n.summary();
+        };
+        signed_acc
+    } else {
+        acc_unsigned
     };
     n.send_case(&c, std::slice::from_ref(&a.caller), acc, false);
     crate::events::emit(crate::events::Event::SeatStatus {
@@ -11544,8 +11987,6 @@ fn responder(mut n: Node) -> i32 {
                         bond_payout_spk: payout.to_hex_string(),
                         alert_raw: alert_raw.clone(),
                         roster_raw: roster_raw.clone(),
-                        has_2fa_attestation: false,
-                        twofa_sig: None,
                     };
                     let signed_req = wire::sign(&n.keys, 0, cosign_req);
                     let core_peer = crate::config::var("BITAID_CORE_PEER").ok();
@@ -12503,8 +12944,11 @@ mod auto_accept_tests {
 
         // Positive: 109 m + 15 m accuracy = 124 m <= 200 m -> auto-accepts!
         assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
-        // Stationary since fix: an 837 s fix is fresh while stationary, but accuracy > 100 m or None age still fails.
+        // Stationary since fix: fresh up to ~2 hours (7,200 s), then falls back to stale so Doze/sensor misses trigger fresh-fix wait.
         assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(837), true, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(3_600), true, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS), true, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS + 1), true, target, 200, pots, 100_000, 200_000, 50_000).is_err());
         assert!(evaluate_auto_accept(true, false, lat, lon, 150.0, Some(837), true, target, 500, pots, 0, 0, 0).is_err());
         assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, None, true, target, 200, pots, 0, 0, 0).is_err());
 

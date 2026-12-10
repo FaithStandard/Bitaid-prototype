@@ -122,6 +122,14 @@ pub enum Event {
         fallback_height: u32,
         fallback_descriptor: String,
     },
+    /// Active opt-in 2FA requires a BIP-340 signature from the enrolled NFC card / HWW (§B.4, PR #62).
+    TwoFaSignRequired {
+        node: String,
+        case: String,
+        kind: String,
+        digest_hex: String,
+        display_text: String,
+    },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

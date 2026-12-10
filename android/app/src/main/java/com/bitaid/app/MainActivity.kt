@@ -348,12 +348,18 @@ class MainActivity : AppCompatActivity() {
                             val peerOrKeyChanged = next.peer.trim() != formState.peer.trim() ||
                                 next.coreKey.trim() != formState.coreKey.trim() ||
                                 nameChanged
-                            val autoChanged = next.autoAccept != formState.autoAccept ||
-                                next.maxDistanceM != formState.maxDistanceM ||
-                                next.minDeposit != formState.minDeposit ||
-                                next.minReward != formState.minReward ||
-                                next.minBounty != formState.minBounty
-                            formState = next
+                            val normalizedNext = if (next.twofaPubkeyHex.trim().isNotBlank() && next.autoAccept) {
+                                next.copy(autoAccept = false)
+                            } else {
+                                next
+                            }
+                            val autoChanged = normalizedNext.autoAccept != formState.autoAccept ||
+                                normalizedNext.maxDistanceM != formState.maxDistanceM ||
+                                normalizedNext.minDeposit != formState.minDeposit ||
+                                normalizedNext.minReward != formState.minReward ||
+                                normalizedNext.minBounty != formState.minBounty ||
+                                normalizedNext.twofaPubkeyHex != formState.twofaPubkeyHex
+                            formState = normalizedNext
                             if (peerOrKeyChanged && phonePaired) {
                                 phonePaired = false
                                 Toast.makeText(
@@ -364,12 +370,13 @@ class MainActivity : AppCompatActivity() {
                             }
                             savePrefs()
                             if (autoChanged && (snap.status == ServiceStatus.ON_DUTY || snap.status == ServiceStatus.CONNECTING || snap.status == ServiceStatus.BOOTSTRAPPING_TOR)) {
+                                val effectiveAuto = normalizedNext.autoAccept && normalizedNext.twofaPubkeyHex.trim().isBlank()
                                 NativeBridge.setAutoAccept(
-                                    enabled = next.autoAccept,
-                                    maxDistanceM = next.maxDistanceM.trim().toLongOrNull() ?: 0L,
-                                    minDeposit = next.minDeposit.trim().toLongOrNull() ?: 0L,
-                                    minReward = next.minReward.trim().toLongOrNull() ?: 0L,
-                                    minBounty = next.minBounty.trim().toLongOrNull() ?: 1L,
+                                    enabled = effectiveAuto,
+                                    maxDistanceM = normalizedNext.maxDistanceM.trim().toLongOrNull() ?: 0L,
+                                    minDeposit = normalizedNext.minDeposit.trim().toLongOrNull() ?: 0L,
+                                    minReward = normalizedNext.minReward.trim().toLongOrNull() ?: 0L,
+                                    minBounty = normalizedNext.minBounty.trim().toLongOrNull() ?: 1L,
                                 )
                             }
                             if (nameChanged) {
@@ -475,7 +482,11 @@ class MainActivity : AppCompatActivity() {
                                         intervenerPct = a.intervenerPct,
                                     ),
                                     status = ServiceStatus.ACTIVE_CASE,
-                                    statusDetail = "Confirmed — joining case",
+                                    statusDetail = if (formState.twofaPubkeyHex.trim().isNotBlank()) {
+                                        "Tap your 2FA device to sign Accept"
+                                    } else {
+                                        "Confirmed — joining case"
+                                    },
                                 )
                             }
                         },
@@ -1095,6 +1106,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_MIN_DEPOSIT, f.minDeposit.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_REWARD, f.minReward.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_BOUNTY, f.minBounty.trim().toLongOrNull() ?: 1L)
+            putExtra(BitaidService.EXTRA_TWOFA_PUBKEY, f.twofaPubkeyHex.trim().lowercase())
             putExtra(BitaidService.EXTRA_CALLER_DEPOSIT, f.callerDeposit)
             putExtra(BitaidService.EXTRA_CALLER_BOUNTY, f.callerBounty)
             putExtra(BitaidService.EXTRA_CALLER_INTERVENER_PCT, f.callerIntervenerPct)
@@ -1411,7 +1423,8 @@ class MainActivity : AppCompatActivity() {
             lat = p.getString("lat", "").orEmpty(),
             lon = p.getString("lon", "").orEmpty(),
             autoAcceptAck = ack,
-            autoAccept = ack && p.getBoolean("auto_accept", false),
+            autoAccept = ack && p.getBoolean("auto_accept", false) && p.getString("twofa_pubkey_hex", "").isNullOrBlank(),
+            twofaPubkeyHex = p.getString("twofa_pubkey_hex", "").orEmpty(),
             reachM = p.getString("reach_m", "1500").orEmpty(),
             travelMode = p.getString("travel_mode", "walk").orEmpty().ifBlank { "walk" },
             maxDistanceM = p.getString("max_distance_m", "1000").orEmpty(),
@@ -1486,7 +1499,8 @@ class MainActivity : AppCompatActivity() {
             .putString("lat", f.lat.trim())
             .putString("lon", f.lon.trim())
             .putBoolean("auto_accept_ack", f.autoAcceptAck)
-            .putBoolean("auto_accept", f.autoAccept)
+            .putBoolean("auto_accept", f.autoAccept && f.twofaPubkeyHex.trim().isBlank())
+            .putString("twofa_pubkey_hex", f.twofaPubkeyHex.trim().lowercase())
             .putString("reach_m", f.reachM.trim())
             .putString("travel_mode", f.travelMode.trim().ifEmpty { "walk" })
             .putString("max_distance_m", f.maxDistanceM.trim())

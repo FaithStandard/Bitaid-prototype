@@ -351,6 +351,9 @@ pub enum Msg {
         lon: Option<f64>,
         #[serde(default)]
         accuracy_m: Option<f32>,
+        /// Opt-in 2FA BIP-340 signature over `Bitaid/2fa` digest (`case_id || "accept" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twofa_sig: Option<String>,
     },
     /// Seated responder explicitly releases its seat before its deadline (§5.2), freeing the seat
     /// for standby/late responders at zero bond penalty.
@@ -629,6 +632,9 @@ pub enum Msg {
         bond_scoped_threshold: Option<u8>,
         bond_value: u64,
         payout_spk: String,
+        /// Opt-in 2FA BIP-340 signature over `Bitaid/2fa` digest (`case_id || "seat" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twofa_sig: Option<String>,
     },
     /// The escalating party, after a block mined once offers closed: the offers considered, the block,
     /// the seats it draws, and the case key sealed to each seated arbitrator.
@@ -700,6 +706,9 @@ pub enum Msg {
         case_id: Hex32,
         tier: u32,
         commitment: Hex32,
+        /// Opt-in 2FA BIP-340 signature over `Bitaid/2fa` digest (`case_id || "verdict" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twofa_sig: Option<String>,
     },
     VerdictReveal {
         case_id: Hex32,
@@ -835,10 +844,6 @@ pub enum Msg {
         bond_payout_spk: String,
         alert_raw: Vec<u8>,
         roster_raw: Vec<u8>,
-        #[serde(default)]
-        has_2fa_attestation: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        twofa_sig: Option<String>,
     },
     /// Link-local Home Node -> phone reply carrying Home Node's BIP-340 forfeiture co-signatures.
     ForfeitCosignReply {
@@ -904,6 +909,28 @@ pub enum Msg {
         txid: Hex32,
         kind: WithdrawKind,
         request_height: u32,
+    },
+    /// Opt-in 2FA key enrolment (§B.4, PR #62): anchored under `registry_case()`.
+    /// Timed; `proof` is the 2FA key's BIP-340 signature over `Bitaid/2fa-enrol`.
+    TwoFaEnrol {
+        case_id: Hex32,
+        twofa_pubkey: Hex32,
+        proof: String,
+        /// Optional cold key (`W_op`) pinned at enrolment inside `proof`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cold_key: Option<Hex32>,
+    },
+    /// Opt-in 2FA key removal or replacement (§B.4, PR #62): anchored under `registry_case()`.
+    /// Timed; `auth` is signed by the current 2FA key or registered cold key (`W_op`).
+    TwoFaRemove {
+        case_id: Hex32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_twofa_pubkey: Option<Hex32>,
+        #[serde(default)]
+        enrol_height: u32,
+        auth: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_proof: Option<String>,
     },
 }
 
@@ -1119,7 +1146,9 @@ impl Msg {
             | Msg::ReviewAnswer { .. }
             | Msg::Flag { .. }
             | Msg::RelockRequest { .. }
-            | Msg::WithdrawalRequest { .. } => true,
+            | Msg::WithdrawalRequest { .. }
+            | Msg::TwoFaEnrol { .. }
+            | Msg::TwoFaRemove { .. } => true,
             // the attending vote (§9): a ballot's commitment and its reveal each count within a
             // window the chain measures from resolution (on-scene majority, post-arrival caller
             // safe, or template endpoint); on-scene arrival and resolution are anchored too (§11.5)
@@ -1211,6 +1240,8 @@ impl Msg {
             Msg::Relocked { .. } => "relocked",
             Msg::WithdrawalRequest { .. } => "withdrawal-request",
             Msg::WithdrawalAuth { .. } => "withdrawal-auth",
+            Msg::TwoFaEnrol { .. } => "twofa-enrol",
+            Msg::TwoFaRemove { .. } => "twofa-remove",
         }
     }
     pub fn case_id(&self) -> Option<&str> {
@@ -1279,7 +1310,9 @@ impl Msg {
             | Msg::RelockRequest { case_id, .. }
             | Msg::Relocked { case_id, .. }
             | Msg::WithdrawalRequest { case_id, .. }
-            | Msg::WithdrawalAuth { case_id, .. } => Some(case_id),
+            | Msg::WithdrawalAuth { case_id, .. }
+            | Msg::TwoFaEnrol { case_id, .. }
+            | Msg::TwoFaRemove { case_id, .. } => Some(case_id),
         }
     }
 }
@@ -1344,7 +1377,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {

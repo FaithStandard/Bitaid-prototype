@@ -1305,6 +1305,7 @@ impl Replay {
                 }
             }
             let t = read_tier(
+                hist,
                 &mine,
                 &case,
                 k,
@@ -1360,6 +1361,7 @@ impl Replay {
             let mut found = None;
             for conv in convs {
             let mut t = read_tier(
+                hist,
                 &mine,
                 &case,
                 k,
@@ -2705,6 +2707,7 @@ impl Replay {
 /// fees, reveals, the on-chain commitment and the seats' pre-signed forfeitures (verified later).
 #[allow(clippy::too_many_arguments)]
 fn read_tier(
+    hist: &[Envelope],
     mine: &[&Envelope],
     case: &str,
     k: u32,
@@ -2746,6 +2749,10 @@ fn read_tier(
         let s = &e.sender;
         match &e.msg {
             Msg::SeatOffer { tier, .. } if *tier == k => {
+                // Opt-in 2FA (Spec B.4, PR #62): drop missing/bad 2FA signature BEFORE deduplication.
+                if crate::twofa::verify_envelope(hist, e, e.height).is_err() {
+                    continue;
+                }
                 // one offer per bond per tier: one arbitrator cannot take several seats under several
                 // identities backed by one stake (review)
                 if let Some(b) = Bond::from_offer(&e.msg) {
@@ -2758,6 +2765,10 @@ fn read_tier(
             Msg::VerdictCommit {
                 tier, commitment, ..
             } if *tier == k => {
+                // Opt-in 2FA (Spec B.4, PR #62): drop missing/bad 2FA signature BEFORE deduplication.
+                if crate::twofa::verify_envelope(hist, e, e.height).is_err() {
+                    continue;
+                }
                 if !vcommits.iter().any(|(w, c)| *c == *commitment && w != s) {
                     vcommits.entry(s.clone()).or_insert(commitment.clone());
                     commit_h.entry(s.clone()).or_insert(e.height);

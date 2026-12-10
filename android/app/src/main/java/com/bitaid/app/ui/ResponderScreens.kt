@@ -38,6 +38,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -225,7 +226,8 @@ fun ResponderHomeBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                val effectiveAutoOn = snap.nodeAutoAcceptEnabled ?: (form.autoAccept && autoMaxM > 0L)
+                val has2fa = form.twofaPubkeyHex.trim().isNotBlank()
+                val effectiveAutoOn = !has2fa && (snap.nodeAutoAcceptEnabled ?: (form.autoAccept && autoMaxM > 0L))
                 val effectiveAutoM = if (snap.nodeAutoAcceptEnabled != null) snap.nodeAutoAcceptMaxM else autoMaxM
                 Box(
                     modifier = Modifier
@@ -234,7 +236,7 @@ fun ResponderHomeBody(
                         .background(if (effectiveAutoOn) BitaidOrange else BitaidMuted),
                 )
                 Text(
-                    text = if (effectiveAutoOn) "Auto ${formatDistanceLabel(effectiveAutoM)}" else "Auto: off",
+                    text = if (has2fa) "2FA tap" else if (effectiveAutoOn) "Auto ${formatDistanceLabel(effectiveAutoM)}" else "Auto: off",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = BitaidBg,
@@ -352,6 +354,74 @@ fun ResponderHomeBody(
     }
 
     // Active emergency cards stay above the reach map so they never sit below the fold
+    snap.pendingTwoFa?.let { tf ->
+        val ctx = LocalContext.current
+        var sigIn by remember(tf.digestHex) { mutableStateOf("") }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(2.dp, BitaidOrange),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("2FA Tap Required", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = BitaidOrange)
+                Text(tf.displayText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = BitaidDark)
+                Text(
+                    "Digest: ${tf.digestHex}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = BitaidMuted,
+                )
+                OutlinedButton(
+                    onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Bitaid 2FA Digest", tf.digestHex))
+                        Toast.makeText(ctx, "2FA digest copied", Toast.LENGTH_SHORT).show()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text("Copy Digest for TapSigner / HWW", fontSize = 12.sp)
+                }
+                OutlinedTextField(
+                    value = sigIn,
+                    onValueChange = { sigIn = it.trim().lowercase() },
+                    label = { Text("128-hex BIP-340 signature") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            NativeBridge.sendDecline(tf.caseId)
+                            com.bitaid.app.BitaidState.update { it.copy(pendingTwoFa = null) }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Cancel", fontSize = 13.sp)
+                    }
+                    Button(
+                        onClick = {
+                            if (sigIn.length == 128) {
+                                NativeBridge.sendTwoFaSignature(tf.caseId, tf.kind, sigIn)
+                            } else {
+                                Toast.makeText(ctx, "Enter 128-hex BIP-340 signature", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
+                    ) {
+                        Text("Submit 2FA Sig", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
     snap.alert?.let { a ->
         IncomingAlertCard(
             alert = a,

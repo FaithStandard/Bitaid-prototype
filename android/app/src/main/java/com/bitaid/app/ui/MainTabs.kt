@@ -107,6 +107,7 @@ data class AppFormState(
     val lon: String = "",
     val autoAccept: Boolean = false,
     val autoAcceptAck: Boolean = false,
+    val twofaPubkeyHex: String = "",
     val reachM: String = "1500",
     val travelMode: String = "walk",
     val maxDistanceM: String = "1000",
@@ -2435,9 +2436,10 @@ private fun SettingsTabBody(
     }
 
     // 5. Responder & Auto-Accept
+    val has2faEnrolled = form.twofaPubkeyHex.trim().isNotBlank()
     SettingsCategoryCard(
         title = "Responder & auto-accept",
-        summary = "${if (form.autoAccept) "Auto ON" else "Auto off"} · ${form.travelMode} · ${form.reachM} m",
+        summary = "${if (has2faEnrolled) "2FA tap required" else if (form.autoAccept) "Auto ON" else "Auto off"} · ${form.travelMode} · ${form.reachM} m",
         expanded = openCategory == "responder",
         onToggle = { openCategory = if (openCategory == "responder") "" else "responder" },
     ) {
@@ -2446,9 +2448,19 @@ private fun SettingsTabBody(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("Accept automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Accept automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                if (has2faEnrolled) {
+                    Text(
+                        "Disabled — needs your 2FA tap per acceptance",
+                        fontSize = 12.sp,
+                        color = BitaidOrange,
+                    )
+                }
+            }
             Switch(
-                checked = form.autoAccept,
+                checked = if (has2faEnrolled) false else form.autoAccept,
+                enabled = !has2faEnrolled,
                 onCheckedChange = { wantOn ->
                     if (wantOn && !form.autoAcceptAck) {
                         showAutoAcceptDialog = true
@@ -2490,6 +2502,92 @@ private fun SettingsTabBody(
         }
         PlainField("Minimum bounty (sats)", "Applies to all alerts.", form.minBounty, KeyboardType.Number) {
             onFormChange(form.copy(minBounty = it))
+        }
+        HorizontalDivider(color = BitaidBorder, modifier = Modifier.padding(vertical = 6.dp))
+        Text("Hardware 2FA protection (optional · Spec §B.4)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+        Text(
+            "Enrol a TapSigner NFC or hardware wallet key. Removing or replacing requires that 2FA key or your bond cold key.",
+            fontSize = 12.sp,
+            color = BitaidMuted,
+        )
+        var twofaSigInput by remember { mutableStateOf("") }
+        var twofaEnrolHeightInput by remember { mutableStateOf("0") }
+        var twofaDigestPreview by remember { mutableStateOf("") }
+        PlainField("2FA public key (64-hex BIP-340)", "Independent hardware/NFC key. Enrolling disables auto-accept.", form.twofaPubkeyHex) {
+            onFormChange(form.copy(twofaPubkeyHex = it.trim().lowercase()))
+        }
+        PlainField("Signature (proof / auth, 128-hex BIP-340)", "Signed over enrol or remove digest by your 2FA card or cold wallet.", twofaSigInput) {
+            twofaSigInput = it.trim().lowercase()
+        }
+        PlainField("Active enrolment height (for remove)", "Anchor block height of current enrolment (0 = auto-detect while on duty).", twofaEnrolHeightInput, KeyboardType.Number) {
+            twofaEnrolHeightInput = it.trim()
+        }
+        if (twofaDigestPreview.isNotBlank()) {
+            Text(twofaDigestPreview, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = BitaidDark)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val pk = form.twofaPubkeyHex.trim().lowercase()
+                    val cold = form.bondColdKey.trim().lowercase()
+                    twofaDigestPreview = if (pk.length == 64 && phonePubkeyHex.length == 64) {
+                        "Enrol digest: " + NativeBridge.twoFaEnrolDigest(phonePubkeyHex, pk, cold)
+                    } else {
+                        "Enter a 64-hex 2FA pubkey (and wait for phone key) first"
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("Enrol Digest", fontSize = 12.sp)
+            }
+            Button(
+                onClick = {
+                    val pk = form.twofaPubkeyHex.trim().lowercase()
+                    val sig = twofaSigInput.trim().lowercase()
+                    if (pk.length == 64 && sig.length == 128) {
+                        NativeBridge.enrolTwoFa(pk, sig, form.bondColdKey.trim().lowercase())
+                        twofaSigInput = ""
+                        onFormChange(form.copy(twofaPubkeyHex = pk, autoAccept = false))
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
+            ) {
+                Text("Enrol 2FA", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val pk = form.twofaPubkeyHex.trim().lowercase()
+                    val eh = twofaEnrolHeightInput.trim().toIntOrNull() ?: 0
+                    twofaDigestPreview = if (pk.length == 64 && phonePubkeyHex.length == 64) {
+                        "Remove digest: " + NativeBridge.twoFaRemoveDigest(phonePubkeyHex, pk, "", eh)
+                    } else {
+                        "Enter current 64-hex 2FA pubkey first"
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("Remove Digest", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = {
+                    val sig = twofaSigInput.trim().lowercase()
+                    val eh = twofaEnrolHeightInput.trim().toIntOrNull() ?: 0
+                    if (sig.length == 128) {
+                        NativeBridge.removeTwoFa("", eh, sig, "")
+                        twofaSigInput = ""
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("Remove 2FA", fontSize = 12.sp)
+            }
         }
     }
 

@@ -594,6 +594,8 @@ impl Node {
         }
         // every node reads the checkpoints: they say which messages each anchor on chain timestamps
         n.client.subscribe("anchors", vec![Filter::kinds(&[kind::ANCHOR])]);
+        // Keep registry-case history (bond registrations and 2FA enrolments/removals) from eviction.
+        n.keep(&crate::arb::registry_case());
         n
     }
 
@@ -1421,6 +1423,7 @@ impl Node {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let cur_h = self.height();
         let end = self.history.len();
         for i in ch.seen_hist..end {
             let env = self.history[i].clone();
@@ -1432,7 +1435,9 @@ impl Node {
                     lon,
                     accuracy_m,
                     ..
-                } if cc == &ch.case_id => {
+                } if cc == &ch.case_id
+                    && crate::twofa::verify_envelope(&self.history, &env, cur_h).is_ok() =>
+                {
                     let accept_pos = match (*lat, *lon) {
                         (Some(la), Some(lo)) => Some(crate::scene::SignedPos {
                             lat: la,

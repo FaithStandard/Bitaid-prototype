@@ -66,6 +66,7 @@ class BitaidBootReceiver : BroadcastReceiver() {
             putExtra(BitaidService.EXTRA_MIN_DEPOSIT, obj.optLong("min_deposit", 0L))
             putExtra(BitaidService.EXTRA_MIN_REWARD, obj.optLong("min_reward", 0L))
             putExtra(BitaidService.EXTRA_MIN_BOUNTY, obj.optLong("min_bounty", 1L))
+            putExtra(BitaidService.EXTRA_TWOFA_PUBKEY, obj.optString("twofa_pubkey", ""))
             putExtra(BitaidService.EXTRA_CALLER_DEPOSIT, obj.optLong("caller_deposit", 100_000L))
             putExtra(BitaidService.EXTRA_CALLER_BOUNTY, obj.optLong("caller_bounty", 300_000L))
             putExtra(BitaidService.EXTRA_CALLER_INTERVENER_PCT, obj.optInt("caller_intervener_pct", 70))

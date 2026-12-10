@@ -231,6 +231,40 @@ pub struct AcceptInfo {
     pub bond_fallback: u32,
     pub bond_scoped_keys: Vec<String>,
     pub bond_scoped_threshold: Option<u8>,
+    pub twofa_sig: Option<String>,
+    pub twofa_digest: Option<[u8; 32]>,
+}
+
+impl AcceptInfo {
+    pub fn from_msg(m: &Msg) -> Option<Self> {
+        let Msg::Accept {
+            musig_key,
+            payout_spk,
+            bond,
+            bond_scoped,
+            bond_cold,
+            bond_fallback,
+            bond_scoped_keys,
+            bond_scoped_threshold,
+            twofa_sig,
+            ..
+        } = m
+        else {
+            return None;
+        };
+        Some(Self {
+            musig_key: musig_key.clone(),
+            payout_spk: payout_spk.clone(),
+            bond: bond.clone(),
+            bond_scoped: bond_scoped.clone(),
+            bond_cold: bond_cold.clone(),
+            bond_fallback: *bond_fallback,
+            bond_scoped_keys: bond_scoped_keys.clone(),
+            bond_scoped_threshold: *bond_scoped_threshold,
+            twofa_sig: twofa_sig.clone(),
+            twofa_digest: crate::twofa::action_digest(m),
+        })
+    }
 }
 
 /// A pool member's check of a roster before it confirms it, co-signs its incident or attests under it
@@ -247,6 +281,7 @@ pub fn check_roster(
     tip: u32,
     min_bond: u64,
     fallback_margin: u32,
+    twofa_keys: &std::collections::HashMap<String, bitcoin::XOnlyPublicKey>,
 ) -> Result<(), String> {
     use std::collections::HashSet;
     if r.seats.is_empty() || r.seats.len() > a.template.max_signers as usize {
@@ -304,6 +339,16 @@ pub fn check_roster(
         );
         if out.script_pubkey != t.script_pubkey() || out.value.to_sat() < min_bond {
             return Err(format!("seat {i}: not a bond of at least {min_bond} sats"));
+        }
+        if let Some(twofa_pk) = twofa_keys.get(who) {
+            let valid = acc
+                .twofa_sig
+                .as_deref()
+                .zip(acc.twofa_digest)
+                .is_some_and(|(sig, d)| crate::twofa::verify_sig_with_pubkey(twofa_pk, &d, sig));
+            if !valid {
+                return Err(format!("seat {i}: missing or invalid 2FA signature"));
+            }
         }
     }
     if incident_tx(a, r).compute_txid() != r.incident_txid {
