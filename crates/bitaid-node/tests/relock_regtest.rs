@@ -1,0 +1,1370 @@
+//! End-to-end Bitcoin Core 31.1 regtest suite for Spec PR #60 (re-lock inside the hold + 6 tightenings).
+//!
+//! Exercises real Taproot bond outputs (`bond_with`), real Schnorr signatures, real v3 TRUC + 0-sat
+//! P2A packages (`Rpc::package` / `submitpackage`), real block confirmations, and chain-anchored
+//! log resolution across all 10 scenarios required by PR #60.
+
+use bitaid_core::outputs::{funding, funding_leaf};
+use bitaid_core::txbuild;
+use bitaid_node::arb::{self, Bond, Replay};
+use bitaid_node::case::{self, AcceptInfo, Alerted, Rostered};
+use bitaid_node::chain::Rpc;
+use bitaid_node::external_bond::{build_relock_tx, ExternalBondDescriptor};
+use bitaid_node::relock::{
+    complete_relock_witness, prepare_relock_request, sign_forfeit_leaf_digest, verify_relock_cosign,
+    RelockChain,
+};
+use bitaid_node::wire::{
+    self, Act, Ballot, Class, Envelope, Fault, Msg, Severity, Template,
+};
+use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
+use serde_json::json;
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct RegtestNode {
+    child: Child,
+    dir: PathBuf,
+    rpc: Rpc,
+    mine_addr: String,
+}
+
+impl Drop for RegtestNode {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    l.local_addr().unwrap().port()
+}
+
+fn find_bitcoind() -> PathBuf {
+    if let Ok(b) = std::env::var("BITCOIN_BIN") {
+        let p = PathBuf::from(b).join("bitcoind");
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join("bitcoin-31.1/bin/bitcoind");
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("bitcoind")
+}
+
+impl RegtestNode {
+    fn start(tag: &str) -> Self {
+        let bin = find_bitcoind();
+        let dir = std::env::temp_dir().join(format!(
+            "bitaid-relock-{}-{}-{}",
+            tag,
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).expect("create regtest datadir");
+        let rpc_port = free_port();
+        let p2p_port = free_port();
+        let child = Command::new(&bin)
+            .args([
+                "-regtest",
+                "-server",
+                "-txindex=1",
+                "-fallbackfee=0.0001",
+                &format!("-datadir={}", dir.display()),
+                &format!("-rpcport={rpc_port}"),
+                &format!("-port={p2p_port}"),
+                "-rpcuser=u",
+                "-rpcpassword=p",
+                "-printtoconsole=0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to start {:?}: {e}", bin));
+
+        let url = format!("http://u:p@127.0.0.1:{rpc_port}");
+        let rpc = Rpc::new(&url, "w");
+        let start = Instant::now();
+        loop {
+            if rpc.call("getblockcount", json!([])).is_ok() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "bitcoind did not start in 20s");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = rpc.call("createwallet", json!(["w"]));
+        let mine_addr = rpc
+            .wcall("getnewaddress", json!(["", "bech32m"]))
+            .expect("getnewaddress")
+            .as_str()
+            .unwrap()
+            .to_string();
+        rpc.wcall("generatetoaddress", json!([110, mine_addr]))
+            .expect("mine initial maturity blocks");
+        rpc.sync_now();
+        RegtestNode {
+            child,
+            dir,
+            rpc,
+            mine_addr,
+        }
+    }
+
+    fn mine(&self, n: u32) -> u32 {
+        self.rpc
+            .wcall("generatetoaddress", json!([n, self.mine_addr]))
+            .expect("generatetoaddress");
+        self.rpc.sync_force();
+        self.rpc.height()
+    }
+}
+
+fn kp(seed: u8) -> Keypair {
+    let secp = Secp256k1::new();
+    let sk = SecretKey::from_slice(&[seed; 32]).unwrap();
+    Keypair::from_secret_key(&secp, &sk)
+}
+
+fn xo(k: &Keypair) -> XOnlyPublicKey {
+    k.x_only_public_key().0
+}
+
+fn h32(k: &Keypair) -> String {
+    hex::encode(xo(k).serialize())
+}
+
+fn schnorr_sign(k: &Keypair, d: &[u8; 32]) -> [u8; 64] {
+    sign_forfeit_leaf_digest(k, d)
+}
+
+fn p2tr_spk(k: &Keypair) -> ScriptBuf {
+    let secp = Secp256k1::verification_only();
+    ScriptBuf::new_p2tr(&secp, xo(k), None)
+}
+
+fn env_at(k: &Keypair, h: u32, msg: Msg) -> Envelope {
+    let raw = wire::sign(k, h, msg);
+    wire::verify(&raw).unwrap()
+}
+
+fn test_template(refund_xpub: String) -> Template {
+    Template {
+        pots: [100_000, 100_000, 50_000],
+        arb_fee: 10_000,
+        intervener_pct: 70,
+        good_faith_pct: 50,
+        max_signers: 2,
+        joining_window: 10,
+        dispute_blocks: 6,
+        commit_blocks: 6,
+        reveal_blocks: 6,
+        endpoint_blocks: 6,
+        refund_delay: 200,
+        review_delay: 2,
+        review_pct: Some(0),
+        min_labor_score: 0,
+        stepdown_if_unfilled: true,
+        refund_xpub,
+    }
+}
+
+struct CaseFixture {
+    case_id: String,
+    alerted: Alerted,
+    rostered: Rostered,
+    seizure_spk: ScriptBuf,
+    responder_bond_op: OutPoint,
+    responder_bond: Bond,
+    responder_desc: ExternalBondDescriptor,
+    close_height: u32,
+    history: Vec<Envelope>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_closed_responder_case(
+    rt: &RegtestNode,
+    case_seed: u8,
+    caller_kp: &Keypair,
+    resp_id_kp: &Keypair,
+    resp_scoped_kp: &Keypair,
+    resp_cold_kp: &Keypair,
+    oracle_kp: &Keypair,
+    attest_kp: &Keypair,
+    arch_kp: &Keypair,
+    existing_bond: Option<(OutPoint, ExternalBondDescriptor, u64)>,
+    settle_loser_pays: bool,
+    leave_open: bool,
+) -> CaseFixture {
+    let secp = Secp256k1::new();
+    let case_id = hex::encode([case_seed; 32]);
+    let caller_wallet_kp = kp(case_seed.wrapping_add(50));
+    let caller_scoped_kp = kp(case_seed.wrapping_add(51));
+    let caller_musig_kp = kp(case_seed.wrapping_add(52));
+    let resp_musig_kp = kp(case_seed.wrapping_add(53));
+
+    // Derive valid tpub for refund_xpub
+    let refund_xpub = "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string();
+    let tmpl = test_template(refund_xpub);
+    let funding_sats: u64 = tmpl.pots.iter().sum();
+    let tip = rt.rpc.height();
+    let fb = tip + 1_000;
+
+    let ftree = funding(
+        &secp,
+        &xo(&caller_wallet_kp),
+        &xo(&caller_scoped_kp),
+        &xo(oracle_kp),
+        fb,
+    );
+    let funding_op = rt.rpc.fund(&ftree.script_pubkey(), funding_sats).unwrap();
+
+    // Fund or reuse responder Taproot bond
+    let bond_sats = 1_000_000u64;
+    let (bond_op, bond_desc, val) = if let Some((op, desc, v)) = existing_bond {
+        (op, desc, v)
+    } else {
+        let bf = tip + 800;
+        let desc = ExternalBondDescriptor {
+            scoped_keys: vec![h32(resp_scoped_kp)],
+            scoped_threshold: 1,
+            cold_key: h32(resp_cold_kp),
+            oracle_key: h32(oracle_kp),
+            fallback_height: bf,
+            sats: bond_sats,
+            scoped_secret_hex: None,
+            cold_origin: None,
+        };
+        let op = rt.rpc.fund(&desc.script_pubkey().unwrap(), bond_sats).unwrap();
+        (op, desc, bond_sats)
+    };
+    let h_funded = rt.mine(1);
+
+    let reg_sig = schnorr_sign(
+        &caller_wallet_kp,
+        &case::registration_digest(&h32(&caller_scoped_kp), &tmpl, &funding_op.to_string()),
+    );
+    let reg_bytes = wire::sign(
+        caller_kp,
+        h_funded,
+        Msg::Registration {
+            funding: funding_op.to_string(),
+            funding_value: funding_sats,
+            wallet_key: h32(&caller_wallet_kp),
+            scoped_key: h32(&caller_scoped_kp),
+            oracle_key: h32(oracle_kp),
+            attest_key: h32(attest_kp),
+            fallback_height: fb,
+            template: tmpl.clone(),
+            wallet_sig: hex::encode(reg_sig),
+        },
+    );
+    let alert_msg = Msg::Alert {
+        case_id: case_id.clone(),
+        cell: "881f1d4881fffff".into(),
+        registration: wire::b64(&reg_bytes),
+        template: tmpl.clone(),
+        pre_trigger: hex::encode([0xabu8; 32]),
+        place: String::new(),
+        sent_ms: 0,
+    };
+    let oracle_id = case::pool_id(&h32(oracle_kp), &h32(attest_kp));
+    let alerted = Alerted::check(&h32(caller_kp), &alert_msg, |op| rt.rpc.output(op), &oracle_id).unwrap();
+
+    let resp_musig_hex = hex::encode(resp_musig_kp.public_key().serialize());
+    let caller_musig_hex = hex::encode(caller_musig_kp.public_key().serialize());
+    let payout_spk = p2tr_spk(resp_id_kp);
+    let accept_msg = Msg::Accept {
+        case_id: case_id.clone(),
+        musig_key: resp_musig_hex.clone(),
+        bond: bond_op.to_string(),
+        bond_scoped: bond_desc.scoped_keys[0].clone(),
+        bond_cold: bond_desc.cold_key.clone(),
+        bond_fallback: bond_desc.fallback_height,
+        payout_spk: payout_spk.to_hex_string(),
+        mode: "walk".into(),
+        claimed_eta_secs: 60,
+        lat: None,
+        lon: None,
+        accuracy_m: None,
+    };
+
+    let nonces = vec![
+        hex::encode(kp(140).public_key().serialize()),
+        hex::encode(kp(141).public_key().serialize()),
+        hex::encode(kp(142).public_key().serialize()),
+    ];
+    let roster_msg_prelim = Msg::Roster {
+        case_id: case_id.clone(),
+        set_version: 0,
+        seats: vec![h32(resp_id_kp)],
+        musig_keys: vec![resp_musig_hex.clone()],
+        payout_spks: vec![payout_spk.to_hex_string()],
+        oracle_nonces: nonces.clone(),
+        refund_height: h_funded + tmpl.refund_delay,
+        incident_txid: format!("{:064x}", 0),
+        sealed_keys: vec![],
+        archivists: vec![h32(arch_kp)],
+        caller_musig: caller_musig_hex.clone(),
+        dropped_releases: vec![],
+    };
+    let mut rostered = Rostered::from_msg(&roster_msg_prelim).unwrap();
+    let inc_tx = case::incident_tx(&alerted, &rostered);
+    rostered.incident_txid = inc_tx.compute_txid();
+    let roster_msg = Msg::Roster {
+        case_id: case_id.clone(),
+        set_version: 0,
+        seats: vec![h32(resp_id_kp)],
+        musig_keys: vec![resp_musig_hex.clone()],
+        payout_spks: vec![payout_spk.to_hex_string()],
+        oracle_nonces: nonces,
+        refund_height: h_funded + tmpl.refund_delay,
+        incident_txid: rostered.incident_txid.to_string(),
+        sealed_keys: vec![],
+        archivists: vec![h32(arch_kp)],
+        caller_musig: caller_musig_hex.clone(),
+        dropped_releases: vec![],
+    };
+
+    // Spend funding into incident tx on regtest!
+    let mut inc_signed = inc_tx.clone();
+    let inc_d = txbuild::scriptspend_digest(
+        &inc_signed,
+        0,
+        &[txbuild::txout(funding_sats, ftree.script_pubkey())],
+        &ftree.scripts[funding_leaf::ACCEPT],
+    );
+    let cs = schnorr_sign(&caller_scoped_kp, &inc_d);
+    let os = schnorr_sign(oracle_kp, &inc_d);
+    inc_signed.input[0].witness = Witness::from_slice(&[
+        os.to_vec(),
+        cs.to_vec(),
+        ftree.scripts[funding_leaf::ACCEPT].to_bytes(),
+        ftree.control(funding_leaf::ACCEPT).serialize(),
+    ]);
+    rt.rpc.package(&inc_signed).expect("broadcast incident tx");
+    let h_inc = rt.mine(1);
+
+    let seizure_spk = arb::seizure_tree(
+        &rostered.archivists,
+        &xo(oracle_kp),
+        &case::parties_key(&alerted, &rostered),
+        &case::party_keys(&alerted, &rostered),
+    )
+    .unwrap()
+    .0
+    .script_pubkey();
+
+    let resp_bond = Bond {
+        op: bond_op,
+        value: val,
+        scoped: wire::xonly(&bond_desc.scoped_keys[0]).unwrap(),
+        cold: wire::xonly(&bond_desc.cold_key).unwrap(),
+        fallback: bond_desc.fallback_height,
+        payout: payout_spk.clone(),
+    };
+    let ds = arb::attendee_forfeit_digests_for_case(
+        &alerted,
+        &resp_bond,
+        &xo(oracle_kp),
+        arb::loser_fee(&alerted),
+        &seizure_spk,
+    );
+    let sigs: Vec<String> = ds
+        .iter()
+        .map(|d| hex::encode(sign_forfeit_leaf_digest(resp_scoped_kp, d)))
+        .collect();
+    let forfeits_msg = Msg::Forfeits {
+        case_id: case_id.clone(),
+        tier: 0,
+        stake: bond_op.to_string(),
+        value: val,
+        sigs: sigs.clone(),
+        holders: vec![],
+    };
+
+    let mut history = vec![
+        env_at(arch_kp, h_funded, Msg::Announce { role: "archivist".into(), key: h32(arch_kp), url: "http://127.0.0.1:7481".into() }),
+        env_at(caller_kp, h_funded, alert_msg),
+        env_at(resp_id_kp, h_funded, accept_msg),
+        env_at(caller_kp, h_funded, roster_msg),
+        env_at(resp_id_kp, h_inc, forfeits_msg),
+    ];
+
+    let mut close_height = h_inc;
+    if !leave_open {
+        let on_scene_h = h_inc;
+        history.push(env_at(
+            resp_id_kp,
+            on_scene_h,
+            Msg::OnScene {
+                case_id: case_id.clone(),
+                lat: 40.0,
+                lon: -3.0,
+                accuracy_m: 10.0,
+                at_secs: 1,
+            },
+        ));
+        let ballot_resp = Ballot {
+            acts: vec![Act {
+                seat: 0,
+                class: Class::Documentation,
+                footage: None,
+            }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+        };
+        let ballot_caller = Ballot {
+            acts: vec![Act {
+                seat: 0,
+                class: if settle_loser_pays { Class::None } else { Class::Documentation },
+                footage: None,
+            }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+        };
+        let salt_r = [0x11u8; 32];
+        let salt_c = [0x22u8; 32];
+        let c_r = ballot_resp.commitment(&salt_r, &h32(resp_id_kp));
+        let c_c = ballot_caller.commitment(&salt_c, &h32(caller_kp));
+        let ch = on_scene_h + 1;
+        let rh = ch + 1;
+        history.push(env_at(resp_id_kp, ch, Msg::BallotCommit { case_id: case_id.clone(), commitment: hex::encode(c_r) }));
+        history.push(env_at(caller_kp, ch, Msg::BallotCommit { case_id: case_id.clone(), commitment: hex::encode(c_c) }));
+        history.push(env_at(caller_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: ballot_caller, salt: hex::encode(salt_c) }));
+        history.push(env_at(resp_id_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: ballot_resp, salt: hex::encode(salt_r) }));
+        if !settle_loser_pays {
+            close_height = rt.mine(tmpl.dispute_blocks + 3);
+            history.push(env_at(
+                oracle_kp,
+                close_height,
+                Msg::AttestShare {
+                    case_id: case_id.clone(),
+                    pot: 0,
+                    share: "00".repeat(32),
+                },
+            ));
+        }
+    }
+
+    let mut fx = CaseFixture {
+        case_id,
+        alerted,
+        rostered,
+        seizure_spk,
+        responder_bond_op: bond_op,
+        responder_bond: resp_bond,
+        responder_desc: bond_desc,
+        close_height,
+        history,
+    };
+    if !leave_open && settle_loser_pays {
+        let arb_kps = vec![kp(150), kp(151), kp(152)];
+        let fault_ballot = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
+        };
+        add_tier1_fault_ruling(rt, &mut fx, &arb_kps, caller_kp, oracle_kp, fault_ballot);
+    }
+    fx
+}
+
+/// Completes and settles Tier-1 loser-pays / responder-fault verdict when a dispute exists.
+fn add_tier1_fault_ruling(
+    rt: &RegtestNode,
+    fx: &mut CaseFixture,
+    arb_kps: &[Keypair],
+    caller_kp: &Keypair,
+    oracle_kp: &Keypair,
+    fault_ballot: Ballot,
+) {
+    let tip = rt.rpc.height();
+    let mut offers = Vec::new();
+    let mut payouts: HashMap<String, ScriptBuf> = HashMap::new();
+    for (i, akp) in arb_kps.iter().enumerate() {
+        let ab_kp = kp(200 + i as u8);
+        let ac_kp = kp(220 + i as u8);
+        let desc = ExternalBondDescriptor {
+            scoped_keys: vec![h32(&ab_kp)],
+            scoped_threshold: 1,
+            cold_key: h32(&ac_kp),
+            oracle_key: h32(oracle_kp),
+            fallback_height: tip + 900,
+            sats: bitaid_node::sats(arb::ENTRY_BOND),
+            scoped_secret_hex: None,
+            cold_origin: None,
+        };
+        let reg_rec = bitaid_node::ledger::register_record(&xo(&ab_kp), &xo(&ac_kp), desc.fallback_height, 0);
+        let b_op = rt
+            .rpc
+            .fund_with_record(&desc.script_pubkey().unwrap(), bitaid_node::sats(arb::ENTRY_BOND), &reg_rec)
+            .unwrap();
+        let h_off = rt.mine(1);
+        let pspk = p2tr_spk(akp);
+        payouts.insert(h32(akp), pspk.clone());
+        fx.history.push(env_at(
+            akp,
+            h_off,
+            Msg::SeatOffer {
+                case_id: fx.case_id.clone(),
+                tier: 1,
+                bond: b_op.to_string(),
+                bond_scoped: h32(&ab_kp),
+                bond_cold: h32(&ac_kp),
+                bond_fallback: desc.fallback_height,
+                bond_value: bitaid_node::sats(arb::ENTRY_BOND),
+                payout_spk: pspk.to_hex_string(),
+            },
+        ));
+        offers.push(h32(akp));
+    }
+
+    let fee = arb::seat_fee(fx.alerted.template.arb_fee, 1);
+    let esc_amt = arb::panel_size(1) as u64 * fee;
+    let lock = tip + arb::post_lock() + 100;
+    let esc_spk = arb::escrow(&xo(caller_kp), lock, OutPoint::default(), 0, ScriptBuf::new())
+        .tree(&xo(oracle_kp))
+        .script_pubkey();
+    let rec = bitaid_node::ledger::post_record(&fx.alerted.case_id, 1, fee as u32, &xo(caller_kp), lock);
+    let post_op = rt.rpc.fund_with_record(&esc_spk, esc_amt, &rec).unwrap();
+    let h_open = rt.mine(1);
+    fx.history.push(env_at(
+        caller_kp,
+        h_open,
+        Msg::Escalate {
+            case_id: fx.case_id.clone(),
+            tier: 1,
+            reason: "disputed".into(),
+            post: post_op.txid.to_string(),
+        },
+    ));
+
+    let draw_h = h_open + bitaid_node::draw_blocks();
+    let h_draw = rt.mine(bitaid_node::draw_blocks() + bitaid_node::draw_depth() + 1);
+    let hash = rt.rpc.block_hash(draw_h).unwrap();
+    let seats = arb::draw(&hash, &fx.case_id, 1, &offers, arb::panel_size(1));
+    fx.history.push(env_at(
+        caller_kp,
+        h_draw,
+        Msg::Seated {
+            case_id: fx.case_id.clone(),
+            tier: 1,
+            height: draw_h,
+            block_hash: hash,
+            offers,
+            seats: seats.clone(),
+            refund_spk: p2tr_spk(caller_kp).to_hex_string(),
+            sealed_keys: vec![],
+        },
+    ));
+    for s in &seats {
+        let f_op = rt.rpc.fund(&payouts[s], fee).unwrap();
+        let h_fee = rt.mine(1);
+        fx.history.push(env_at(
+            caller_kp,
+            h_fee,
+            Msg::FeePaid {
+                case_id: fx.case_id.clone(),
+                tier: 1,
+                txid: f_op.txid.to_string(),
+            },
+        ));
+    }
+    let mut reveals_in = Vec::new();
+    let mut reveals_vec: Vec<(String, Ballot)> = Vec::new();
+    let commit_h = rt.rpc.height() + 1;
+    for (i, akp) in arb_kps.iter().enumerate() {
+        let salt = [0x40 + i as u8; 32];
+        let comm = fault_ballot.commitment(&salt, &h32(akp));
+        fx.history.push(env_at(akp, commit_h, Msg::VerdictCommit { case_id: fx.case_id.clone(), tier: 1, commitment: hex::encode(comm) }));
+        fx.history.push(env_at(akp, commit_h + 1, Msg::VerdictReveal { case_id: fx.case_id.clone(), tier: 1, verdict: fault_ballot.clone(), salt: hex::encode(salt) }));
+        reveals_in.push(h32(akp));
+        reveals_vec.push((h32(akp), fault_ballot.clone()));
+    }
+    let tc_spk = p2tr_spk(caller_kp);
+    let comm_hash = arb::tier_commitment(&fx.case_id, 1, &seats, &reveals_vec);
+    let tc_op = rt
+        .rpc
+        .fund_with_record(&tc_spk, 1_000, &bitaid_node::ledger::tier_record(&fx.case_id, 1, &comm_hash))
+        .unwrap();
+    let h_commit = rt.mine(1);
+    fx.history.push(env_at(
+        caller_kp,
+        h_commit,
+        Msg::TierCommitted {
+            case_id: fx.case_id.clone(),
+            tier: 1,
+            txid: tc_op.txid.to_string(),
+            revealed: reveals_in,
+            committed: vec![],
+        },
+    ));
+    fx.close_height = h_commit;
+    fx.history.push(env_at(
+        oracle_kp,
+        h_commit,
+        Msg::AttestShare {
+            case_id: fx.case_id.clone(),
+            pot: 0,
+            share: "00".repeat(32),
+        },
+    ));
+}
+
+#[test]
+fn t01_relock_inside_hold_moves_forfeiture_and_pays_out_on_new_bond() {
+    let rt = RegtestNode::start("t01");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(1), kp(2), kp(3), kp(4), kp(5), kp(6), kp(7), kp(8),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 11, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    // Verify attending vote counted cleanly and Tier 1 calls for the penalty on old_op BEFORE any re-lock.
+    let rp_before = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_before.ballots.len(), 1);
+    assert_eq!(rp_before.final_ruling().map(|x| x.0), Some(1));
+    assert_eq!(rp_before.penalties().len(), 1, "expected tier-0 fault penalty on old bond before relock");
+    assert_eq!(rp_before.penalties()[0].bond.op, fx.responder_bond_op);
+
+    // Advance past 144-block relock cooldown (still well inside 12,960-block hold!)
+    rt.mine(145);
+    let new_fb = fx.responder_desc.fallback_height + 20_000;
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: new_fb,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (mut rtx, r_digest, req_msg) = prepare_relock_request(
+        &fx.history,
+        &rt.rpc,
+        &h32(&resp_id),
+        fx.responder_bond_op,
+        &fx.responder_desc,
+        fx.responder_bond.value,
+        &new_desc,
+        &s1,
+        None,
+    )
+    .unwrap();
+
+    let h_req = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h_req, req_msg));
+    let cosigned = HashMap::new();
+    let (cosign_d, relocked_msg) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).unwrap();
+    assert_eq!(cosign_d, r_digest);
+    fx.history.push(env_at(&oracle, h_req, relocked_msg));
+
+    complete_relock_witness(
+        &fx.responder_desc,
+        &mut rtx,
+        &schnorr_sign(&s0, &cosign_d),
+        &schnorr_sign(&oracle, &cosign_d),
+    )
+    .unwrap();
+    rt.rpc.package(&rtx).expect("submit relock v3+P2A package");
+    rt.mine(1);
+    let new_op = OutPoint::new(rtx.compute_txid(), 0);
+    assert!(rt.rpc.confirmed_utxo(&new_op).is_some());
+
+    // Now Replay::build resolves penalty onto new_op and pays out on regtest!
+    let rp_after = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let pens = rp_after.penalties();
+    assert_eq!(pens.len(), 1);
+    assert_eq!(pens[0].bond.op, new_op);
+    let mut pen_tx = pens[0].tx.clone();
+    let pre_sig = hex::decode(&pens[0].pre).unwrap();
+    let osig = schnorr_sign(&oracle, &pens[0].digest);
+    pens[0].bond.witness(&xo(&oracle), &mut pen_tx, &pre_sig, &osig);
+    let pen_txid = rt.rpc.package(&pen_tx).expect("broadcast moved forfeiture on new_op");
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&pen_txid.to_string()).is_some());
+    assert!(rt.rpc.received(&fx.seizure_spk) >= pens[0].amount);
+}
+
+#[test]
+fn t02_relock_missing_forfeiture_refused_and_old_bond_stays_seizable() {
+    let rt = RegtestNode::start("t02");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(11), kp(12), kp(13), kp(14), kp(15), kp(16), kp(17), kp(18),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 21, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    let rp_pre = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_pre.ballots.len(), 1);
+    assert_eq!(rp_pre.penalties().len(), 1);
+    assert_eq!(rp_pre.penalties()[0].bond.op, fx.responder_bond_op);
+    rt.mine(145);
+
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (rtx, _, req_msg) = prepare_relock_request(
+        &fx.history,
+        &rt.rpc,
+        &h32(&resp_id),
+        fx.responder_bond_op,
+        &fx.responder_desc,
+        fx.responder_bond.value,
+        &new_desc,
+        &s1,
+        None,
+    )
+    .unwrap();
+    // Strip moved_forfeits!
+    let bad_req = match req_msg {
+        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, entry_seizure, holders, .. } => {
+            Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits: vec![], entry_seizure, holders }
+        }
+        _ => unreachable!(),
+    };
+    let h_req = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h_req, bad_req));
+    let cosigned = HashMap::new();
+    let err = verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).unwrap_err();
+    assert!(err.contains("missing moved tier-0 forfeiture"), "unexpected err: {err}");
+
+    let rc = RelockChain::from_history(&fx.history, &rt.rpc, &h32(&oracle));
+    assert!(!rc.is_frozen(&fx.responder_bond_op));
+
+    // Old bond stays seizable on chain!
+    let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let pens = rp.penalties();
+    assert_eq!(pens[0].bond.op, fx.responder_bond_op);
+    let mut pen_tx = pens[0].tx.clone();
+    let osig = schnorr_sign(&oracle, &pens[0].digest);
+    pens[0].bond.witness(&xo(&oracle), &mut pen_tx, &hex::decode(&pens[0].pre).unwrap(), &osig);
+    let txid = rt.rpc.package(&pen_tx).expect("seize old_op after rejected relock");
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&txid.to_string()).is_some());
+}
+
+#[test]
+fn t03_relock_while_case_open_refused() {
+    let rt = RegtestNode::start("t03");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(21), kp(22), kp(23), kp(24), kp(25), kp(26), kp(27), kp(28),
+    );
+    // Fund and age the responder bond past the 144-block cooldown BEFORE opening Case A,
+    // so Case A is genuinely still inside its live window when the re-lock is requested.
+    let tip = rt.rpc.height();
+    let bond_sats = 1_000_000u64;
+    let desc0 = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s0)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: tip + 1_200,
+        sats: bond_sats,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let bond_op = rt.rpc.fund(&desc0.script_pubkey().unwrap(), bond_sats).unwrap();
+    rt.mine(145);
+
+    let mut fx = setup_closed_responder_case(
+        &rt,
+        31,
+        &caller,
+        &resp_id,
+        &s0,
+        &cold,
+        &oracle,
+        &attest,
+        &arch,
+        Some((bond_op, desc0, bond_sats)),
+        false,
+        true,
+    );
+
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (rtx, _, req_msg) = prepare_relock_request(
+        &fx.history,
+        &rt.rpc,
+        &h32(&resp_id),
+        fx.responder_bond_op,
+        &fx.responder_desc,
+        fx.responder_bond.value,
+        &new_desc,
+        &s1,
+        None,
+    )
+    .unwrap();
+    let h_req = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h_req, req_msg));
+    let cosigned = HashMap::new();
+    let err = verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).unwrap_err();
+    assert!(err.contains("open case"), "expected open case refusal, got: {err}");
+}
+
+#[test]
+fn t04_relock_swapped_cold_key_shaved_value_and_extra_input_refused_e2e() {
+    let rt = RegtestNode::start("t04");
+    let (caller, resp_id, s0, s1, cold, bad_cold, oracle, attest, arch) = (
+        kp(31), kp(32), kp(33), kp(34), kp(35), kp(39), kp(36), kp(37), kp(38),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 41, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, false, false);
+    let extra_op = rt.rpc.fund(&p2tr_spk(&resp_id), 500_000).unwrap();
+    rt.mine(145);
+
+    // Prepare a valid request first, then also test tampered variants against real regtest UTXO!
+    let good_new = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (good_tx, _, good_req) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &good_new, &s1, None,
+    ).unwrap();
+    let h_req = rt.rpc.height();
+    let mut h_good = fx.history.clone();
+    h_good.push(env_at(&resp_id, h_req, good_req));
+    let cosigned = HashMap::new();
+
+    // 1. Shaved value
+    let mut tx_shaved = good_tx.clone();
+    tx_shaved.output[0].value = Amount::from_sat(fx.responder_bond.value - 1_000);
+    assert!(verify_relock_cosign(&h_good, &rt.rpc, &tx_shaved, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    // 2. Extra input
+    let mut tx_extra = good_tx.clone();
+    tx_extra.input.push(TxIn { previous_output: extra_op, ..Default::default() });
+    assert!(verify_relock_cosign(&h_good, &rt.rpc, &tx_extra, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    // 3. Swapped cold key
+    let swap_new = ExternalBondDescriptor {
+        cold_key: h32(&bad_cold),
+        ..good_new
+    };
+    let (tx_swap, _, swap_req) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &swap_new, &s1, None,
+    ).unwrap();
+    fx.history.push(env_at(&resp_id, h_req, swap_req));
+    assert!(verify_relock_cosign(&fx.history, &rt.rpc, &tx_swap, &h32(&oracle), &cosigned, h_req + 100).is_err());
+}
+
+#[test]
+fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond() {
+    let rt = RegtestNode::start("t05");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(41), kp(42), kp(43), kp(44), kp(45), kp(46), kp(47), kp(48),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 51, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, false, false);
+    rt.mine(145);
+
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (mut rtx, _, req_msg) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+    ).unwrap();
+    let h_req = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h_req, req_msg));
+    let cosigned = HashMap::new();
+    let (cd, relocked) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).unwrap();
+    fx.history.push(env_at(&oracle, h_req, relocked));
+    complete_relock_witness(&fx.responder_desc, &mut rtx, &schnorr_sign(&s0, &cd), &schnorr_sign(&oracle, &cd)).unwrap();
+
+    // Broadcast relock_tx into mempool (0 confs): before confirmation, confirmed_utxo is None so seating MUST refuse!
+    rt.rpc.package(&rtx).unwrap();
+    let new_op = OutPoint::new(rtx.compute_txid(), 0);
+    let rc = RelockChain::from_history(&fx.history, &rt.rpc, &h32(&oracle));
+    assert!(rc.is_relock_output(&new_op));
+    assert!(rt.rpc.confirmed_utxo(&new_op).is_none());
+
+    // Mine 1 block to confirm new_op, then reuse new_op directly for Case B without funding a second bond!
+    rt.mine(1);
+    assert!(rt.rpc.confirmed_utxo(&new_op).is_some());
+    let fx2 = setup_closed_responder_case(
+        &rt,
+        52,
+        &caller,
+        &resp_id,
+        &s1,
+        &cold,
+        &oracle,
+        &attest,
+        &arch,
+        Some((new_op, new_desc, fx.responder_bond.value)),
+        false,
+        false,
+    );
+    let acc_map = HashMap::from([(
+        h32(&resp_id),
+        AcceptInfo {
+            musig_key: hex::encode(fx2.rostered.musig_keys[0].serialize()),
+            payout_spk: fx2.rostered.payout_spks[0].to_hex_string(),
+            bond: new_op.to_string(),
+            bond_scoped: h32(&s1),
+            bond_cold: h32(&cold),
+            bond_fallback: fx2.responder_desc.fallback_height,
+        },
+    )]);
+    assert!(case::check_roster(
+        &fx2.alerted,
+        &fx2.rostered,
+        &acc_map,
+        |op| rt.rpc.confirmed_utxo(op).map(|x| x.0),
+        rt.rpc.height(),
+        1_000_000,
+        100,
+    ).is_ok());
+}
+
+#[test]
+fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
+    let rt = RegtestNode::start("t06");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(51), kp(52), kp(53), kp(54), kp(55), kp(56), kp(57), kp(58),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 61, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, false, false);
+    rt.mine(145);
+
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (rtx, _, req_msg) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+    ).unwrap();
+
+    // Part A: Same-block tie (Accept on a new case B at EXACT same block height as RelockRequest).
+    let h_tie = rt.rpc.height();
+    let case_b = hex::encode([62u8; 32]);
+    let mut hist_tie = fx.history.clone();
+    hist_tie.push(env_at(
+        &resp_id,
+        h_tie,
+        Msg::Accept {
+            case_id: case_b.clone(),
+            musig_key: hex::encode(kp(59).public_key().serialize()),
+            bond: fx.responder_bond_op.to_string(),
+            bond_scoped: h32(&s0),
+            bond_cold: h32(&cold),
+            bond_fallback: fx.responder_desc.fallback_height,
+            payout_spk: p2tr_spk(&resp_id).to_hex_string(),
+            mode: "walk".into(),
+            claimed_eta_secs: 60,
+            lat: None,
+            lon: None,
+            accuracy_m: None,
+        },
+    ));
+    hist_tie.push(env_at(&resp_id, h_tie, req_msg.clone()));
+    let cosigned = HashMap::new();
+    assert!(verify_relock_cosign(&hist_tie, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_tie + 100).is_err(), "same-block tie must refuse relock");
+    let rc_tie = RelockChain::from_history(&hist_tie, &rt.rpc, &h32(&oracle));
+    assert!(!rc_tie.is_frozen(&fx.responder_bond_op));
+
+    // Part B: Valid RelockRequest at h_tie (no Case B), then Accept at h_tie + 1 MUST be frozen/rejected by roster!
+    fx.history.push(env_at(&resp_id, h_tie, req_msg));
+    assert!(verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_tie + 100).is_ok());
+    let rc_frozen = RelockChain::from_history(&fx.history, &rt.rpc, &h32(&oracle));
+    assert!(rc_frozen.is_frozen(&fx.responder_bond_op));
+    // Roster check closure rejects frozen bond:
+    let acc_map = HashMap::from([(
+        h32(&resp_id),
+        AcceptInfo {
+            musig_key: hex::encode(fx.rostered.musig_keys[0].serialize()),
+            payout_spk: fx.rostered.payout_spks[0].to_hex_string(),
+            bond: fx.responder_bond_op.to_string(),
+            bond_scoped: h32(&s0),
+            bond_cold: h32(&cold),
+            bond_fallback: fx.responder_desc.fallback_height,
+        },
+    )]);
+    assert!(case::check_roster(
+        &fx.alerted,
+        &fx.rostered,
+        &acc_map,
+        |op| if rc_frozen.is_frozen(op) { None } else { rt.rpc.utxo(op) },
+        h_tie + 1,
+        1_000_000,
+        100,
+    ).is_err());
+}
+
+#[test]
+fn t07_withheld_and_mempool_raced_relock_both_seizable_and_double_or_unconfirmed_relock_refused() {
+    let rt = RegtestNode::start("t07");
+    let (caller, resp_id, s0, s1, s2, cold, oracle, attest, arch) = (
+        kp(61), kp(62), kp(63), kp(64), kp(60), kp(65), kp(66), kp(67), kp(68),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 71, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    let rp_pre = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_pre.ballots.len(), 1);
+    assert_eq!(rp_pre.penalties().len(), 1);
+    assert_eq!(rp_pre.penalties()[0].bond.op, fx.responder_bond_op);
+    rt.mine(145);
+
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (mut rtx, cd, req_msg) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+    ).unwrap();
+    let h_req = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h_req, req_msg));
+    let mut cosigned = HashMap::new();
+    let (d1, relocked) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &cosigned, h_req + 100).unwrap();
+    assert_eq!(d1, cd);
+    cosigned.insert(fx.responder_bond_op, rtx.compute_txid());
+    fx.history.push(env_at(&oracle, h_req, relocked));
+
+    // Double relock on same old_op (different fallback/key) refused!
+    let alt_desc = ExternalBondDescriptor {
+        fallback_height: new_desc.fallback_height + 5,
+        ..new_desc.clone()
+    };
+    let alt_tx = build_relock_tx(fx.responder_bond_op, fx.responder_bond.value, &alt_desc).unwrap();
+    assert!(verify_relock_cosign(&fx.history, &rt.rpc, &alt_tx, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    // Re-lock chaining from unconfirmed new_op (relock_tx withheld!) refused!
+    let new_op = OutPoint::new(rtx.compute_txid(), 0);
+    let desc_s2 = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s2)],
+        ..new_desc.clone()
+    };
+    let (rtx_unconf, _, req_unconf) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), new_op, &new_desc, fx.responder_bond.value, &desc_s2, &s2, None,
+    ).unwrap();
+    let mut h_unconf = fx.history.clone();
+    h_unconf.push(env_at(&resp_id, h_req + 1, req_unconf));
+    assert!(verify_relock_cosign(&h_unconf, &rt.rpc, &rtx_unconf, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    // Case 7A: Withheld relock_tx: Replay keeps BOTH op_0 and op_1 live (op_0 primary, op_1 in alternate_forfeit_due)
+    let rp_withheld = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_withheld.penalties()[0].bond.op, fx.responder_bond_op);
+    assert!(!rp_withheld.alternate_forfeit_due().is_empty(), "moved forfeiture must also be pre-authorized");
+
+    // Case 7B: Now worker broadcasts relock_tx and wins the block first -> new_op confirms, old_op spent -> moved forfeiture confirms on new_op!
+    complete_relock_witness(&fx.responder_desc, &mut rtx, &schnorr_sign(&s0, &d1), &schnorr_sign(&oracle, &d1)).unwrap();
+    rt.rpc.package(&rtx).unwrap();
+    rt.mine(1);
+    let rp_raced = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let pens = rp_raced.penalties();
+    assert_eq!(pens[0].bond.op, new_op);
+    let mut ptx = pens[0].tx.clone();
+    pens[0].bond.witness(&xo(&oracle), &mut ptx, &hex::decode(&pens[0].pre).unwrap(), &schnorr_sign(&oracle, &pens[0].digest));
+    let p_txid = rt.rpc.package(&ptx).unwrap();
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&p_txid.to_string()).is_some());
+}
+
+#[test]
+fn t08_relock_nonzero_locktime_csv_sequence_and_v2_refused() {
+    let rt = RegtestNode::start("t08");
+    let (caller, resp_id, s0, s1, cold, oracle, attest, arch) = (
+        kp(71), kp(72), kp(73), kp(74), kp(75), kp(76), kp(77), kp(78),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 81, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, false, false);
+    rt.mine(145);
+
+    let new_desc = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (good_tx, _, req_msg) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &new_desc, &s1, None,
+    ).unwrap();
+    let h_req = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h_req, req_msg));
+    let cosigned = HashMap::new();
+
+    // Non-zero lock_time refused
+    let mut bad_lt = good_tx.clone();
+    bad_lt.lock_time = bitcoin::absolute::LockTime::from_height(h_req + 5_000).unwrap();
+    assert!(verify_relock_cosign(&fx.history, &rt.rpc, &bad_lt, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    // CSV relative timelock sequence refused
+    let mut bad_seq = good_tx.clone();
+    bad_seq.input[0].sequence = Sequence::from_height(10);
+    assert!(verify_relock_cosign(&fx.history, &rt.rpc, &bad_seq, &h32(&oracle), &cosigned, h_req + 100).is_err());
+
+    // 1-output v2 refused
+    let bad_v2 = Transaction {
+        version: bitcoin::transaction::Version(2),
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn { previous_output: fx.responder_bond_op, sequence: Sequence::ENABLE_RBF_NO_LOCKTIME, ..Default::default() }],
+        output: vec![good_tx.output[0].clone()],
+    };
+    assert!(verify_relock_cosign(&fx.history, &rt.rpc, &bad_v2, &h32(&oracle), &cosigned, h_req + 100).is_err());
+}
+
+#[test]
+fn t09_two_hop_relock_preserves_case1_forfeiture_and_partial_change_to_op2_script() {
+    let rt = RegtestNode::start("t09");
+    let (caller, resp_id, s0, s1, s2, cold, oracle, attest, arch) = (
+        kp(81), kp(82), kp(83), kp(84), kp(89), kp(85), kp(86), kp(87), kp(88),
+    );
+    let mut fx = setup_closed_responder_case(&rt, 91, &caller, &resp_id, &s0, &cold, &oracle, &attest, &arch, None, true, false);
+    let rp_pre = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp_pre.ballots.len(), 1);
+    assert_eq!(rp_pre.penalties().len(), 1);
+    assert_eq!(rp_pre.penalties()[0].bond.op, fx.responder_bond_op);
+    rt.mine(145);
+
+    // Hop 1: op_0 -> op_1
+    let desc1 = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: fx.responder_desc.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (mut rtx1, _, req1) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), fx.responder_bond_op, &fx.responder_desc, fx.responder_bond.value, &desc1, &s1, None,
+    ).unwrap();
+    let h1 = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h1, req1));
+    let mut cosigned = HashMap::new();
+    let (d1, rl1) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx1, &h32(&oracle), &cosigned, h1 + 100).unwrap();
+    cosigned.insert(fx.responder_bond_op, rtx1.compute_txid());
+    fx.history.push(env_at(&oracle, h1, rl1));
+    complete_relock_witness(&fx.responder_desc, &mut rtx1, &schnorr_sign(&s0, &d1), &schnorr_sign(&oracle, &d1)).unwrap();
+    rt.rpc.package(&rtx1).unwrap();
+    rt.mine(1);
+    let op_1 = OutPoint::new(rtx1.compute_txid(), 0);
+
+    // Cooldown before Hop 2
+    rt.mine(145);
+
+    // Hop 2: op_1 -> op_2 (still inside Case 1 hold!)
+    let desc2 = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s2)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle),
+        fallback_height: desc1.fallback_height + 20_000,
+        sats: fx.responder_bond.value,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let (mut rtx2, _, req2) = prepare_relock_request(
+        &fx.history, &rt.rpc, &h32(&resp_id), op_1, &desc1, fx.responder_bond.value, &desc2, &s2, None,
+    ).unwrap();
+    let h2 = rt.rpc.height();
+    fx.history.push(env_at(&resp_id, h2, req2));
+    let (d2, rl2) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx2, &h32(&oracle), &cosigned, h2 + 100).unwrap();
+    fx.history.push(env_at(&oracle, h2, rl2));
+    complete_relock_witness(&desc1, &mut rtx2, &schnorr_sign(&s1, &d2), &schnorr_sign(&oracle, &d2)).unwrap();
+    rt.rpc.package(&rtx2).unwrap();
+    rt.mine(1);
+    let op_2 = OutPoint::new(rtx2.compute_txid(), 0);
+
+    let rc = RelockChain::from_history(&fx.history, &rt.rpc, &h32(&oracle));
+    assert_eq!(rc.root_of(&op_2), fx.responder_bond_op);
+    assert_eq!(rc.root_of(&op_1), fx.responder_bond_op);
+
+    // Partial (loser_pays) forfeiture executes on op_2 and returns remainder to op_2's NEW script!
+    let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let pens = rp.penalties();
+    assert_eq!(pens.len(), 1);
+    assert_eq!(pens[0].bond.op, op_2);
+    assert!(pens[0].amount < fx.responder_bond.value);
+    assert!(pens[0].tx.output.len() >= 2);
+    assert_eq!(pens[0].tx.output[0].script_pubkey, fx.seizure_spk);
+    assert_eq!(pens[0].tx.output[1].script_pubkey, desc2.script_pubkey().unwrap());
+    assert_eq!(pens[0].tx.output[1].value.to_sat(), fx.responder_bond.value - pens[0].amount);
+
+    let mut ptx = pens[0].tx.clone();
+    pens[0].bond.witness(&xo(&oracle), &mut ptx, &hex::decode(&pens[0].pre).unwrap(), &schnorr_sign(&oracle, &pens[0].digest));
+    let p_txid = rt.rpc.package(&ptx).unwrap();
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&p_txid.to_string()).is_some());
+    assert!(rt.rpc.confirmed_utxo(&OutPoint::new(p_txid, 1)).is_some());
+}
+
+#[test]
+fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_waived_on_oracle_rotation() {
+    let rt = RegtestNode::start("t10");
+    let (arb_id, s0, s1, cold, oracle1, oracle2, arch) = (
+        kp(91), kp(92), kp(93), kp(94), kp(95), kp(96), kp(97),
+    );
+    let reg = arb::registry_case();
+    let val = bitaid_node::sats(arb::ENTRY_BOND);
+    let tip = rt.rpc.height();
+    let desc0 = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s0)],
+        scoped_threshold: 1,
+        cold_key: h32(&cold),
+        oracle_key: h32(&oracle1),
+        fallback_height: tip + 900,
+        sats: val,
+        scoped_secret_hex: None,
+        cold_origin: None,
+    };
+    let op_e = rt.rpc.fund(&desc0.script_pubkey().unwrap(), val).unwrap();
+    let h_reg = rt.mine(1);
+
+    let entry_bond = Bond {
+        op: op_e,
+        value: val,
+        scoped: xo(&s0),
+        cold: xo(&cold),
+        fallback: desc0.fallback_height,
+        payout: p2tr_spk(&arb_id),
+    };
+    let holders = vec![h32(&arch)];
+    let hx = vec![xo(&arch)];
+    let (_, ed) = entry_bond.entry_seizure(&xo(&oracle1), &hx).unwrap();
+    let mut history = vec![
+        env_at(&arch, h_reg, Msg::Announce { role: "archivist".into(), key: h32(&arch), url: "http://127.0.0.1:7481".into() }),
+        env_at(&arb_id, h_reg, Msg::SeatOffer {
+            case_id: reg.clone(),
+            tier: 0,
+            bond: op_e.to_string(),
+            bond_scoped: h32(&s0),
+            bond_cold: h32(&cold),
+            bond_fallback: desc0.fallback_height,
+            bond_value: val,
+            payout_spk: p2tr_spk(&arb_id).to_hex_string(),
+        }),
+        env_at(&arb_id, h_reg, Msg::Forfeits {
+            case_id: reg.clone(),
+            tier: 0,
+            stake: op_e.to_string(),
+            value: val,
+            sigs: vec![hex::encode(sign_forfeit_leaf_digest(&s0, &ed))],
+            holders: holders.clone(),
+        }),
+    ];
+
+    // 1. Immediate re-lock with SAME oracle within <144 blocks -> refused by cooldown!
+    let desc_same_oracle = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        fallback_height: desc0.fallback_height + 10_000,
+        ..desc0.clone()
+    };
+    let (rtx_cd, _, req_cd) = prepare_relock_request(
+        &history, &rt.rpc, &h32(&arb_id), op_e, &desc0, val, &desc_same_oracle, &s1, None,
+    ).unwrap();
+    let h_now = rt.mine(2);
+    let mut h_cd = history.clone();
+    h_cd.push(env_at(&arb_id, h_now, req_cd));
+    let cosigned = HashMap::new();
+    let err_cd = verify_relock_cosign(&h_cd, &rt.rpc, &rtx_cd, &h32(&oracle1), &cosigned, h_now + 100).unwrap_err();
+    assert!(err_cd.contains("cooldown"), "expected cooldown refusal, got: {err_cd}");
+
+    // 2. Pool oracle_key rotation (oracle1 -> oracle2) waives cooldown, BUT missing entry_seizure is STILL refused even when idle!
+    let desc_rot = ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        oracle_key: h32(&oracle2),
+        fallback_height: desc0.fallback_height + 20_000,
+        ..desc0.clone()
+    };
+    let (mut rtx_rot, _, req_rot) = prepare_relock_request(
+        &history, &rt.rpc, &h32(&arb_id), op_e, &desc0, val, &desc_rot, &s1, None,
+    ).unwrap();
+    let bad_no_entry = match req_rot.clone() {
+        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, holders, .. } => {
+            Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, entry_seizure: None, holders }
+        }
+        _ => unreachable!(),
+    };
+    let mut h_no_entry = history.clone();
+    h_no_entry.push(env_at(&arb_id, h_now, bad_no_entry));
+    let err_es = verify_relock_cosign(&h_no_entry, &rt.rpc, &rtx_rot, &h32(&oracle2), &cosigned, h_now + 100).unwrap_err();
+    assert!(err_es.contains("entry_seizure"), "expected missing entry_seizure refusal, got: {err_es}");
+
+    // 3. Valid idle entry-bond relock with oracle rotation + moved entry_seizure -> ACCEPTED & confirmed on chain!
+    history.push(env_at(&arb_id, h_now, req_rot));
+    let (d_rot, rl_rot) = verify_relock_cosign(&history, &rt.rpc, &rtx_rot, &h32(&oracle2), &cosigned, h_now + 100).unwrap();
+    history.push(env_at(&oracle1, h_now, rl_rot));
+    complete_relock_witness(&desc0, &mut rtx_rot, &schnorr_sign(&s0, &d_rot), &schnorr_sign(&oracle1, &d_rot)).unwrap();
+    rt.rpc.package(&rtx_rot).expect("broadcast rotated entry bond relock");
+    rt.mine(1);
+    let op_e2 = OutPoint::new(rtx_rot.compute_txid(), 0);
+
+    // 4. Verify moved entry seizure targeting holding_tree(oracle2, holders, cold) confirms cleanly on chain!
+    let new_entry = Bond {
+        op: op_e2,
+        value: val,
+        scoped: xo(&s1),
+        cold: xo(&cold),
+        fallback: desc_rot.fallback_height,
+        payout: p2tr_spk(&arb_id),
+    };
+    let (mut es_tx, es_d) = new_entry.entry_seizure(&xo(&oracle2), &hx).unwrap();
+    let es_sig_hex = match &history.iter().find(|e| matches!(e.msg, Msg::RelockRequest { .. })).unwrap().msg {
+        Msg::RelockRequest { entry_seizure: Some(s), .. } => s.clone(),
+        _ => unreachable!(),
+    };
+    new_entry.witness(&xo(&oracle2), &mut es_tx, &hex::decode(&es_sig_hex).unwrap(), &schnorr_sign(&oracle2, &es_d));
+    let es_txid = rt.rpc.package(&es_tx).expect("broadcast moved entry_seizure into holding_tree(oracle2)");
+    rt.mine(1);
+    let seize_spk = p2tr_spk(&arch);
+    let (mut mv_tx, mv_d) = arb::holding_move(&xo(&oracle2), &hx, &xo(&cold), &es_tx, val, &seize_spk, None).unwrap();
+    let arch_sigs = HashMap::from([(xo(&arch), schnorr_sign(&arch, &mv_d).to_vec())]);
+    arb::holding_witness(&xo(&oracle2), &hx, &xo(&cold), &mut mv_tx, &schnorr_sign(&oracle2, &mv_d), &arch_sigs).unwrap();
+    let mv_txid = rt.rpc.package(&mv_tx).expect("move seized entry bond out of holding_tree");
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&es_txid.to_string()).is_some());
+    assert!(rt.rpc.tx_height(&mv_txid.to_string()).is_some());
+    assert!(rt.rpc.received(&seize_spk) >= val);
+}

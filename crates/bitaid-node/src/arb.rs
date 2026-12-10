@@ -645,6 +645,8 @@ pub struct Tier {
     /// seats that were drawn and put up no stake by their deadline: never drawn again for this case's
     /// later tiers (review of issue #1)
     pub nonstakers: Vec<String>,
+    /// dual-live re-locked forfeiture candidates per seat: `[(bond, oracle_key, moved_sigs), ...]`
+    pub forfeit_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Vec<String>)>>,
 }
 
 /// Checks a seat's pre-signed forfeitures: the stake is the seat's case unit, an output of at least
@@ -806,13 +808,27 @@ pub struct Replay {
     pub released: Vec<(u32, String)>,
     /// registered arbitrators who sat on none of the case's tiers: those a review could be drawn from
     pub review_pool: usize,
+    /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
+    pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
+    /// dual-live tier-0 forfeiture candidates across re-lock hops: `[ (bond, oracle, sigs), ... ]`
+    pub loser_pays_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Vec<String>)>>,
+    /// dual-live entry-bond seizure candidates across re-lock hops
+    pub entry_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, String, Vec<XOnlyPublicKey>)>>,
+}
+
+impl Replay {
+    /// Returns the oracle key governing `op` (updated across re-locks, else the case oracle).
+    pub fn bond_oracle(&self, op: &OutPoint) -> XOnlyPublicKey {
+        self.bond_oracles.get(op).copied().unwrap_or(self.oracle)
+    }
 }
 
 impl Replay {
     /// The case replayed, each seat's momentum taken from every case in the log (§10.4) and its
     /// forfeitures verified against the steps that momentum calls for.
     pub fn build(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) -> Option<Replay> {
-        let mut rp = Replay::build_core(hist, a, r, rpc)?;
+        let rc = crate::relock::RelockChain::from_history(hist, rpc, &a.oracle_key);
+        let mut rp = Replay::build_core_with_relock(hist, a, r, rpc, Some(&rc))?;
         let oracle = rp.oracle;
         // entry bonds and their seizures, pre-signed at joining under the registry case (B.1)
         let reg = registry_case();
@@ -843,9 +859,15 @@ impl Replay {
                 if b.op.to_string() == *stake
                     && sigs.first().is_some_and(|g| schnorr_ok(&b.scoped, &d, g))
                 {
-                    rp.entries
-                        .entry(e.sender.clone())
-                        .or_insert((b, sigs[0].clone(), holders));
+                    if !rp.entries.contains_key(&e.sender) {
+                        let cands = rc.active_entry_candidates(&b, oracle, &sigs[0], &holders, rpc);
+                        for (cb, co, _, _) in &cands {
+                            rp.bond_oracles.insert(cb.op, *co);
+                        }
+                        let (pb, _, psig, ph) = cands[0].clone();
+                        rp.entries.insert(e.sender.clone(), (pb, psig, ph));
+                        rp.entry_alts.insert(e.sender.clone(), cands);
+                    }
                 }
             }
         }
@@ -857,6 +879,7 @@ impl Replay {
         let seizure = rp.seizure_spk();
         let (oracle, base_fee) = (rp.oracle, rp.base_fee);
         let case_value: u64 = a.template.pots.iter().sum();
+        let mut new_oracles = Vec::new();
         for (k, t) in rp.tiers.iter_mut() {
             let fee = seat_fee(base_fee, *k);
             let heights: Vec<(String, u32)> =
@@ -876,14 +899,24 @@ impl Replay {
                 if let Some(st) = verify_forfeits(
                     b, &stake, value, &sigs, &oracle, fee, spk, &refund, max, case_value, rpc,
                 ) {
-                    t.forfeits.insert(s, (st, sigs));
+                    let cands = rc.active_forfeit_candidates(&st, oracle, &sigs, &rp.case, *k, rpc);
+                    for (cb, co, _) in &cands {
+                        new_oracles.push((cb.op, *co));
+                    }
+                    let (pb, _, psigs) = cands[0].clone();
+                    t.forfeits.insert(s.clone(), (pb, psigs));
+                    t.forfeit_alts.insert(s, cands);
                 }
             }
         }
+        for (op, co) in new_oracles {
+            rp.bond_oracles.insert(op, co);
+        }
         // units already released: a finding after their release falls on the entry bond (§10.8)
         for (k, w, b) in rp.units() {
+            let bo = rp.bond_oracle(&b.op);
             if rpc
-                .tx_height(&b.release_tx(&oracle).0.compute_txid().to_string())
+                .tx_height(&b.release_tx(&bo).0.compute_txid().to_string())
                 .is_some()
             {
                 rp.released.push((k, w));
@@ -895,6 +928,19 @@ impl Replay {
     /// The case replayed from the log without momentum: who opened each tier, the draw, fees, reveals,
     /// the commitment on chain.
     pub fn build_core(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) -> Option<Replay> {
+        let rc = crate::relock::RelockChain::from_history(hist, rpc, &a.oracle_key);
+        Self::build_core_with_relock(hist, a, r, rpc, Some(&rc))
+    }
+
+    /// Replays core case state; when `rc` is `None`, skips re-lock resolution (used by `relock.rs`
+    /// to inspect closed cases without recursion).
+    pub fn build_core_with_relock(
+        hist: &[Envelope],
+        a: &Alerted,
+        r: &Rostered,
+        rpc: &Rpc,
+        rc: Option<&crate::relock::RelockChain>,
+    ) -> Option<Replay> {
         let oracle = wire::xonly(&a.oracle_key)?;
         let case = a.case_hex.clone();
         let mut parties = vec![(a.caller.clone(), None)];
@@ -929,6 +975,9 @@ impl Replay {
             template: a.template.clone(),
             seats_n: r.seats.len(),
             attending_settled: false,
+            bond_oracles: HashMap::new(),
+            loser_pays_alts: HashMap::new(),
+            entry_alts: HashMap::new(),
         };
         let mine: Vec<&Envelope> = hist
             .iter()
@@ -976,7 +1025,17 @@ impl Replay {
                     // partial one sent first nor the order of arrival changes what the bond owes
                     let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
                     if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| schnorr_ok(&b.scoped, d, sg)) {
-                        rp.loser_pays.insert(e.sender.clone(), (b, sigs.clone()));
+                        if let Some(relock) = rc {
+                            let cands = relock.active_forfeit_candidates(&b, oracle, sigs, &case, 0, rpc);
+                            for (cb, co, _) in &cands {
+                                rp.bond_oracles.insert(cb.op, *co);
+                            }
+                            let (pb, _, psigs) = cands[0].clone();
+                            rp.loser_pays.insert(e.sender.clone(), (pb, psigs));
+                            rp.loser_pays_alts.insert(e.sender.clone(), cands);
+                        } else {
+                            rp.loser_pays.insert(e.sender.clone(), (b, sigs.clone()));
+                        }
                     }
                 }
             }
@@ -1397,7 +1456,7 @@ impl Replay {
                     && !seized.iter().any(|x| x.0 == *k && x.1 == *s)
             })
             .map(|(k, s, b)| {
-                let (tx, d) = b.release_tx(&self.oracle);
+                let (tx, d) = b.release_tx(&self.bond_oracle(&b.op));
                 (k, s, b, tx, d)
             })
             .collect()
@@ -1466,7 +1525,7 @@ impl Replay {
                     continue;
                 };
                 let amount = step * fee / 10;
-                let (tx, digest) = bond.penalty_tx(&self.oracle, amount, &spk);
+                let (tx, digest) = bond.penalty_tx(&self.bond_oracle(&bond.op), amount, &spk);
                 out.push(Penalty {
                     arbitrator: arb.clone(),
                     tier: *k,
@@ -1512,7 +1571,7 @@ impl Replay {
             let Some(w) = self.parties.get(f.seat as usize + 1).map(|p| p.0.as_str()) else { continue };
             let Some((b, pre)) = self.loser_pays.get(w) else { continue };
             let i = fault_sig_index(f.severity);
-            let (tx, digest) = fault_tx(b, &self.oracle, f.severity, &spk);
+            let (tx, digest) = fault_tx(b, &self.bond_oracle(&b.op), f.severity, &spk);
             let Some(sig) = pre.get(i).filter(|sg| schnorr_ok(&b.scoped, &digest, sg)) else { continue };
             if faulted.contains(&w) {
                 continue;
@@ -1569,7 +1628,7 @@ impl Replay {
                     let Some((b, pre)) = self.loser_pays.get(w) else {
                         continue;
                     };
-                    let (tx, digest) = no_show_forfeit_tx(b, &self.oracle, lf, caller_spk, &spk);
+                    let (tx, digest) = no_show_forfeit_tx(b, &self.bond_oracle(&b.op), lf, caller_spk, &spk);
                     let Some(sig) = pre.get(3).filter(|sg| schnorr_ok(&b.scoped, &digest, sg)) else {
                         continue;
                     };
@@ -1608,7 +1667,7 @@ impl Replay {
             if !lost || lf == 0 || self.attending_settled {
                 continue;
             }
-            let (tx, digest) = loser_pays_tx(b, &self.oracle, lf, &spk);
+            let (tx, digest) = loser_pays_tx(b, &self.bond_oracle(&b.op), lf, &spk);
             out.push(Penalty {
                 arbitrator: w.clone(),
                 tier: 0,
@@ -1980,7 +2039,7 @@ impl Replay {
             let Some(sig) = pre.len().checked_sub(2).and_then(|i| pre.get(i)) else {
                 continue;
             };
-            let (tx, digest) = bond.penalty_tx(&self.oracle, bond.value, &spk);
+            let (tx, digest) = bond.penalty_tx(&self.bond_oracle(&bond.op), bond.value, &spk);
             out.push(Penalty {
                 arbitrator: w,
                 tier: k,
@@ -2041,10 +2100,11 @@ impl Replay {
         who.into_iter()
             .filter_map(|(w, part)| {
                 let (b, pre, holders) = self.entries.get(&w)?.clone();
-                let (tx, d) = b.entry_seizure(&self.oracle, &holders)?;
-                let keep = part.map(|p| (p, b.tree(&self.oracle).script_pubkey()));
+                let bo = self.bond_oracle(&b.op);
+                let (tx, d) = b.entry_seizure(&bo, &holders)?;
+                let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
                 let (mv, d2) =
-                    holding_move(&self.oracle, &holders, &b.cold, &tx, b.value, &spk, keep)?;
+                    holding_move(&bo, &holders, &b.cold, &tx, b.value, &spk, keep)?;
                 let paid = part.map(|p| p.min(b.value)).unwrap_or(b.value);
                 Some((w, b, pre, tx, d, mv, d2, paid, holders))
             })
@@ -2314,6 +2374,115 @@ impl Replay {
                         d,
                         format!("input {i} of the review seizure's distribution"),
                     ));
+                }
+            }
+        }
+        // Dual-live re-locked entry-bond & review candidates so either old_op or moved new_op is co-signable.
+        out.extend(self.alternate_review_due(a, r));
+        out
+    }
+
+    /// Dual-live forfeiture co-sign candidates for unsettled/unconfirmed re-locked bonds
+    /// (`old_op` and `new_op` both stay co-signable until `relock_tx` confirms).
+    pub fn alternate_forfeit_due(&self) -> Vec<(bitcoin::Txid, usize, [u8; 32], String)> {
+        let Some(spk) = self.seizure_spk() else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for p in self.penalties() {
+            if p.tier == 0 {
+                let Some(cands) = self.loser_pays_alts.get(&p.arbitrator) else {
+                    continue;
+                };
+                for (cand_b, cand_oracle, _) in cands {
+                    if cand_b.op == p.bond.op {
+                        continue;
+                    }
+                    let (tx, d) = if p.step == p.bond.value && self.caller_spk.is_some() {
+                        no_show_forfeit_tx(
+                            cand_b,
+                            cand_oracle,
+                            self.loser_fee,
+                            self.caller_spk.as_ref().unwrap(),
+                            &spk,
+                        )
+                    } else if p.step > 0 {
+                        cand_b.penalty_tx(cand_oracle, p.amount, &spk)
+                    } else {
+                        loser_pays_tx(cand_b, cand_oracle, self.loser_fee, &spk)
+                    };
+                    out.push((
+                        tx.compute_txid(),
+                        0,
+                        d,
+                        format!("alternate re-locked tier-0 forfeiture of {}", crate::pre(&p.arbitrator, 8)),
+                    ));
+                }
+            } else if let Some(cands) = self.tiers.get(&p.tier).and_then(|t| t.forfeit_alts.get(&p.arbitrator)) {
+                for (cand_b, cand_oracle, _) in cands {
+                    if cand_b.op == p.bond.op {
+                        continue;
+                    }
+                    let (tx, d) = cand_b.penalty_tx(cand_oracle, p.amount, &spk);
+                    out.push((
+                        tx.compute_txid(),
+                        0,
+                        d,
+                        format!(
+                            "alternate re-locked tier-{} forfeiture of {}",
+                            p.tier,
+                            crate::pre(&p.arbitrator, 8)
+                        ),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Dual-live review whole-unit & entry-bond forfeiture candidates for re-locked bonds.
+    pub fn alternate_review_due(
+        &self,
+        _a: &Alerted,
+        _r: &Rostered,
+    ) -> Vec<(bitcoin::Txid, usize, [u8; 32], String)> {
+        let Some(spk) = self.seizure_spk() else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for (k, w) in self.overturned_voters() {
+            if self.released.iter().any(|x| x.0 == k && x.1 == w) {
+                continue;
+            }
+            if let Some(cands) = self.tiers.get(&k).and_then(|t| t.forfeit_alts.get(&w)) {
+                let primary_op = self.tiers.get(&k).and_then(|t| t.forfeits.get(&w)).map(|x| x.0.op);
+                for (cand_b, cand_oracle, _) in cands {
+                    if Some(cand_b.op) == primary_op {
+                        continue;
+                    }
+                    let (tx, d) = cand_b.penalty_tx(cand_oracle, cand_b.value, &spk);
+                    out.push((
+                        tx.compute_txid(),
+                        0,
+                        d,
+                        format!("alternate re-locked review unit forfeiture of {}", crate::pre(&w, 8)),
+                    ));
+                }
+            }
+            if let Some(ecands) = self.entry_alts.get(&w) {
+                let primary_op = self.entries.get(&w).map(|x| x.0.op);
+                for (cand_b, cand_oracle, _, cand_holders) in ecands {
+                    if Some(cand_b.op) == primary_op {
+                        continue;
+                    }
+                    if let Some((tx, d)) = cand_b.entry_seizure(cand_oracle, cand_holders) {
+                        out.push((
+                            tx.compute_txid(),
+                            0,
+                            d,
+                            format!("alternate re-locked entry seizure of {}", crate::pre(&w, 8)),
+                        ));
+                    }
                 }
             }
         }
