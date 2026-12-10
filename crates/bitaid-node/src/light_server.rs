@@ -819,8 +819,12 @@ pub fn handle_forfeit_cosign_request(
         now_secs,
         has_log_match: true,
         is_roster_commit: true,
-        has_2fa_attestation: *has_2fa_attestation,
+        // The phone's word is not a second factor: a hacked phone would just say yes. Until the
+        // Home Node verifies a signed approval from the user's 2FA device itself, it counts none,
+        // so a 2FA tier refuses the roster co-sign rather than being silently bypassed.
+        has_2fa_attestation: false,
     };
+    let _ = has_2fa_attestation;
     let decision = tracker.evaluate(policy, &cs_req);
     crate::say!(
         "{}",
