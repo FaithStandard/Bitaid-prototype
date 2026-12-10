@@ -202,6 +202,7 @@ pub mod home_policy;
 pub mod relock;
 pub mod settle;
 pub mod wire;
+pub mod withdraw;
 
 /// HTTP for the chain RPC and Blossom: `.onion` URLs go through Tor's SOCKS port (`BITAID_SOCKS`,
 /// e.g. 127.0.0.1:9150), with the name resolved by Tor; anything else is fetched directly.

@@ -86,12 +86,34 @@ write_pair_qr() {
   ONION=$(cat "$HOME_DIR/onion.txt" 2>/dev/null || true)
   PUB=$(cat "$HOME_DIR/core.pub" 2>/dev/null || true)
   ANCHOR=$(cat "$HOME_DIR/anchor.txt" 2>/dev/null || true)
+  COLD_LINE=""
+  COLD_ORIG_LINE=""
+  if [ -s "$HOME_DIR/cold_key.json" ]; then
+    COLD_META=$(python3 - "$HOME_DIR/cold_key.json" <<'PY'
+import json, re, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    pk = str(d.get("p_cold", "")).strip().lower()
+    org = str(d.get("cold_origin", "")).strip()
+    if re.fullmatch(r"[0-9a-f]{64}", pk):
+        print("COLD:" + pk)
+        if org and "\n" not in org and "\r" not in org:
+            print("ORIG:" + org)
+except Exception:
+    pass
+PY
+)
+    COLD_LINE=$(printf '%s\n' "$COLD_META" | sed -n 's/^COLD://p' | head -n 1)
+    COLD_ORIG_LINE=$(printf '%s\n' "$COLD_META" | sed -n 's/^ORIG://p' | head -n 1)
+  fi
   [ -n "$ONION" ] && [ -n "$PUB" ] || { echo "QR_FAILED: Home Core not initialized yet"; return 1; }
   {
     echo "Core peer: $ONION:7700"
     echo "Core pubkey: $PUB"
     [ -n "$TIP_SOURCES" ] && echo "Tip sources: $TIP_SOURCES"
     [ -n "$ANCHOR" ] && echo "Anchor: $ANCHOR"
+    [ -n "$COLD_LINE" ] && echo "Bond cold key: $COLD_LINE"
+    [ -n "$COLD_ORIG_LINE" ] && echo "Bond cold origin: $COLD_ORIG_LINE"
   } > "$HOME_DIR/home_light.txt"
   if command -v qrencode >/dev/null 2>&1; then
     {

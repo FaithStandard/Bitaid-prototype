@@ -742,8 +742,9 @@
       </div>
       <div id="bondDetailDrawer" style="display:none;margin-top:8px;padding:14px 16px;border-radius:14px;background:var(--card);border:1px solid var(--border);">
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
-          Responder bond floor: <strong>0.01 BTC</strong>. Hot devices (2-of-2 phone + Home Node) only sign case transactions and yearly re-locks; withdrawals and fallback recovery always require your cold key (after any 90-day post-case hold).
+          Responder bond floor: <strong>0.01 BTC</strong>. Hot devices (2-of-2 phone + Home Node) only sign case transactions; yearly re-locks, withdrawals, and fallback recovery always require your cold key (after any 90-day post-case hold).
         </div>
+        <div id="bondFallbackWarn" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:10px;font-size:12px;font-weight:600;"></div>
         <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" onclick="bondShowFundAddress()">Fund Bond (Taproot Contract)</button>
           <button class="btn btn-outline btn-sm" onclick="solicitBondReclaim()">Solicit Reclaim</button>
@@ -765,27 +766,30 @@
           </div>
         </div>
 
-        <!-- Inline top-area Reclaim Request Pop-up -->
+        <!-- Inline top-area Reclaim / Withdrawal PSBT Pop-up -->
         <div id="reclaimPopup" style="display:none;margin-top:10px;padding:12px 14px;border-radius:12px;background:var(--subtle);border:1.5px solid var(--orange);">
           <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-            <strong id="reclaimTitle" style="font-size:13px;">Solicit Bond Reclaim from Oracle</strong>
+            <strong id="reclaimTitle" style="font-size:13px;">Withdraw Bond via Cold Wallet PSBT (Oracle Co-Signed)</strong>
             <button class="link-btn" onclick="closeReclaimPopup()">Close</button>
           </div>
           <p style="font-size:12px;color:var(--muted);margin:0 0 8px;">
-            Sends a co-signature request to the Oracle pool to release your bond back to your own wallet:
-            <br/>• <strong>No cases in the last 90 days</strong> (and no open case/dispute): <strong>no delay</strong> — proceeds immediately.
-            <br/>• <strong>Worked a case recently:</strong> <strong>90-day hold counted from your last case's close</strong> (not from today's request), extended only while a retroactive audit is open.
+            Step 1 builds a withdrawal PSBT and requests the Oracle pool's co-signature (subject to no open case/review and any 90-day post-case hold). Step 2 you sign with your cold wallet (Sparrow or Bitcoin Core). Step 3 broadcasts the finalized transaction.
           </p>
-          <div class="kv" style="background:var(--card);margin-bottom:8px;">
+          <div style="display:grid;grid-template-columns:1fr 140px;gap:8px;margin-bottom:8px;">
             <div>
-              <div class="kv-k">Destination (derived from your cold-wallet payout account)</div>
-              <div class="kv-v" id="reclaimDestAddr" style="color:var(--orange);">Account #0 · next unused index (verify in your wallet)</div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Destination address (from your own wallet)</label>
+              <input id="withdrawDestInput" type="text" placeholder="Destination address (bc1… / tb1… / bcrt1…)" style="width:100%;font-family:var(--mono);font-size:12px;" />
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Miner fee (sats)</label>
+              <input id="withdrawFeeInput" type="number" min="200" max="500000" value="500" style="width:100%;font-family:var(--mono);font-size:12px;" />
             </div>
           </div>
-          <div id="reclaimAnimWrap" style="display:none;">
+          <div id="reclaimDestAddr" style="font-size:11px;color:var(--muted);margin-bottom:8px;">Account #0 · next unused index</div>
+          <div id="reclaimAnimWrap" style="display:none;margin-bottom:8px;">
             <div class="row" style="justify-content:space-between;font-size:11px;color:var(--muted);">
               <span>Home Node</span>
-              <span id="reclaimStageTxt" style="font-weight:700;color:var(--orange);">Sending reclaim request to Oracle…</span>
+              <span id="reclaimStageTxt" style="font-weight:700;color:var(--orange);">Requesting Oracle co-signature…</span>
               <span>Oracle Pool</span>
             </div>
             <div class="reclaim-track">
@@ -793,12 +797,30 @@
               <div id="reclaimPkt" class="reclaim-pkt">✉ →</div>
             </div>
           </div>
-          <div id="reclaimDoneBox" style="display:none;padding:8px 10px;border-radius:10px;background:rgba(24,214,90,0.12);border:1px solid rgba(24,214,90,0.45);font-size:12px;color:var(--green);font-weight:700;margin-bottom:8px;">
-            ✓ Reclaim request sent to Oracle — will release to your derived cold-wallet address once clear of any active case or 90-day post-case hold.
-          </div>
-          <div class="row" style="gap:8px;">
-            <button class="btn btn-primary btn-sm" id="reclaimSendBtn" onclick="sendReclaimRequest()">Send Reclaim Request to Oracle</button>
+          <div id="reclaimDoneBox" style="display:none;padding:8px 10px;border-radius:10px;background:rgba(24,214,90,0.12);border:1px solid rgba(24,214,90,0.45);font-size:12px;color:var(--green);font-weight:700;margin-bottom:8px;"></div>
+          <div class="row" style="gap:8px;margin-bottom:10px;">
+            <button class="btn btn-primary btn-sm" id="reclaimSendBtn" onclick="sendReclaimRequest()">1. Request Oracle Co-Signed PSBT</button>
             <button class="btn btn-outline btn-sm" onclick="closeReclaimPopup()">Dismiss</button>
+          </div>
+
+          <div id="withdrawPsbtStep2" style="display:none;border-top:1px solid var(--border);padding-top:10px;margin-top:8px;">
+            <div style="font-size:12px;font-weight:700;margin-bottom:4px;">2. Sign with your cold wallet (Sparrow / Bitcoin Core / Hardware Wallet)</div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">
+              Open this PSBT in Sparrow (<em>File → Open Transaction</em>) or Bitcoin Core (<code>walletprocesspsbt</code>), sign with your cold key, then export or copy the signed base64 PSBT below.
+            </div>
+            <textarea id="withdrawUnsignedPsbt" readonly rows="3" style="width:100%;font-family:var(--mono);font-size:11px;margin-bottom:6px;"></textarea>
+            <div class="row" style="gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+              <button class="btn btn-outline btn-sm" onclick="copyText('withdrawUnsignedPsbt')">Copy PSBT</button>
+              <button class="btn btn-outline btn-sm" onclick="downloadWithdrawPsbt()">Download .psbt</button>
+            </div>
+
+            <div style="font-size:12px;font-weight:700;margin-bottom:4px;">3. Paste or upload your cold-signed PSBT &amp; Broadcast</div>
+            <textarea id="withdrawSignedPsbt" rows="3" placeholder="Paste cold-signed base64 PSBT (cHNidP8…)" style="width:100%;font-family:var(--mono);font-size:11px;margin-bottom:6px;"></textarea>
+            <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;">
+              <input type="file" id="withdrawSignedFile" accept=".psbt,.txt" onchange="loadSignedPsbtFile(this)" style="font-size:11px;" />
+              <button class="btn btn-primary btn-sm" id="withdrawBroadcastBtn" onclick="broadcastSignedPsbt()">3. Finalize &amp; Broadcast Withdrawal</button>
+            </div>
+            <div id="withdrawTxResult" style="display:none;margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(24,214,90,0.12);border:1px solid rgba(24,214,90,0.45);font-size:12px;color:var(--green);font-weight:700;font-family:var(--mono);"></div>
           </div>
         </div>
       </div>
@@ -1521,7 +1543,7 @@ async function refreshExternalBondStatus(toastOnMissing) {
     const floor = wizRole === 'arbitrator' ? 0.1 : 0.01;
     const amtEl = document.getElementById('dBondAmount');
     const stEl = document.getElementById('dBondState');
-    const dotEl = document.getElementById('bondBarDot');
+    const warnEl = document.getElementById('bondFallbackWarn');
     const addrEl = document.getElementById('bondFundAddr');
     const metaEl = document.getElementById('bondContractMeta');
     const fbBox = document.getElementById('bondFallbackDescBox');
@@ -1529,10 +1551,19 @@ async function refreshExternalBondStatus(toastOnMissing) {
 
     const confBtc = Number(b.confirmed_btc || 0);
     const unconfBtc = Number(b.unconfirmed_btc || 0);
+    const fbs = b.fallback_status || {};
     if (amtEl) amtEl.textContent = `${confBtc.toFixed(4)} BTC`;
     if (confBtc >= floor) {
-      if (dotEl) dotEl.className = 'dot on';
-      if (stEl) stEl.textContent = `· Confirmed on-chain · Idle: not at stake`;
+      if (dotEl) dotEl.className = fbs.expired_for_new_cases ? 'dot off' : (fbs.relock_recommended ? 'dot warn' : 'dot on');
+      if (stEl) {
+        if (fbs.active && fbs.expired_for_new_cases) {
+          stEl.textContent = `· Re-lock required before new cases (cutoff block #${fbs.cutoff_height})`;
+        } else if (fbs.active && fbs.relock_recommended) {
+          stEl.textContent = `· Confirmed · Re-lock soon (${fbs.days_until_cutoff}d / ${fbs.blocks_until_cutoff} blk left)`;
+        } else {
+          stEl.textContent = `· Confirmed on-chain · Idle: not at stake`;
+        }
+      }
     } else if (unconfBtc > 0) {
       if (dotEl) dotEl.className = 'dot warn';
       if (stEl) stEl.textContent = `· +${unconfBtc.toFixed(4)} BTC unconfirmed (0/1) — waiting for 1 block`;
@@ -1541,22 +1572,43 @@ async function refreshExternalBondStatus(toastOnMissing) {
       if (stEl) stEl.textContent = `· Needs funding (${floor} BTC floor)`;
     }
 
+    if (warnEl) {
+      if (fbs.active && fbs.expired_for_new_cases) {
+        warnEl.style.display = 'block';
+        warnEl.style.background = 'rgba(239,68,68,0.12)';
+        warnEl.style.border = '1px solid rgba(239,68,68,0.45)';
+        warnEl.style.color = '#fca5a5';
+        warnEl.textContent = `Past 90-day pre-fallback cutoff (block #${fbs.cutoff_height}): peers will refuse new cases on this bond until you sign a cold-wallet re-lock PSBT.`;
+      } else if (fbs.active && fbs.relock_recommended) {
+        warnEl.style.display = 'block';
+        warnEl.style.background = 'rgba(247,147,26,0.12)';
+        warnEl.style.border = '1px solid rgba(247,147,26,0.45)';
+        warnEl.style.color = '#fdba74';
+        warnEl.textContent = `Annual re-lock due soon: ${fbs.days_until_cutoff} days (${fbs.blocks_until_cutoff} blocks) until block #${fbs.cutoff_height} cutoff. Connect your cold wallet to sign a re-lock PSBT.`;
+      } else {
+        warnEl.style.display = 'none';
+      }
+    }
+
     if (addrEl) {
       addrEl.textContent = b.address || 'Waiting for paired phone + payout xpub + pool Oracle key';
     }
     if (metaEl) {
       const pHome = b.p_home ? `${b.p_home.slice(0, 14)}…` : 'not ready';
       const pPhone = b.p_phone ? `${b.p_phone.slice(0, 14)}…` : 'pair phone in Step 4';
-      const pCold = b.p_cold ? `${b.p_cold.slice(0, 14)}…` : 'set own-wallet xpub in Step 6';
+      const pCold = b.p_cold ? `${b.p_cold.slice(0, 14)}… (${b.cold_branch || '2/0'})` : 'set own-wallet xpub in Step 6';
       const pOracle = b.p_oracle ? `${b.p_oracle.slice(0, 14)}…` : 'connect to a pool';
-      const fb = b.fallback_height ? `block #${b.fallback_height}` : 'pending';
+      const fb = b.fallback_height
+        ? `block #${b.fallback_height}${fbs.active ? ` (${fbs.days_until_cutoff}d until #${fbs.cutoff_height} cutoff)` : ''}`
+        : 'pending';
       metaEl.textContent =
         `Policy: KeyPolicy::threshold(2, [P_phone, P_home]) + P_oracle (tapscript, no MuSig2)\n` +
-        `P_home:   ${pHome}\n` +
-        `P_phone:  ${pPhone}\n` +
-        `P_cold:   ${pCold}\n` +
-        `P_oracle: ${pOracle}\n` +
-        `Fallback: ${fb}`;
+        `P_home:      ${pHome}\n` +
+        `P_phone:     ${pPhone}\n` +
+        `P_cold:      ${pCold}\n` +
+        (b.cold_origin ? `Cold origin: ${b.cold_origin}\n` : '') +
+        `P_oracle:    ${pOracle}\n` +
+        `Fallback:    ${fb}`;
     }
     if (fbBox && fbEl) {
       if (b.fallback_descriptor) {
@@ -1580,22 +1632,28 @@ function solicitBondReclaim() {
   pop.style.display = 'block';
   document.getElementById('reclaimAnimWrap').style.display = 'none';
   document.getElementById('reclaimDoneBox').style.display = 'none';
+  document.getElementById('withdrawPsbtStep2').style.display = 'none';
+  document.getElementById('withdrawTxResult').style.display = 'none';
   document.getElementById('reclaimSendBtn').disabled = false;
-  document.getElementById('reclaimSendBtn').textContent = 'Send Reclaim Request to Oracle';
+  document.getElementById('reclaimSendBtn').textContent = '1. Request Oracle Co-Signed PSBT';
   const fill = document.getElementById('reclaimFill');
   const pkt = document.getElementById('reclaimPkt');
   fill.className = 'reclaim-fill';
   fill.style.width = '0%';
   pkt.className = 'reclaim-pkt';
   pkt.textContent = '✉ →';
+  const destInput = document.getElementById('withdrawDestInput');
   const dest = document.getElementById('reclaimDestAddr');
+  if (destInput && !destInput.value && lastPayoutMeta.next_address) {
+    destInput.value = lastPayoutMeta.next_address;
+  }
   if (dest) {
     if (lastPayoutMeta.next_address) {
-      dest.textContent = `${lastPayoutMeta.next_address} (Account #${lastPayoutMeta.account_index} · index #${lastPayoutMeta.next_index} — verify in Sparrow / cold wallet)`;
+      dest.textContent = `Derived payout address: ${lastPayoutMeta.next_address} (Account #${lastPayoutMeta.account_index} · index #${lastPayoutMeta.next_index})`;
     } else if (lastPayoutMeta.has_descriptor) {
-      dest.textContent = `Own wallet · Account #${lastPayoutMeta.account_index} · fresh unused index #${lastPayoutMeta.next_index} (start Bitcoin Core to preview address)`;
+      dest.textContent = `Own wallet · Account #${lastPayoutMeta.account_index} · index #${lastPayoutMeta.next_index}`;
     } else {
-      dest.textContent = 'No payout descriptor set yet — paste your Sparrow / cold-wallet xpub descriptor in Step 6 first';
+      dest.textContent = 'Enter a destination address from your cold wallet above (or save your payout xpub first).';
     }
   }
 }
@@ -1612,49 +1670,125 @@ async function sendReclaimRequest() {
   const pkt = document.getElementById('reclaimPkt');
   const stage = document.getElementById('reclaimStageTxt');
   const doneBox = document.getElementById('reclaimDoneBox');
+  const step2 = document.getElementById('withdrawPsbtStep2');
+  const dest = (document.getElementById('withdrawDestInput')?.value || '').trim();
+  const feeSats = parseInt(document.getElementById('withdrawFeeInput')?.value || '500', 10) || 500;
   btn.disabled = true;
-  btn.textContent = 'Requesting Oracle…';
+  btn.textContent = 'Requesting Oracle PSBT…';
   wrap.style.display = 'block';
   doneBox.style.display = 'none';
-  stage.textContent = 'Sending reclaim request to Oracle…';
+  step2.style.display = 'none';
+  stage.textContent = 'Anchoring WithdrawalRequest & collecting Oracle FROST co-signature…';
   stage.style.color = 'var(--orange)';
-  // Trigger left-to-right packet + progress animation on next frame
   requestAnimationFrame(() => {
     fill.style.width = '75%';
     pkt.classList.add('sent');
   });
   try {
-    const res = await fetch('/api/home/bond/reclaim', {
+    const res = await fetch('/api/home/bond/withdraw/psbt', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ role: wizRole }),
+      body: JSON.stringify({ role: wizRole, dest, fee_sats: feeSats, kind: 'bond' }),
     });
     const d = await res.json().catch(() => ({ ok: false, message: 'Bad response' }));
-    setTimeout(() => {
-      if (d.ok) {
-        fill.style.width = '100%';
-        fill.classList.add('done');
-        pkt.textContent = '✓';
-        stage.textContent = 'Delivered to Oracle pool ✓';
-        stage.style.color = 'var(--green)';
-        doneBox.textContent = '✓ ' + (d.message || 'Reclaim request sent to Oracle.');
-        doneBox.style.display = 'block';
-        btn.textContent = 'Request Submitted ✓';
-        showToast('Bond reclaim request submitted to Oracle');
-        fetchHomeLogs();
-      } else {
-        fill.style.width = '0%';
-        pkt.classList.remove('sent');
-        stage.textContent = d.message || 'Reclaim request failed';
-        stage.style.color = 'var(--red)';
-        btn.disabled = false;
-        btn.textContent = 'Retry Reclaim Request';
-        showToast(d.message || 'Reclaim request failed');
-      }
-    }, 850);
+    if (d.ok && d.psbt_b64) {
+      fill.style.width = '100%';
+      fill.classList.add('done');
+      pkt.textContent = '✓';
+      stage.textContent = 'Oracle co-signature received ✓';
+      stage.style.color = 'var(--green)';
+      doneBox.textContent = `✓ Oracle co-signed PSBT ready (${d.amount_sats} sats → ${d.dest}, txid ${d.txid}). Bond is now frozen on-chain.`;
+      doneBox.style.display = 'block';
+      document.getElementById('withdrawUnsignedPsbt').value = d.psbt_b64;
+      step2.style.display = 'block';
+      btn.disabled = false;
+      btn.textContent = '1. Request Oracle Co-Signed PSBT';
+      showToast('Oracle co-signed PSBT ready — sign with your cold wallet');
+      fetchHomeLogs();
+    } else {
+      fill.style.width = '0%';
+      pkt.classList.remove('sent');
+      stage.textContent = d.message || 'Oracle refused withdrawal PSBT';
+      stage.style.color = 'var(--red)';
+      btn.disabled = false;
+      btn.textContent = 'Retry PSBT Request';
+      showToast(d.message || 'Withdrawal PSBT request refused');
+    }
   } catch (_) {
     btn.disabled = false;
-    btn.textContent = 'Retry Reclaim Request';
+    btn.textContent = 'Retry PSBT Request';
+    showToast('Could not reach Home Node backend');
+  }
+}
+
+function downloadWithdrawPsbt() {
+  const b64 = (document.getElementById('withdrawUnsignedPsbt')?.value || '').trim();
+  if (!b64) return;
+  const raw = atob(b64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  const blob = new Blob([bytes], { type: 'application/octet-stream' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'bitaid-withdraw-oracle.psbt';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function loadSignedPsbtFile(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const buf = new Uint8Array(reader.result);
+    if (buf.length >= 5 && buf[0] === 0x70 && buf[1] === 0x73 && buf[2] === 0x62 && buf[3] === 0x74) {
+      let bin = '';
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      document.getElementById('withdrawSignedPsbt').value = btoa(bin);
+    } else {
+      document.getElementById('withdrawSignedPsbt').value = new TextDecoder().decode(buf).trim();
+    }
+    showToast('Loaded signed PSBT file');
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+async function broadcastSignedPsbt() {
+  const btn = document.getElementById('withdrawBroadcastBtn');
+  const outBox = document.getElementById('withdrawTxResult');
+  const psbtB64 = (document.getElementById('withdrawSignedPsbt')?.value || '').trim();
+  if (!psbtB64) {
+    showToast('Paste or upload your cold-signed PSBT first');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = 'Finalizing & Broadcasting…';
+  outBox.style.display = 'none';
+  try {
+    const res = await fetch('/api/home/bond/withdraw/broadcast', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ psbt_b64: psbtB64, kind: 'bond' }),
+    });
+    const d = await res.json().catch(() => ({ ok: false, message: 'Bad response' }));
+    if (d.ok) {
+      outBox.style.color = 'var(--green)';
+      outBox.textContent = `✓ Broadcast cleanly! txid: ${d.txid}`;
+      outBox.style.display = 'block';
+      btn.textContent = 'Broadcast Complete ✓';
+      showToast('Withdrawal transaction broadcast!');
+      fetchHomeLogs();
+    } else {
+      outBox.style.display = 'block';
+      outBox.style.color = 'var(--red)';
+      outBox.textContent = `✗ ${d.message || 'Broadcast failed'}`;
+      btn.disabled = false;
+      btn.textContent = 'Retry Finalize & Broadcast';
+      showToast(d.message || 'Broadcast failed');
+    }
+  } catch (_) {
+    btn.disabled = false;
+    btn.textContent = 'Retry Finalize & Broadcast';
     showToast('Could not reach Home Node backend');
   }
 }
@@ -2046,13 +2180,6 @@ async function fetchHomeStatus() {
     document.getElementById('tBtcDot').className = 'dot ' + (s.bitcoind_ok && !s.ibd ? 'on' : (s.bitcoind_ok ? 'warn' : ''));
     document.getElementById('tBtcVal').textContent = s.bitcoind_ok ? (s.ibd ? 'Syncing…' : `Block #${s.blocks}`) : 'Offline';
     document.getElementById('tBtcSub').textContent = s.bitcoind_ok ? `${s.chain} · verified by your own node` : 'Connect Bitcoin Core';
-    const isReg = (s.chain === 'regtest' || s.configured_chain === 'regtest');
-    const bAf = document.getElementById('btnRegtestAutofund');
-    const bMn = document.getElementById('btnRegtestMine');
-    const bSh = document.getElementById('regtestSparrowHint');
-    if (bAf) bAf.style.display = isReg ? 'inline-flex' : 'none';
-    if (bMn) bMn.style.display = isReg ? 'inline-flex' : 'none';
-    if (bSh) bSh.style.display = isReg ? 'block' : 'none';
 
     document.getElementById('tTorDot').className = 'dot ' + (s.tor_running && s.onion ? 'on' : '');
     document.getElementById('tTorVal').textContent = s.tor_running && s.onion ? 'Reachable' : 'Offline';

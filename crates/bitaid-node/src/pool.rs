@@ -16,9 +16,11 @@ use bitaid_oracle::attest::{self, Share};
 use bitaid_oracle::conv;
 use bitaid_oracle::keygen::{MemberKey, PoolPublic};
 use bitaid_oracle::nonces::{self, Batch, BatchPublic, Commitments};
+use bitcoin::{OutPoint, Txid};
 use frost_secp256k1_tr as frost;
 use musig2::secp::{Point, Scalar};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 /// What a non-member needs: the pool key, every member's identity, and the nonce batch's public side.
@@ -664,6 +666,138 @@ fn spent_path(key: &MemberKey) -> String {
     format!("{dir}/spent_{}_{}.txt", &hex::encode(key.xonly())[..16], key.id)
 }
 
+/// Where a pool member persists co-signed bond/funding exits (`relock` / `withdraw`) so a restart
+/// cannot co-sign a conflicting exit on an already co-signed outpoint.
+pub fn exit_store_path(cosign_key: &MemberKey) -> String {
+    let dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
+        format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into()))
+    });
+    let _ = std::fs::create_dir_all(&dir);
+    format!("{dir}/exits_{}_{}.txt", &hex::encode(cosign_key.xonly())[..16], cosign_key.id)
+}
+
+/// Persistent append-only log of outpoints for which this pool member has already issued a FROST
+/// exit commitment (`relock` or `withdraw`). Written and `fsync`ed BEFORE emitting any `PoolCommit`
+/// or `Relocked`/`WithdrawalAuth` message, failing closed if the file cannot be read or parsed.
+#[derive(Debug, Clone)]
+pub struct ExitStore {
+    path: String,
+    pub relocked: HashMap<OutPoint, Txid>,
+    pub withdrawn: HashMap<OutPoint, Txid>,
+}
+
+impl ExitStore {
+    pub fn open(cosign_key: &MemberKey) -> Result<Self, String> {
+        Self::open_path(exit_store_path(cosign_key))
+    }
+
+    pub fn open_path(path: String) -> Result<Self, String> {
+        let mut relocked: HashMap<OutPoint, Txid> = HashMap::new();
+        let mut withdrawn: HashMap<OutPoint, Txid> = HashMap::new();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read pool exit store {path}: {e}")),
+        };
+        if let Some(raw) = raw {
+            for (idx, line) in raw.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let kind = parts.next().ok_or_else(|| format!("{path}:{}: missing kind", idx + 1))?;
+                let op_s = parts.next().ok_or_else(|| format!("{path}:{}: missing outpoint", idx + 1))?;
+                let tx_s = parts.next().ok_or_else(|| format!("{path}:{}: missing txid", idx + 1))?;
+                if parts.next().is_some() {
+                    return Err(format!("{path}:{}: unexpected trailing tokens", idx + 1));
+                }
+                let op = OutPoint::from_str(op_s)
+                    .map_err(|e| format!("{path}:{}: bad outpoint {op_s}: {e}", idx + 1))?;
+                let txid = Txid::from_str(tx_s)
+                    .map_err(|e| format!("{path}:{}: bad txid {tx_s}: {e}", idx + 1))?;
+                match kind {
+                    "relock" => {
+                        if withdrawn.contains_key(&op) {
+                            return Err(format!("{path}:{}: outpoint {op} both withdrawn and relocked", idx + 1));
+                        }
+                        if let Some(prev) = relocked.get(&op) {
+                            if *prev != txid {
+                                return Err(format!("{path}:{}: conflicting relock txid for {op}", idx + 1));
+                            }
+                        } else {
+                            relocked.insert(op, txid);
+                        }
+                    }
+                    "withdraw" => {
+                        if relocked.contains_key(&op) {
+                            return Err(format!("{path}:{}: outpoint {op} both relocked and withdrawn", idx + 1));
+                        }
+                        withdrawn.insert(op, txid);
+                    }
+                    _ => return Err(format!("{path}:{}: unknown exit kind {kind}", idx + 1)),
+                }
+            }
+        }
+        Ok(Self {
+            path,
+            relocked,
+            withdrawn,
+        })
+    }
+
+    fn append_sync(&self, kind: &str, op: OutPoint, txid: Txid) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = std::path::Path::new(&self.path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("cannot open pool exit store {}: {e}", self.path))?;
+        let line = format!("{kind} {op} {txid}\n");
+        f.write_all(line.as_bytes())
+            .map_err(|e| format!("cannot write pool exit store {}: {e}", self.path))?;
+        f.sync_all()
+            .map_err(|e| format!("cannot fsync pool exit store {}: {e}", self.path))?;
+        Ok(())
+    }
+
+    /// Persists a co-signed re-lock `(old_op -> txid)` with `fsync`. Refuses conflicting txids or
+    /// any outpoint previously authorized for withdrawal.
+    pub fn record_relock(&mut self, old_op: OutPoint, txid: Txid) -> Result<(), String> {
+        if self.withdrawn.contains_key(&old_op) {
+            return Err("oracle already authorized a withdrawal for old_op".into());
+        }
+        if let Some(prev) = self.relocked.get(&old_op) {
+            if *prev != txid {
+                return Err("oracle already co-signed another re-lock for old_op".into());
+            }
+            return Ok(());
+        }
+        self.append_sync("relock", old_op, txid)?;
+        self.relocked.insert(old_op, txid);
+        Ok(())
+    }
+
+    /// Persists a co-signed withdrawal `(op -> txid)` with `fsync`. Refuses any outpoint already
+    /// co-signed for re-lock; permits additional RBF replacement withdrawal txids on the same `op`.
+    pub fn record_withdraw(&mut self, op: OutPoint, txid: Txid) -> Result<(), String> {
+        if self.relocked.contains_key(&op) {
+            return Err("oracle already co-signed a re-lock for op".into());
+        }
+        if self.withdrawn.get(&op) == Some(&txid) {
+            return Ok(());
+        }
+        self.append_sync("withdraw", op, txid)?;
+        self.withdrawn.insert(op, txid);
+        Ok(())
+    }
+}
+
 impl Member {
     /// This member's FROST commitment for a co-signing session, after checking what it will sign.
     pub fn commit(&self) -> (frost::round1::SigningNonces, String) {
@@ -1134,4 +1268,56 @@ pub fn attestations(
         }
     }
     (done, notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::Hash;
+
+    fn op(byte: u8) -> OutPoint {
+        OutPoint::new(Txid::from_raw_hash(Hash::from_byte_array([byte; 32])), 0)
+    }
+
+    fn tx(byte: u8) -> Txid {
+        Txid::from_raw_hash(Hash::from_byte_array([byte; 32]))
+    }
+
+    #[test]
+    fn exit_store_persists_relock_and_withdraw_exclusively() {
+        let dir = std::env::temp_dir().join(format!("bitaid_exit_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("exits_test.txt").to_string_lossy().to_string();
+
+        let mut store = ExitStore::open_path(path.clone()).unwrap();
+        let o1 = op(1);
+        let o2 = op(2);
+        let t1 = tx(10);
+        let t2 = tx(11);
+        let t3 = tx(12);
+        let t4 = tx(13);
+
+        store.record_relock(o1, t1).unwrap();
+        // Idempotent repeat of same relock txid succeeds.
+        store.record_relock(o1, t1).unwrap();
+        // Conflicting relock txid or withdrawal on same outpoint fails.
+        assert!(store.record_relock(o1, t2).is_err());
+        assert!(store.record_withdraw(o1, t2).is_err());
+
+        // Withdrawal allows RBF replacement txid on same outpoint, blocks relock.
+        store.record_withdraw(o2, t3).unwrap();
+        store.record_withdraw(o2, t4).unwrap();
+        assert!(store.record_relock(o2, t1).is_err());
+
+        // Reload from disk and verify identical enforcement across restart.
+        let mut reloaded = ExitStore::open_path(path).unwrap();
+        assert_eq!(reloaded.relocked.get(&o1), Some(&t1));
+        assert_eq!(reloaded.withdrawn.get(&o2), Some(&t4));
+        assert!(reloaded.record_relock(o1, t2).is_err());
+        assert!(reloaded.record_withdraw(o1, t2).is_err());
+        assert!(reloaded.record_relock(o2, t1).is_err());
+        reloaded.record_withdraw(o2, tx(14)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

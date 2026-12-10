@@ -97,6 +97,8 @@ data class AppFormState(
     val coreKey: String = "",
     val tipSources: String = "",
     val anchor: String = "",
+    val bondColdKey: String = "",
+    val bondColdOrigin: String = "",
     val wallet: String = "w",
     val pool: String = "bitaid",
     val satScale: String = "1",
@@ -2177,6 +2179,12 @@ private fun SettingsTabBody(
         }
         PlainField("Starting block (optional)", "Recent block trusted as starting point (height:hash).", form.anchor) {
             onFormChange(form.copy(anchor = it))
+        }
+        PlainField("Bond cold key (from Home Node /2/0)", "64-hex un-tweaked x-only pubkey for unilateral fallback & withdrawal.", form.bondColdKey) {
+            onFormChange(form.copy(bondColdKey = it))
+        }
+        PlainField("Bond cold origin (optional)", "BIP-32 origin e.g. [deadbeef/84'/1'/0'/2/0].", form.bondColdOrigin) {
+            onFormChange(form.copy(bondColdOrigin = it))
         }
         if (phonePubkeyHex.length == 64) {
             HorizontalDivider(color = BitaidBorder)

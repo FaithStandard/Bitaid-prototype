@@ -105,6 +105,8 @@ class BitaidService : Service() {
         val coreKey: String,
         val tipSources: String,
         val anchor: String,
+        val bondColdKey: String = "",
+        val bondColdOrigin: String = "",
         val wallet: String,
         val pool: String,
         val satScale: String,
@@ -171,6 +173,8 @@ class BitaidService : Service() {
                     coreKey = intent.getStringExtra(EXTRA_CORE_KEY) ?: "",
                     tipSources = intent.getStringExtra(EXTRA_TIP_SOURCES) ?: "",
                     anchor = intent.getStringExtra(EXTRA_ANCHOR) ?: "",
+                    bondColdKey = intent.getStringExtra(EXTRA_BOND_COLD_KEY) ?: "",
+                    bondColdOrigin = intent.getStringExtra(EXTRA_BOND_COLD_ORIGIN) ?: "",
                     wallet = intent.getStringExtra(EXTRA_WALLET) ?: "w",
                     pool = intent.getStringExtra(EXTRA_POOL) ?: "bitaid",
                     satScale = intent.getStringExtra(EXTRA_SAT_SCALE) ?: "1",
@@ -335,6 +339,12 @@ class BitaidService : Service() {
             if (restoredAfterBoot) put("BITAID_NO_AUTO_FUND", "1")
             put("BITAID_SAT_SCALE", cfg.satScale.ifBlank { "1" })
             put("BITAID_TIME_SCALE", cfg.timeScale.ifBlank { "1" })
+            if (cfg.bondColdKey.isNotBlank()) {
+                put("BITAID_BOND_COLD_KEY", cfg.bondColdKey.trim())
+            }
+            if (cfg.bondColdOrigin.isNotBlank()) {
+                put("BITAID_BOND_COLD_ORIGIN", cfg.bondColdOrigin.trim())
+            }
             if (cfg.coreKey.isNotBlank()) {
                 put("BITAID_CHAIN", "core")
                 put("BITAID_CORE_KEY", cfg.coreKey.trim())
@@ -342,6 +352,9 @@ class BitaidService : Service() {
                     .getBoolean("phone_paired", false)
                 if (isPairedHome) {
                     put("BITAID_OWN_CORE", "1")
+                    if (cfg.bondColdKey.isNotBlank()) {
+                        put("BITAID_BOND_HOME_KEY", cfg.coreKey.trim())
+                    }
                 }
                 if (cfg.peerOnion.isNotBlank()) {
                     put("BITAID_CORE_PEER", cfg.peerOnion.trim())
@@ -808,6 +821,8 @@ class BitaidService : Service() {
             put("core_key", cfg.coreKey)
             put("tip_sources", cfg.tipSources)
             put("anchor", cfg.anchor)
+            put("bond_cold_key", cfg.bondColdKey)
+            put("bond_cold_origin", cfg.bondColdOrigin)
             put("wallet", cfg.wallet)
             put("pool", cfg.pool)
             put("sat_scale", cfg.satScale)
@@ -1480,6 +1495,8 @@ class BitaidService : Service() {
         const val EXTRA_CORE_KEY = "core_key"
         const val EXTRA_TIP_SOURCES = "tip_sources"
         const val EXTRA_ANCHOR = "anchor"
+        const val EXTRA_BOND_COLD_KEY = "bond_cold_key"
+        const val EXTRA_BOND_COLD_ORIGIN = "bond_cold_origin"
         const val EXTRA_WALLET = "wallet"
         const val EXTRA_POOL = "pool"
         const val EXTRA_SAT_SCALE = "sat_scale"

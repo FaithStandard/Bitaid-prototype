@@ -8,6 +8,7 @@
 //! (ECDH + ChaCha20-Poly1305), so relays see only case tags and ciphertext.
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bitaid_core::hashes::tagged;
+use bitaid_core::scripts::KeyPolicy;
 use bitcoin::secp256k1::{
     ecdh::SharedSecret, schnorr, Keypair, Message, Parity, PublicKey, Secp256k1, SecretKey,
     XOnlyPublicKey,
@@ -15,10 +16,47 @@ use bitcoin::secp256k1::{
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub const VERSION: u8 = 1;
 
 pub type Hex32 = String;
+
+/// Builds a [`KeyPolicy`] from a bond's primary scoped key and optional multi-device policy fields.
+/// When `keys` is empty (legacy 1-of-1 wire messages), returns a single-key policy `[bond_scoped]`.
+/// When non-empty, requires `keys[0]` to equal `bond_scoped`, all keys distinct, and `1 <= t <= n`.
+pub fn bond_policy_from_fields(
+    bond_scoped: &str,
+    keys: &[String],
+    threshold: Option<u8>,
+) -> Option<KeyPolicy> {
+    let primary = xonly(bond_scoped)?;
+    if keys.is_empty() {
+        if let Some(t) = threshold {
+            if t != 1 {
+                return None;
+            }
+        }
+        return Some(KeyPolicy::single(primary));
+    }
+    let mut devices = Vec::with_capacity(keys.len());
+    let mut seen = HashSet::with_capacity(keys.len());
+    for k in keys {
+        let x = xonly(k)?;
+        if !seen.insert(x) {
+            return None;
+        }
+        devices.push(x);
+    }
+    if devices[0] != primary {
+        return None;
+    }
+    let t = threshold.map(usize::from).unwrap_or(devices.len());
+    if t == 0 || t > devices.len() {
+        return None;
+    }
+    Some(KeyPolicy::of(t, devices))
+}
 
 fn default_true() -> bool {
     true
@@ -198,6 +236,13 @@ pub struct RelockBondDesc {
     pub fallback_height: u32,
 }
 
+/// Kind of Taproot output being withdrawn via cold/wallet + oracle PSBT (§2.1, §3.1, B.1).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WithdrawKind {
+    Bond,
+    Funding,
+}
+
 /// One pending case forfeiture re-signed against the new bond outpoint during a re-lock (PR #60, B.1).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MovedForfeit {
@@ -268,6 +313,12 @@ pub enum Msg {
         bond_scoped: Hex32,
         bond_cold: Hex32,
         bond_fallback: u32,
+        /// Full scoped key list for multi-device policies (e.g. `[P_phone, P_home]`). Empty => 1-of-1 `[bond_scoped]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bond_scoped_keys: Vec<Hex32>,
+        /// Required signatures out of `bond_scoped_keys`. None => `bond_scoped_keys.len()` (or 1 if empty).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bond_scoped_threshold: Option<u8>,
     },
     /// Responder app, at acceptance.
     Accept {
@@ -279,6 +330,12 @@ pub enum Msg {
         bond_scoped: Hex32,
         bond_cold: Hex32,
         bond_fallback: u32,
+        /// Full scoped key list for multi-device policies (e.g. `[P_phone, P_home]`). Empty => 1-of-1 `[bond_scoped]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bond_scoped_keys: Vec<Hex32>,
+        /// Required signatures out of `bond_scoped_keys`. None => `bond_scoped_keys.len()` (or 1 if empty).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bond_scoped_threshold: Option<u8>,
         /// where this responder's shares are paid
         payout_spk: String,
         /// travel mode ("walk", "bike", "car"; default "walk") signed for deterministic ranking (§5.2)
@@ -564,6 +621,12 @@ pub enum Msg {
         bond_scoped: Hex32,
         bond_cold: Hex32,
         bond_fallback: u32,
+        /// Full scoped key list for multi-device policies (e.g. `[P_node, P_phone]`). Empty => 1-of-1 `[bond_scoped]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bond_scoped_keys: Vec<Hex32>,
+        /// Required signatures out of `bond_scoped_keys`. None => `bond_scoped_keys.len()` (or 1 if empty).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bond_scoped_threshold: Option<u8>,
         bond_value: u64,
         payout_spk: String,
     },
@@ -759,9 +822,36 @@ pub enum Msg {
         ok: bool,
         detail: String,
     },
-    /// Anchored bond re-lock request (PR #60, B.1): atomically freezes `old_op` for new cases/offers
-    /// from the anchoring block onward, commits `new_desc`, and carries re-signed moved forfeitures
-    /// for all pending cases/tiers + entry-bond seizure (if arbitrator). Timed: anchored on chain.
+    /// Link-local phone -> Home Node request to co-sign 2-of-2 bond forfeitures for a seated roster
+    /// after Home Node independently verifies the signed Alert + Roster against its own chain and `HomePolicy`.
+    ForfeitCosignRequest {
+        id: Hex32,
+        case_id: Hex32,
+        bond_op: String,
+        bond_scoped_keys: Vec<Hex32>,
+        bond_scoped_threshold: u8,
+        bond_cold: Hex32,
+        bond_fallback: u32,
+        bond_payout_spk: String,
+        alert_raw: Vec<u8>,
+        roster_raw: Vec<u8>,
+        #[serde(default)]
+        has_2fa_attestation: bool,
+    },
+    /// Link-local Home Node -> phone reply carrying Home Node's BIP-340 forfeiture co-signatures.
+    ForfeitCosignReply {
+        id: Hex32,
+        ok: bool,
+        detail: String,
+        #[serde(default)]
+        sigs: Vec<String>,
+    },
+    /// Anchored bond re-lock request (PR #60, §B.1, §B.4): atomically freezes `old_op` for new
+    /// cases/offers from the anchoring block onward, commits `new_desc`, carries re-signed moved
+    /// forfeitures for all pending cases/tiers + entry-bond seizure (if arbitrator), and MUST carry
+    /// `cold_auth_sig` signed by `old_desc.cold_key` on `bond_leaf::WITHDRAW` over the canonical
+    /// v3+P2A `relock_tx` (`TapSighashType::Default` 64B or `TapSighashType::All` 65B). Timed:
+    /// anchored on chain.
     RelockRequest {
         case_id: Hex32,
         old_op: String,
@@ -775,6 +865,11 @@ pub enum Msg {
         entry_seizure: Option<String>,
         #[serde(default)]
         holders: Vec<Hex32>,
+        /// Cold-key BIP-340 Taproot script-spend signature over the canonical v3+P2A `relock_tx`'s
+        /// `bond_leaf::WITHDRAW` leaf (`Default` or `All`). Required so compromised hot devices
+        /// cannot freeze `old_op`, block withdrawals, or spam re-lock requests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cold_auth_sig: Option<String>,
     },
     /// Oracle pool's log record written when a valid `RelockRequest` passes verification before co-signing.
     Relocked {
@@ -782,6 +877,30 @@ pub enum Msg {
         old_op: String,
         new_op: String,
         new_desc: RelockBondDesc,
+        request_height: u32,
+    },
+    /// Anchored withdrawal request (cold wallet + oracle PSBT, §2.1 / §3.1 / B.1): atomically freezes
+    /// `op` for all new alerts, seats, rosters, and re-locks from the anchoring block onward.
+    WithdrawalRequest {
+        case_id: Hex32,
+        op: String,
+        txid: Hex32,
+        kind: WithdrawKind,
+        desc: RelockBondDesc,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_sig: Option<String>,
+        /// Optional unsigned transaction hex (Order B / lost-devices cold-first flow): allows pool and
+        /// verifiers to check `auth_sig` as a BIP340 script-spend signature by `desc.cold_key` over
+        /// the `WITHDRAW` leaf digest without requiring a separate custom message signature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cold_tx_hex: Option<String>,
+    },
+    /// Oracle pool's log record written before emitting a FROST co-signature commitment for `WithdrawalRequest`.
+    WithdrawalAuth {
+        case_id: Hex32,
+        op: String,
+        txid: Hex32,
+        kind: WithdrawKind,
         request_height: u32,
     },
 }
@@ -869,6 +988,8 @@ pub fn is_light_b64(content: &str) -> bool {
             | Msg::LightAnswer { .. }
             | Msg::PairRequest { .. }
             | Msg::PairReply { .. }
+            | Msg::ForfeitCosignRequest { .. }
+            | Msg::ForfeitCosignReply { .. }
     )
 }
 
@@ -954,6 +1075,32 @@ impl Msg {
                 }
                 Ok(())
             }
+            Msg::ForfeitCosignRequest {
+                bond_scoped_keys,
+                alert_raw,
+                roster_raw,
+                ..
+            } => {
+                if bond_scoped_keys.is_empty() || bond_scoped_keys.len() > 8 {
+                    return Err("forfeit cosign bond_scoped_keys out of bounds".into());
+                }
+                if alert_raw.is_empty() || alert_raw.len() > 32_768 {
+                    return Err("forfeit cosign alert_raw out of bounds".into());
+                }
+                if roster_raw.is_empty() || roster_raw.len() > 65_536 {
+                    return Err("forfeit cosign roster_raw out of bounds".into());
+                }
+                Ok(())
+            }
+            Msg::ForfeitCosignReply { detail, sigs, .. } => {
+                if detail.len() > 256 {
+                    return Err("forfeit cosign reply detail too long".into());
+                }
+                if sigs.len() > 32 {
+                    return Err("forfeit cosign reply sigs out of bounds".into());
+                }
+                Ok(())
+            }
             _ => Err("not a light message".into()),
         }
     }
@@ -969,7 +1116,8 @@ impl Msg {
             | Msg::VerdictCommit { .. }
             | Msg::ReviewAnswer { .. }
             | Msg::Flag { .. }
-            | Msg::RelockRequest { .. } => true,
+            | Msg::RelockRequest { .. }
+            | Msg::WithdrawalRequest { .. } => true,
             // the attending vote (§9): a ballot's commitment and its reveal each count within a
             // window the chain measures from resolution (on-scene majority, post-arrival caller
             // safe, or template endpoint); on-scene arrival and resolution are anchored too (§11.5)
@@ -1055,8 +1203,12 @@ impl Msg {
             Msg::LightAnswer { .. } => "light-answer",
             Msg::PairRequest { .. } => "pair-request",
             Msg::PairReply { .. } => "pair-reply",
+            Msg::ForfeitCosignRequest { .. } => "forfeit-cosign-request",
+            Msg::ForfeitCosignReply { .. } => "forfeit-cosign-reply",
             Msg::RelockRequest { .. } => "relock-request",
             Msg::Relocked { .. } => "relocked",
+            Msg::WithdrawalRequest { .. } => "withdrawal-request",
+            Msg::WithdrawalAuth { .. } => "withdrawal-auth",
         }
     }
     pub fn case_id(&self) -> Option<&str> {
@@ -1075,7 +1227,9 @@ impl Msg {
             | Msg::LightAsk { .. }
             | Msg::LightAnswer { .. }
             | Msg::PairRequest { .. }
-            | Msg::PairReply { .. } => None,
+            | Msg::PairReply { .. }
+            | Msg::ForfeitCosignRequest { .. }
+            | Msg::ForfeitCosignReply { .. } => None,
             Msg::Alert { case_id, .. }
             | Msg::LocationRequest { case_id, .. }
             | Msg::Accept { case_id, .. }
@@ -1121,7 +1275,9 @@ impl Msg {
             | Msg::SeizureRequest { case_id, .. }
             | Msg::SeizureSig { case_id, .. }
             | Msg::RelockRequest { case_id, .. }
-            | Msg::Relocked { case_id, .. } => Some(case_id),
+            | Msg::Relocked { case_id, .. }
+            | Msg::WithdrawalRequest { case_id, .. }
+            | Msg::WithdrawalAuth { case_id, .. } => Some(case_id),
         }
     }
 }

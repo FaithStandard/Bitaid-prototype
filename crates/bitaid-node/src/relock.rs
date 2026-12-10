@@ -1,13 +1,16 @@
-//! Chain-anchored bond re-lock verification & multi-hop resolution (Spec PR #60, §2.1 & B.1).
+//! Chain-anchored bond re-lock verification & multi-hop resolution (Spec PR #60, §2.1, §B.1, §B.4).
 //!
 //! Rules enforced strictly from anchored messages and confirmed chain outputs:
-//! 1. Atomic `RelockRequest`: freezes `old_op` for all new alerts, seats, and rosters starting at the
-//!    anchoring block `H_req`. Refused if any open case, alert, seat offer, or roster backed by
-//!    `old_op` (or its ancestry) is anchored at or before `H_req` (same-block ties refuse re-lock).
+//! 1. Atomic `RelockRequest`: MUST carry `cold_auth_sig` signed by `old_desc.cold_key` on
+//!    `bond_leaf::WITHDRAW` over the canonical v3+P2A `relock_tx` (`Default` or `All`).
+//!    Compromised hot devices cannot freeze `old_op`, block withdrawals, or spam re-lock hops.
+//!    Refused if any open case, alert, seat offer, or roster backed by `old_op` (or its ancestry)
+//!    is anchored at or before `H_req` (same-block ties refuse re-lock).
 //! 2. Dual-live forfeitures until confirmation: BOTH `old_op` forfeitures and moved `new_op`
 //!    forfeitures remain valid until `relock_tx` confirms; whichever outpoint is on chain is seized.
-//!    Oracle co-signs only after replaying `H_req`, only for a **confirmed** `old_op` (`conf >= 1`),
-//!    and at most once per `old_op`. Rosters and `SeatOffer`s accept `new_op` only once confirmed.
+//!    Oracle co-signs only `bond_leaf::WITHDRAW` (with the user's manual cold-wallet PSBT), only
+//!    after replaying `H_req`, only for a **confirmed** `old_op` (`conf >= 1`), and at most once per
+//!    `old_op`. Rosters and `SeatOffer`s accept `new_op` only once confirmed.
 //! 3. `verify_relock_tx`: strict v3 TRUC + 0-sat P2A anchor, single input == `old_op`,
 //!    `lock_time == 0`, non-CSV sequence, exact `old_value_sats`, same cold key, current oracle.
 //! 4. Arbitrator entry bond seizure (`§10.8`) moves on **every** arbitrator re-lock (idle or inside
@@ -22,14 +25,57 @@ use crate::chain::Rpc;
 use crate::external_bond::{build_relock_tx, verify_relock_tx, ExternalBondDescriptor};
 use crate::wire::{self, Envelope, Hex32, MovedForfeit, Msg, RelockBondDesc};
 use bitaid_core::outputs::bond_leaf;
-use bitaid_core::txbuild;
-use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey};
-use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
+use bitaid_core::scripts::nums;
+use bitcoin::psbt::Psbt;
+use bitcoin::secp256k1::{schnorr, Message, Secp256k1, XOnlyPublicKey};
+use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bitcoin::taproot::{LeafVersion, TapLeafHash};
+use bitcoin::transaction::Version;
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 /// Minimum blocks between consecutive re-locks of the same stake unless pool `oracle_key` rotated.
 pub const RELOCK_COOLDOWN_BLOCKS: u32 = 144;
+
+/// Remaining lifetime of a bond before its active-use cutoff (`fallback_height - margin`) and
+/// unilateral fallback exit height (`fallback_height`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FallbackStatus {
+    pub fallback_height: u32,
+    pub blocks_left: i64,
+    pub active_use_cutoff_height: u32,
+    pub blocks_until_cutoff: i64,
+    pub days_until_cutoff: i64,
+    pub can_take_new_cases: bool,
+    pub relock_recommended: bool,
+}
+
+/// Computes how many blocks/days remain until a bond stops accepting new cases (`fallback - window/2`)
+/// and whether the node should prompt the operator to perform a manual cold-wallet re-lock.
+pub fn fallback_status(
+    fallback_height: u32,
+    current_height: u32,
+    fallback_window_blocks: u32,
+) -> FallbackStatus {
+    let margin = fallback_window_blocks / 2;
+    let active_use_cutoff_height = fallback_height.saturating_sub(margin);
+    let blocks_left = fallback_height as i64 - current_height as i64;
+    let blocks_until_cutoff = active_use_cutoff_height as i64 - current_height as i64;
+    let days_until_cutoff = blocks_until_cutoff / 144;
+    let can_take_new_cases = blocks_until_cutoff >= 0;
+    let warn_window = (30 * 144).min((fallback_window_blocks / 6).max(1)) as i64;
+    let relock_recommended = blocks_until_cutoff <= warn_window;
+    FallbackStatus {
+        fallback_height,
+        blocks_left,
+        active_use_cutoff_height,
+        blocks_until_cutoff,
+        days_until_cutoff,
+        can_take_new_cases,
+        relock_recommended,
+    }
+}
 
 /// Active cooldown in blocks (defaults to `RELOCK_COOLDOWN_BLOCKS`, overridable for regtest).
 pub fn cooldown_blocks() -> u32 {
@@ -37,6 +83,17 @@ pub fn cooldown_blocks() -> u32 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(RELOCK_COOLDOWN_BLOCKS)
+}
+
+/// Active post-case hold in blocks (`arb::HOLD_RETURN` in production, overridable for regtest).
+pub fn hold_blocks() -> u32 {
+    if crate::production() {
+        return arb::HOLD_RETURN;
+    }
+    crate::config::var("BITAID_HOLD_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(arb::HOLD_RETURN)
 }
 
 impl RelockBondDesc {
@@ -51,9 +108,10 @@ impl RelockBondDesc {
     }
 
     pub fn from_bond(b: &Bond, oracle_key: &str) -> Self {
+        let pol = b.policy();
         Self {
-            scoped_keys: vec![hex::encode(b.scoped.serialize())],
-            scoped_threshold: 1,
+            scoped_keys: pol.devices.iter().map(|k| hex::encode(k.serialize())).collect(),
+            scoped_threshold: pol.threshold,
             cold_key: hex::encode(b.cold.serialize()),
             oracle_key: oracle_key.to_string(),
             fallback_height: b.fallback,
@@ -89,21 +147,26 @@ impl RelockBondDesc {
         if self.scoped_keys.is_empty() || self.scoped_threshold == 0 || self.scoped_threshold > self.scoped_keys.len() {
             return Err("invalid relock scoped key policy".into());
         }
-        // Validate full policy tree first (even for multi-key 2-of-2 descriptors).
         let _ = self.to_external_desc(value).build_tree()?;
-        if self.scoped_threshold != 1 || self.scoped_keys.len() != 1 {
-            return Err("forfeiture digests require a single scoped key in Bond (threshold 1)".into());
+        let mut devices = Vec::with_capacity(self.scoped_keys.len());
+        let mut seen = HashSet::with_capacity(self.scoped_keys.len());
+        for k in &self.scoped_keys {
+            let x = wire::xonly(k).ok_or("invalid relock scoped key")?;
+            if !seen.insert(x) {
+                return Err("duplicate relock scoped key".into());
+            }
+            devices.push(x);
         }
-        let scoped = wire::xonly(&self.scoped_keys[0]).ok_or("invalid relock scoped key")?;
+        let pol = bitaid_core::scripts::KeyPolicy::of(self.scoped_threshold, devices);
         let cold = self.cold_xonly()?;
-        Ok(Bond {
+        Ok(Bond::with_policy(
             op,
             value,
-            scoped,
+            pol,
             cold,
-            fallback: self.fallback_height,
+            self.fallback_height,
             payout,
-        })
+        ))
     }
 }
 
@@ -137,12 +200,12 @@ impl RelockHop {
 }
 
 #[derive(Clone, Debug)]
-struct SeedBondInfo {
-    owner: Option<String>,
-    desc: RelockBondDesc,
-    payout_spk: ScriptBuf,
-    is_entry_bond: bool,
-    holders: Vec<XOnlyPublicKey>,
+pub(crate) struct SeedBondInfo {
+    pub(crate) owner: Option<String>,
+    pub(crate) desc: RelockBondDesc,
+    pub(crate) payout_spk: ScriptBuf,
+    pub(crate) is_entry_bond: bool,
+    pub(crate) holders: Vec<XOnlyPublicKey>,
 }
 
 /// Full re-lock DAG / chain reconstructed deterministically from the anchored log + chain.
@@ -151,16 +214,17 @@ pub struct RelockChain {
     pub hops_by_old: HashMap<OutPoint, RelockHop>,
     pub hops_by_new: HashMap<OutPoint, RelockHop>,
     pub frozen_at: HashMap<OutPoint, u32>,
+    pub withdrawn_at: HashMap<OutPoint, u32>,
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
     pub rejected_requests: HashMap<OutPoint, Vec<String>>,
 }
 
-fn parse_op(s: &str) -> Option<OutPoint> {
+pub(crate) fn parse_op(s: &str) -> Option<OutPoint> {
     OutPoint::from_str(s.trim()).ok()
 }
 
 /// Extracts `(cosign_oracle_key, pool_id)` from a `Msg::Alert`'s embedded `Registration`.
-fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
+pub(crate) fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
     let Msg::Alert { registration, .. } = msg else {
         return None;
     };
@@ -178,7 +242,7 @@ fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
     Some((oracle_key, pool_id))
 }
 
-fn decode_alert(env: &Envelope, rpc: &Rpc) -> Option<crate::case::Alerted> {
+pub(crate) fn decode_alert(env: &Envelope, rpc: &Rpc) -> Option<crate::case::Alerted> {
     let (_, pool_id) = alert_oracle_pair(&env.msg)?;
     crate::case::Alerted::check(&env.sender, &env.msg, |op| rpc.output(op), &pool_id).ok()
 }
@@ -191,43 +255,254 @@ pub fn sign_forfeit_leaf_digest(sk: &bitcoin::secp256k1::Keypair, digest: &[u8; 
         .as_ref()
 }
 
-/// Computes the Taproot script-spend digest on the `FORFEIT` leaf of `old_desc` for `relock_tx`.
+/// Computes the BIP-342 script-spend digest on the `bond_leaf::WITHDRAW` leaf of `old_desc` for
+/// `relock_tx` and `sighash_type` (`TapSighashType::Default` or `TapSighashType::All`).
+pub fn relock_tx_digest_with_sighash(
+    old_desc: &ExternalBondDescriptor,
+    old_value_sats: u64,
+    relock_tx: &Transaction,
+    sighash_type: TapSighashType,
+) -> Result<[u8; 32], String> {
+    if !matches!(sighash_type, TapSighashType::Default | TapSighashType::All) {
+        return Err(format!(
+            "unsupported re-lock sighash type {sighash_type:?}; only Default or All allowed"
+        ));
+    }
+    if relock_tx.input.is_empty() {
+        return Err("re-lock tx has no inputs".into());
+    }
+    let tree = old_desc.build_tree()?;
+    let prevout = TxOut {
+        value: Amount::from_sat(old_value_sats),
+        script_pubkey: tree.script_pubkey(),
+    };
+    let lh = TapLeafHash::from_script(&tree.scripts[bond_leaf::WITHDRAW], LeafVersion::TapScript);
+    let mut cache = SighashCache::new(relock_tx);
+    let h = cache
+        .taproot_script_spend_signature_hash(0, &Prevouts::All(&[prevout]), lh, sighash_type)
+        .map_err(|e| format!("taproot re-lock script sighash failed: {e}"))?;
+    Ok(*h.as_ref())
+}
+
+/// Computes the Taproot script-spend digest (`TapSighashType::Default`) on `bond_leaf::WITHDRAW`
+/// of `old_desc` for `relock_tx`.
 pub fn relock_tx_digest(
     old_desc: &ExternalBondDescriptor,
     old_value_sats: u64,
     relock_tx: &Transaction,
 ) -> Result<[u8; 32], String> {
-    let tree = old_desc.build_tree()?;
-    Ok(txbuild::scriptspend_digest(
-        relock_tx,
-        0,
-        &[txbuild::txout(old_value_sats, tree.script_pubkey())],
-        &tree.scripts[bond_leaf::FORFEIT],
-    ))
+    relock_tx_digest_with_sighash(old_desc, old_value_sats, relock_tx, TapSighashType::Default)
 }
 
-/// Attaches the 1-of-1 scoped signature + oracle co-signature onto `relock_tx` (FORFEIT leaf).
+/// Attaches the cold-key signature (64B `Default` or 65B `All`) + 64B oracle co-signature onto
+/// `relock_tx` via `bond_leaf::WITHDRAW` (`<cold> OP_CHECKSIGVERIFY <oracle> OP_CHECKSIG`).
 pub fn complete_relock_witness(
     old_desc: &ExternalBondDescriptor,
     tx: &mut Transaction,
-    scoped_sig: &[u8; 64],
+    cold_sig: &[u8],
     oracle_sig: &[u8; 64],
 ) -> Result<(), String> {
-    let tree = old_desc.build_tree()?;
-    if old_desc.scoped_threshold != 1 || old_desc.scoped_keys.len() != 1 {
-        return Err("complete_relock_witness currently supports 1-of-1 scoped bonds".into());
+    let cs = bitcoin::taproot::Signature::from_slice(cold_sig)
+        .map_err(|e| format!("invalid cold signature: {e}"))?;
+    if !matches!(cs.sighash_type, TapSighashType::Default | TapSighashType::All) {
+        return Err(format!(
+            "unsupported cold re-lock sighash type {:?}; only Default or All allowed",
+            cs.sighash_type
+        ));
     }
+    let tree = old_desc.build_tree()?;
     tx.input[0].witness = bitcoin::Witness::from_slice(&[
         oracle_sig.to_vec(),
-        scoped_sig.to_vec(),
-        tree.scripts[bond_leaf::FORFEIT].to_bytes(),
-        tree.control(bond_leaf::FORFEIT).serialize(),
+        cs.to_vec(),
+        tree.scripts[bond_leaf::WITHDRAW].to_bytes(),
+        tree.control(bond_leaf::WITHDRAW).serialize(),
     ]);
     Ok(())
 }
 
+fn relock_psbt_context(
+    psbt: &Psbt,
+    old_desc: &ExternalBondDescriptor,
+) -> Result<(u64, ScriptBuf, TapLeafHash, Vec<u8>), String> {
+    let inp = psbt
+        .inputs
+        .first()
+        .ok_or_else(|| "PSBT has no inputs".to_string())?;
+    let wutxo = inp
+        .witness_utxo
+        .as_ref()
+        .ok_or_else(|| "PSBT input 0 missing witness_utxo".to_string())?;
+    let tree = old_desc.build_tree()?;
+    if wutxo.script_pubkey != tree.script_pubkey() {
+        return Err("PSBT witness_utxo script_pubkey mismatches old bond descriptor".into());
+    }
+    let leaf_script = tree.scripts[bond_leaf::WITHDRAW].clone();
+    let lh = TapLeafHash::from_script(&leaf_script, LeafVersion::TapScript);
+    let ctrl = tree.control(bond_leaf::WITHDRAW).serialize();
+    Ok((wutxo.value.to_sat(), leaf_script, lh, ctrl))
+}
+
+/// Builds a BIP-174 / BIP-371 PSBT for re-locking `old_op` via `bond_leaf::WITHDRAW` (manual
+/// cold-wallet + oracle co-sign).
+pub fn build_relock_psbt(
+    old_desc: &ExternalBondDescriptor,
+    old_op: OutPoint,
+    old_value_sats: u64,
+    relock_tx: Transaction,
+    oracle_sig: Option<[u8; 64]>,
+) -> Result<Psbt, String> {
+    if relock_tx.input.len() != 1
+        || relock_tx.input[0].previous_output != old_op
+        || relock_tx.version != Version(3)
+        || relock_tx.output.len() != 2
+    {
+        return Err("relock_tx must be a canonical single-input v3+P2A tx spending old_op".into());
+    }
+    let tree = old_desc.build_tree()?;
+    let spk = tree.script_pubkey();
+    let leaf_script = tree.scripts[bond_leaf::WITHDRAW].clone();
+    let leaf_hash = TapLeafHash::from_script(&leaf_script, LeafVersion::TapScript);
+
+    let mut psbt =
+        Psbt::from_unsigned_tx(relock_tx).map_err(|e| format!("cannot create re-lock PSBT: {e}"))?;
+    {
+        let inp = &mut psbt.inputs[0];
+        inp.witness_utxo = Some(TxOut {
+            value: Amount::from_sat(old_value_sats),
+            script_pubkey: spk,
+        });
+        inp.tap_internal_key = Some(nums());
+        inp.tap_merkle_root = tree.info.merkle_root();
+        inp.tap_scripts
+            .insert(tree.control(bond_leaf::WITHDRAW), (leaf_script, LeafVersion::TapScript));
+        if let Some(orig) = old_desc.cold_origin.as_deref().filter(|s| !s.trim().is_empty()) {
+            let (fp, path) = crate::withdraw::parse_key_origin(orig)?;
+            let cold = wire::xonly(&old_desc.cold_key)
+                .ok_or_else(|| "invalid old_desc cold_key hex".to_string())?;
+            inp.tap_key_origins
+                .insert(cold, (vec![leaf_hash], (fp, path)));
+        }
+    }
+    if let Some(osig) = oracle_sig {
+        attach_oracle_sig_to_relock_psbt(&mut psbt, old_desc, &osig)?;
+    }
+    Ok(psbt)
+}
+
+/// Verifies `oracle_sig` against `old_desc.oracle_key` (over `TapSighashType::Default` on
+/// `bond_leaf::WITHDRAW`) and inserts it into `psbt.inputs[0].tap_script_sigs`.
+pub fn attach_oracle_sig_to_relock_psbt(
+    psbt: &mut Psbt,
+    old_desc: &ExternalBondDescriptor,
+    oracle_sig: &[u8; 64],
+) -> Result<(), String> {
+    let (val, _, lh, _) = relock_psbt_context(psbt, old_desc)?;
+    let digest = relock_tx_digest(old_desc, val, &psbt.unsigned_tx)?;
+    let oracle_x = wire::xonly(&old_desc.oracle_key).ok_or("invalid old_desc oracle_key hex")?;
+    let sig = schnorr::Signature::from_slice(oracle_sig)
+        .map_err(|e| format!("invalid oracle schnorr signature: {e}"))?;
+    Secp256k1::verification_only()
+        .verify_schnorr(&sig, &Message::from_digest(digest), &oracle_x)
+        .map_err(|e| format!("oracle re-lock signature failed verification: {e}"))?;
+    psbt.inputs[0].tap_script_sigs.insert(
+        (oracle_x, lh),
+        bitcoin::taproot::Signature {
+            signature: sig,
+            sighash_type: TapSighashType::Default,
+        },
+    );
+    Ok(())
+}
+
+/// Extracts and cryptographically verifies `old_desc.cold_key`'s Taproot signature from `psbt`
+/// (`tap_script_sigs` or already-finalized `final_script_witness`).
+pub fn extract_cold_sig_from_relock_psbt(
+    psbt: &Psbt,
+    old_desc: &ExternalBondDescriptor,
+) -> Result<Option<bitcoin::taproot::Signature>, String> {
+    let (val, leaf_script, lh, ctrl) = relock_psbt_context(psbt, old_desc)?;
+    let inp = &psbt.inputs[0];
+    let cold_x = wire::xonly(&old_desc.cold_key).ok_or("invalid old_desc cold_key hex")?;
+
+    let sig = if let Some(s) = inp.tap_script_sigs.get(&(cold_x, lh)) {
+        *s
+    } else if let Some(w) = inp.final_script_witness.as_ref() {
+        if w.len() != 4 || &w[2] != leaf_script.as_bytes() || &w[3] != ctrl.as_slice() {
+            return Err("re-lock final_script_witness script/control block mismatch".into());
+        }
+        bitcoin::taproot::Signature::from_slice(&w[1])
+            .map_err(|e| format!("bad cold signature in re-lock final witness: {e}"))?
+    } else {
+        return Ok(None);
+    };
+
+    let digest =
+        relock_tx_digest_with_sighash(old_desc, val, &psbt.unsigned_tx, sig.sighash_type)?;
+    Secp256k1::verification_only()
+        .verify_schnorr(&sig.signature, &Message::from_digest(digest), &cold_x)
+        .map_err(|e| format!("cold re-lock signature failed verification: {e}"))?;
+    Ok(Some(sig))
+}
+
+/// Finalizes a signed re-lock PSBT (unfinalized `tap_script_sigs` or already-finalized
+/// `final_script_witness`), verifying both `oracle_key` and `cold_key` signatures on
+/// `bond_leaf::WITHDRAW`.
+pub fn finalize_relock_psbt(
+    psbt: &Psbt,
+    old_desc: &ExternalBondDescriptor,
+) -> Result<Transaction, String> {
+    if psbt.inputs.len() != 1 {
+        return Err(format!("expected 1 PSBT input, got {}", psbt.inputs.len()));
+    }
+    let (val, leaf_script, lh, ctrl) = relock_psbt_context(psbt, old_desc)?;
+    let inp = &psbt.inputs[0];
+    let oracle_x = wire::xonly(&old_desc.oracle_key).ok_or("invalid old_desc oracle_key hex")?;
+    let cold_x = wire::xonly(&old_desc.cold_key).ok_or("invalid old_desc cold_key hex")?;
+    let secp = Secp256k1::verification_only();
+
+    let (osig, csig) = if let Some(w) = inp.final_script_witness.as_ref() {
+        if w.len() != 4 {
+            return Err(format!("final witness must have 4 items, got {}", w.len()));
+        }
+        if &w[2] != leaf_script.as_bytes() || &w[3] != ctrl.as_slice() {
+            return Err("final witness script/control block mismatch".into());
+        }
+        let os = bitcoin::taproot::Signature::from_slice(&w[0])
+            .map_err(|e| format!("bad oracle sig in final witness: {e}"))?;
+        let cs = bitcoin::taproot::Signature::from_slice(&w[1])
+            .map_err(|e| format!("bad cold sig in final witness: {e}"))?;
+        (os, cs)
+    } else {
+        let os = inp
+            .tap_script_sigs
+            .get(&(oracle_x, lh))
+            .copied()
+            .ok_or_else(|| "re-lock PSBT missing oracle signature".to_string())?;
+        let cs = inp
+            .tap_script_sigs
+            .get(&(cold_x, lh))
+            .copied()
+            .ok_or_else(|| "re-lock PSBT missing cold signature".to_string())?;
+        (os, cs)
+    };
+
+    let odigest =
+        relock_tx_digest_with_sighash(old_desc, val, &psbt.unsigned_tx, osig.sighash_type)?;
+    secp.verify_schnorr(&osig.signature, &Message::from_digest(odigest), &oracle_x)
+        .map_err(|e| format!("oracle re-lock signature invalid: {e}"))?;
+
+    let cdigest =
+        relock_tx_digest_with_sighash(old_desc, val, &psbt.unsigned_tx, csig.sighash_type)?;
+    secp.verify_schnorr(&csig.signature, &Message::from_digest(cdigest), &cold_x)
+        .map_err(|e| format!("cold re-lock signature invalid: {e}"))?;
+
+    let mut tx = psbt.unsigned_tx.clone();
+    complete_relock_witness(old_desc, &mut tx, &csig.to_vec(), &osig.signature.serialize())?;
+    Ok(tx)
+}
+
 /// Extracts initial bond descriptor, owner, entry-bond flag, and archivist holders from history.
-fn find_seed_bond_info(
+pub(crate) fn find_seed_bond_info(
     hist: &[Envelope],
     op: &OutPoint,
     case_oracles: &HashMap<String, String>,
@@ -243,6 +518,8 @@ fn find_seed_bond_info(
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 payout_spk,
                 ..
             } if parse_op(bond).as_ref() == Some(op) => {
@@ -254,10 +531,17 @@ fn find_seed_bond_info(
                 if oracle_key.is_empty() {
                     continue;
                 }
+                let Some(pol) = wire::bond_policy_from_fields(
+                    bond_scoped,
+                    bond_scoped_keys,
+                    *bond_scoped_threshold,
+                ) else {
+                    continue;
+                };
                 let spk = ScriptBuf::from_hex(payout_spk).ok()?;
                 let desc = RelockBondDesc {
-                    scoped_keys: vec![bond_scoped.clone()],
-                    scoped_threshold: 1,
+                    scoped_keys: pol.devices.iter().map(|k| hex::encode(k.serialize())).collect(),
+                    scoped_threshold: pol.threshold,
                     cold_key: bond_cold.clone(),
                     oracle_key,
                     fallback_height: *bond_fallback,
@@ -282,6 +566,8 @@ fn find_seed_bond_info(
                 bond_scoped,
                 bond_cold,
                 bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
                 payout_spk,
                 ..
             } if parse_op(bond).as_ref() == Some(op) => {
@@ -293,10 +579,17 @@ fn find_seed_bond_info(
                 if oracle_key.is_empty() {
                     continue;
                 }
+                let Some(pol) = wire::bond_policy_from_fields(
+                    bond_scoped,
+                    bond_scoped_keys,
+                    *bond_scoped_threshold,
+                ) else {
+                    continue;
+                };
                 let spk = ScriptBuf::from_hex(payout_spk).ok()?;
                 let desc = RelockBondDesc {
-                    scoped_keys: vec![bond_scoped.clone()],
-                    scoped_threshold: 1,
+                    scoped_keys: pol.devices.iter().map(|k| hex::encode(k.serialize())).collect(),
+                    scoped_threshold: pol.threshold,
                     cold_key: bond_cold.clone(),
                     oracle_key,
                     fallback_height: *bond_fallback,
@@ -330,7 +623,7 @@ fn find_seed_bond_info(
 }
 
 /// Checks if a non-registry case `c` is closed as of height `as_of` and returns its close height.
-fn case_close_height_at(
+pub(crate) fn case_close_height_at(
     hist: &[Envelope],
     case_id: &str,
     rpc: &Rpc,
@@ -401,7 +694,7 @@ fn case_close_height_at(
 
 /// Checks if any case / alert / offer / roster backed by `ancestry` is still open at height <= `req_height`.
 /// Same-block ties (`height <= req_height`) go AGAINST the re-lock.
-fn has_open_exposure_at(
+pub(crate) fn has_open_exposure_at(
     hist: &[Envelope],
     ancestry: &[OutPoint],
     rpc: &Rpc,
@@ -547,7 +840,7 @@ fn verify_pending_forfeitures_moved(
         let (_, digest) = new_bond
             .entry_seizure(new_oracle, &active_holders)
             .ok_or("could not build moved entry_seizure holding_tree")?;
-        if !arb::schnorr_ok(&new_bond.scoped, &digest, sig) {
+        if !new_bond.verify_forfeit_sig(&digest, sig) {
             return Err("invalid moved entry_seizure signature on new bond".into());
         }
     }
@@ -624,7 +917,7 @@ fn verify_pending_forfeitures_moved(
                 .get(&(c.to_string(), 0))
                 .ok_or_else(|| format!("missing moved tier-0 forfeiture for case {} inside hold", crate::pre(c, 8)))?;
             if sigs.len() != ds.len()
-                || !ds.iter().zip(sigs.iter()).all(|(d, s)| arb::schnorr_ok(&new_bond.scoped, d, s))
+                || !ds.iter().zip(sigs.iter()).all(|(d, s)| new_bond.verify_forfeit_sig(d, s))
             {
                 return Err(format!(
                     "invalid moved tier-0 forfeiture signatures for case {}",
@@ -675,7 +968,7 @@ fn verify_pending_forfeitures_moved(
                     .get(&(c.to_string(), *tier))
                     .ok_or_else(|| format!("missing moved tier-{tier} forfeiture for case {} inside hold", crate::pre(c, 8)))?;
                 if sigs.len() != ds.len()
-                    || !ds.iter().zip(sigs.iter()).all(|(d, s)| arb::schnorr_ok(&new_bond.scoped, d, s))
+                    || !ds.iter().zip(sigs.iter()).all(|(d, s)| new_bond.verify_forfeit_sig(d, s))
                 {
                     return Err(format!(
                         "invalid moved tier-{tier} forfeiture signatures for case {}",
@@ -712,14 +1005,50 @@ impl RelockChain {
         let reg = arb::registry_case();
         let mut requests: Vec<&Envelope> = hist
             .iter()
-            .filter(|e| matches!(&e.msg, Msg::RelockRequest { case_id, .. } if *case_id == reg))
+            .filter(|e| {
+                matches!(
+                    &e.msg,
+                    Msg::RelockRequest { case_id, .. } | Msg::WithdrawalRequest { case_id, .. }
+                        if *case_id == reg
+                )
+            })
             .collect();
-        requests.sort_by(|a, b| a.height.cmp(&b.height));
+        requests.sort_by_key(|e| {
+            (
+                e.height,
+                if matches!(&e.msg, Msg::WithdrawalRequest { .. }) {
+                    0u8
+                } else {
+                    1u8
+                },
+            )
+        });
 
         let min_new_fallback_floor = crate::checkpoint_blocks();
         let cooldown = cooldown_blocks();
 
         for env in requests {
+            if matches!(&env.msg, Msg::WithdrawalRequest { .. }) {
+                match crate::withdraw::validate_anchored_withdrawal_request(
+                    env,
+                    hist,
+                    &chain,
+                    rpc,
+                    &case_oracles,
+                    default_oracle,
+                ) {
+                    Ok(op) => {
+                        chain.withdrawn_at.entry(op).or_insert(env.height);
+                        chain.frozen_at.entry(op).or_insert(env.height);
+                    }
+                    Err((maybe_op, why)) => {
+                        if let Some(op) = maybe_op {
+                            chain.rejected_requests.entry(op).or_default().push(why);
+                        }
+                    }
+                }
+                continue;
+            }
             let Msg::RelockRequest {
                 old_op: old_op_s,
                 new_op: new_op_s,
@@ -728,6 +1057,7 @@ impl RelockChain {
                 moved_forfeits,
                 entry_seizure,
                 holders,
+                cold_auth_sig,
                 ..
             } = &env.msg
             else {
@@ -736,6 +1066,14 @@ impl RelockChain {
             let (Some(old_op), Some(new_op)) = (parse_op(old_op_s), parse_op(new_op_s)) else {
                 continue;
             };
+            if chain.withdrawn_at.contains_key(&old_op) {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("old_op already frozen for withdrawal".into());
+                continue;
+            }
             // Rule 2: at most one valid re-lock per old_op.
             if chain.hops_by_old.contains_key(&old_op) {
                 chain
@@ -893,6 +1231,63 @@ impl RelockChain {
                 continue;
             }
 
+            // Require valid cold-key BIP-340 signature on bond_leaf::WITHDRAW over canonical `rtx`
+            // so compromised hot devices cannot freeze `old_op`, block withdrawals, or spam hops.
+            let Some(cold_sig_hex) = cold_auth_sig.as_deref() else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("relock request missing cold_auth_sig".into());
+                continue;
+            };
+            let Ok(cold_sig_raw) = hex::decode(cold_sig_hex.trim()) else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("relock request invalid cold_auth_sig hex".into());
+                continue;
+            };
+            let Ok(csig) = bitcoin::taproot::Signature::from_slice(&cold_sig_raw) else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("relock request invalid cold_auth_sig taproot signature".into());
+                continue;
+            };
+            if !matches!(csig.sighash_type, TapSighashType::Default | TapSighashType::All) {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("relock request cold_auth_sig must use Default or All sighash".into());
+                continue;
+            }
+            let (Ok(cold_x), Ok(cdigest)) = (
+                seed.desc.cold_xonly(),
+                relock_tx_digest_with_sighash(&old_ext, old_value_sats, &rtx, csig.sighash_type),
+            ) else {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("relock request cannot verify cold_auth_sig digest".into());
+                continue;
+            };
+            if Secp256k1::verification_only()
+                .verify_schnorr(&csig.signature, &Message::from_digest(cdigest), &cold_x)
+                .is_err()
+            {
+                chain
+                    .rejected_requests
+                    .entry(old_op)
+                    .or_default()
+                    .push("relock request cold_auth_sig failed verification against old_desc.cold_key".into());
+                continue;
+            }
+
             // Rule 4 & 5: verify all pending forfeitures + entry seizure across full ancestry.
             let (Ok(new_bond), Ok(new_oracle)) = (
                 new_desc.to_bond(new_op, old_value_sats, seed.payout_spk.clone()),
@@ -994,9 +1389,14 @@ impl RelockChain {
         v
     }
 
-    /// True if `old_op` was frozen by a valid anchored `RelockRequest`.
+    /// True if `old_op` was frozen by a valid anchored `RelockRequest` or `WithdrawalRequest`.
     pub fn is_frozen(&self, op: &OutPoint) -> bool {
         self.frozen_at.contains_key(op)
+    }
+
+    /// True if `op` was frozen by a valid anchored `WithdrawalRequest`.
+    pub fn is_withdrawn(&self, op: &OutPoint) -> bool {
+        self.withdrawn_at.contains_key(op)
     }
 
     /// True if `old_op` is frozen at height `h`.
@@ -1106,12 +1506,13 @@ impl RelockChain {
     }
 }
 
-/// Oracle co-sign check for a bond re-lock transaction (PR #60):
+/// Oracle co-sign check for a bond re-lock transaction (PR #60, §B.1, §B.4):
 /// - Strictly verifies `old_op` is confirmed & unspent via `rpc.confirmed_utxo` (never mempool-inclusive `utxo()`).
 /// - Refuses co-signing a second conflicting tx for the same `old_op`.
-/// - Verifies a matching validated `RelockHop` exists in `RelockChain::from_history`.
+/// - Verifies a matching validated `RelockHop` exists in `RelockChain::from_history` (which already
+///   verified `cold_auth_sig` on `bond_leaf::WITHDRAW`).
 /// - Re-runs `verify_relock_tx` directly on the candidate `tx` with `min_new_fallback`.
-/// - Returns `(forfeit_leaf_digest, Msg::Relocked)` ready to log before FROST commitment.
+/// - Returns `(withdraw_leaf_digest, Msg::Relocked)` ready to log before FROST commitment.
 pub fn verify_relock_cosign(
     hist: &[Envelope],
     rpc: &Rpc,
@@ -1184,6 +1585,9 @@ pub fn verify_relock_cosign(
 
 /// Worker-side builder for an anchored `Msg::RelockRequest` carrying all moved forfeitures
 /// (and entry seizure for arbitrators) across `old_op`'s full ancestry.
+///
+/// Supports single-device (`1-of-1`) and multi-device (`k-of-n`) `new_desc.scoped_keys` via
+/// [`prepare_relock_request_with_signers`].
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_relock_request(
     hist: &[Envelope],
@@ -1194,6 +1598,62 @@ pub fn prepare_relock_request(
     old_value_sats: u64,
     new_desc: &ExternalBondDescriptor,
     new_scoped_sk: &bitcoin::secp256k1::Keypair,
+    cold_sk: Option<&bitcoin::secp256k1::Keypair>,
+    holders_override: Option<Vec<String>>,
+) -> Result<(Transaction, [u8; 32], Msg), String> {
+    prepare_relock_request_with_signers(
+        hist,
+        rpc,
+        owner,
+        old_op,
+        old_desc,
+        old_value_sats,
+        new_desc,
+        &[new_scoped_sk],
+        cold_sk,
+        holders_override,
+    )
+}
+
+fn sign_policy_digest(
+    bond: &Bond,
+    signers: &[&bitcoin::secp256k1::Keypair],
+    digest: &[u8; 32],
+) -> Result<String, String> {
+    let pol = bond.policy();
+    let mut signed = 0usize;
+    let mut slots: Vec<Option<[u8; 64]>> = Vec::with_capacity(pol.devices.len());
+    for dev in &pol.devices {
+        if signed < pol.threshold {
+            if let Some(kp) = signers.iter().find(|kp| kp.x_only_public_key().0 == *dev) {
+                slots.push(Some(sign_forfeit_leaf_digest(kp, digest)));
+                signed += 1;
+                continue;
+            }
+        }
+        slots.push(None);
+    }
+    if signed < pol.threshold {
+        return Err(format!(
+            "need {} scoped signers for new bond, only {signed} matched",
+            pol.threshold
+        ));
+    }
+    Ok(Bond::encode_policy_sigs(&slots))
+}
+
+/// Multi-signer builder for `Msg::RelockRequest` (for 1-of-1, 2-of-2, or k-of-n bonds).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_relock_request_with_signers(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    owner: &str,
+    old_op: OutPoint,
+    old_desc: &ExternalBondDescriptor,
+    old_value_sats: u64,
+    new_desc: &ExternalBondDescriptor,
+    new_scoped_sks: &[&bitcoin::secp256k1::Keypair],
+    cold_sk: Option<&bitcoin::secp256k1::Keypair>,
     holders_override: Option<Vec<String>>,
 ) -> Result<(Transaction, [u8; 32], Msg), String> {
     let relock_tx = build_relock_tx(old_op, old_value_sats, new_desc)?;
@@ -1240,7 +1700,7 @@ pub fn prepare_relock_request(
         let (_, digest) = new_bond
             .entry_seizure(&new_oracle, &hx)
             .ok_or("cannot build entry_seizure for new bond")?;
-        Some(hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, &digest)))
+        Some(sign_policy_digest(&new_bond, new_scoped_sks, &digest)?)
     } else {
         None
     };
@@ -1296,8 +1756,8 @@ pub fn prepare_relock_request(
             };
             let sigs = ds
                 .iter()
-                .map(|d| hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, d)))
-                .collect();
+                .map(|d| sign_policy_digest(&new_bond, new_scoped_sks, d))
+                .collect::<Result<Vec<_>, _>>()?;
             moved_forfeits.push(MovedForfeit {
                 case_id: c.to_string(),
                 tier: 0,
@@ -1340,8 +1800,8 @@ pub fn prepare_relock_request(
             let ds = new_bond.forfeit_digests(&new_oracle, fee, &seizure_spk, refund_spk, max);
             let sigs = ds
                 .iter()
-                .map(|d| hex::encode(sign_forfeit_leaf_digest(new_scoped_sk, d)))
-                .collect();
+                .map(|d| sign_policy_digest(&new_bond, new_scoped_sks, d))
+                .collect::<Result<Vec<_>, _>>()?;
             moved_forfeits.push(MovedForfeit {
                 case_id: c.to_string(),
                 tier: *tier,
@@ -1351,6 +1811,7 @@ pub fn prepare_relock_request(
     }
 
     let digest = relock_tx_digest(old_desc, old_value_sats, &relock_tx)?;
+    let cold_auth_sig = cold_sk.map(|ck| hex::encode(sign_forfeit_leaf_digest(ck, &digest)));
     let msg = Msg::RelockRequest {
         case_id: reg,
         old_op: old_op.to_string(),
@@ -1360,6 +1821,149 @@ pub fn prepare_relock_request(
         moved_forfeits,
         entry_seizure,
         holders: reg_holders,
+        cold_auth_sig,
     };
     Ok((relock_tx, digest, msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitaid_core::outputs::bond_leaf;
+    use bitcoin::hashes::Hash;
+    use bitcoin::secp256k1::{Keypair, SecretKey};
+    use bitcoin::Txid;
+
+    fn kp(seed: u8) -> Keypair {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[seed; 32]).unwrap();
+        Keypair::from_secret_key(&secp, &sk)
+    }
+
+    fn hx(k: &Keypair) -> String {
+        hex::encode(k.x_only_public_key().0.serialize())
+    }
+
+    #[test]
+    fn relock_psbt_roundtrip_and_2of2_supported() {
+        let p_phone = kp(0x11);
+        let p_home = kp(0x22);
+        let p_cold = kp(0x33);
+        let p_oracle = kp(0x44);
+        let op = OutPoint::new(Txid::from_slice(&[9u8; 32]).unwrap(), 0);
+
+        for two_of_two in [false, true] {
+            let scoped_keys = if two_of_two {
+                vec![hx(&p_phone), hx(&p_home)]
+            } else {
+                vec![hx(&p_phone)]
+            };
+            let old_desc = ExternalBondDescriptor {
+                scoped_keys: scoped_keys.clone(),
+                scoped_threshold: if two_of_two { 2 } else { 1 },
+                cold_key: hx(&p_cold),
+                oracle_key: hx(&p_oracle),
+                fallback_height: 900_000,
+                sats: 1_000_000,
+                scoped_secret_hex: None,
+                cold_origin: Some("[deadbeef/86'/1'/0'/2/0]".into()),
+            };
+            let new_desc = ExternalBondDescriptor {
+                scoped_keys,
+                scoped_threshold: old_desc.scoped_threshold,
+                cold_key: hx(&p_cold),
+                oracle_key: hx(&p_oracle),
+                fallback_height: 952_560,
+                sats: 1_000_000,
+                scoped_secret_hex: None,
+                cold_origin: old_desc.cold_origin.clone(),
+            };
+            let rtx = build_relock_tx(op, 1_000_000, &new_desc).unwrap();
+            let mut psbt = build_relock_psbt(&old_desc, op, 1_000_000, rtx.clone(), None).unwrap();
+
+            assert!(!psbt.inputs[0].tap_key_origins.is_empty());
+            assert_eq!(psbt.inputs[0].tap_scripts.len(), 1);
+            assert!(extract_cold_sig_from_relock_psbt(&psbt, &old_desc)
+                .unwrap()
+                .is_none());
+
+            let tree = old_desc.build_tree().unwrap();
+            let lh = TapLeafHash::from_script(&tree.scripts[bond_leaf::WITHDRAW], LeafVersion::TapScript);
+            let cold_x = p_cold.x_only_public_key().0;
+
+            // Signing with a hot scoped key into cold's slot must be rejected by extract_cold_sig_from_relock_psbt.
+            let bad_digest =
+                relock_tx_digest_with_sighash(&old_desc, 1_000_000, &rtx, TapSighashType::All).unwrap();
+            let bad_sig = sign_forfeit_leaf_digest(&p_phone, &bad_digest);
+            psbt.inputs[0].tap_script_sigs.insert(
+                (cold_x, lh),
+                bitcoin::taproot::Signature {
+                    signature: schnorr::Signature::from_slice(&bad_sig).unwrap(),
+                    sighash_type: TapSighashType::All,
+                },
+            );
+            assert!(extract_cold_sig_from_relock_psbt(&psbt, &old_desc).is_err());
+
+            // Valid cold signature (All sighash) + valid oracle signature (Default sighash) finalize cleanly.
+            let cold_sig_bytes = sign_forfeit_leaf_digest(&p_cold, &bad_digest);
+            psbt.inputs[0].tap_script_sigs.insert(
+                (cold_x, lh),
+                bitcoin::taproot::Signature {
+                    signature: schnorr::Signature::from_slice(&cold_sig_bytes).unwrap(),
+                    sighash_type: TapSighashType::All,
+                },
+            );
+            let extracted = extract_cold_sig_from_relock_psbt(&psbt, &old_desc)
+                .unwrap()
+                .expect("cold signature present");
+            assert_eq!(extracted.sighash_type, TapSighashType::All);
+
+            let oracle_digest = relock_tx_digest(&old_desc, 1_000_000, &rtx).unwrap();
+            let oracle_sig = sign_forfeit_leaf_digest(&p_oracle, &oracle_digest);
+            attach_oracle_sig_to_relock_psbt(&mut psbt, &old_desc, &oracle_sig).unwrap();
+
+            let finalized = finalize_relock_psbt(&psbt, &old_desc).unwrap();
+            assert_eq!(finalized.compute_txid(), rtx.compute_txid());
+            assert_eq!(finalized.input[0].witness.len(), 4);
+            assert_eq!(
+                finalized.input[0].witness[2],
+                tree.scripts[bond_leaf::WITHDRAW].to_bytes()
+            );
+
+            // Re-finalizing an already-finalized PSBT (`final_script_witness`) also succeeds.
+            let mut core_finalized = psbt.clone();
+            core_finalized.inputs[0].tap_script_sigs.clear();
+            core_finalized.inputs[0].final_script_witness = Some(finalized.input[0].witness.clone());
+            assert!(extract_cold_sig_from_relock_psbt(&core_finalized, &old_desc)
+                .unwrap()
+                .is_some());
+            assert_eq!(
+                finalize_relock_psbt(&core_finalized, &old_desc)
+                    .unwrap()
+                    .input[0]
+                    .witness,
+                finalized.input[0].witness
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_status_transitions() {
+        let fb = 100_000u32;
+        let win = 52_560u32; // cutoff = 73_720, warn_window = 4_320
+        let healthy = fallback_status(fb, 60_000, win);
+        assert!(healthy.can_take_new_cases);
+        assert!(!healthy.relock_recommended);
+        assert_eq!(healthy.active_use_cutoff_height, 73_720);
+
+        let warn = fallback_status(fb, 70_000, win);
+        assert!(warn.can_take_new_cases);
+        assert!(warn.relock_recommended);
+        assert_eq!(warn.blocks_until_cutoff, 3_720);
+
+        let expired = fallback_status(fb, 73_721, win);
+        assert!(!expired.can_take_new_cases);
+        assert!(expired.relock_recommended);
+        assert!(expired.blocks_until_cutoff < 0);
+    }
 }
