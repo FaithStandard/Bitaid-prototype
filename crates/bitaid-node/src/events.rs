@@ -122,13 +122,18 @@ pub enum Event {
         fallback_height: u32,
         fallback_descriptor: String,
     },
-    /// Active opt-in 2FA requires a BIP-340 signature from the enrolled NFC card / HWW (§B.4, PR #62).
+    /// Active opt-in 2FA requires a tap/signature from YubiKey FIDO2, hardware wallet (`btc-message`),
+    /// or spare-phone offline 2FA Signer Mode (`bip340`) (§B.4, PR #62).
     TwoFaSignRequired {
         node: String,
         case: String,
         kind: String,
+        scheme: String,
         digest_hex: String,
         display_text: String,
+        credential_id: Option<String>,
+        rp_id: Option<String>,
+        signer_request_json: Option<String>,
     },
 }
 

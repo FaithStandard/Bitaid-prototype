@@ -281,7 +281,7 @@ pub fn check_roster(
     tip: u32,
     min_bond: u64,
     fallback_margin: u32,
-    twofa_keys: &std::collections::HashMap<String, bitcoin::XOnlyPublicKey>,
+    twofa_keys: &std::collections::HashMap<String, crate::twofa::TwoFaKey>,
 ) -> Result<(), String> {
     use std::collections::HashSet;
     if r.seats.is_empty() || r.seats.len() > a.template.max_signers as usize {
@@ -340,12 +340,12 @@ pub fn check_roster(
         if out.script_pubkey != t.script_pubkey() || out.value.to_sat() < min_bond {
             return Err(format!("seat {i}: not a bond of at least {min_bond} sats"));
         }
-        if let Some(twofa_pk) = twofa_keys.get(who) {
+        if let Some(twofa_key) = twofa_keys.get(who) {
             let valid = acc
                 .twofa_sig
                 .as_deref()
                 .zip(acc.twofa_digest)
-                .is_some_and(|(sig, d)| crate::twofa::verify_sig_with_pubkey(twofa_pk, &d, sig));
+                .is_some_and(|(sig, d)| crate::twofa::verify_accept_sig(twofa_key, &a.case_hex, &d, sig));
             if !valid {
                 return Err(format!("seat {i}: missing or invalid 2FA signature"));
             }

@@ -121,8 +121,12 @@ data class CloserStandbyOffer(
 data class TwoFaPrompt(
     val caseId: String,
     val kind: String,
+    val scheme: String = "bip340",
     val digestHex: String,
     val displayText: String,
+    val credentialId: String = "",
+    val rpId: String = "bitaid",
+    val signerRequestJson: String = "",
     val receivedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -876,15 +880,23 @@ object BitaidState {
                 "TwoFaSignRequired" -> {
                     val cid = obj.optString("case")
                     val kind = obj.optString("kind")
+                    val scheme = obj.optString("scheme", "bip340").ifBlank { "bip340" }
                     val digestHex = obj.optString("digest_hex")
                     val displayText = obj.optString("display_text")
-                    val line = "[app] 2FA signature required ($kind ${cid.take(8)}): $displayText"
+                    val credId = obj.optString("credential_id", "")
+                    val rpId = obj.optString("rp_id", "bitaid").ifBlank { "bitaid" }
+                    val reqJson = obj.optString("signer_request_json", "")
+                    val line = "[app] 2FA required ($scheme $kind ${cid.take(8)}): $displayText"
                     cur.copy(
                         pendingTwoFa = TwoFaPrompt(
                             caseId = cid,
                             kind = kind,
+                            scheme = scheme,
                             digestHex = digestHex,
                             displayText = displayText,
+                            credentialId = credId,
+                            rpId = rpId,
+                            signerRequestJson = reqJson,
                         ),
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )

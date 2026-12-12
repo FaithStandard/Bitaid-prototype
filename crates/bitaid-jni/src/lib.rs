@@ -334,8 +334,12 @@ enum WireEvent {
         node: String,
         case: String,
         kind: String,
+        scheme: String,
         digest_hex: String,
         display_text: String,
+        credential_id: Option<String>,
+        rp_id: Option<String>,
+        signer_request_json: Option<String>,
     },
     RoleExited {
         code: i32,
@@ -534,14 +538,22 @@ impl From<Event> for WireEvent {
                 node,
                 case,
                 kind,
+                scheme,
                 digest_hex,
                 display_text,
+                credential_id,
+                rp_id,
+                signer_request_json,
             } => WireEvent::TwoFaSignRequired {
                 node,
                 case,
                 kind,
+                scheme,
                 digest_hex,
                 display_text,
+                credential_id,
+                rp_id,
+                signer_request_json,
             },
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
@@ -1165,7 +1177,11 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendTwoFaSignature(
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_enrolTwoFa(
     mut env: JNIEnv,
     _class: JClass,
+    scheme: JString,
     twofa_pubkey: JString,
+    credential_id: JString,
+    rp_id: JString,
+    derivation_path: JString,
     proof: JString,
     cold_key: JString,
 ) {
@@ -1174,13 +1190,30 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_enrolTwoFa(
             get_string(&mut env, &twofa_pubkey),
             get_string(&mut env, &proof),
         ) {
-            let ck = get_string(&mut env, &cold_key)
+            let sc = get_string(&mut env, &scheme)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "bip340".into());
+            let cid = get_string(&mut env, &credential_id)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let rp = get_string(&mut env, &rp_id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let dp = get_string(&mut env, &derivation_path)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let ck = get_string(&mut env, &cold_key)
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
             commands::send(Command::EnrolTwoFa {
-                twofa_pubkey: pk.trim().to_lowercase(),
-                proof: pr.trim().to_lowercase(),
-                cold_key: ck.map(|s| s.to_lowercase()),
+                scheme: sc,
+                twofa_pubkey: pk.trim().to_string(),
+                credential_id: cid,
+                rp_id: rp,
+                derivation_path: dp,
+                proof: pr.trim().to_string(),
+                cold_key: ck,
             });
         }
     }));
@@ -1190,24 +1223,29 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_enrolTwoFa(
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_removeTwoFa(
     mut env: JNIEnv,
     _class: JClass,
+    new_scheme: JString,
     new_twofa_pubkey: JString,
+    new_credential_id: JString,
+    new_rp_id: JString,
+    new_derivation_path: JString,
     enrol_height: jni::sys::jint,
     auth: JString,
     new_proof: JString,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Some(a) = get_string(&mut env, &auth) {
-            let npk = get_string(&mut env, &new_twofa_pubkey)
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty());
-            let np = get_string(&mut env, &new_proof)
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty());
+            let opt_str = |s: Option<String>| {
+                s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+            };
             commands::send(Command::RemoveTwoFa {
-                new_twofa_pubkey: npk,
+                new_scheme: opt_str(get_string(&mut env, &new_scheme)).map(|v| v.to_ascii_lowercase()),
+                new_twofa_pubkey: opt_str(get_string(&mut env, &new_twofa_pubkey)),
+                new_credential_id: opt_str(get_string(&mut env, &new_credential_id)),
+                new_rp_id: opt_str(get_string(&mut env, &new_rp_id)),
+                new_derivation_path: opt_str(get_string(&mut env, &new_derivation_path)),
                 enrol_height: enrol_height.max(0) as u32,
-                auth: a.trim().to_lowercase(),
-                new_proof: np,
+                auth: a.trim().to_string(),
+                new_proof: opt_str(get_string(&mut env, &new_proof)),
             });
         }
     }));
@@ -1217,41 +1255,27 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_removeTwoFa(
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_twoFaEnrolDigest(
     mut env: JNIEnv,
     _class: JClass,
+    scheme: JString,
     identity_hex: JString,
     twofa_pubkey_hex: JString,
+    credential_id: JString,
+    rp_id: JString,
+    derivation_path: JString,
     cold_key_hex: JString,
 ) -> jni::sys::jstring {
     let out = catch_unwind(AssertUnwindSafe(|| {
-        let id_s = get_string(&mut env, &identity_hex).unwrap_or_default();
-        let pk_s = get_string(&mut env, &twofa_pubkey_hex).unwrap_or_default();
-        let ck_s = get_string(&mut env, &cold_key_hex).unwrap_or_default();
-        let (Some(id_pk), Some(twofa_pk)) = (
-            bitaid_node::wire::xonly(id_s.trim()),
-            bitaid_node::wire::xonly(pk_s.trim()),
-        ) else {
-            return String::new();
-        };
-        let ck_opt = if ck_s.trim().is_empty() {
-            None
-        } else {
-            let Some(ck) = bitaid_node::wire::xonly(ck_s.trim()) else {
-                return String::new();
-            };
-            Some(ck)
-        };
-        bitaid_node::twofa::enrol_digest(
-            &id_pk,
-            &twofa_pk,
-            ck_opt.as_ref(),
+        bitaid_node::twofa::enrol_digest_hex_wire(
+            &get_string(&mut env, &scheme).unwrap_or_default(),
+            &get_string(&mut env, &identity_hex).unwrap_or_default(),
+            &get_string(&mut env, &twofa_pubkey_hex).unwrap_or_default(),
+            &get_string(&mut env, &credential_id).unwrap_or_default(),
+            &get_string(&mut env, &rp_id).unwrap_or_default(),
+            &get_string(&mut env, &derivation_path).unwrap_or_default(),
+            &get_string(&mut env, &cold_key_hex).unwrap_or_default(),
         )
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>()
     }))
     .unwrap_or_default();
-    env.new_string(out)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    to_jstring(&mut env, &out)
 }
 
 #[no_mangle]
@@ -1259,42 +1283,179 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_twoFaRemoveDigest(
     mut env: JNIEnv,
     _class: JClass,
     identity_hex: JString,
+    current_scheme: JString,
     current_twofa_hex: JString,
+    current_credential_id: JString,
+    current_rp_id: JString,
+    current_derivation_path: JString,
+    new_scheme: JString,
     new_twofa_hex: JString,
+    new_credential_id: JString,
+    new_rp_id: JString,
+    new_derivation_path: JString,
     enrol_height: jni::sys::jint,
 ) -> jni::sys::jstring {
     let out = catch_unwind(AssertUnwindSafe(|| {
-        let id_s = get_string(&mut env, &identity_hex).unwrap_or_default();
-        let cur_s = get_string(&mut env, &current_twofa_hex).unwrap_or_default();
-        let new_s = get_string(&mut env, &new_twofa_hex).unwrap_or_default();
-        let (Some(id_pk), Some(cur_pk)) = (
-            bitaid_node::wire::xonly(id_s.trim()),
-            bitaid_node::wire::xonly(cur_s.trim()),
-        ) else {
-            return String::new();
-        };
-        let new_opt = if new_s.trim().is_empty() {
-            None
-        } else {
-            let Some(nk) = bitaid_node::wire::xonly(new_s.trim()) else {
-                return String::new();
-            };
-            Some(nk)
-        };
-        bitaid_node::twofa::remove_digest(
-            &id_pk,
-            &cur_pk,
-            new_opt.as_ref(),
+        bitaid_node::twofa::remove_digest_hex_wire(
+            &get_string(&mut env, &identity_hex).unwrap_or_default(),
+            &get_string(&mut env, &current_scheme).unwrap_or_default(),
+            &get_string(&mut env, &current_twofa_hex).unwrap_or_default(),
+            &get_string(&mut env, &current_credential_id).unwrap_or_default(),
+            &get_string(&mut env, &current_rp_id).unwrap_or_default(),
+            &get_string(&mut env, &current_derivation_path).unwrap_or_default(),
+            &get_string(&mut env, &new_scheme).unwrap_or_default(),
+            &get_string(&mut env, &new_twofa_hex).unwrap_or_default(),
+            &get_string(&mut env, &new_credential_id).unwrap_or_default(),
+            &get_string(&mut env, &new_rp_id).unwrap_or_default(),
+            &get_string(&mut env, &new_derivation_path).unwrap_or_default(),
             enrol_height.max(0) as u32,
         )
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>()
     }))
     .unwrap_or_default();
-    env.new_string(out)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_btcEnrolText(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_hex: JString,
+    twofa_pubkey_hex: JString,
+    derivation_path: JString,
+    cold_key_hex: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        bitaid_node::twofa::btc_enrol_text_wire(
+            &get_string(&mut env, &identity_hex).unwrap_or_default(),
+            &get_string(&mut env, &twofa_pubkey_hex).unwrap_or_default(),
+            &get_string(&mut env, &derivation_path).unwrap_or_default(),
+            &get_string(&mut env, &cold_key_hex).unwrap_or_default(),
+        )
+    }))
+    .unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_btcRemoveText(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_hex: JString,
+    current_twofa_hex: JString,
+    derivation_path: JString,
+    new_scheme: JString,
+    new_twofa_hex: JString,
+    enrol_height: jni::sys::jint,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        bitaid_node::twofa::btc_remove_text_wire(
+            &get_string(&mut env, &identity_hex).unwrap_or_default(),
+            &get_string(&mut env, &current_twofa_hex).unwrap_or_default(),
+            &get_string(&mut env, &derivation_path).unwrap_or_default(),
+            &get_string(&mut env, &new_scheme).unwrap_or_default(),
+            &get_string(&mut env, &new_twofa_hex).unwrap_or_default(),
+            enrol_height.max(0) as u32,
+        )
+    }))
+    .unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_signerGenerateKey(
+    mut env: JNIEnv,
+    _class: JClass,
+    secret_hex_or_empty: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        bitaid_node::twofa_signer::generate_or_derive_key_json(
+            &get_string(&mut env, &secret_hex_or_empty).unwrap_or_default(),
+        )
+    }))
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.into());
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_signerVerifyRequestJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    request_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        bitaid_node::twofa_signer::verify_request_json(
+            &get_string(&mut env, &request_json).unwrap_or_default(),
+        )
+    }))
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.into());
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_signerSignRequest(
+    mut env: JNIEnv,
+    _class: JClass,
+    secret_hex: JString,
+    request_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        bitaid_node::twofa_signer::sign_request_json(
+            &get_string(&mut env, &secret_hex).unwrap_or_default(),
+            &get_string(&mut env, &request_json).unwrap_or_default(),
+        )
+    }))
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.into());
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_signerEncodeRequestQr(
+    mut env: JNIEnv,
+    _class: JClass,
+    request_json: JString,
+    max_chunk_chars: jni::sys::jint,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let req = get_string(&mut env, &request_json).unwrap_or_default();
+        let chunk = if max_chunk_chars > 0 {
+            max_chunk_chars as usize
+        } else {
+            bitaid_node::twofa_signer::DEFAULT_QR_CHUNK_CHARS
+        };
+        bitaid_node::twofa_signer::encode_request_qr_json(&req, chunk)
+    }))
+    .unwrap_or_else(|_| "[]".into());
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_signerDecodeRequestQrFrames(
+    mut env: JNIEnv,
+    _class: JClass,
+    frames_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        bitaid_node::twofa_signer::decode_request_qr_json(
+            &get_string(&mut env, &frames_json).unwrap_or_default(),
+        )
+    }))
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.into());
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_signerDecodeResponseQr(
+    mut env: JNIEnv,
+    _class: JClass,
+    frames_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        bitaid_node::twofa_signer::decode_response_qr_json(
+            &get_string(&mut env, &frames_json).unwrap_or_default(),
+        )
+    }))
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"panic"}"#.into());
+    to_jstring(&mut env, &out)
 }
 
 /// Fetches display-only BTC/fiat prices over in-process Arti Tor using fresh one-shot

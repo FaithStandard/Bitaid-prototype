@@ -2745,6 +2745,7 @@ fn read_tier(
     }
     let mut vcommits: HashMap<String, String> = HashMap::new();
     let mut commit_h: HashMap<String, u32> = HashMap::new();
+    let mut btc_msg_commits: HashMap<String, Vec<Envelope>> = HashMap::new();
     for e in mine {
         let s = &e.sender;
         match &e.msg {
@@ -2770,11 +2771,55 @@ fn read_tier(
                     continue;
                 }
                 if !vcommits.iter().any(|(w, c)| *c == *commitment && w != s) {
-                    vcommits.entry(s.clone()).or_insert(commitment.clone());
-                    commit_h.entry(s.clone()).or_insert(e.height);
+                    let is_btc_msg = matches!(
+                        crate::twofa::active_key_at(hist, s, e.height).map(|x| x.key),
+                        Some(crate::twofa::TwoFaKey::BtcMessage { .. })
+                    );
+                    if is_btc_msg {
+                        // Keep candidate commits up to 8 so malware with a junk 65B sig cannot
+                        // shadow the real commit verified at VerdictReveal.
+                        let cands = btc_msg_commits.entry(s.clone()).or_default();
+                        if cands.len() < 8 {
+                            cands.push((*e).clone());
+                        }
+                    } else {
+                        vcommits.entry(s.clone()).or_insert(commitment.clone());
+                        commit_h.entry(s.clone()).or_insert(e.height);
+                    }
                 }
             }
             _ => {}
+        }
+    }
+    for e in mine {
+        if let Msg::VerdictReveal {
+            tier,
+            verdict,
+            salt,
+            ..
+        } = &e.msg
+        {
+            if *tier != k || vcommits.contains_key(&e.sender) {
+                continue;
+            }
+            let Some(cands) = btc_msg_commits.get(&e.sender) else {
+                continue;
+            };
+            let want = hex::encode(verdict.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender));
+            if vcommits.iter().any(|(w, c)| *c == want && w != &e.sender) {
+                continue;
+            }
+            for c_env in cands {
+                if let Msg::VerdictCommit { commitment, .. } = &c_env.msg {
+                    if *commitment == want
+                        && crate::twofa::verify_verdict_reveal_twofa(hist, c_env, e).is_ok()
+                    {
+                        vcommits.insert(e.sender.clone(), commitment.clone());
+                        commit_h.insert(e.sender.clone(), c_env.height);
+                        break;
+                    }
+                }
+            }
         }
     }
     // the draws published, earliest anchored first (ties by sender): the first valid one counts, and

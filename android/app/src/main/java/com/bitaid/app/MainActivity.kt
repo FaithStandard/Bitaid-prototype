@@ -51,6 +51,7 @@ import com.bitaid.app.ui.PermissionChecklistState
 import com.bitaid.app.ui.PermissionsChecklistScreen
 import com.bitaid.app.ui.ResponderEquipmentCheckScreen
 import com.bitaid.app.ui.RoleChoiceScreen
+import com.bitaid.app.ui.SignerModeScreen
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
@@ -80,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private var mapCenter by mutableStateOf<Pair<Double, Double>?>(null)
     private var navPrivacyAck by mutableStateOf(false)
     private var showPermissionsSheet by mutableStateOf(false)
+    private var showSignerMode by mutableStateOf(false)
     private var bioPromptActive = false
     private var abandonedSosAttempts = 0
 
@@ -298,7 +300,12 @@ class MainActivity : AppCompatActivity() {
                         onRequestPermissions = { requestEquipmentPermissions() },
                         onContinue = { completeOnboarding(goToTab = MODE_RESPONDER) },
                     )
-                    else -> if (showPermissionsSheet) {
+                    else -> if (showSignerMode) {
+                        SignerModeScreen(
+                            secretStore = secretStore,
+                            onBack = { showSignerMode = false },
+                        )
+                    } else if (showPermissionsSheet) {
                         PermissionsChecklistScreen(
                             state = permState,
                             isOnboarding = false,
@@ -526,6 +533,7 @@ class MainActivity : AppCompatActivity() {
                         onPasteConfig = { pasteLightConfigFromClipboard() },
                         onCopyReport = { copyLogsToClipboard() },
                         onRunOnboardingAgain = { onboardingStep = STEP_ROLE },
+                        onOpenSignerMode = { showSignerMode = true },
                     )
                 }
             }
@@ -1106,7 +1114,11 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_MIN_DEPOSIT, f.minDeposit.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_REWARD, f.minReward.trim().toLongOrNull() ?: 0L)
             putExtra(BitaidService.EXTRA_MIN_BOUNTY, f.minBounty.trim().toLongOrNull() ?: 1L)
-            putExtra(BitaidService.EXTRA_TWOFA_PUBKEY, f.twofaPubkeyHex.trim().lowercase())
+            putExtra(BitaidService.EXTRA_TWOFA_SCHEME, f.twofaScheme.trim().lowercase().ifBlank { "bip340" })
+            putExtra(BitaidService.EXTRA_TWOFA_PUBKEY, f.twofaPubkeyHex.trim())
+            putExtra(BitaidService.EXTRA_TWOFA_CREDENTIAL_ID, f.twofaCredentialId.trim())
+            putExtra(BitaidService.EXTRA_TWOFA_RP_ID, f.twofaRpId.trim().ifBlank { "bitaid" })
+            putExtra(BitaidService.EXTRA_TWOFA_DERIVATION_PATH, f.twofaDerivationPath.trim())
             putExtra(BitaidService.EXTRA_CALLER_DEPOSIT, f.callerDeposit)
             putExtra(BitaidService.EXTRA_CALLER_BOUNTY, f.callerBounty)
             putExtra(BitaidService.EXTRA_CALLER_INTERVENER_PCT, f.callerIntervenerPct)
@@ -1424,7 +1436,11 @@ class MainActivity : AppCompatActivity() {
             lon = p.getString("lon", "").orEmpty(),
             autoAcceptAck = ack,
             autoAccept = ack && p.getBoolean("auto_accept", false) && p.getString("twofa_pubkey_hex", "").isNullOrBlank(),
+            twofaScheme = p.getString("twofa_scheme", "fido2-es256").orEmpty().ifBlank { "fido2-es256" },
             twofaPubkeyHex = p.getString("twofa_pubkey_hex", "").orEmpty(),
+            twofaCredentialId = p.getString("twofa_credential_id", "").orEmpty(),
+            twofaRpId = p.getString("twofa_rp_id", "bitaid").orEmpty().ifBlank { "bitaid" },
+            twofaDerivationPath = p.getString("twofa_derivation_path", "").orEmpty(),
             reachM = p.getString("reach_m", "1500").orEmpty(),
             travelMode = p.getString("travel_mode", "walk").orEmpty().ifBlank { "walk" },
             maxDistanceM = p.getString("max_distance_m", "1000").orEmpty(),
@@ -1500,7 +1516,11 @@ class MainActivity : AppCompatActivity() {
             .putString("lon", f.lon.trim())
             .putBoolean("auto_accept_ack", f.autoAcceptAck)
             .putBoolean("auto_accept", f.autoAccept && f.twofaPubkeyHex.trim().isBlank())
-            .putString("twofa_pubkey_hex", f.twofaPubkeyHex.trim().lowercase())
+            .putString("twofa_scheme", f.twofaScheme.trim().lowercase().ifBlank { "fido2-es256" })
+            .putString("twofa_pubkey_hex", f.twofaPubkeyHex.trim())
+            .putString("twofa_credential_id", f.twofaCredentialId.trim())
+            .putString("twofa_rp_id", f.twofaRpId.trim().ifBlank { "bitaid" })
+            .putString("twofa_derivation_path", f.twofaDerivationPath.trim())
             .putString("reach_m", f.reachM.trim())
             .putString("travel_mode", f.travelMode.trim().ifEmpty { "walk" })
             .putString("max_distance_m", f.maxDistanceM.trim())

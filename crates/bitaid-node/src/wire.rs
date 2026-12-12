@@ -62,6 +62,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_twofa_scheme() -> String {
+    "bip340".to_string()
+}
+
 /// What a caller commits to at registration (the template of §3): the pots, the split rule and the
 /// bounds of the case. Its hash is committed in the registration and checked by every signer.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -351,7 +355,7 @@ pub enum Msg {
         lon: Option<f64>,
         #[serde(default)]
         accuracy_m: Option<f32>,
-        /// Opt-in 2FA BIP-340 signature over `Bitaid/2fa` digest (`case_id || "accept" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
+        /// Opt-in 2FA signature/assertion (`bip340`, `fido2-es256`, `fido2-eddsa`, or `btc-message`) over `Bitaid/2fa` digest (`case_id || "accept" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         twofa_sig: Option<String>,
     },
@@ -632,7 +636,7 @@ pub enum Msg {
         bond_scoped_threshold: Option<u8>,
         bond_value: u64,
         payout_spk: String,
-        /// Opt-in 2FA BIP-340 signature over `Bitaid/2fa` digest (`case_id || "seat" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
+        /// Opt-in 2FA signature/assertion (`bip340`, `fido2-es256`, `fido2-eddsa`, or `btc-message`) over `Bitaid/2fa` digest (`case_id || "seat" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         twofa_sig: Option<String>,
     },
@@ -706,7 +710,7 @@ pub enum Msg {
         case_id: Hex32,
         tier: u32,
         commitment: Hex32,
-        /// Opt-in 2FA BIP-340 signature over `Bitaid/2fa` digest (`case_id || "verdict" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
+        /// Opt-in 2FA signature/assertion (`bip340`, `fido2-es256`, `fido2-eddsa`, or `btc-message`) over `Bitaid/2fa` digest (`case_id || "verdict" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         twofa_sig: Option<String>,
     },
@@ -911,21 +915,38 @@ pub enum Msg {
         request_height: u32,
     },
     /// Opt-in 2FA key enrolment (§B.4, PR #62): anchored under `registry_case()`.
-    /// Timed; `proof` is the 2FA key's BIP-340 signature over `Bitaid/2fa-enrol`.
+    /// Timed; `scheme` is `"fido2-es256" | "fido2-eddsa" | "btc-message" | "bip340"`, and
+    /// `proof` proves possession of that 2FA key over the enrolment challenge (`Bitaid/2fa-enrol`).
     TwoFaEnrol {
         case_id: Hex32,
-        twofa_pubkey: Hex32,
+        #[serde(default = "default_twofa_scheme")]
+        scheme: String,
+        twofa_pubkey: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rp_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derivation_path: Option<String>,
         proof: String,
-        /// Optional cold key (`W_op`) pinned at enrolment inside `proof`.
+        /// Optional cold key (`W_op`) pinned at enrolment inside the enrolment challenge.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cold_key: Option<Hex32>,
     },
     /// Opt-in 2FA key removal or replacement (§B.4, PR #62): anchored under `registry_case()`.
-    /// Timed; `auth` is signed by the current 2FA key or registered cold key (`W_op`).
+    /// Timed; `auth` is signed by the current 2FA key (or registered cold key `W_op` via BIP-340).
     TwoFaRemove {
         case_id: Hex32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        new_twofa_pubkey: Option<Hex32>,
+        new_scheme: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_twofa_pubkey: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_credential_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_rp_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_derivation_path: Option<String>,
         #[serde(default)]
         enrol_height: u32,
         auth: String,

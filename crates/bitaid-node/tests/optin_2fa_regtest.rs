@@ -17,10 +17,13 @@ use bitaid_node::arb::{self, Replay};
 use bitaid_node::case::{self, AcceptInfo, Alerted, Rostered};
 use bitaid_node::chain::Rpc;
 use bitaid_node::twofa;
+use bitaid_node::twofa_signer::{self, SignerPayload, SignerRequest};
 use bitaid_node::wire::{self, Act, Ballot, Class, Envelope, Fault, Msg, Severity, Template};
-use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
-use bitcoin::{OutPoint, ScriptBuf, Witness};
+use bitcoin::secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
+use bitcoin::{Address, CompressedPublicKey, Network, OutPoint, ScriptBuf, Witness};
+use ed25519_dalek::SigningKey as EdSigningKey;
 use h3o::{LatLng, Resolution};
+use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -202,7 +205,7 @@ fn setup_case_with_accepts(
     attest: &Keypair,
     arch: &Keypair,
 ) -> CaseSetup {
-    let secp = Secp256k1::verification_only();
+    let secp = Secp256k1::new();
     let tip = rt.rpc.height();
     let fb = tip + 20_000;
     let oracle_id = case::pool_id(&h32(oracle), &h32(attest));
@@ -231,7 +234,11 @@ fn setup_case_with_accepts(
             h_enrol,
             Msg::TwoFaEnrol {
                 case_id: reg.clone(),
+                scheme: "bip340".into(),
                 twofa_pubkey: h32(tkp),
+                credential_id: None,
+                rp_id: None,
+                derivation_path: None,
                 proof: twofa::sign_enrol(tkp, &xo(resp1), Some(&xo(r1_cold))),
                 cold_key: Some(h32(r1_cold)),
             },
@@ -508,7 +515,7 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
     let bad_sig_msg = twofa::attach_sig(unsigned_msg.clone(), twofa::sign_msg(&r2, &unsigned_msg).unwrap());
     let bad_env = env_at(&r1, tip, bad_sig_msg.clone());
     assert!(twofa::verify_envelope(&fx.history, &bad_env, tip).is_err());
-    let mut bad_sig_accepts = valid_accepts;
+    let mut bad_sig_accepts = valid_accepts.clone();
     bad_sig_accepts.insert(h32(&r1), AcceptInfo::from_msg(&bad_sig_msg).unwrap());
     assert!(case::check_roster(
         &fx.alerted,
@@ -521,6 +528,138 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
         &twofa_keys,
     )
     .is_err());
+
+    // 3. Spare-phone offline Signer Mode (`bip340`): recomputes digest from displayed fields,
+    //    refuses tampered digest, and valid response passes check_roster & verify_envelope.
+    let signer_digest = twofa::action_digest(&unsigned_msg).unwrap();
+    let mut bad_req = SignerRequest {
+        v: 1,
+        kind: "accept".into(),
+        case_id: fx.case_hex.clone(),
+        digest: "00".repeat(32),
+        payload: SignerPayload::Accept {
+            msg: unsigned_msg.clone(),
+            dist_m: Some(12),
+            reward_sats: 100_000,
+            bond_sats: 1_000_000,
+            lat: Some(13.6930),
+            lon: Some(-89.2182),
+            cell: None,
+        },
+    };
+    assert!(twofa_signer::sign_verified_request(&r1_2fa, &bad_req).is_err());
+    bad_req.digest = hex::encode(signer_digest);
+    let signer_resp = twofa_signer::sign_verified_request(&r1_2fa, &bad_req).unwrap();
+    let signer_frames = twofa_signer::encode_response_qr(&signer_resp, 180).unwrap();
+    let signer_decoded = twofa_signer::decode_response_qr(&signer_frames).unwrap();
+    let acc_via_signer = twofa::attach_sig(unsigned_msg.clone(), signer_decoded.sig_hex);
+    assert!(twofa::verify_envelope(&fx.history, &env_at(&r1, tip, acc_via_signer), tip).is_ok());
+
+    // 4. Enrolled YubiKey responder (`fido2-es256`) on the same live regtest roster:
+    //    missing User-Presence (UP) flag & wrong RP ID are refused; valid WebAuthn & CTAP2 pass!
+    let p256_sk = P256SigningKey::from_slice(&[0x55u8; 32]).unwrap();
+    let sec1_65: [u8; 65] = p256_sk
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let cose_es256 = hex::encode(twofa::encode_cose_es256(&sec1_65));
+    let fido_key = twofa::TwoFaKey::from_wire(
+        "fido2-es256",
+        &cose_es256,
+        Some("cred-t01"),
+        Some("bitaid"),
+        None,
+    )
+    .unwrap();
+    let d_enrol_r2 = twofa::enrol_digest_key(&xo(&r2), &fido_key, Some(&xo(&r2_c)));
+    let fido_enrol = env_at(
+        &r2,
+        tip,
+        Msg::TwoFaEnrol {
+            case_id: arb::registry_case(),
+            scheme: "fido2-es256".into(),
+            twofa_pubkey: cose_es256,
+            credential_id: Some("cred-t01".into()),
+            rp_id: Some("bitaid".into()),
+            derivation_path: None,
+            proof: twofa::sign_fido2_es256_ctap(&p256_sk, "bitaid", &d_enrol_r2, 0x01),
+            cold_key: Some(h32(&r2_c)),
+        },
+    );
+    let mut fido_hist = fx.history.clone();
+    fido_hist.push(fido_enrol);
+    let fido_keys = twofa::active_keys_at(&fido_hist, tip);
+    assert!(matches!(
+        fido_keys.get(&h32(&r2)),
+        Some(twofa::TwoFaKey::Fido2Es256 { .. })
+    ));
+
+    let r2_unsigned = match &valid_accepts[&h32(&r2)] {
+        AcceptInfo {
+            musig_key,
+            bond,
+            bond_scoped,
+            bond_cold,
+            bond_fallback,
+            bond_scoped_keys,
+            bond_scoped_threshold,
+            payout_spk,
+            ..
+        } => Msg::Accept {
+            case_id: fx.case_hex.clone(),
+            musig_key: musig_key.clone(),
+            bond: bond.clone(),
+            bond_scoped: bond_scoped.clone(),
+            bond_cold: bond_cold.clone(),
+            bond_fallback: *bond_fallback,
+            bond_scoped_keys: bond_scoped_keys.clone(),
+            bond_scoped_threshold: *bond_scoped_threshold,
+            payout_spk: payout_spk.clone(),
+            mode: "walk".into(),
+            claimed_eta_secs: 80,
+            lat: Some(13.6931),
+            lon: Some(-89.2182),
+            accuracy_m: Some(10.0),
+            twofa_sig: None,
+        },
+    };
+    let r2_digest = twofa::action_digest(&r2_unsigned).unwrap();
+
+    // Missing UP flag -> refused
+    let r2_no_up = twofa::attach_sig(
+        r2_unsigned.clone(),
+        twofa::sign_fido2_es256_ctap(&p256_sk, "bitaid", &r2_digest, 0x00),
+    );
+    assert!(twofa::verify_envelope(&fido_hist, &env_at(&r2, tip, r2_no_up), tip).is_err());
+
+    // Wrong RP ID -> refused
+    let r2_wrong_rp = twofa::attach_sig(
+        r2_unsigned.clone(),
+        twofa::sign_fido2_es256_webauthn(&p256_sk, "phishing.example", &r2_digest, 0x01),
+    );
+    assert!(twofa::verify_envelope(&fido_hist, &env_at(&r2, tip, r2_wrong_rp), tip).is_err());
+
+    // Valid CTAP2 assertion -> verify_envelope AND case::check_roster pass!
+    let r2_ok = twofa::attach_sig(
+        r2_unsigned,
+        twofa::sign_fido2_es256_ctap(&p256_sk, "bitaid", &r2_digest, 0x01),
+    );
+    assert!(twofa::verify_envelope(&fido_hist, &env_at(&r2, tip, r2_ok.clone()), tip).is_ok());
+    let mut fido_accepts = valid_accepts;
+    fido_accepts.insert(h32(&r2), AcceptInfo::from_msg(&r2_ok).unwrap());
+    assert!(case::check_roster(
+        &fx.alerted,
+        &fx.rostered,
+        &fido_accepts,
+        |op| rt.rpc.utxo(op),
+        tip,
+        1_000_000,
+        100,
+        &fido_keys,
+    )
+    .is_ok());
 }
 
 #[test]
@@ -533,23 +672,40 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         &rt, &caller, &r1, &r1_b, &r1_c, None, &r2, &r2_b, &r2_c, &oracle, &attest, &arch,
     );
 
-    let secp = Secp256k1::verification_only();
+    let secp = Secp256k1::new();
     let tip = rt.rpc.height();
     let reg = arb::registry_case();
     let arb_enrolled = kp(31);
-    let arb_2fa = kp(32);
+    let hww_sk = SecretKey::from_slice(&[0x32u8; 32]).unwrap();
+    let hww_pk = PublicKey::from_secret_key(&secp, &hww_sk);
+    let hww_addr = Address::p2wpkh(&CompressedPublicKey(hww_pk), Network::Regtest).to_string();
     let arb_plain1 = kp(33);
     let arb_plain2 = kp(34);
     let arbs = [&arb_enrolled, &arb_plain1, &arb_plain2];
 
     let h_enrol = rt.rpc.height();
+    let btc_key = twofa::TwoFaKey::from_wire(
+        "btc-message",
+        &hww_addr,
+        None,
+        None,
+        Some("m/84'/1'/0'/0/0"),
+    )
+    .unwrap();
+    let d_enrol = twofa::enrol_digest_key(&xo(&arb_enrolled), &btc_key, None);
+    let enrol_text = twofa::btc_enrol_text(&xo(&arb_enrolled), None, &d_enrol);
+    let enrol_sig = twofa::sign_btc_message(&hww_sk, &enrol_text, twofa::BtcMsgAddrKind::P2wpkh);
     fx.history.push(env_at(
         &arb_enrolled,
         h_enrol,
         Msg::TwoFaEnrol {
             case_id: reg.clone(),
-            twofa_pubkey: h32(&arb_2fa),
-            proof: twofa::sign_enrol(&arb_2fa, &xo(&arb_enrolled), None),
+            scheme: "btc-message".into(),
+            twofa_pubkey: hww_addr,
+            credential_id: None,
+            rp_id: None,
+            derivation_path: Some("m/84'/1'/0'/0/0".into()),
+            proof: enrol_sig,
             cold_key: None,
         },
     ));
@@ -611,7 +767,7 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         offers.push(h32(akp));
     }
 
-    // 1. Enrolled arbitrator SeatOffer WITHOUT valid 2FA signature is ignored by arb::Replay::build.
+    // 1. Enrolled btc-message arbitrator SeatOffer WITHOUT valid 2FA signature is ignored.
     let (h_off0, off0_unsigned) = enrolled_offer_unsigned.unwrap();
     let mut hist_bad_offer = fx.history.clone();
     hist_bad_offer.push(env_at(&arb_enrolled, h_off0, off0_unsigned.clone()));
@@ -619,8 +775,15 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
     assert!(!rp_bad.tiers[&1].offers.contains_key(&h32(&arb_enrolled)));
     assert_eq!(rp_bad.tiers[&1].offers.len(), 2);
 
-    // 2. Enrolled arbitrator SeatOffer WITH valid 2FA signature IS counted & seated!
-    let off0_signed = twofa::attach_sig(off0_unsigned.clone(), twofa::sign_msg(&arb_2fa, &off0_unsigned).unwrap());
+    // 2. Enrolled btc-message arbitrator SeatOffer WITH signed text IS counted & seated!
+    let d_off0 = twofa::action_digest(&off0_unsigned).unwrap();
+    let off0_text = twofa::btc_seat_text(&fx.case_hex, 1, bitaid_node::sats(arb::ENTRY_BOND), &d_off0);
+    let off0_sig = serde_json::to_string(&twofa::BtcMessagePayload {
+        text: off0_text.clone(),
+        sig: twofa::sign_btc_message(&hww_sk, &off0_text, twofa::BtcMsgAddrKind::P2wpkh),
+    })
+    .unwrap();
+    let off0_signed = twofa::attach_sig(off0_unsigned, off0_sig);
     fx.history.push(env_at(&arb_enrolled, h_off0, off0_signed));
 
     let draw_h = h_open + bitaid_node::draw_blocks();
@@ -655,8 +818,9 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         ));
     }
 
-    // 3. Enrolled arbitrator VerdictCommit without 2FA signature MUST NOT count in verdict tally,
-    //    even if sent first and accompanied by a matching reveal! Only its signed VerdictCommit counts.
+    // 3. Malware sends a fake 65B BIP-137 VerdictCommit first (signed by attacker's key);
+    //    VerdictCommit stays BLIND on wire (no ballot text), and reveal-time btc-message
+    //    verification rejects the fake commit AND STILL lets the honest commit+reveal count!
     let fault_ballot = Ballot {
         acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
         outcome_achieved: false,
@@ -671,16 +835,23 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
     };
     let commit_h = rt.rpc.height() + 1;
 
-    // Unsigned / forged commit by arb_enrolled for clean_ballot must be excluded from tally.
     let bad_salt = [0x99u8; 32];
     let bad_comm = hex::encode(clean_ballot.commitment(&bad_salt, &h32(&arb_enrolled)));
-    let bad_vc_msg = Msg::VerdictCommit {
+    let bad_vc_unsigned = Msg::VerdictCommit {
         case_id: fx.case_hex.clone(),
         tier: 1,
-        commitment: bad_comm.clone(),
+        commitment: bad_comm,
         twofa_sig: None,
     };
-    fx.history.push(env_at(&arb_enrolled, commit_h, bad_vc_msg.clone()));
+    let attacker_sk = SecretKey::from_slice(&[0x77u8; 32]).unwrap();
+    let d_bad = twofa::action_digest(&bad_vc_unsigned).unwrap();
+    let fake_sig = twofa::sign_btc_message(
+        &attacker_sk,
+        &twofa::btc_verdict_text(&fx.case_hex, 1, &clean_ballot, &d_bad),
+        twofa::BtcMsgAddrKind::P2wpkh,
+    );
+    let bad_vc_signed = twofa::attach_sig(bad_vc_unsigned, fake_sig);
+    fx.history.push(env_at(&arb_enrolled, commit_h, bad_vc_signed));
     fx.history.push(env_at(
         &arb_enrolled,
         commit_h + 1,
@@ -692,7 +863,6 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         },
     ));
 
-    // Before arb_enrolled sends a signed VerdictCommit, tally only has the 2 non-enrolled arbitrators!
     let mut reveals_vec = Vec::new();
     for (i, &akp) in [&arb_plain1, &arb_plain2].iter().enumerate() {
         let salt = [0x41 + i as u8; 32];
@@ -720,13 +890,13 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         reveals_vec.push((h32(akp), fault_ballot.clone()));
     }
     let rp_before_signed = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
-    assert_eq!(rp_before_signed.tiers[&1].reveals.len(), 2, "unsigned enrolled VerdictCommit must NOT count in reveals");
+    assert_eq!(rp_before_signed.tiers[&1].reveals.len(), 2, "forged btc-message VerdictCommit must NOT count");
     assert!(
         !rp_before_signed.tiers[&1].committers.contains(&h32(&arb_enrolled)),
-        "unsigned enrolled VerdictCommit must NOT count as committer"
+        "forged btc-message VerdictCommit must NOT shadow or count"
     );
 
-    // Valid signed VerdictCommit by arb_enrolled counts cleanly in tally.
+    // 4. Honest HWW-signed blind VerdictCommit + VerdictReveal counts in tally!
     let good_salt = [0x43u8; 32];
     let good_comm = hex::encode(fault_ballot.commitment(&good_salt, &h32(&arb_enrolled)));
     let vc_unsigned = Msg::VerdictCommit {
@@ -735,7 +905,13 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         commitment: good_comm,
         twofa_sig: None,
     };
-    let vc_signed = twofa::attach_sig(vc_unsigned.clone(), twofa::sign_msg(&arb_2fa, &vc_unsigned).unwrap());
+    let d_vc = twofa::action_digest(&vc_unsigned).unwrap();
+    let v_text = twofa::btc_verdict_text(&fx.case_hex, 1, &fault_ballot, &d_vc);
+    assert!(v_text.contains("R1:doc+lapse out:no caller:none"));
+    let v_sig = twofa::sign_btc_message(&hww_sk, &v_text, twofa::BtcMsgAddrKind::P2wpkh);
+    // Blind commit invariant: twofa_sig on wire is bare BIP-137 signature, never contains ballot words.
+    assert!(!v_sig.contains("BITAID VERDICT"));
+    let vc_signed = twofa::attach_sig(vc_unsigned, v_sig);
     fx.history.push(env_at(&arb_enrolled, commit_h, vc_signed));
     fx.history.push(env_at(
         &arb_enrolled,
@@ -778,21 +954,49 @@ fn t03_malware_cannot_remove_or_overwrite_2fa_key_cold_and_2fa_keys_can() {
     let reg = arb::registry_case();
     let id = kp(61);
     let cold = kp(62);
-    let twofa1 = kp(63);
-    let twofa2 = kp(64);
+    let secp = Secp256k1::new();
+    let ed_sk = EdSigningKey::from_bytes(&[0x63u8; 32]);
+    let cose_ed = hex::encode(twofa::encode_cose_eddsa(&ed_sk.verifying_key().to_bytes()));
+    let ed_key = twofa::TwoFaKey::from_wire(
+        "fido2-eddsa",
+        &cose_ed,
+        Some("cred-ed"),
+        Some("bitaid"),
+        None,
+    )
+    .unwrap();
+    let hww_sk = SecretKey::from_slice(&[0x64u8; 32]).unwrap();
+    let hww_addr = Address::p2wpkh(
+        &CompressedPublicKey(PublicKey::from_secret_key(&secp, &hww_sk)),
+        Network::Regtest,
+    )
+    .to_string();
+    let btc_key = twofa::TwoFaKey::from_wire(
+        "btc-message",
+        &hww_addr,
+        None,
+        None,
+        Some("m/84'/1'/0'/0/0"),
+    )
+    .unwrap();
     let attacker = kp(65);
     let id_xo = xo(&id);
     let cold_xo = xo(&cold);
     let mut history = Vec::new();
 
     let h0 = rt.rpc.height();
+    let d_enrol_ed = twofa::enrol_digest_key(&id_xo, &ed_key, Some(&cold_xo));
     history.push(env_at(
         &id,
         h0,
         Msg::TwoFaEnrol {
             case_id: reg.clone(),
-            twofa_pubkey: h32(&twofa1),
-            proof: twofa::sign_enrol(&twofa1, &id_xo, Some(&cold_xo)),
+            scheme: "fido2-eddsa".into(),
+            twofa_pubkey: cose_ed.clone(),
+            credential_id: Some("cred-ed".into()),
+            rp_id: Some("bitaid".into()),
+            derivation_path: None,
+            proof: twofa::sign_fido2_eddsa_ctap(&ed_sk, "bitaid", &d_enrol_ed, 0x01),
             cold_key: Some(h32(&cold)),
         },
     ));
@@ -804,65 +1008,94 @@ fn t03_malware_cannot_remove_or_overwrite_2fa_key_cold_and_2fa_keys_can() {
         h1,
         Msg::TwoFaEnrol {
             case_id: reg.clone(),
+            scheme: "bip340".into(),
             twofa_pubkey: h32(&attacker),
+            credential_id: None,
+            rp_id: None,
+            derivation_path: None,
             proof: twofa::sign_enrol(&attacker, &id_xo, None),
             cold_key: None,
         },
     ));
     // Malware holding id tries TwoFaRemove signed by id -> ignored.
+    let d_rm_bad = twofa::remove_digest_key(&id_xo, &ed_key, None, h0);
     history.push(env_at(
         &id,
         h1,
         Msg::TwoFaRemove {
             case_id: reg.clone(),
+            new_scheme: None,
             new_twofa_pubkey: None,
+            new_credential_id: None,
+            new_rp_id: None,
+            new_derivation_path: None,
             enrol_height: h0,
-            auth: twofa::sign_remove(&id, &id_xo, &xo(&twofa1), None, h0),
+            auth: twofa::sign_digest_hex(&id, &d_rm_bad),
             new_proof: None,
         },
     ));
-    assert_eq!(twofa::active_key_at(&history, &h32(&id), h1).unwrap().pubkey_hex, h32(&twofa1));
+    assert_eq!(twofa::active_key_at(&history, &h32(&id), h1).unwrap().scheme, twofa::TwoFaScheme::Fido2Eddsa);
 
-    // Removal signed by twofa1 works.
+    // Removal signed by FIDO2 YubiKey works.
     let h2 = rt.mine(1);
     let rm1 = Msg::TwoFaRemove {
         case_id: reg.clone(),
+        new_scheme: None,
         new_twofa_pubkey: None,
+        new_credential_id: None,
+        new_rp_id: None,
+        new_derivation_path: None,
         enrol_height: h0,
-        auth: twofa::sign_remove(&twofa1, &id_xo, &xo(&twofa1), None, h0),
+        auth: twofa::sign_fido2_eddsa_webauthn(&ed_sk, "bitaid", &d_rm_bad, 0x01),
         new_proof: None,
     };
     history.push(env_at(&id, h2, rm1.clone()));
     assert!(twofa::active_key_at(&history, &h32(&id), h2).is_none());
 
-    // Re-enrol at h3, then replay old rm1 -> ignored; cold key removal works!
+    // Re-enrol at h3, then replay old rm1 -> ignored; cold key W_op cross-scheme replacement works!
     let h3 = rt.mine(1);
     history.push(env_at(
         &id,
         h3,
         Msg::TwoFaEnrol {
             case_id: reg.clone(),
-            twofa_pubkey: h32(&twofa1),
-            proof: twofa::sign_enrol(&twofa1, &id_xo, Some(&cold_xo)),
+            scheme: "fido2-eddsa".into(),
+            twofa_pubkey: cose_ed,
+            credential_id: Some("cred-ed".into()),
+            rp_id: Some("bitaid".into()),
+            derivation_path: None,
+            proof: twofa::sign_fido2_eddsa_ctap(&ed_sk, "bitaid", &d_enrol_ed, 0x01),
             cold_key: Some(h32(&cold)),
         },
     ));
     history.push(env_at(&id, h3 + 1, rm1));
-    assert_eq!(twofa::active_key_at(&history, &h32(&id), h3 + 1).unwrap().pubkey_hex, h32(&twofa1));
+    assert_eq!(twofa::active_key_at(&history, &h32(&id), h3 + 1).unwrap().enrol_height, h3);
 
     let h4 = rt.mine(2);
+    let d_replace = twofa::remove_digest_key(&id_xo, &ed_key, Some(&btc_key), h3);
+    let d_new_btc = twofa::enrol_digest_key(&id_xo, &btc_key, Some(&cold_xo));
+    let new_btc_proof = twofa::sign_btc_message(
+        &hww_sk,
+        &twofa::btc_enrol_text(&id_xo, Some(&cold_xo), &d_new_btc),
+        twofa::BtcMsgAddrKind::P2wpkh,
+    );
     history.push(env_at(
         &id,
         h4,
         Msg::TwoFaRemove {
-            case_id: reg.clone(),
-            new_twofa_pubkey: Some(h32(&twofa2)),
+            case_id: reg,
+            new_scheme: Some("btc-message".into()),
+            new_twofa_pubkey: Some(hww_addr.clone()),
+            new_credential_id: None,
+            new_rp_id: None,
+            new_derivation_path: Some("m/84'/1'/0'/0/0".into()),
             enrol_height: h3,
-            auth: twofa::sign_remove(&cold, &id_xo, &xo(&twofa1), Some(&xo(&twofa2)), h3),
-            new_proof: Some(twofa::sign_enrol(&twofa2, &id_xo, Some(&cold_xo))),
+            auth: twofa::sign_digest_hex(&cold, &d_replace),
+            new_proof: Some(new_btc_proof),
         },
     ));
     let cur = twofa::active_key_at(&history, &h32(&id), h4).unwrap();
-    assert_eq!(cur.pubkey_hex, h32(&twofa2));
+    assert_eq!(cur.scheme, twofa::TwoFaScheme::BtcMessage);
+    assert_eq!(cur.pubkey_raw, hww_addr);
     assert_eq!(cur.enrol_height, h4);
 }
