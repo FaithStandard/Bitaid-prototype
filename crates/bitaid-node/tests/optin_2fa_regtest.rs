@@ -343,6 +343,9 @@ fn setup_case_with_accepts(
         archivists: vec![h32(arch)],
         caller_musig: caller_musig_hex.clone(),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     rostered.incident_txid = case::incident_tx(&alerted, &rostered).compute_txid();
@@ -362,6 +365,9 @@ fn setup_case_with_accepts(
         archivists: vec![h32(arch)],
         caller_musig: caller_musig_hex,
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
 
     let h_acc = rt.mine(1);

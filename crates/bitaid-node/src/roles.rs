@@ -1977,24 +1977,33 @@ fn pool_member(mut n: Node) -> i32 {
             // an arbitrated case: the ruling attested is the one this member's replay of the whole
             // record (log and chain) finds, not only what it followed live — a member that missed or
             // misjudged a step along the way still attests what the record shows
-            if esc.contains_key(&c) || verdicts.contains_key(&c) {
-                if let Some((ft, v)) = arb::Replay::build(&n.history, a, r, &n.rpc)
-                    .and_then(|rp| rp.final_ruling())
-                {
-                    if verdicts.get(&c).map(arb::verdict_key) != Some(arb::verdict_key(&v)) {
-                        n.log(&format!(
-                            "case {}: the record's final ruling is tier {ft}'s {}; attesting that",
-                            crate::pre(&c, 8),
-                            verdict_classes(&v)
-                        ));
-                    }
-                    ballots = vec![v];
-                    ruled = true;
+            let rp_opt = if esc.contains_key(&c) || verdicts.contains_key(&c) {
+                arb::Replay::build(&n.history, a, r, &n.rpc)
+            } else {
+                None
+            };
+            if let Some((ft, v)) = rp_opt.as_ref().and_then(|rp| rp.final_ruling()) {
+                if verdicts.get(&c).map(arb::verdict_key) != Some(arb::verdict_key(&v)) {
+                    n.log(&format!(
+                        "case {}: the record's final ruling is tier {ft}'s {}; attesting that",
+                        crate::pre(&c, 8),
+                        verdict_classes(&v)
+                    ));
                 }
+                ballots = vec![v];
+                ruled = true;
             }
+            let fb_seed = arb::fallback_draw_seed(&n.history, a, r, &n.rpc, rp_opt.as_ref());
+            let seed_ref = fb_seed.as_ref().map(|(h, id)| (h.as_str(), id.as_str()));
             // a panel's ruling settles by the panel rules (a misuse ruling seizes); ballots by §9
             let decision = if ruled && ballots.len() == 1 {
-                crate::settle::decide_panel(r.seats.len(), a.template.pots, &a.template, &ballots[0])
+                crate::settle::decide_panel_with_seed(
+                    r.seats.len(),
+                    a.template.pots,
+                    &a.template,
+                    &ballots[0],
+                    seed_ref,
+                )
             } else if !ruled && ballots.is_empty() && cancelled.contains_key(&c) {
                 // Caller cancelled after seating (§11.5, PR #50) and no one escalated within
                 // dispute_blocks: split arrival bounty (pot[2]) equally among non-released seats.
@@ -2006,10 +2015,21 @@ fn pool_member(mut n: Node) -> i32 {
                     .filter(|(_, pk)| !rel.is_some_and(|rs| rs.contains(*pk)))
                     .map(|(i, _)| i)
                     .collect();
-                crate::settle::decide_cancel(r.seats.len(), a.template.pots, &eligible)
+                crate::settle::decide_cancel_with_seed(
+                    r.seats.len(),
+                    a.template.pots,
+                    &eligible,
+                    seed_ref,
+                )
             } else {
                 // the window closed and no one paid a panel: an unpaid dissent is dropped (§9)
-                crate::settle::decide_unpaid_dissent(r.seats.len(), a.template.pots, &a.template, &ballots)
+                crate::settle::decide_unpaid_dissent_with_seed(
+                    r.seats.len(),
+                    a.template.pots,
+                    &a.template,
+                    &ballots,
+                    seed_ref,
+                )
             };
             match decision {
                 Decision::Settled(ends) => {
@@ -2956,18 +2976,15 @@ fn pool_member(mut n: Node) -> i32 {
                                 if u.script_pubkey != b.tree(&case_oracle).script_pubkey() {
                                     return None;
                                 }
-                                let base_ds = arb::attendee_forfeit_digests_for_case(a, &b, &case_oracle, fee, seizure.as_ref()?);
-                                let full_ds = arb::attendee_forfeit_digests_for_roster(a, r.seats.len(), &b, &case_oracle, fee, seizure.as_ref()?);
-                                let matches_set = |ds: &[[u8; 32]], sigs: &[String]| {
-                                    sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg))
-                                };
+                                let ds = arb::attendee_forfeit_digests_for_case(a, &b, &case_oracle, fee, seizure.as_ref()?);
                                 n.history.iter().rev().find_map(|e| match &e.msg {
                                     Msg::Forfeits { case_id: cc, tier: 0, sigs, .. }
-                                        if cc == case_id
-                                            && e.sender == **w
-                                            && (matches_set(&full_ds, sigs) || matches_set(&base_ds, sigs)) =>
+                                        if cc == case_id && e.sender == **w && sigs.len() == ds.len() =>
                                     {
-                                        Some(())
+                                        ds.iter()
+                                            .zip(sigs)
+                                            .all(|(d, sg)| b.verify_forfeit_sig(d, sg))
+                                            .then_some(())
                                     }
                                     _ => None,
                                 })
@@ -4303,6 +4320,224 @@ fn sign_set(
     Ok(set)
 }
 
+/// Interactive multi-party MuSig2 cooperative close exchange for exact outputs in one tx (PR #64).
+pub fn coop_close_exchange(
+    n: &mut Node,
+    a: &Alerted,
+    r: &Rostered,
+    my_index: usize,
+    sk: &Scalar,
+    outs: Vec<(u64, bitcoin::ScriptBuf)>,
+    wait: Duration,
+) -> Result<bitcoin::Transaction, String> {
+    let sess = case::CoopCloseSession::new(a, r, outs);
+    let parties: Vec<String> = std::iter::once(a.caller.clone())
+        .chain(r.seats.iter().cloned())
+        .collect();
+    let nsig = parties.len();
+    let (secs_n, pubs_n) = sess.round1(sk);
+    let c = a.case_hex.clone();
+    let v = r.set_version;
+    let oh = sess.outs_hash.clone();
+    let my_nonces: Vec<String> = pubs_n.iter().map(|p| hex::encode(p.serialize())).collect();
+    n.send_case(
+        &c,
+        &[],
+        Msg::CoopCloseNonces {
+            case_id: c.clone(),
+            set_version: v,
+            outs_hash: oh.clone(),
+            signer: my_index as u8,
+            nonces: my_nonces,
+        },
+        true,
+    );
+    let p2 = parties.clone();
+    let got = n.collect(
+        wait,
+        |env, _| match &env.msg {
+            Msg::CoopCloseNonces {
+                case_id,
+                set_version,
+                outs_hash,
+                signer,
+                nonces,
+            } if *case_id == c
+                && *set_version == v
+                && *outs_hash == oh
+                && p2.get(*signer as usize) == Some(&env.sender) =>
+            {
+                let pn: Option<Vec<PubNonce>> = nonces
+                    .iter()
+                    .map(|h| PubNonce::from_bytes(&hex::decode(h).ok()?).ok())
+                    .collect();
+                Some((*signer as usize, pn?))
+            }
+            _ => None,
+        },
+        |collected| {
+            collected
+                .iter()
+                .map(|x| x.0)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= nsig
+        },
+    );
+    let mut all_nonces: Vec<Option<Vec<PubNonce>>> = vec![None; nsig];
+    for (i, pn) in got {
+        if all_nonces[i].as_ref().is_some_and(|x| *x != pn) {
+            return Err(format!("signer {i}: two different coop-close nonce sets"));
+        }
+        all_nonces[i] = Some(pn);
+    }
+    let all_nonces: Vec<Vec<PubNonce>> = all_nonces
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| x.ok_or(format!("signer {i}: no coop-close nonces")))
+        .collect::<Result<_, _>>()?;
+    let parts = sess.round2(sk, secs_n, &all_nonces)?;
+    let mine: Vec<String> = parts.iter().map(|p| hex::encode(p.serialize())).collect();
+    let my_view = {
+        use bitcoin::hashes::Hash as _;
+        let mut b = Vec::new();
+        for x in all_nonces.iter().flatten() {
+            b.extend(x.serialize());
+        }
+        hex::encode(bitcoin::hashes::sha256::Hash::hash(&b).to_byte_array())
+    };
+    n.send_case(
+        &c,
+        &[],
+        Msg::CoopClosePartials {
+            case_id: c.clone(),
+            set_version: v,
+            outs_hash: oh.clone(),
+            signer: my_index as u8,
+            partials: mine,
+            seen: my_view.clone(),
+        },
+        true,
+    );
+    let p2 = parties;
+    let got = n.collect(
+        wait,
+        |env, _| match &env.msg {
+            Msg::CoopClosePartials {
+                case_id,
+                set_version,
+                outs_hash,
+                signer,
+                partials,
+                seen,
+            } if *case_id == c
+                && *set_version == v
+                && *outs_hash == oh
+                && p2.get(*signer as usize) == Some(&env.sender) =>
+            {
+                let ps: Option<Vec<PartialSignature>> = partials
+                    .iter()
+                    .map(|h| MaybeScalar::from_slice(&hex::decode(h).ok()?).ok())
+                    .collect();
+                Some((*signer as usize, ps?, seen.clone()))
+            }
+            _ => None,
+        },
+        |collected| {
+            collected
+                .iter()
+                .map(|x| x.0)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= nsig
+        },
+    );
+    if got.iter().any(|x| !x.2.is_empty() && x.2 != my_view) {
+        return Err("signers saw different coop-close nonces".into());
+    }
+    let mut all_parts: Vec<Option<Vec<PartialSignature>>> = vec![None; nsig];
+    for (i, p, _) in got {
+        if all_parts[i].as_ref().is_some_and(|x| *x != p) {
+            return Err(format!("signer {i}: two different coop-close partial sets"));
+        }
+        all_parts[i] = Some(p);
+    }
+    let all_parts: Vec<Vec<PartialSignature>> = all_parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| x.ok_or(format!("signer {i}: no coop-close partials")))
+        .collect::<Result<_, _>>()?;
+    sess.finalize(&all_nonces, &all_parts)
+}
+
+/// Attempts an opt-in interactive MuSig2 cooperative close (`--coop-close`) before falling back to
+/// oracle attestation. Immediately returns `None` unless `--coop-close` is enabled.
+fn maybe_coop_close(
+    n: &mut Node,
+    a: &Alerted,
+    r: &Rostered,
+    my_index: usize,
+    sk: &Scalar,
+    broadcast: bool,
+) -> Option<(bitcoin::Transaction, Vec<(u64, bitcoin::ScriptBuf)>)> {
+    if !flag("--coop-close") {
+        return None;
+    }
+    let c = a.case_hex.clone();
+    let wait = secs(num("--coop-close-wait", 20u64));
+    let deadline = Instant::now() + wait;
+    let ballots = loop {
+        let mine: Vec<&wire::Envelope> = n
+            .history
+            .iter()
+            .filter(|e| e.msg.case_id() == Some(c.as_str()))
+            .collect();
+        if let Some(v) = arb::attending_vote(&mine, a, r, &n.rpc) {
+            if v.close.is_some() && v.ballots.len() == r.seats.len() {
+                break r
+                    .seats
+                    .iter()
+                    .filter_map(|s| v.ballots.get(s).cloned())
+                    .collect::<Vec<_>>();
+            }
+        }
+        if Instant::now() >= deadline {
+            n.log("cooperative close timed out waiting for complete attending vote; falling back to oracle");
+            return None;
+        }
+        let _ = n.wait(Duration::from_millis(500), |_, _| None::<()>);
+    };
+    let parties = case::terms(a, r).parties;
+    let Some(exact) = crate::settle::exact_cooperative_outputs(
+        r.seats.len(),
+        a.template.pots,
+        &a.template,
+        &parties,
+        &ballots,
+        &[],
+    ) else {
+        n.log("no unanimous exact cooperative outputs (escalating/dispute); falling back to oracle");
+        return None;
+    };
+    let outs = exact.merged;
+    match coop_close_exchange(n, a, r, my_index, sk, outs.clone(), wait) {
+        Ok(tx) => {
+            if broadcast && !n.rpc.knows(&tx.compute_txid()) {
+                if let Err(e) = n.rpc.package(&tx) {
+                    n.log(&format!("cooperative close broadcast note: {e}"));
+                }
+            }
+            Some((tx, outs))
+        }
+        Err(e) => {
+            n.log(&format!(
+                "cooperative close skipped ({e}); falling back to oracle attestation"
+            ));
+            None
+        }
+    }
+}
+
 /// Waits for the oracle's attestations and completes and broadcasts the matching payouts.
 /// How long to wait for the attested outcome: `--settle-wait` seconds, but never less than the
 /// case's own windows (attending vote, reveal, dispute and review delay, plus a few blocks for the
@@ -4585,6 +4820,7 @@ fn test_faults() -> Vec<wire::Fault> {
             let severity = match it.next()? {
                 "lapse" => wire::Severity::Lapse,
                 "misconduct" => wire::Severity::Misconduct,
+                "gross" | "q6" => wire::Severity::GrossNegligence,
                 "bannable" => wire::Severity::Bannable,
                 _ => return None,
             };
@@ -5815,7 +6051,14 @@ fn escalate_tier(
                     .cloned()
                     .collect();
                 let Some(new) = crate::arb::draw(&bh, &c, tier, &left, 1).pop() else {
-                    n.check(&format!("review stage {}: an offer left to replace a reviewer who never committed", tier - arb::REVIEW_BASE), false, "none");
+                    n.check(
+                        &format!(
+                            "review {}: an offer left to replace a reviewer who never committed",
+                            review_stage_label(tier)
+                        ),
+                        false,
+                        "none",
+                    );
                     return None;
                 };
                 let pos = seats.iter().position(|x| *x == m).unwrap();
@@ -5855,8 +6098,8 @@ fn escalate_tier(
                 );
                 n.check(
                     &format!(
-                        "review stage {}: reviewer {} never committed; {} drawn in its place",
-                        tier - arb::REVIEW_BASE,
+                        "review {}: reviewer {} never committed; {} drawn in its place",
+                        review_stage_label(tier),
                         crate::pre(&m, 8),
                         crate::pre(&new, 8)
                     ),
@@ -6119,8 +6362,8 @@ fn escalate_tier(
         let v = arb::supermajority(size, &votes);
         n.check(
             &format!(
-                "review stage {}: {} of {size} findings revealed; {}",
-                tier - arb::REVIEW_BASE,
+                "review {}: {} of {size} findings revealed; {}",
+                review_stage_label(tier),
                 votes.len(),
                 match &v {
                     Some(v) => format!("two thirds found {}", verdict_classes(v)),
@@ -6657,6 +6900,7 @@ fn convene_review(
         }
         arb::ReviewState::Pending(st) => {
             let k = arb::REVIEW_BASE + st;
+            let lbl = review_stage_label(k);
             // seated validly already (by anyone), or convened by me: its panel has not committed yet.
             // Someone else's opening alone holds nothing back (review): only a valid seating counts
             if rp.reviews.contains_key(&k) || first_seen.contains_key(&format!("conv:{c}:{k}")) {
@@ -6672,12 +6916,12 @@ fn convene_review(
                     return false;
                 }
                 n.log(&format!(
-                    "case {}: review stage {st} due and not convened; convening it as archivist {}",
+                    "case {}: review {lbl} due and not convened; convening it as archivist {}",
                     crate::pre(&c, 8),
                     place + 1
                 ));
             }
-            if st == 1 {
+            if st == 0 {
                 // the review takes up a closed case: its penalties taken and distributed first, unless
                 // nobody collects them within --review-wait of the case's attestation
                 let since = *first_seen.entry(c.clone()).or_insert_with(Instant::now);
@@ -6729,7 +6973,11 @@ fn convene_review(
                     "case {}: {}",
                     crate::pre(&c, 8),
                     if st == 0 {
-                        "too few arbitrators who sat on neither the case to draw a review panel; the verdict stands".to_string()
+                        if rp.review_outcome.as_ref().is_some_and(|o| o.prelim_clear) {
+                            "the 3-seat preliminary review cleared the verdict unanimously".to_string()
+                        } else {
+                            "too few arbitrators who sat on neither the case to draw a review panel; the verdict stands".to_string()
+                        }
                     } else if rp.reviews.get(&(arb::REVIEW_BASE + st + 1)).is_none()
                         && rp.review_pool < (st as usize + 1) * arb::REVIEW_PANEL
                         // stage st passed its gate, so the review would have gone on
@@ -6770,6 +7018,14 @@ fn convene_review(
 /// blind from those who offer for it once the leaver has paid; a reviewer silent past the window is
 /// counted as declining and its seat drawn again. Then the findings, by commit-reveal, at two thirds
 /// (80% at every stage is needed only to take an entry bond or expel).
+fn review_stage_label(tier: u32) -> String {
+    if tier == arb::REVIEW_BASE {
+        "preliminary (3-seat)".to_string()
+    } else {
+        format!("stage {}", tier.saturating_sub(arb::REVIEW_BASE))
+    }
+}
+
 fn review_stage(
     n: &mut Node,
     a: &Alerted,
@@ -6779,7 +7035,8 @@ fn review_stage(
     flagger: Option<String>,
 ) -> Option<Ballot> {
     let c = a.case_hex.clone();
-    let st = k - arb::REVIEW_BASE;
+    let st = k.saturating_sub(arb::REVIEW_BASE);
+    let lbl = review_stage_label(k);
     let size = arb::panel_size(k);
     let oxo = wire::xonly(&view.key_hex()).unwrap();
     let t0 = Instant::now();
@@ -6793,7 +7050,7 @@ fn review_stage(
         Msg::Escalate {
             case_id: c.clone(),
             tier: k,
-            reason: format!("staged review, stage {st}"),
+            reason: format!("staged review, {lbl}"),
             post: String::new(),
         },
         false,
@@ -6830,7 +7087,7 @@ fn review_stage(
     eligible.sort();
     if eligible.len() < size {
         n.check(
-            &format!("review stage {st}: at least {size} eligible arbitrators in the pool"),
+            &format!("review {lbl}: at least {size} eligible arbitrators in the pool"),
             false,
             &format!("{} eligible", eligible.len()),
         );
@@ -6856,7 +7113,7 @@ fn review_stage(
     );
     n.check(
         &format!(
-            "review stage {st}: {size} of the {} eligible arbitrators in the pool drawn from block {h}; each must accept or pay its replacement",
+            "review {lbl}: {size} of the {} eligible arbitrators in the pool drawn from block {h}; each must accept or pay its replacement",
             eligible.len()
         ),
         true,
@@ -7536,10 +7793,10 @@ fn answer_review(
     fee0: u64,
     leaving: &mut HashMap<(String, u32), (Instant, u64)>,
 ) {
-    let st = tier - arb::REVIEW_BASE;
+    let lbl = review_stage_label(tier);
     if flag("--review-silent") {
         n.log(&format!(
-            "(test) drawn for review stage {st} of {}; stays silent",
+            "(test) drawn for review {lbl} of {}; stays silent",
             crate::pre(&c, 8)
         ));
         return;
@@ -7560,12 +7817,12 @@ fn answer_review(
     if leave {
         leaving.insert((c.to_string(), tier), (Instant::now(), fee0));
         n.log(&format!(
-            "drawn for review stage {st} of {}; would rather not serve: posting a replacement fee from {fee0} sats",
+            "drawn for review {lbl} of {}; would rather not serve: posting a replacement fee from {fee0} sats",
             crate::pre(&c, 8)
         ));
     } else {
         n.log(&format!(
-            "drawn for review stage {st} of {}; accepted",
+            "drawn for review {lbl} of {}; accepted",
             crate::pre(&c, 8)
         ));
     }
@@ -8122,8 +8379,8 @@ fn arbitrator(mut n: Node) -> i32 {
                 continue;
             }
             n.log(&format!(
-                "review stage {} of {}: commit deadline passed; revealing",
-                key.1 - arb::REVIEW_BASE,
+                "review {} of {}: commit deadline passed; revealing",
+                review_stage_label(key.1),
                 &key.0[..8]
             ));
             n.send_case(
@@ -8496,8 +8753,8 @@ fn arbitrator(mut n: Node) -> i32 {
                             }
                             n.check(
                                 &format!(
-                                    "review stage {}: replaced by {}, drawn blind from {} offer(s); paid it {fee} sats",
-                                    tier - arb::REVIEW_BASE,
+                                    "review {}: replaced by {}, drawn blind from {} offer(s); paid it {fee} sats",
+                                    review_stage_label(tier),
                                     crate::pre(&seat, 8),
                                     from.len()
                                 ),
@@ -8959,8 +9216,8 @@ fn arbitrator(mut n: Node) -> i32 {
                 }) {
                     n.add_case_key(&case_id, k);
                     n.log(&format!(
-                        "review stage {} of {}: case disclosed",
-                        tier - arb::REVIEW_BASE,
+                        "review {} of {}: case disclosed",
+                        review_stage_label(tier),
                         crate::pre(&case_id, 8)
                     ));
                 }
@@ -9039,8 +9296,8 @@ fn arbitrator(mut n: Node) -> i32 {
                 }
                 n.check(
                     &format!(
-                        "review stage {} of the flagged case: paid {} seats {fee} sats each",
-                        tier - arb::REVIEW_BASE,
+                        "review {} of the flagged case: paid {} seats {fee} sats each",
+                        review_stage_label(tier),
                         seats.len()
                     ),
                     res.is_ok(),
@@ -10166,6 +10423,9 @@ fn caller(mut n: Node) -> i32 {
             sealed_keys: vec![],
             archivists: archivists.iter().map(|x| x.0.clone()).collect(),
             caller_musig: Some(pot_k * G),
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
         };
         r.incident_txid = case::incident_tx(&a, &r).compute_txid();
         let mut sealed: Vec<String> = r
@@ -10202,6 +10462,9 @@ fn caller(mut n: Node) -> i32 {
             archivists: r.archivists.clone(),
             caller_musig: point_hex(&(pot_k * G)),
             dropped_releases: released_proofs.values().cloned().collect(),
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
         };
         r.sealed_keys = sealed;
         n.send_case(&c, &r.seats.clone(), msg, false);
@@ -10655,6 +10918,44 @@ fn caller(mut n: Node) -> i32 {
             &archivists,
             num("--footage-kib", 512usize) * 1024,
         );
+    }
+    if let Some((coop_tx, _)) = maybe_coop_close(&mut n, &a, &final_roster, 0, &pot_k, true) {
+        let coop_txid = coop_tx.compute_txid();
+        if flag("--mine") {
+            n.rpc.mine(1).ok();
+        }
+        let ok = if let Some(cl) = light.as_deref() {
+            use crate::light_client::ChainSource;
+            let deadline = Instant::now()
+                + Duration::from_secs((cl.median_block_spacing_secs() * 3).max(60));
+            while Instant::now() < deadline && cl.tx_height(&coop_txid).is_none() {
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as u32;
+                let _ = cl.sync_once_at(
+                    vec![coop_txid.to_string()],
+                    vec![],
+                    None,
+                    0,
+                    Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+                    now_ts,
+                );
+                if cl.tx_height(&coop_txid).is_some() {
+                    break;
+                }
+                let _ = n.wait(secs(crate::slow(2)), |_, _| None::<()>);
+            }
+            cl.tx_height(&coop_txid).is_some()
+        } else {
+            n.rpc.confirmations(&coop_txid) > 0
+        };
+        n.check(
+            "case cooperatively closed by all parties with exact shares in one tx",
+            ok,
+            &coop_txid.to_string(),
+        );
+        return n.summary();
     }
     let Some(paid) = settle(&mut n, &a, &set, &view, true) else {
         return n.summary();
@@ -12287,7 +12588,7 @@ fn responder(mut n: Node) -> i32 {
                 // and, apart from it, the forfeitures a panel's fault finding takes (§11.8) and the
                 // full exposure-bond silent no-show forfeiture (§5.2, §11.5, §12)
                 let fee = arb::loser_fee(&a);
-                let ds = arb::attendee_forfeit_digests_for_roster(&a, r.seats.len(), &my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
+                let ds = arb::attendee_forfeit_digests_for_case(&a, &my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
                 let forfeit_sigs: Vec<String> = if my_bond_pol.devices.len() == 1 && my_bond_pol.threshold == 1 {
                     ds.iter()
                         .map(|d| hex::encode(sign_bip340(&bond_scoped, d)))
@@ -12940,6 +13241,33 @@ fn responder(mut n: Node) -> i32 {
         }
     }
     release_stood_down(&mut n, &a, &view);
+    if let Some((coop_tx, coop_outs)) =
+        maybe_coop_close(&mut n, &a, &r, my_seat + 1, &sk, flag("--broadcast"))
+    {
+        if flag("--mine") {
+            n.rpc.mine(1).ok();
+        }
+        let expected = coop_outs
+            .iter()
+            .filter(|(amt, spk)| *spk == payout && *amt > 0)
+            .map(|(amt, _)| *amt)
+            .sum::<u64>();
+        let mut got = 0;
+        let end = Instant::now() + secs(300);
+        while Instant::now() < end && expected > 0 {
+            got = n.rpc.received(&payout);
+            if got >= expected {
+                break;
+            }
+            std::thread::sleep(secs(2));
+        }
+        n.check(
+            "my shares arrived via cooperative close",
+            expected == 0 || got > 0,
+            &format!("{} ({got} sats)", coop_tx.compute_txid()),
+        );
+        return n.summary();
+    }
     let Some(paid) = settle(&mut n, &a, &set, &view, flag("--broadcast")) else {
         return n.summary();
     };

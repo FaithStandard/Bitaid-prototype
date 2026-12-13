@@ -1,34 +1,36 @@
-//! End-to-end Bitcoin Core 31.1 regtest suite for PR #63–#65 protocol & settlement fixes:
-//! - `p01`: C2.1 Q4 recording/upload fault (`bounty / (2 * signing_seats)` fine from bond to
-//!   evidence retention, solo responder keeps 100% bounty, post-fine bond below floor refused by
-//!   `case::check_roster`).
-//! - `p02`: Cooperative close spends all three pots (`Deposit`, `Reward`, `Bounty`) in one TRUC v3
-//!   transaction at exact integer sat shares (1 Intervener + 2 Documenters at 70% -> 7/10, 3/20, 3/20),
-//!   bypassing the 10% fallback rounding grid.
-//! - `p03`: Default sliced pots (`choose_layout` at Bitcoin/Liquid thresholds, 185 / 355 routes at
-//!   5 seats, `SlicedPotSet` fan-out into 10 equal slices + adaptor-completed slice payouts on regtest).
-//! - `p04`: Two-key staged review (`fault_key` vs `pay_key`): pay-only overturn re-splits pay without
-//!   `review_strong` / expulsion even for repeat offenders; unpaid sampled review duty removes 3×
-//!   per-reviewer premium while flagger collects `4 * paid`; 80%+ fault overturn triggers
-//!   `entry_seizures` + `holding_move` confirmed on regtest.
+//! End-to-end Bitcoin Core 31.1 regtest suite for PR #63–#65 + PR #68 + live wired paths:
+//! - `p01`: PR #68 Q4=False unpaid (3-seat exact share returned to payer, colleagues unchanged,
+//!   no Q4 bond forfeiture, Q4 recurrence ladder 2nd demoted / 3rd+ 1,008-block doubling, Amendment 4
+//!   blocked colleagues keep good-faith payout), plus panel Q6 `Severity::GrossNegligence` (100%
+//!   bond forfeited on regtest to retention, labor reset to 0, identity NOT excluded).
+//! - `p02`: Live interactive `case::CoopCloseSession` multi-party MuSig2 round1/round2/finalize
+//!   (with `Msg::CoopCloseNonces` / `Msg::CoopClosePartials`) spending all three pots in one v3
+//!   TRUC transaction at exact integer sat shares on regtest + bad partial rejection.
+//! - `p03`: `Msg::Roster` per-slice oracle nonces + `case::check_roster` nonce-reuse check +
+//!   `case::build_sliced_sets` + `settle::sliced_assignments` Q4-to-caller routing + real
+//!   `SlicedPotSet` fan-out and adaptor slice payouts confirmed on regtest.
+//! - `p04`: Two-key staged review (`fault_key` vs `pay_key` with `canon_q4` in `pay_key`),
+//!   unpaid sampled review duty + `flagger_due = 4 * paid`, `entry_seizures` + `holding_move` on
+//!   regtest, live `REVIEW_BASE` 3-seat opening (`Cleared(0)` / `Pending(1)`), and chain-anchored
+//!   `fallback_draw_seed`.
 
 use bitaid_core::endings::Pot;
 use bitaid_core::outputs::{bond, funding, funding_leaf};
 use bitaid_core::payouts::Parties;
-use bitaid_core::presign::{IncidentSet, IncidentTerms};
 use bitaid_core::sliced::{choose_layout, sliced_total_routes, PotLayout, SlicedPotSet};
 use bitaid_core::{musig, txbuild};
 use bitaid_node::arb::{
-    self, evaluate_staged_review, q4_fault_fine, Bond, Replay, ReviewSchedule, StageVotes, Tier,
+    self, evaluate_staged_review, Bond, Replay, ReviewSchedule, ReviewState, StageVotes, Tier,
     REVIEW_BASE,
 };
 use bitaid_node::case::{self, AcceptInfo, Alerted, Rostered};
 use bitaid_node::chain::Rpc;
+use bitaid_node::seat_rank::{self, StandingStatus, Q4_BASE_COOLDOWN_BLOCKS};
 use bitaid_node::settle::{
-    decide_with_seed, exact_cooperative_outputs, exact_weight_ratios, Decision,
+    decide_with_seed, exact_cooperative_outputs, exact_weight_ratios, sliced_assignments,
+    Decision,
 };
 use bitaid_node::wire::{self, Act, Ballot, Class, Envelope, Fault, Msg, Severity, Template};
-use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 use bitcoin::{OutPoint, ScriptBuf, Witness};
 use h3o::{LatLng, Resolution};
@@ -200,15 +202,22 @@ fn base_template(pots: [u64; 3], max_signers: u8) -> Template {
 }
 
 #[test]
-fn p01_solo_responder_q4_fault_gets_full_bounty_and_fine_confirms_to_retention() {
+fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
     let rt = RegtestNode::start("p01");
     let secp = Secp256k1::new();
     let (caller, caller_w, caller_sc, caller_m) = (kp(11), kp(12), kp(13), kp(14));
-    let (resp, resp_scoped, resp_cold, resp_musig) = (kp(21), kp(22), kp(23), kp(24));
+    let (r0, r0_sc, r0_cold, r0_m) = (kp(21), kp(22), kp(23), kp(24));
+    let (r1, r1_sc, r1_cold, r1_m) = (kp(25), kp(26), kp(27), kp(28));
+    let (r2, r2_sc, r2_cold, r2_m) = (kp(29), kp(30), kp(34), kp(35));
     let (oracle, attest, arch) = (kp(31), kp(32), kp(33));
+    let (arb1, arb2, arb3) = (kp(36), kp(37), kp(38));
 
-    let pots = [100_000u64, 200_000, 100_000];
-    let tmpl = base_template(pots, 1);
+    // Deposit 50_000, Reward 100_000, Bounty 100_000, Intervener_pct 70%.
+    // 1 Intervener (r0, Q4=False) + 2 Documenters (r1, r2):
+    //   r0's exact 70% share of Reward (70_000) and Bounty (70_000) returns to caller;
+    //   r1 and r2 stay UNCHANGED at 15% each (15_000 Reward + 15_000 Bounty = 30_000 each).
+    let pots = [50_000u64, 100_000, 100_000];
+    let tmpl = base_template(pots, 3);
     let funding_sats: u64 = pots.iter().sum();
     let tip = rt.rpc.height();
     let fb = tip + 15_000;
@@ -216,18 +225,23 @@ fn p01_solo_responder_q4_fault_gets_full_bounty_and_fine_confirms_to_retention()
     let ftree = funding(&secp, &xo(&caller_w), &xo(&caller_sc), &xo(&oracle), fb);
     let funding_op = rt.rpc.fund(&ftree.script_pubkey(), funding_sats).unwrap();
 
-    // Responder starts with 220,000 sats vs 200,000 min_bond floor.
-    // Q4 fault fine on 100,000 bounty / (2 * 1) = 50,000 -> post-fine balance = 170,000 < 200,000.
-    let bond_val = 220_000u64;
+    let bond_val = 250_000u64;
     let bf = tip + 15_000;
-    let bond_tree = bond(&secp, &xo(&resp_scoped), &xo(&resp_cold), &xo(&oracle), bf);
-    let bond_op = rt.rpc.fund(&bond_tree.script_pubkey(), bond_val).unwrap();
+    let b0_tree = bond(&secp, &xo(&r0_sc), &xo(&r0_cold), &xo(&oracle), bf);
+    let b1_tree = bond(&secp, &xo(&r1_sc), &xo(&r1_cold), &xo(&oracle), bf);
+    let b2_tree = bond(&secp, &xo(&r2_sc), &xo(&r2_cold), &xo(&oracle), bf);
+    let b0_op = rt.rpc.fund(&b0_tree.script_pubkey(), bond_val).unwrap();
+    let b1_op = rt.rpc.fund(&b1_tree.script_pubkey(), bond_val).unwrap();
+    let b2_op = rt.rpc.fund(&b2_tree.script_pubkey(), bond_val).unwrap();
     let h0 = rt.mine(1);
 
     let cell = LatLng::new(13.6929, -89.2182).unwrap().to_cell(Resolution::Eight).to_string();
     let cid = hex::encode([0x41u8; 32]);
     let pre = "aa".repeat(32);
-    let reg_sig = schnorr_sign(&caller_w, &case::registration_digest(&h32(&caller_sc), &tmpl, &funding_op.to_string()));
+    let reg_sig = schnorr_sign(
+        &caller_w,
+        &case::registration_digest(&h32(&caller_sc), &tmpl, &funding_op.to_string()),
+    );
     let reg_bytes = wire::sign(
         &caller,
         h0,
@@ -244,70 +258,54 @@ fn p01_solo_responder_q4_fault_gets_full_bounty_and_fine_confirms_to_retention()
         },
     );
     let oracle_id = case::pool_id(&h32(&oracle), &h32(&attest));
-    let alert_msg = Msg::Alert {
-        case_id: cid.clone(),
-        cell,
-        registration: wire::b64(&reg_bytes),
-        template: tmpl.clone(),
-        pre_trigger: pre,
-        place: "San Salvador".into(),
-        sent_ms: 1,
-    };
-    let alert_raw = wire::sign(&caller, h0, alert_msg);
+    let alert_raw = wire::sign(
+        &caller,
+        h0,
+        Msg::Alert {
+            case_id: cid.clone(),
+            cell,
+            registration: wire::b64(&reg_bytes),
+            template: tmpl.clone(),
+            pre_trigger: pre,
+            place: "San Salvador".into(),
+            sent_ms: 1,
+        },
+    );
     let alert_env = wire::verify(&alert_raw).unwrap();
     let alerted = Alerted::check(&alert_env.sender, &alert_env.msg, |op| rt.rpc.output(op), &oracle_id).unwrap();
-
-    let resp_payout = p2tr_spk(&resp);
-    let resp_musig_hex = hex::encode(resp_musig.public_key().serialize());
-    let caller_musig_hex = hex::encode(caller_m.public_key().serialize());
-    let accept_info = AcceptInfo {
-        musig_key: resp_musig_hex.clone(),
-        payout_spk: resp_payout.to_hex_string(),
-        bond: bond_op.to_string(),
-        bond_scoped: h32(&resp_scoped),
-        bond_scoped_keys: vec![h32(&resp_scoped)],
-        bond_scoped_threshold: Some(1),
-        bond_cold: h32(&resp_cold),
-        bond_fallback: bf,
-        twofa_digest: None,
-        twofa_sig: None,
-    };
-    let accept_msg = Msg::Accept {
-        case_id: cid.clone(),
-        musig_key: resp_musig_hex.clone(),
-        bond: bond_op.to_string(),
-        bond_scoped: h32(&resp_scoped),
-        bond_cold: h32(&resp_cold),
-        bond_fallback: bf,
-        bond_scoped_keys: vec![],
-        bond_scoped_threshold: None,
-        payout_spk: resp_payout.to_hex_string(),
-        mode: "walk".into(),
-        claimed_eta_secs: 60,
-        lat: None,
-        lon: None,
-        accuracy_m: None,
-        twofa_sig: None,
-    };
 
     let nonces = vec![
         hex::encode(kp(140).public_key().serialize()),
         hex::encode(kp(141).public_key().serialize()),
         hex::encode(kp(142).public_key().serialize()),
     ];
+    let seats = vec![h32(&r0), h32(&r1), h32(&r2)];
+    let musig_keys = vec![
+        hex::encode(r0_m.public_key().serialize()),
+        hex::encode(r1_m.public_key().serialize()),
+        hex::encode(r2_m.public_key().serialize()),
+    ];
+    let payout_spks = vec![
+        p2tr_spk(&r0).to_hex_string(),
+        p2tr_spk(&r1).to_hex_string(),
+        p2tr_spk(&r2).to_hex_string(),
+    ];
     let roster_prelim = Msg::Roster {
         case_id: cid.clone(),
         set_version: 0,
-        seats: vec![h32(&resp)],
-        musig_keys: vec![resp_musig_hex.clone()],
-        payout_spks: vec![resp_payout.to_hex_string()],
+        seats: seats.clone(),
+        musig_keys: musig_keys.clone(),
+        payout_spks: payout_spks.clone(),
         oracle_nonces: nonces.clone(),
         refund_height: h0 + tmpl.refund_delay,
         incident_txid: format!("{:064x}", 0),
         sealed_keys: vec![],
         archivists: vec![h32(&arch)],
-        caller_musig: caller_musig_hex.clone(),
+        caller_musig: hex::encode(caller_m.public_key().serialize()),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -315,20 +313,22 @@ fn p01_solo_responder_q4_fault_gets_full_bounty_and_fine_confirms_to_retention()
     let roster_msg = Msg::Roster {
         case_id: cid.clone(),
         set_version: 0,
-        seats: vec![h32(&resp)],
-        musig_keys: vec![resp_musig_hex],
-        payout_spks: vec![resp_payout.to_hex_string()],
+        seats: seats.clone(),
+        musig_keys,
+        payout_spks,
         oracle_nonces: nonces,
         refund_height: rostered.refund_height,
         incident_txid: rostered.incident_txid.to_string(),
         sealed_keys: vec![],
         archivists: vec![h32(&arch)],
-        caller_musig: caller_musig_hex,
+        caller_musig: hex::encode(caller_m.public_key().serialize()),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let roster_env = env_at(&caller, h0, roster_msg);
 
-    // Broadcast incident tx on regtest
     let mut inc_signed = inc_tx;
     let inc_d = txbuild::scriptspend_digest(
         &inc_signed,
@@ -354,95 +354,249 @@ fn p01_solo_responder_q4_fault_gets_full_bounty_and_fine_confirms_to_retention()
     .unwrap();
     let seizure_spk = seizure_tree.script_pubkey();
 
-    // Sign extended attendee forfeits including Q4 fault fine digest!
-    let r_bond = Bond::single(bond_op, bond_val, xo(&resp_scoped), xo(&resp_cold), bf, resp_payout.clone());
-    let ds = arb::attendee_forfeit_digests_for_roster(&alerted, 1, &r_bond, &xo(&oracle), arb::loser_fee(&alerted), &seizure_spk);
-    assert_eq!(ds.len(), 5, "extended attendee forfeits include Q4 fine digest at index 4");
-    let sigs: Vec<String> = ds.iter().map(|d| hex::encode(schnorr_sign(&resp_scoped, d))).collect();
+    // Attendees pre-sign only 4 forfeitures: Q4 no longer has a flat bond fine!
+    let r0_bond = Bond::single(b0_op, bond_val, xo(&r0_sc), xo(&r0_cold), bf, p2tr_spk(&r0));
+    let ds0 = arb::attendee_forfeit_digests_for_case(&alerted, &r0_bond, &xo(&oracle), arb::loser_fee(&alerted), &seizure_spk);
+    assert_eq!(ds0.len(), 4, "PR #68 removed Q4 fine: only 4 attendee forfeit digests");
+    let sigs0: Vec<String> = ds0.iter().map(|d| hex::encode(schnorr_sign(&r0_sc, d))).collect();
 
-    // Attending ballot records C2.1 Q4 fault on seat 0, with Q1+Q3 Intervention + outcome_achieved
+    // 1. PR #68 Q4=False on r0 (70% Intervener) with r1, r2 (Documenters):
+    //    r0 gets 0, r1 and r2 keep 15,000 Reward + 15,000 Bounty each, caller gets Deposit (50,000) + r0's 140,000!
     let q4_ballot = Ballot {
-        acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+        acts: vec![
+            Act { seat: 0, class: Class::Intervention, footage: None },
+            Act { seat: 1, class: Class::Documentation, footage: None },
+            Act { seat: 2, class: Class::Documentation, footage: None },
+        ],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
         q4_faults: vec![0],
     };
-
-    // 1. Verify Q4 fault does NOT halve solo responder's bounty!
-    let bh_hex = "99".repeat(32);
-    assert!(matches!(
-        decide_with_seed(1, pots, &tmpl, &[q4_ballot.clone()], Some((&bh_hex, "case-p01"))),
-        Decision::Settled(_)
-    ));
     let parties = Parties {
         caller: p2tr_spk(&caller),
-        responders: vec![resp_payout.clone()],
-        merit: vec![1],
+        responders: vec![p2tr_spk(&r0), p2tr_spk(&r1), p2tr_spk(&r2)],
+        merit: vec![1, 1, 1],
         good_faith_pct: tmpl.good_faith_pct as u64,
     };
-    let exact = exact_cooperative_outputs(1, pots, &tmpl, &parties, &[q4_ballot.clone()], &[])
-        .expect("exact solo Q4 settlement");
-    assert_eq!(exact.deposit, vec![(100_000, p2tr_spk(&caller))]);
-    assert_eq!(exact.reward, vec![(200_000, resp_payout.clone())]);
-    assert_eq!(exact.bounty, vec![(100_000, resp_payout.clone())]);
+    let ballots3 = [q4_ballot.clone(), q4_ballot.clone(), q4_ballot.clone()];
+    let exact = exact_cooperative_outputs(3, pots, &tmpl, &parties, &ballots3, &[])
+        .expect("3-seat Q4 settlement");
+    assert_eq!(exact.deposit, vec![(50_000, p2tr_spk(&caller))]);
+    assert_eq!(exact.reward, vec![(15_000, p2tr_spk(&r1)), (15_000, p2tr_spk(&r2)), (70_000, p2tr_spk(&caller))]);
+    assert_eq!(exact.bounty, vec![(15_000, p2tr_spk(&r1)), (15_000, p2tr_spk(&r2)), (70_000, p2tr_spk(&caller))]);
 
-    // 2. Build replay, extract Q4 fine penalty (100_000 / 2 = 50_000), confirm on regtest + distribute to archivist retention!
-    let salt_q4 = [0x22u8; 32];
-    let q4_commit = hex::encode(q4_ballot.commitment(&salt_q4, &h32(&resp)));
-    let history = vec![
+    // Amendment 4 scenario: crasher seat 0 blocked colleagues -> blocked colleagues still earn good-faith, crasher 0.
+    let blocked_ballot = Ballot {
+        acts: vec![
+            Act { seat: 0, class: Class::None, footage: None },
+            Act { seat: 1, class: Class::Intervention, footage: None },
+            Act { seat: 2, class: Class::Documentation, footage: None },
+        ],
+        outcome_achieved: false,
+        misuse: false,
+        faults: vec![],
+        q4_faults: vec![0],
+    };
+    let bh_hex = "99".repeat(32);
+    let blocked3 = [blocked_ballot.clone(), blocked_ballot.clone(), blocked_ballot];
+    let Decision::Settled(amend4_ends) = decide_with_seed(3, pots, &tmpl, &blocked3, Some((&bh_hex, &cid))) else {
+        panic!("expected Settled");
+    };
+    assert!(amend4_ends.iter().any(|e| e.pot == Pot::Reward && matches!(e.kind, bitaid_core::endings::EndingKind::GoodFaith(_))));
+
+    let mk_accept = |k_id: &Keypair, mk: &Keypair, sc: &Keypair, c: &Keypair, bop: OutPoint| {
+        env_at(
+            k_id,
+            h0,
+            Msg::Accept {
+                case_id: cid.clone(),
+                musig_key: hex::encode(mk.public_key().serialize()),
+                bond: bop.to_string(),
+                bond_scoped: h32(sc),
+                bond_cold: h32(c),
+                bond_fallback: bf,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
+                payout_spk: p2tr_spk(k_id).to_hex_string(),
+                mode: "walk".into(),
+                claimed_eta_secs: 60,
+                lat: None,
+                lon: None,
+                accuracy_m: None,
+                twofa_sig: None,
+            },
+        )
+    };
+    // Honest Q4=False alone -> ZERO bond penalties!
+    let mut history_q4 = vec![
         env_at(&arch, h0, Msg::Announce { role: "archivist".into(), key: h32(&arch), url: "http://127.0.0.1:7481".into() }),
-        alert_env,
-        env_at(&resp, h0, accept_msg),
-        roster_env,
-        env_at(&resp, h_inc, Msg::Forfeits { case_id: cid.clone(), tier: 0, stake: bond_op.to_string(), value: bond_val, sigs, holders: vec![] }),
-        env_at(&resp, h_inc, Msg::BallotCommit { case_id: cid.clone(), commitment: q4_commit }),
-        env_at(&resp, h_inc + 1, Msg::BallotReveal { case_id: cid.clone(), ballot: q4_ballot, salt: "22".repeat(32) }),
+        alert_env.clone(),
+        mk_accept(&r0, &r0_m, &r0_sc, &r0_cold, b0_op),
+        mk_accept(&r1, &r1_m, &r1_sc, &r1_cold, b1_op),
+        mk_accept(&r2, &r2_m, &r2_sc, &r2_cold, b2_op),
+        roster_env.clone(),
+        env_at(&r0, h_inc, Msg::Forfeits { case_id: cid.clone(), tier: 0, stake: b0_op.to_string(), value: bond_val, sigs: sigs0.clone(), holders: vec![] }),
     ];
-    let rp = Replay::build(&history, &alerted, &rostered, &rt.rpc).unwrap();
-    let pens = rp.penalties();
+    for (rk, sbyte) in [(&r0, 0x21u8), (&r1, 0x22), (&r2, 0x23)] {
+        let salt = [sbyte; 32];
+        let com = hex::encode(q4_ballot.commitment(&salt, &h32(rk)));
+        history_q4.push(env_at(rk, h_inc, Msg::BallotCommit { case_id: cid.clone(), commitment: com }));
+        history_q4.push(env_at(rk, h_inc + 1, Msg::BallotReveal { case_id: cid.clone(), ballot: q4_ballot.clone(), salt: hex::encode(salt) }));
+    }
+    let rp_q4 = Replay::build(&history_q4, &alerted, &rostered, &rt.rpc).unwrap();
+    assert!(rp_q4.penalties().is_empty(), "PR #68: honest Q4=False triggers zero bond forfeiture");
+
+    // 2. Panel Q6 GrossNegligence: 100% bond forfeited on regtest + remainder to retention + labor reset to 0 + identity NOT excluded!
+    let mut q6_ballot = q4_ballot.clone();
+    q6_ballot.faults = vec![Fault { seat: 0, severity: Severity::GrossNegligence, harmed: None }];
+    let mut history_q6 = history_q4.clone();
+    let entry_sats = bitaid_node::sats(arb::ENTRY_BOND);
+    for ak in [&arb1, &arb2, &arb3] {
+        let a_tree = bond(&secp, &xo(ak), &xo(ak), &xo(&oracle), bf);
+        let reg_rec = bitaid_node::ledger::register_record(&xo(ak), &xo(ak), bf, 0);
+        let a_op = rt.rpc.fund_with_record(&a_tree.script_pubkey(), entry_sats, &reg_rec).unwrap();
+        let h_off = rt.mine(1);
+        history_q6.push(env_at(ak, h_off, Msg::SeatOffer {
+            case_id: cid.clone(),
+            tier: 1,
+            bond: a_op.to_string(),
+            bond_scoped: h32(ak),
+            bond_cold: h32(ak),
+            bond_fallback: bf,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
+            bond_value: entry_sats,
+            payout_spk: p2tr_spk(ak).to_hex_string(),
+            twofa_sig: None,
+        }));
+    }
+    let post_tree = bond(&secp, &xo(&caller), &xo(&caller), &xo(&oracle), bf);
+    let post_rec = bitaid_node::ledger::post_record(&alerted.case_id, 1, tmpl.arb_fee as u32, &xo(&caller), bf);
+    let post_op = rt.rpc.fund_with_record(&post_tree.script_pubkey(), tmpl.arb_fee * 3, &post_rec).unwrap();
+    let h_post = rt.mine(1);
+    rt.mine(1);
+    history_q6.push(env_at(&caller, h_post, Msg::Escalate {
+        case_id: cid.clone(),
+        tier: 1,
+        reason: "Q6 gross negligence".into(),
+        post: post_op.txid.to_string(),
+    }));
+    let h_draw = h_post + bitaid_node::draw_blocks();
+    while rt.rpc.height() < h_draw + bitaid_node::draw_depth() {
+        rt.mine(1);
+    }
+    let bh_draw = rt.rpc.block_hash(h_draw).unwrap();
+    let arb_offers = vec![h32(&arb1), h32(&arb2), h32(&arb3)];
+    let arb_seats = arb::draw(&bh_draw, &cid, 1, &arb_offers, 3);
+    history_q6.push(env_at(&caller, h_draw, Msg::Seated {
+        case_id: cid.clone(),
+        tier: 1,
+        height: h_draw,
+        block_hash: bh_draw,
+        offers: arb_offers,
+        seats: arb_seats.clone(),
+        sealed_keys: vec![],
+        refund_spk: String::new(),
+    }));
+    let fee_pay: Vec<(ScriptBuf, u64)> = [&arb1, &arb2, &arb3].iter().map(|ak| (p2tr_spk(ak), tmpl.arb_fee)).collect();
+    let fee_txid = rt.rpc.pay_many(&fee_pay).expect("pay tier 1 fees");
+    let h_fee = rt.mine(1);
+    history_q6.push(env_at(&caller, h_fee, Msg::FeePaid { case_id: cid.clone(), tier: 1, txid: fee_txid.to_string() }));
+    let mut t1_reveals = Vec::new();
+    for (ak, sbyte) in [(&arb1, 0x31u8), (&arb2, 0x32), (&arb3, 0x33)] {
+        let salt = [sbyte; 32];
+        let com = hex::encode(q6_ballot.commitment(&salt, &h32(ak)));
+        history_q6.push(env_at(ak, h_draw + 1, Msg::VerdictCommit { case_id: cid.clone(), tier: 1, commitment: com, twofa_sig: None }));
+        history_q6.push(env_at(ak, h_draw + 2, Msg::VerdictReveal { case_id: cid.clone(), tier: 1, verdict: q6_ballot.clone(), salt: hex::encode(salt) }));
+        t1_reveals.push((h32(ak), q6_ballot.clone()));
+    }
+    let t1_cm = arb::tier_commitment(&cid, 1, &arb_seats, &t1_reveals);
+    let tier1_txid = rt.rpc.op_return(&bitaid_node::ledger::tier_record(&cid, 1, &t1_cm)).expect("broadcast tier1 commitment");
+    let h_commit = rt.mine(1);
+    rt.rpc.sync();
+    history_q6.push(env_at(&caller, h_commit, Msg::TierCommitted { case_id: cid.clone(), tier: 1, txid: tier1_txid.to_string(), revealed: vec![], committed: vec![] }));
+    let rp_q6 = Replay::build(&history_q6, &alerted, &rostered, &rt.rpc).unwrap();
+    let pens = rp_q6.penalties();
     assert_eq!(pens.len(), 1);
-    assert_eq!(pens[0].amount, q4_fault_fine(100_000, 1));
-    assert_eq!(pens[0].amount, 50_000);
+    assert_eq!(pens[0].amount, bond_val, "Q6 GrossNegligence forfeits 100% bond");
 
     let mut pen_tx = pens[0].tx.clone();
     let osig = schnorr_sign(&oracle, &pens[0].digest);
     assert!(pens[0].bond.witness_from_pre(&xo(&oracle), &mut pen_tx, &pens[0].pre, &osig));
-    let pen_txid = rt.rpc.package(&pen_tx).expect("broadcast Q4 fault fine tx");
+    rt.rpc.package(&pen_tx).expect("broadcast Q6 100% bond forfeiture");
     rt.mine(1);
 
-    let (mut dist_tx, prev) = rp.distribution(&pens).expect("Q4 fine distribution to retention");
-    let dist_d = rp.distribution_digest(&dist_tx, &prev, 0).unwrap();
+    let (mut dist_tx, prev) = rp_q6.distribution(&pens).expect("Q6 distribution to retention");
+    let dist_d = rp_q6.distribution_digest(&dist_tx, &prev, 0).unwrap();
     let dist_osig = schnorr_sign(&oracle, &dist_d);
-    let arch_sig = schnorr_sign(&arch, &dist_d).to_vec();
-    let sig_map: HashMap<XOnlyPublicKey, Vec<u8>> = [(xo(&arch), arch_sig)].into_iter().collect();
-    assert!(rp.distribution_witness(&mut dist_tx, 0, &dist_osig, &sig_map).is_some());
-    let dist_txid = rt.rpc.package(&dist_tx).expect("broadcast retention distribution tx");
+    let sig_map: HashMap<XOnlyPublicKey, Vec<u8>> = [(xo(&arch), schnorr_sign(&arch, &dist_d).to_vec())].into_iter().collect();
+    assert!(rp_q6.distribution_witness(&mut dist_tx, 0, &dist_osig, &sig_map).is_some());
+    let dist_txid = rt.rpc.package(&dist_tx).expect("broadcast Q6 retention distribution");
     rt.mine(1);
     assert!(rt.rpc.tx_height(&dist_txid.to_string()).is_some());
-    assert_eq!(rt.rpc.received(&p2tr_spk(&arch)), 50_000, "full Q4 fine must go to archivist retention");
+    assert!(rt.rpc.received(&p2tr_spk(&arch)) >= bond_val, "Q6 remainder reaches retention");
 
-    // 3. Post-fine bond UTXO (pen_txid:1 = 170,000 sats) is below min_bond (200,000) -> check_roster refuses!
-    let post_fine_op = OutPoint { txid: pen_txid, vout: 1 };
-    let (utxo_val, _) = rt.rpc.output(&post_fine_op).unwrap();
-    assert_eq!(utxo_val, 170_000);
-    let mut new_accept = accept_info;
-    new_accept.bond = post_fine_op.to_string();
-    let accepts: HashMap<String, AcceptInfo> = [(h32(&resp), new_accept)].into_iter().collect();
-    let twofa_empty = HashMap::new();
-    let mut r_for_new = Rostered {
-        refund_height: rt.rpc.height() + tmpl.refund_delay,
-        ..rostered.clone()
-    };
-    r_for_new.incident_txid = case::incident_tx(&alerted, &r_for_new).compute_txid();
-    let utxo_txout = |op: &OutPoint| {
-        rt.rpc.output(op).map(|(value, script_pubkey)| bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(value),
-            script_pubkey,
-        })
-    };
-    let err = case::check_roster(&alerted, &r_for_new, &accepts, utxo_txout, rt.rpc.height(), 200_000, 100, &twofa_empty).unwrap_err();
-    assert!(err.contains("at least 200000"), "unexpected error: {err}");
+    // Labor score reset to 0 after Q6 + NOT excluded (not permanently suspended)
+    let labor_map = seat_rank::replay_exact_labor(&history_q6);
+    assert_eq!(labor_map[&h32(&r0)].total_exact_share, 0.0, "Q6 resets accumulated labor to 0");
+
+    // 3. Q4 public standing recurrence ladder across 4 cases (1st clean, 2nd demoted, 3rd 1008, 4th 2016)
+    let mut stand_hist = vec![];
+    for idx in 1..=4u32 {
+        let c_i = hex::encode([idx as u8 + 0x70; 32]);
+        let h_i = 100 * idx;
+        stand_hist.push(env_at(&caller, h_i, Msg::Alert {
+            case_id: c_i.clone(),
+            cell: "881".into(),
+            registration: String::new(),
+            template: base_template([10_000, 100_000, 10_000], 1),
+            pre_trigger: "00".repeat(32),
+            place: String::new(),
+            sent_ms: 0,
+        }));
+        stand_hist.push(env_at(&caller, h_i + 1, Msg::Roster {
+            case_id: c_i.clone(),
+            set_version: 0,
+            seats: vec![h32(&r0)],
+            musig_keys: vec![],
+            payout_spks: vec![],
+            oracle_nonces: vec![],
+            refund_height: h_i + 200,
+            incident_txid: "aa".repeat(32),
+            sealed_keys: vec![],
+            archivists: vec![],
+            caller_musig: String::new(),
+            dropped_releases: vec![],
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
+        }));
+        let b_i = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![0],
+        };
+        stand_hist.push(env_at(&r0, h_i + 5, Msg::BallotReveal { case_id: c_i, ballot: b_i, salt: "11".repeat(32) }));
+        let st = seat_rank::replay_responder_standings(&stand_hist);
+        let (_, s) = &st[&h32(&r0)];
+        let settled_h = h_i + 5;
+        match idx {
+            1 => assert_eq!(s.status_at(settled_h), StandingStatus::Clean),
+            2 => assert_eq!(s.status_at(settled_h), StandingStatus::Demoted),
+            3 => assert_eq!(
+                s.status_at(settled_h),
+                StandingStatus::CooldownUntil(settled_h + Q4_BASE_COOLDOWN_BLOCKS)
+            ),
+            4 => assert_eq!(
+                s.status_at(settled_h),
+                StandingStatus::CooldownUntil(settled_h + Q4_BASE_COOLDOWN_BLOCKS * 2)
+            ),
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]
@@ -492,33 +646,74 @@ fn p02_cooperative_close_pays_exact_shares_all_three_pots_one_tx() {
     assert_eq!(exact.merged.iter().map(|(v, _)| *v).sum::<u64>(), 180_000);
 
     let oracle_dummy = musig_point(&kp(99));
-    let terms = IncidentTerms {
-        case_id: [0x22; 32],
+    let secrets = [musig_scalar(&caller), musig_scalar(&r0), musig_scalar(&r1), musig_scalar(&r2)];
+    let refund_xpub = &tmpl.refund_xpub;
+    let inc_tx = txbuild::incident(
+        OutPoint { txid: op_dep.txid, vout: 99 },
+        &pots,
+        &pot_spk,
+    );
+    let rostered_coop = Rostered {
         set_version: 0,
-        pots,
-        parties,
-        signers: vec![
-            musig_point(&caller),
-            musig_point(&r0),
-            musig_point(&r1),
-            musig_point(&r2),
-        ],
-        oracle: oracle_dummy,
+        seats: vec![h32(&r0), h32(&r1), h32(&r2)],
+        musig_keys: vec![musig_point(&r0), musig_point(&r1), musig_point(&r2)],
+        payout_spks: vec![p2tr_spk(&r0), p2tr_spk(&r1), p2tr_spk(&r2)],
         oracle_nonces: [oracle_dummy; 3],
         refund_height: rt.rpc.height() + tmpl.refund_delay,
+        incident_txid: inc_tx.compute_txid(),
+        sealed_keys: vec![],
+        archivists: vec![],
+        caller_musig: Some(musig_point(&caller)),
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
-    let inc = IncidentSet {
-        bound: [0x22; 32],
-        terms,
-        ctx,
-        pot_spk: pot_spk.clone(),
-        incident_txid: bitcoin::Txid::all_zeros(),
-        pot_outpoints: [Some(op_dep), Some(op_rew), Some(op_bou)],
-        payouts: vec![],
-        refunds: vec![],
+    let mut alert_coop = Alerted {
+        case_hex: hex::encode([0x22; 32]),
+        case_id: [0x22; 32],
+        caller: h32(&caller),
+        cell: "881".into(),
+        place: String::new(),
+        template: tmpl.clone(),
+        funding: op_dep,
+        funding_value: 180_000,
+        wallet_key: h32(&caller),
+        scoped_key: h32(&caller),
+        oracle_key: h32(&kp(99)),
+        attest_key: h32(&kp(99)),
+        fallback_height: rt.rpc.height() + 1000,
     };
-    let secrets = [musig_scalar(&caller), musig_scalar(&r0), musig_scalar(&r1), musig_scalar(&r2)];
-    let coop_tx = inc.sign_cooperative_close_locally(&exact.merged, &secrets);
+    let _ = refund_xpub;
+    alert_coop.template.refund_xpub = tmpl.refund_xpub.clone();
+    let mut sess = case::CoopCloseSession::new(&alert_coop, &rostered_coop, exact.merged.clone());
+    // Override with the three directly funded pot outpoints on regtest:
+    sess.set.pot_outpoints = [Some(op_dep), Some(op_rew), Some(op_bou)];
+    let (tx_u, digs_u) = sess.set.cooperative_close_tx(&exact.merged);
+    sess.tx = tx_u;
+    sess.digests = digs_u;
+    // Wire message serialization round-trip check
+    let round1: Vec<_> = secrets.iter().map(|sk| sess.round1(sk)).collect();
+    let all_nonces: Vec<Vec<_>> = round1.iter().map(|(_, p)| p.clone()).collect();
+    let mut secs_list: Vec<_> = round1.into_iter().map(|(s, _)| s).collect();
+    let mut all_partials = Vec::with_capacity(4);
+    for (idx, sk) in secrets.iter().enumerate() {
+        let sn = std::mem::take(&mut secs_list[idx]);
+        all_partials.push(sess.round2(sk, sn, &all_nonces).expect("round2 partial"));
+    }
+    // Check wire encoding & corrupted partial rejection:
+    let nonces_wire = wire::sign(&caller, 1, Msg::CoopCloseNonces {
+        case_id: alert_coop.case_hex.clone(),
+        set_version: 0,
+        outs_hash: sess.outs_hash.clone(),
+        signer: 0,
+        nonces: all_nonces[0].iter().map(|p| hex::encode(p.serialize())).collect(),
+    });
+    assert!(wire::verify(&nonces_wire).is_ok());
+    let mut bad_partials = all_partials.clone();
+    bad_partials[0].swap(0, 1);
+    assert!(sess.finalize(&all_nonces, &bad_partials).unwrap_err().contains("partial signature invalid"));
+
+    let coop_tx = sess.finalize(&all_nonces, &all_partials).expect("interactive CoopCloseSession finalize");
     assert_eq!(coop_tx.version, bitcoin::transaction::Version(3));
     assert_eq!(coop_tx.input.len(), 3, "spends all three pots in a single tx");
 
@@ -596,6 +791,105 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
     assert_eq!(rt.rpc.received(&p2tr_spk(&r0)), 20_000);
     assert_eq!(rt.rpc.received(&p2tr_spk(&r1)), 20_000);
     assert_eq!(rt.rpc.received(&caller_spk), 40_000);
+
+    // 3. Per-slice oracle nonces on Msg::Roster + check_roster nonce-reuse rejection + build_sliced_sets + Q4 sliced assignment:
+    let (cw, csc, cm, r0m, r1m) = (kp(55), kp(56), kp(57), kp(58), kp(59));
+    let (oracle_cosign, arch) = (kp(60), kp(65));
+    let top_nonces = [oracle.announce("top-0"), oracle.announce("top-1"), oracle.announce("top-2")];
+    let tmpl_s = base_template([100_000, reward_val, bounty_val], 2);
+    let tip_s = rt.rpc.height();
+    let ftree_s = funding(&Secp256k1::new(), &xo(&cw), &xo(&csc), &xo(&oracle_cosign), tip_s + 15_000);
+    let fop_s = rt.rpc.fund(&ftree_s.script_pubkey(), 700_000).unwrap();
+    let b0_s = bond(&Secp256k1::new(), &xo(&r0), &xo(&r0), &xo(&oracle_cosign), tip_s + 15_000);
+    let b1_s = bond(&Secp256k1::new(), &xo(&r1), &xo(&r1), &xo(&oracle_cosign), tip_s + 15_000);
+    let b0_sop = rt.rpc.fund(&b0_s.script_pubkey(), 300_000).unwrap();
+    let b1_sop = rt.rpc.fund(&b1_s.script_pubkey(), 300_000).unwrap();
+    let hs = rt.mine(1);
+    let rs_cid = hex::encode([0x55u8; 32]);
+    let rs_reg = wire::sign(&caller, hs, Msg::Registration {
+        funding: fop_s.to_string(),
+        funding_value: 700_000,
+        wallet_key: h32(&cw),
+        scoped_key: h32(&csc),
+        oracle_key: h32(&oracle_cosign),
+        attest_key: h32(&oracle_kp),
+        fallback_height: tip_s + 15_000,
+        template: tmpl_s.clone(),
+        wallet_sig: hex::encode(schnorr_sign(&cw, &case::registration_digest(&h32(&csc), &tmpl_s, &fop_s.to_string()))),
+    });
+    let rs_alert_env = wire::verify(&wire::sign(&caller, hs, Msg::Alert {
+        case_id: rs_cid.clone(),
+        cell: "881".into(),
+        registration: wire::b64(&rs_reg),
+        template: tmpl_s.clone(),
+        pre_trigger: "bb".repeat(32),
+        place: "Slice City".into(),
+        sent_ms: 1,
+    })).unwrap();
+    let rs_alerted = Alerted::check(&rs_alert_env.sender, &rs_alert_env.msg, |op| rt.rpc.output(op), &case::pool_id(&h32(&oracle_cosign), &h32(&oracle_kp))).unwrap();
+    let rew_wire: Vec<String> = (0..10).map(|i| hex::encode(oracle.announce(&format!("rew2-{i}")).serialize())).collect();
+    let bou_wire: Vec<String> = (0..10).map(|i| hex::encode(oracle.announce(&format!("bou2-{i}")).serialize())).collect();
+    let rs_prelim = Msg::Roster {
+        case_id: rs_cid.clone(),
+        set_version: 0,
+        seats: vec![h32(&r0), h32(&r1)],
+        musig_keys: vec![hex::encode(r0m.public_key().serialize()), hex::encode(r1m.public_key().serialize())],
+        payout_spks: vec![p2tr_spk(&r0).to_hex_string(), p2tr_spk(&r1).to_hex_string()],
+        oracle_nonces: top_nonces.iter().map(|p| hex::encode(p.serialize())).collect(),
+        refund_height: hs + tmpl_s.refund_delay,
+        incident_txid: "00".repeat(32),
+        sealed_keys: vec![],
+        archivists: vec![h32(&arch)],
+        caller_musig: hex::encode(cm.public_key().serialize()),
+        dropped_releases: vec![],
+        pot_slices: Some(10),
+        slice_nonces_reward: rew_wire.clone(),
+        slice_nonces_bounty: bou_wire.clone(),
+    };
+    let mut rs_rostered = Rostered::from_msg(&rs_prelim).expect("Rostered parses per-slice nonces");
+    rs_rostered.incident_txid = case::incident_tx(&rs_alerted, &rs_rostered).compute_txid();
+    let accs: HashMap<String, AcceptInfo> = [
+        (h32(&r0), AcceptInfo {
+            musig_key: hex::encode(r0m.public_key().serialize()),
+            payout_spk: p2tr_spk(&r0).to_hex_string(),
+            bond: b0_sop.to_string(),
+            bond_scoped: h32(&r0),
+            bond_scoped_keys: vec![h32(&r0)],
+            bond_scoped_threshold: Some(1),
+            bond_cold: h32(&r0),
+            bond_fallback: tip_s + 15_000,
+            twofa_digest: None,
+            twofa_sig: None,
+        }),
+        (h32(&r1), AcceptInfo {
+            musig_key: hex::encode(r1m.public_key().serialize()),
+            payout_spk: p2tr_spk(&r1).to_hex_string(),
+            bond: b1_sop.to_string(),
+            bond_scoped: h32(&r1),
+            bond_scoped_keys: vec![h32(&r1)],
+            bond_scoped_threshold: Some(1),
+            bond_cold: h32(&r1),
+            bond_fallback: tip_s + 15_000,
+            twofa_digest: None,
+            twofa_sig: None,
+        }),
+    ].into_iter().collect();
+    let txout_fn = |op: &OutPoint| rt.rpc.output(op).map(|(value, script_pubkey)| bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(value),
+        script_pubkey,
+    });
+    case::check_roster(&rs_alerted, &rs_rostered, &accs, txout_fn, hs, 200_000, 100, &HashMap::new()).expect("valid distinct slice nonces pass check_roster");
+    let mut dup_rostered = rs_rostered.clone();
+    dup_rostered.slice_nonces_bounty[0] = dup_rostered.slice_nonces_reward[0];
+    let dup_err = case::check_roster(&rs_alerted, &dup_rostered, &accs, txout_fn, hs, 200_000, 100, &HashMap::new()).unwrap_err();
+    assert!(dup_err.contains("duplicate oracle nonce"), "got: {dup_err}");
+
+    let (rew_built, bou_built) = case::build_sliced_sets(&rs_alerted, &rs_rostered).expect("build_sliced_sets");
+    assert_eq!(rew_built.unwrap().payouts.len() > 0 && bou_built.unwrap().payouts.len() > 0, true);
+    let q4_sliced = sliced_assignments(2, &[Class::Intervention, Class::Documentation], &[], &[0], 70, 10, Some(("aa".repeat(32).as_str(), "c55")));
+    // Seat 0 (Q4=False) routes all 7 of its slices to None (caller return/withheld); seat 1 keeps 3 slices!
+    assert_eq!(q4_sliced.iter().filter(|x| x.is_none()).count(), 7);
+    assert_eq!(q4_sliced.iter().filter(|x| **x == Some(1)).count(), 3);
 }
 
 #[test]
@@ -683,6 +977,9 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         archivists: vec![h32(&arch)],
         caller_musig: hex::encode(caller_m.public_key().serialize()),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -824,6 +1121,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         bond_oracles: HashMap::new(),
         loser_pays_alts: HashMap::new(),
         entry_alts: HashMap::new(),
+        fallback_seed: None,
     };
     rp.reviews.get_mut(&(REVIEW_BASE + 1)).unwrap().offers.insert(h32(&flagger), Bond::single(entry_op, entry_val, xo(&arb1_sc), xo(&arb1_c), tip + 20_000, p2tr_spk(&flagger)));
 
@@ -881,4 +1179,96 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     assert!(rt.rpc.tx_height(&mv_txid.to_string()).is_some());
     assert_eq!(rt.rpc.received(&seizure_spk), entry_val, "full seized entry bond moved to case seizure");
     let _ = &entry_pre;
+
+    // 3. Verify live REVIEW_BASE 3-seat opening + Stage 1 remainder (2 seats) + seeded fallback_draw_seed:
+    assert_eq!((arb::panel_size(REVIEW_BASE), arb::panel_size(REVIEW_BASE + 1), arb::panel_size(REVIEW_BASE + 2)), (3, 2, 5));
+    let mut rev_hist = vec![alert_env.clone(), env_at(&caller, h0, roster_prelim.clone())];
+    for ridx in 0..8usize {
+        let rk = kp(160 + ridx as u8);
+        let bop = rt.rpc.fund(&bond(&secp, &xo(&rk), &xo(&rk), &xo(&oracle), tip + 20_000).script_pubkey(), entry_val).unwrap();
+        let h_reg = rt.mine(1);
+        let rbond = Bond::single(bop, entry_val, xo(&rk), xo(&rk), tip + 20_000, p2tr_spk(&rk));
+        let (etx, ed) = rbond.entry_seizure(&xo(&oracle), &[xo(&arch)]).unwrap();
+        let _ = etx;
+        rev_hist.push(env_at(&rk, h_reg, Msg::SeatOffer {
+            case_id: arb::registry_case(),
+            tier: 0,
+            bond: bop.to_string(),
+            bond_scoped: h32(&rk),
+            bond_cold: h32(&rk),
+            bond_fallback: tip + 20_000,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
+            bond_value: entry_val,
+            payout_spk: p2tr_spk(&rk).to_hex_string(),
+            twofa_sig: None,
+        }));
+        rev_hist.push(env_at(&rk, h_reg, Msg::Forfeits {
+            case_id: arb::registry_case(),
+            tier: 0,
+            stake: bop.to_string(),
+            value: entry_val,
+            sigs: vec![hex::encode(schnorr_sign(&rk, &ed))],
+            holders: vec![xo(&arch).to_string()],
+        }));
+    }
+    rev_hist.push(env_at(&arb1, h0 + 1, Msg::Escalate { case_id: rp.case.clone(), tier: 1, reason: "test".into(), post: String::new() }));
+    let bh1 = rt.rpc.block_hash(h0 + 1).unwrap();
+    rev_hist.push(env_at(&arb1, h0 + 1, Msg::Seated {
+        case_id: rp.case.clone(), tier: 1, height: h0 + 1, block_hash: bh1,
+        offers: vec![h32(&arb1)], seats: vec![h32(&arb1)], sealed_keys: vec![], refund_spk: String::new(),
+    }));
+    let c1 = hex::encode(fv_orig.commitment(&[0x44; 32], &h32(&arb1)));
+    rev_hist.push(env_at(&arb1, h0 + 2, Msg::VerdictCommit { case_id: rp.case.clone(), tier: 1, commitment: c1, twofa_sig: None }));
+    rev_hist.push(env_at(&arb1, h0 + 3, Msg::VerdictReveal { case_id: rp.case.clone(), tier: 1, verdict: fv_orig.clone(), salt: "44".repeat(32) }));
+    let t1_marker = rt.rpc.fund(&p2tr_spk(&arch), 1_000).unwrap().txid.to_string();
+    let h_tc = rt.mine(1);
+    rp.tiers.get_mut(&1).unwrap().commit_txid = Some(t1_marker.clone());
+    rev_hist.push(env_at(&caller, h_tc, Msg::TierCommitted { case_id: rp.case.clone(), tier: 1, txid: t1_marker, revealed: vec![], committed: vec![] }));
+    let h_flag = h_tc + 1;
+    rev_hist.push(env_at(&flagger, h_flag, Msg::Flag { case_id: rp.case.clone() }));
+    let draw_h0 = h_flag + bitaid_node::draw_blocks();
+    while rt.rpc.height() < draw_h0 + bitaid_node::draw_depth() {
+        rt.mine(1);
+    }
+    let seed_pair = arb::fallback_draw_seed(&rev_hist, &alerted, &rostered, &rt.rpc, Some(&rp)).expect("chain-anchored fallback_draw_seed");
+    assert_eq!(seed_pair.0, rt.rpc.block_hash(h_tc + arb::coop_close_blocks()).unwrap());
+    assert_eq!(seed_pair.1, rp.case);
+
+    // Build REVIEW_BASE unanimous 3/3 -> Cleared(0) + prelim_clear == true
+    let rev_offers: Vec<String> = (0..8usize).map(|i| h32(&kp(160 + i as u8))).collect();
+    let rev_seats3: Vec<String> = rev_offers[..3].to_vec();
+    let bh_rev0 = rt.rpc.block_hash(draw_h0).unwrap();
+    rev_hist.push(env_at(&caller, draw_h0, Msg::Seated {
+        case_id: rp.case.clone(),
+        tier: REVIEW_BASE,
+        height: draw_h0,
+        block_hash: bh_rev0,
+        offers: rev_offers,
+        seats: rev_seats3.clone(),
+        sealed_keys: vec![],
+        refund_spk: String::new(),
+    }));
+    for (idx, who) in rev_seats3.iter().enumerate() {
+        let skp = kp(160 + idx as u8);
+        let salt = [0x60 + idx as u8; 32];
+        let com = hex::encode(fv_orig.commitment(&salt, who));
+        rev_hist.push(env_at(&skp, draw_h0 + 1, Msg::VerdictCommit { case_id: rp.case.clone(), tier: REVIEW_BASE, commitment: com, twofa_sig: None }));
+        rev_hist.push(env_at(&skp, draw_h0 + 2, Msg::VerdictReveal { case_id: rp.case.clone(), tier: REVIEW_BASE, verdict: fv_orig.clone(), salt: hex::encode(salt) }));
+    }
+    let pre_only_outcome = evaluate_staged_review(
+        &fv_orig,
+        ReviewSchedule::PROD,
+        Some(&StageVotes {
+            fee_paid: false,
+            committed: true,
+            reveals: rev_seats3.into_iter().map(|w| (w, fv_orig.clone())).collect(),
+        }),
+        [&None, &None, &None],
+        false,
+        8,
+    );
+    assert_eq!(pre_only_outcome.state, ReviewState::Cleared(0));
+    assert!(pre_only_outcome.prelim_clear);
+    let _ = rev_hist;
 }

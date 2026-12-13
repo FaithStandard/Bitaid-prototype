@@ -16,7 +16,10 @@ use std::str::FromStr;
 
 /// Panel size of a tier: 3 at first instance, 7, 15, 31, then doubling (§10.5).
 /// Review stages are numbered above every arbitration tier: stage s is tier REVIEW_BASE + s (§10.3).
+/// Tier REVIEW_BASE itself is the 3-seat preliminary opening (PR #64).
 pub const REVIEW_BASE: u32 = 100;
+/// 3-seat preliminary review opening before Stage 1's remaining seats are drawn.
+pub const REVIEW_PRELIM: usize = 3;
 /// Panels of the staged review: 30 in production, 5 at prototype scale.
 pub const REVIEW_PANEL: usize = 5;
 pub const REVIEW_STAGES: u32 = 3;
@@ -26,10 +29,16 @@ pub const REVIEW_STAGES: u32 = 3;
 pub const RETENTION_SATS: u64 = 200_000;
 
 pub fn is_review(tier: u32) -> bool {
-    tier > REVIEW_BASE
+    tier >= REVIEW_BASE
 }
 
 pub fn panel_size(tier: u32) -> usize {
+    if tier == REVIEW_BASE {
+        return REVIEW_PRELIM;
+    }
+    if tier == REVIEW_BASE + 1 {
+        return REVIEW_PANEL.saturating_sub(REVIEW_PRELIM).max(1);
+    }
     if is_review(tier) {
         return REVIEW_PANEL;
     }
@@ -50,6 +59,53 @@ pub fn seat_fee(base: u64, tier: u32) -> u64 {
         return 0;
     }
     base * (100 + 25 * (tier.saturating_sub(1) as u64)) / 100
+}
+
+/// Blocks after settlement closure reserved for the cooperative-close window before the systematic
+/// integer draw block is mined (§11.11). Configurable via `BITAID_COOP_CLOSE_BLOCKS` (default `1`).
+pub fn coop_close_blocks() -> u32 {
+    std::env::var("BITAID_COOP_CLOSE_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+}
+
+/// Seed `(block_hash, case_id)` for the systematic fallback draw: the first block mined after the
+/// cooperative-close window opens, determined purely from the chain so every pool member and
+/// verifier computes the identical integer assignment.
+pub fn fallback_draw_seed(
+    hist: &[Envelope],
+    a: &Alerted,
+    r: &Rostered,
+    rpc: &Rpc,
+    rp: Option<&Replay>,
+) -> Option<(String, String)> {
+    let close_h = rp
+        .and_then(|re| {
+            re.tiers
+                .values()
+                .filter_map(|t| t.commit_txid.as_ref().and_then(|txid| rpc.tx_height(txid)))
+                .max()
+        })
+        .or_else(|| {
+            let mine: Vec<&Envelope> = hist
+                .iter()
+                .filter(|e| e.msg.case_id() == Some(a.case_hex.as_str()))
+                .collect();
+            attending_vote(&mine, a, r, rpc)
+                .and_then(|v| v.close)
+                .map(|h| h + a.template.dispute_blocks)
+        })
+        .or_else(|| {
+            hist.iter()
+                .filter(|e| e.msg.case_id() == Some(a.case_hex.as_str()) && e.sender == a.caller)
+                .find_map(|e| matches!(e.msg, Msg::Cancel { .. }).then_some(e.height))
+                .map(|h| h + a.template.dispute_blocks)
+        })
+        .or_else(|| rpc.tx_height(&r.incident_txid.to_string()))?;
+    let seed_h = close_h + coop_close_blocks();
+    rpc.block_hash(seed_h).map(|bh| (bh, a.case_hex.clone()))
 }
 
 /// Seats drawn from the offers by randomness from a block mined after offers closed (§10.2):
@@ -110,17 +166,18 @@ pub fn canon_acts(v: &Ballot) -> Vec<wire::Act> {
     acts
 }
 
-/// Fault-only tally key for staged review (§10.3, PR #63): canonical faults, caller misuse, and Q4 faults.
+/// Fault-only tally key for staged review (§10.3, PR #63 / #68): canonical faults and caller misuse.
 pub fn fault_key(v: &Ballot) -> Vec<u8> {
     let mut b = Vec::new();
-    ciborium::into_writer(&(canon_faults(v), v.misuse, canon_q4(v)), &mut b).unwrap();
+    ciborium::into_writer(&(canon_faults(v), v.misuse), &mut b).unwrap();
     b
 }
 
-/// Pay-only tally key for staged review (§10.3, PR #63): canonical act classifications and outcome_achieved.
+/// Pay-only tally key for staged review (§10.3, PR #63 / #68): canonical act classifications,
+/// outcome_achieved, and non-disciplinary C2.1 Q4 fault seats.
 pub fn pay_key(v: &Ballot) -> Vec<u8> {
     let mut b = Vec::new();
-    ciborium::into_writer(&(canon_acts(v), v.outcome_achieved), &mut b).unwrap();
+    ciborium::into_writer(&(canon_acts(v), v.outcome_achieved, canon_q4(v)), &mut b).unwrap();
     b
 }
 
@@ -133,7 +190,7 @@ pub fn merge_review_ballot(orig: &Ballot, fault_ov: Option<&Ballot>, pay_ov: Opt
         outcome_achieved: p.outcome_achieved,
         misuse: f.misuse,
         faults: canon_faults(f),
-        q4_faults: canon_q4(f),
+        q4_faults: canon_q4(p),
     }
 }
 
@@ -1020,6 +1077,24 @@ pub fn evaluate_staged_review(
     let pk0 = pay_key(fv);
     let mut paid_seats = 0usize;
 
+    if sched.prelim > 0 && prelim.is_none() {
+        let state = if review_pool < sched.prelim {
+            ReviewState::Cleared(0)
+        } else {
+            ReviewState::Pending(0)
+        };
+        return StagedReviewOutcome {
+            state,
+            fault_overturn: None,
+            pay_overturn: None,
+            fault_strong: false,
+            prelim_clear: false,
+            paid_seats,
+            fault_result: None,
+            pay_result: None,
+        };
+    }
+
     if let Some(pre) = prelim {
         if flagged && pre.fee_paid {
             paid_seats += sched.prelim;
@@ -1311,12 +1386,20 @@ pub struct Replay {
     pub loser_pays_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Vec<String>)>>,
     /// dual-live entry-bond seizure candidates across re-lock hops
     pub entry_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, String, Vec<XOnlyPublicKey>)>>,
+    /// chain-anchored `(block_hash, case_id)` seed for systematic fallback integer rounding (§11.11)
+    pub fallback_seed: Option<(String, String)>,
 }
 
 impl Replay {
     /// Returns the oracle key governing `op` (updated across re-locks, else the case oracle).
     pub fn bond_oracle(&self, op: &OutPoint) -> XOnlyPublicKey {
         self.bond_oracles.get(op).copied().unwrap_or(self.oracle)
+    }
+
+    pub fn fallback_seed_ref(&self) -> Option<(&str, &str)> {
+        self.fallback_seed
+            .as_ref()
+            .map(|(h, c)| (h.as_str(), c.as_str()))
     }
 }
 
@@ -1476,6 +1559,7 @@ impl Replay {
             bond_oracles: HashMap::new(),
             loser_pays_alts: HashMap::new(),
             entry_alts: HashMap::new(),
+            fallback_seed: None,
         };
         let mine: Vec<&Envelope> = hist
             .iter()
@@ -1519,14 +1603,9 @@ impl Replay {
                     }
                     let Some(b) = accepted_bond(&mine, &e.sender, rpc) else { continue };
                     // only a complete set counts, every signature valid: the digests are fixed by the
-                    // bond and the case, so any complete set is as good as any other. Accept either
-                    // the extended roster set (including Q4 fault fine) or the legacy case set.
-                    let base_ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
-                    let full_ds = attendee_forfeit_digests_for_roster(a, r.seats.len(), &b, &oracle, loser_fee(a), &spk);
-                    let matches_set = |ds: &[[u8; 32]]| {
-                        sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg))
-                    };
-                    if matches_set(&full_ds) || matches_set(&base_ds) {
+                    // bond and the case, so any complete set is as good as any other.
+                    let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
+                    if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg)) {
                         if let Some(relock) = rc {
                             let cands = relock.active_forfeit_candidates(&b, oracle, sigs, &case, 0, rpc);
                             for (cb, co, _) in &cands {
@@ -1668,6 +1747,7 @@ impl Replay {
             );
             rp.tiers.insert(k, t);
         }
+        rp.fallback_seed = fallback_draw_seed(hist, a, r, rpc, Some(&rp));
         // the staged review (§10.3): convened only on a case the draw selected, each stage only after
         // the one before found a different verdict at 80%
         // a flag counts from a registered arbitrator, on a case the draw passed over
@@ -1680,7 +1760,7 @@ impl Replay {
         }
         let seated = rp.review_excluded();
         rp.review_pool = reg_all.keys().filter(|w| !seated.contains(*w)).count();
-        for st in 1..=REVIEW_STAGES {
+        for st in 0..=REVIEW_STAGES {
             let k = REVIEW_BASE + st;
             if rp.review_state(a, rpc) != ReviewState::Pending(st) {
                 break;
@@ -1798,7 +1878,7 @@ impl Replay {
     /// review draw (or after the flag, for a flagged case the draw passed over); each later stage
     /// draw_blocks() after the one before had its full commit and reveal windows.
     pub fn stage_draw_height(&self, a: &Alerted, rpc: &Rpc, hist: &[Envelope], st: u32) -> Option<u32> {
-        let base = if st == 1 {
+        let base = if st == 0 || (st == 1 && !self.reviews.contains_key(&REVIEW_BASE)) {
             let d = self.review_draw(a, rpc)?;
             if d.drawn {
                 d.height
@@ -1809,6 +1889,9 @@ impl Replay {
                     .find_map(|e| matches!(e.msg, Msg::Flag { .. }).then_some(e.height))?
                     .max(d.height)
             }
+        } else if st == 1 {
+            let prev = self.reviews.get(&REVIEW_BASE)?;
+            prev.seat_height.values().copied().min()? + a.template.commit_blocks + a.template.reveal_blocks
         } else {
             let prev = self.reviews.get(&(REVIEW_BASE + st - 1))?;
             prev.seat_height.values().copied().min()? + a.template.commit_blocks + a.template.reveal_blocks
@@ -1865,16 +1948,16 @@ impl Replay {
         let s1_v = self.reviews.get(&(REVIEW_BASE + 1)).map(&to_votes);
         let s2_v = self.reviews.get(&(REVIEW_BASE + 2)).map(&to_votes);
         let s3_v = self.reviews.get(&(REVIEW_BASE + 3)).map(&to_votes);
-        let sched = if prelim_v.is_some() {
+        let sched = if prelim_v.is_none() && s1_v.is_some() {
             ReviewSchedule {
-                prelim: 3,
-                stage1_full: 3 + REVIEW_PANEL,
+                prelim: 0,
+                stage1_full: REVIEW_PANEL,
                 stage2: REVIEW_PANEL,
                 stage3: REVIEW_PANEL,
             }
         } else {
             ReviewSchedule {
-                prelim: 0,
+                prelim: REVIEW_PRELIM,
                 stage1_full: REVIEW_PANEL,
                 stage2: REVIEW_PANEL,
                 stage3: REVIEW_PANEL,
@@ -1900,8 +1983,13 @@ impl Replay {
     /// The staged review's count (§10.3): the combined alternative (fault or pay) for legacy callers.
     pub fn review_tally(&self, fk: &[u8]) -> Option<(Vec<u8>, Ballot, [usize; 3])> {
         let first = self.reviews.get(&(REVIEW_BASE + 1)).filter(|t| t.committed)?;
+        let prelim = self.reviews.get(&REVIEW_BASE).filter(|t| t.committed);
         let mut count: std::collections::BTreeMap<Vec<u8>, (usize, Ballot)> = Default::default();
-        for (_, b) in &first.reveals {
+        for (_, b) in prelim
+            .into_iter()
+            .flat_map(|t| t.reveals.iter())
+            .chain(first.reveals.iter())
+        {
             let k = verdict_key(b);
             if k.as_slice() != fk {
                 count.entry(k).or_insert((0, b.clone())).0 += 1;
@@ -1910,9 +1998,12 @@ impl Replay {
         let best = count.values().map(|x| x.0).max()?;
         let (k, (_, v)) = count.into_iter().find(|(_, (c, _))| *c == best)?;
         let mut n = [0usize; 3];
+        if let Some(p) = prelim {
+            n[0] += p.reveals.iter().filter(|x| verdict_key(&x.1) == k).count();
+        }
         for st in 1..=REVIEW_STAGES.min(3) {
             if let Some(t) = self.reviews.get(&(REVIEW_BASE + st)).filter(|t| t.committed) {
-                n[st as usize - 1] = t.reveals.iter().filter(|x| verdict_key(&x.1) == k).count();
+                n[st as usize - 1] += t.reveals.iter().filter(|x| verdict_key(&x.1) == k).count();
             }
         }
         Some((k, v, n))
@@ -1986,44 +2077,16 @@ impl Replay {
             .find_map(|(k, t)| t.verdict().map(|v| (*k, v)))
     }
 
-    /// Seats fined under C2.1 Q4 (`q4_faults` in final ruling, or 80%+ attending consensus).
-    pub fn q4_fined_seats(&self) -> Vec<u8> {
-        if let ReviewState::Confirmed(cv) = &self.review {
-            return canon_q4(cv);
-        }
-        if let Some((_, fv)) = self.final_ruling() {
-            return canon_q4(&fv);
-        }
-        if self.attending_settled && !self.ballots.is_empty() {
-            let need = 4 * self.seats_n.max(1);
-            return (0..self.seats_n)
-                .filter(|&i| {
-                    let c = self
-                        .ballots
-                        .values()
-                        .filter(|b| canon_q4(b).contains(&(i as u8)))
-                        .count();
-                    5 * c >= need
-                })
-                .map(|i| i as u8)
-                .collect();
-        }
-        vec![]
-    }
-
     /// Every incoherent vote, in every tier, settled against the final ruling (§10.4): the isolation
-    /// measured on the final tier's split, rounded down to the half fee, at that vote's own seat fee,
-    /// plus C2.1 Q4 fault fines from the final ruling or settled attending vote.
+    /// measured on the final tier's split, rounded down to the half fee, at that vote's own seat fee.
     pub fn penalties(&self) -> Vec<Penalty> {
-        let Some(spk) = self.seizure_spk() else {
+        let (Some((ft, fv)), Some(spk)) = (self.final_ruling(), self.seizure_spk()) else {
             return vec![];
         };
+        let fk = verdict_key(&fv);
+        let fin = &self.tiers[&ft];
+        let n_f = fin.seats.len();
         let mut out = vec![];
-        let mut faulted: Vec<String> = vec![];
-        if let Some((ft, fv)) = self.final_ruling() {
-            let fk = verdict_key(&fv);
-            let fin = &self.tiers[&ft];
-            let n_f = fin.seats.len();
         for (k, t) in &self.tiers {
             if !t.committed {
                 continue;
@@ -2099,6 +2162,7 @@ impl Replay {
             .collect();
         // a responder the final ruling finds at fault forfeits its bond at the finding's severity
         // (§11.8), by the forfeiture it pre-signed at acceptance; it covers its loser-pays fee
+        let mut faulted: Vec<String> = vec![];
         let mut owes_fee: Vec<&str> = vec![];
         let cf = canon_faults(&fv);
         for f in &cf {
@@ -2214,42 +2278,6 @@ impl Replay {
             });
             faulted.push(w.clone());
         }
-        }
-        // C2.1 Q4 recording/upload fault fine: bounty / (2 * signing_seats) from responder bond
-        // toward evidence retention (without halving the responder bounty).
-        let q4_amt = q4_fault_fine(self.pots[2], self.seats_n);
-        if q4_amt > 0 {
-            let q4_idx = if self.caller_spk.is_some() { 4 } else { 3 };
-            for seat_idx in self.q4_fined_seats() {
-                let Some(w) = self.parties.get(seat_idx as usize + 1).map(|p| p.0.clone()) else {
-                    continue;
-                };
-                if faulted.iter().any(|x| x == &w) {
-                    continue;
-                }
-                let Some((b, pre)) = self.loser_pays.get(&w) else {
-                    continue;
-                };
-                let (tx, digest) =
-                    fault_fine_tx(b, &self.bond_oracle(&b.op), self.pots[2], self.seats_n, &spk);
-                let Some(sig) = pre.get(q4_idx).filter(|sg| b.verify_forfeit_sig(&digest, sg))
-                else {
-                    continue;
-                };
-                let fine_amt = q4_amt.min(b.value);
-                faulted.push(w.clone());
-                out.push(Penalty {
-                    arbitrator: w,
-                    tier: 0,
-                    step: fine_amt,
-                    amount: fine_amt,
-                    bond: b.clone(),
-                    pre: sig.clone(),
-                    tx,
-                    digest,
-                });
-            }
-        }
         // the amount is what the transaction pays the seizure output (a sub-dust remainder folded in
         // makes it the whole bond), never the nominal one (review N9)
         for p in &mut out {
@@ -2267,9 +2295,13 @@ impl Replay {
     /// a harmed responder's loss).
     pub fn pot_share(&self, v: &Ballot, i: usize) -> u64 {
         use bitaid_core::endings::EndingKind;
-        let crate::settle::Decision::Settled(e) =
-            crate::settle::decide_panel(self.seats_n, self.pots, &self.template, v)
-        else {
+        let crate::settle::Decision::Settled(e) = crate::settle::decide_panel_with_seed(
+            self.seats_n,
+            self.pots,
+            &self.template,
+            v,
+            self.fallback_seed_ref(),
+        ) else {
             return 0;
         };
         let step = bitaid_core::endings::step_for(self.seats_n) as u64;
@@ -2324,43 +2356,6 @@ impl Replay {
         let mut outs: Vec<(u64, ScriptBuf)> = vec![];
         let vind = self.vindicated();
         let mut left = total;
-        let q4_seats = self.q4_fined_seats();
-        let is_q4 = |p: &Penalty| -> bool {
-            p.tier == 0
-                && p.step > 0
-                && self.parties.get(1..).is_some_and(|ps| {
-                    ps.iter()
-                        .enumerate()
-                        .any(|(idx, (w, _))| w == &p.arbitrator && q4_seats.contains(&(idx as u8)))
-                })
-                && p.digest
-                    == fault_fine_tx(&p.bond, &self.bond_oracle(&p.bond.op), self.pots[2], self.seats_n, &spk)
-                        .1
-        };
-        let q4_total: u64 = pens.iter().filter(|p| is_q4(p)).map(|p| p.amount).sum();
-        if q4_total > 0 {
-            let q4_alloc = q4_total.min(left);
-            let mut ks: Vec<XOnlyPublicKey> = self
-                .archivists
-                .iter()
-                .filter_map(|a| wire::xonly(a))
-                .collect();
-            ks.sort();
-            ks.dedup();
-            if !ks.is_empty() && q4_alloc > 0 {
-                let secp = Secp256k1::verification_only();
-                let n = ks.len() as u64;
-                let each = q4_alloc / n;
-                let rem = q4_alloc % n;
-                for (idx, k) in ks.into_iter().enumerate() {
-                    let amt = each + if idx == 0 { rem } else { 0 };
-                    if amt > 0 {
-                        outs.push((amt, ScriptBuf::new_p2tr(&secp, k, None)));
-                    }
-                }
-                left -= q4_alloc;
-            }
-        }
         // a party's payout script, or that of a dissenter who bought a re-roll (from its offer below)
         let payout_of = |who: &str| {
             self.parties
@@ -2399,14 +2394,10 @@ impl Replay {
         }
         // the loser pays (§9): what the losing attendees forfeited goes first to whoever paid the
         // tier-1 panel, up to what that panel cost it, unless the payer is among the losers (review N4)
-        let losers: Vec<&str> = pens
-            .iter()
-            .filter(|p| p.tier == 0 && !is_q4(p))
-            .map(|p| p.arbitrator.as_str())
-            .collect();
+        let losers: Vec<&str> = pens.iter().filter(|p| p.tier == 0).map(|p| p.arbitrator.as_str()).collect();
         let lp: u64 = pens
             .iter()
-            .filter(|p| p.tier == 0 && !is_q4(p))
+            .filter(|p| p.tier == 0)
             .map(|p| p.amount)
             .sum::<u64>()
             .saturating_sub(repaid)
@@ -2754,8 +2745,8 @@ impl Replay {
         else {
             return 0;
         };
-        let before = Self::paid_under(a, r, &fv);
-        let after = Self::paid_under(a, r, cv);
+        let before = self.paid_under(a, r, &fv);
+        let after = self.paid_under(a, r, cv);
         let due: u64 = after
             .iter()
             .map(|(x, s)| {
@@ -2819,11 +2810,15 @@ impl Replay {
     }
 
     /// What each payout script receives under `v` (the attending-vote payout rules, §9).
-    fn paid_under(a: &Alerted, r: &Rostered, v: &Ballot) -> Vec<(u64, ScriptBuf)> {
+    fn paid_under(&self, a: &Alerted, r: &Rostered, v: &Ballot) -> Vec<(u64, ScriptBuf)> {
         let parties = crate::case::terms(a, r).parties;
-        let crate::settle::Decision::Settled(ends) =
-            crate::settle::decide_panel(r.seats.len(), a.template.pots, &a.template, v)
-        else {
+        let crate::settle::Decision::Settled(ends) = crate::settle::decide_panel_with_seed(
+            r.seats.len(),
+            a.template.pots,
+            &a.template,
+            v,
+            self.fallback_seed_ref(),
+        ) else {
             return vec![];
         };
         let mut m: Vec<(u64, ScriptBuf)> = vec![];
@@ -2861,8 +2856,8 @@ impl Replay {
             return None;
         }
         let mut outs: Vec<(u64, ScriptBuf)> = vec![];
-        let before = Self::paid_under(a, r, &fv);
-        let after = Self::paid_under(a, r, cv);
+        let before = self.paid_under(a, r, &fv);
+        let after = self.paid_under(a, r, cv);
         // the excess goes only to a harmed party that had exhausted the appeals worth making: one for
         // which the next re-roll would have cost more than the amount in dispute (§12); a party that
         // could still have appealed is made whole, and the excess keeps the case's evidence instead
@@ -3959,11 +3954,14 @@ pub fn loser_pays_tx(bond: &Bond, oracle: &XOnlyPublicKey, fee: u64, seizure: &S
     bond.penalty_tx(oracle, fee, seizure)
 }
 
-/// What a responder's bond forfeits for a fault (§11.8): a lapse a quarter, misconduct the whole.
+/// What a responder's bond forfeits for a fault (§11.8): a lapse a quarter; misconduct, gross
+/// negligence (C2.1 Q6), or bannable takes the whole bond.
 pub fn fault_amount(value: u64, s: wire::Severity) -> u64 {
     match s {
         wire::Severity::Lapse => value / 4,
-        wire::Severity::Misconduct | wire::Severity::Bannable => value,
+        wire::Severity::Misconduct
+        | wire::Severity::GrossNegligence
+        | wire::Severity::Bannable => value,
     }
 }
 
@@ -4058,41 +4056,6 @@ pub fn attendee_forfeit_digests_for_case(
         Some(caller_spk) => attendee_forfeit_digests_with_noshow(bond, oracle, fee, &caller_spk, seizure),
         None => attendee_forfeit_digests(bond, oracle, fee, seizure),
     }
-}
-
-/// C2.1 Q4 recording/upload fault fine: `bounty / (2 * signing_seats)` from the responder's bond
-/// to evidence retention (integer division).
-pub fn q4_fault_fine(bounty_sats: u64, signing_seats: usize) -> u64 {
-    bounty_sats / (2 * signing_seats.max(1) as u64)
-}
-
-/// Pre-signed C2.1 Q4 fault fine transaction and digest toward `seizure`.
-pub fn fault_fine_tx(
-    bond: &Bond,
-    oracle: &XOnlyPublicKey,
-    bounty_sats: u64,
-    signing_seats: usize,
-    seizure: &ScriptBuf,
-) -> (Transaction, [u8; 32]) {
-    let amt = q4_fault_fine(bounty_sats, signing_seats).min(bond.value);
-    bond.penalty_tx(oracle, amt, seizure)
-}
-
-/// Returns the attendee pre-signed forfeiture digests for case `a` and roster size `seats_n`,
-/// appending the C2.1 Q4 fault fine digest when `q4_fault_fine > 0`.
-pub fn attendee_forfeit_digests_for_roster(
-    a: &Alerted,
-    seats_n: usize,
-    bond: &Bond,
-    oracle: &XOnlyPublicKey,
-    fee: u64,
-    seizure: &ScriptBuf,
-) -> Vec<[u8; 32]> {
-    let mut ds = attendee_forfeit_digests_for_case(a, bond, oracle, fee, seizure);
-    if q4_fault_fine(a.template.pots[2], seats_n) > 0 {
-        ds.push(fault_fine_tx(bond, oracle, a.template.pots[2], seats_n, seizure).1);
-    }
-    ds
 }
 
 /// The bond an attendee accepted the case with, as its Accept states it and the chain shows it.
@@ -5119,10 +5082,25 @@ mod record_tests {
     }
 
     #[test]
-    fn q4_fine_computes_integer_share_and_appends_forfeit_digest() {
-        assert_eq!(q4_fault_fine(300_000, 1), 150_000);
-        assert_eq!(q4_fault_fine(300_000, 2), 75_000);
-        assert_eq!(q4_fault_fine(300_001, 2), 75_000);
+    fn gross_negligence_takes_full_bond_and_q4_moves_with_pay_key() {
+        assert_eq!(fault_amount(1_000_000, wire::Severity::GrossNegligence), 1_000_000);
+        assert_eq!(fault_sig_index(wire::Severity::GrossNegligence), 2);
+        let orig = Ballot {
+            acts: vec![crate::wire::Act { seat: 0, class: crate::wire::Class::Intervention, footage: None }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+        };
+        let q4_only = Ballot {
+            q4_faults: vec![0],
+            ..orig.clone()
+        };
+        // PR #68: Q4 is non-disciplinary, so fault_key is unchanged and pay_key carries q4_faults.
+        assert_eq!(fault_key(&orig), fault_key(&q4_only));
+        assert_ne!(pay_key(&orig), pay_key(&q4_only));
+        let merged = merge_review_ballot(&orig, None, Some(&q4_only));
+        assert_eq!(merged.q4_faults, vec![0]);
     }
 
     #[test]

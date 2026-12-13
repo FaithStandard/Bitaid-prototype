@@ -181,6 +181,10 @@ pub struct Rostered {
     pub archivists: Vec<String>,
     /// the caller's fresh pot key for this case (None: an older roster, the scoped key)
     pub caller_musig: Option<Point>,
+    /// optional per-pot slice count (`10` or `20`) with distinct oracle nonce per slice
+    pub pot_slices: Option<u8>,
+    pub slice_nonces_reward: Vec<Point>,
+    pub slice_nonces_bounty: Vec<Point>,
 }
 
 impl Rostered {
@@ -196,12 +200,23 @@ impl Rostered {
             sealed_keys,
             archivists,
             caller_musig,
+            pot_slices,
+            slice_nonces_reward,
+            slice_nonces_bounty,
             ..
         } = m
         else {
             return None;
         };
         let n: Vec<Point> = oracle_nonces.iter().filter_map(|s| point_from(s)).collect();
+        let slice_reward = slice_nonces_reward
+            .iter()
+            .map(|s| point_from(s))
+            .collect::<Option<Vec<Point>>>()?;
+        let slice_bounty = slice_nonces_bounty
+            .iter()
+            .map(|s| point_from(s))
+            .collect::<Option<Vec<Point>>>()?;
         Some(Rostered {
             set_version: *set_version,
             seats: seats.clone(),
@@ -216,6 +231,9 @@ impl Rostered {
             sealed_keys: sealed_keys.clone(),
             archivists: archivists.clone(),
             caller_musig: point_from(caller_musig),
+            pot_slices: *pot_slices,
+            slice_nonces_reward: slice_reward,
+            slice_nonces_bounty: slice_bounty,
         })
     }
 }
@@ -351,6 +369,48 @@ pub fn check_roster(
             }
         }
     }
+    if r.pot_slices.is_some()
+        || !r.slice_nonces_reward.is_empty()
+        || !r.slice_nonces_bounty.is_empty()
+    {
+        let slices = r.pot_slices.ok_or("slice nonces provided without pot_slices")?;
+        if slices != 10 && slices != 20 {
+            return Err(format!("invalid pot_slices {slices}; must be 10 or 20"));
+        }
+        let want_reward = if a.template.pots[bitaid_core::endings::Pot::Reward.index()] > 0 {
+            slices as usize
+        } else {
+            0
+        };
+        let want_bounty = if a.template.pots[bitaid_core::endings::Pot::Bounty.index()] > 0 {
+            slices as usize
+        } else {
+            0
+        };
+        if r.slice_nonces_reward.len() != want_reward {
+            return Err(format!(
+                "reward slice nonces count {} != expected {want_reward}",
+                r.slice_nonces_reward.len()
+            ));
+        }
+        if r.slice_nonces_bounty.len() != want_bounty {
+            return Err(format!(
+                "bounty slice nonces count {} != expected {want_bounty}",
+                r.slice_nonces_bounty.len()
+            ));
+        }
+        let mut seen: HashSet<[u8; 33]> = HashSet::new();
+        for p in r
+            .oracle_nonces
+            .iter()
+            .chain(&r.slice_nonces_reward)
+            .chain(&r.slice_nonces_bounty)
+        {
+            if !seen.insert(p.serialize()) {
+                return Err("duplicate oracle nonce across pot or slice outcomes".into());
+            }
+        }
+    }
     if incident_tx(a, r).compute_txid() != r.incident_txid {
         return Err("not the template's incident transaction".into());
     }
@@ -421,4 +481,200 @@ pub fn terms(a: &Alerted, r: &Rostered) -> IncidentTerms {
 
 pub fn build_set(a: &Alerted, r: &Rostered) -> IncidentSet {
     IncidentSet::build(terms(a, r), r.incident_txid)
+}
+
+/// Builds per-pot sliced pre-signature sets for Reward and Bounty when `r.pot_slices` (`10` or `20`)
+/// and valid distinct per-slice oracle nonces are present on the roster.
+pub fn build_sliced_sets(
+    a: &Alerted,
+    r: &Rostered,
+) -> Option<(
+    Option<bitaid_core::sliced::SlicedPotSet>,
+    Option<bitaid_core::sliced::SlicedPotSet>,
+)> {
+    use bitaid_core::endings::Pot;
+    let slices = r.pot_slices.filter(|&n| n == 10 || n == 20)? as usize;
+    let bound = bound_id(a, r);
+    let ctx = bitaid_core::musig::taproot_ctx(&signers(a, r));
+    let xpub = bitcoin::bip32::Xpub::from_str(&a.template.refund_xpub).ok()?;
+    let caller = caller_refund_spk(&xpub, &a.case_id);
+    let oracle = point_from(&format!("02{}", a.attest_key))?;
+    let reward_val = a.template.pots[Pot::Reward.index()];
+    let reward = if reward_val > 0 && r.slice_nonces_reward.len() == slices {
+        Some(bitaid_core::sliced::SlicedPotSet::build(
+            bound,
+            r.set_version,
+            Pot::Reward,
+            OutPoint {
+                txid: r.incident_txid,
+                vout: Pot::Reward.index() as u32,
+            },
+            reward_val,
+            slices,
+            ctx.clone(),
+            &caller,
+            &r.payout_spks,
+            a.template.good_faith_pct as u64,
+            oracle,
+            &r.slice_nonces_reward,
+        ))
+    } else {
+        None
+    };
+    let bounty_val = a.template.pots[Pot::Bounty.index()];
+    let bounty = if bounty_val > 0 && r.slice_nonces_bounty.len() == slices {
+        Some(bitaid_core::sliced::SlicedPotSet::build(
+            bound,
+            r.set_version,
+            Pot::Bounty,
+            OutPoint {
+                txid: r.incident_txid,
+                vout: Pot::Bounty.index() as u32,
+            },
+            bounty_val,
+            slices,
+            ctx,
+            &caller,
+            &r.payout_spks,
+            a.template.good_faith_pct as u64,
+            oracle,
+            &r.slice_nonces_bounty,
+        ))
+    } else {
+        None
+    };
+    Some((reward, bounty))
+}
+
+/// Canonical SHA-256 hex digest binding exact cooperative-close `(amount, script_pubkey)` outputs.
+pub fn coop_outs_hash(outs: &[(u64, ScriptBuf)]) -> String {
+    use bitcoin::hashes::{sha256, Hash as _};
+    let mut pre = Vec::new();
+    pre.extend_from_slice(&(outs.len() as u32).to_le_bytes());
+    for (amt, spk) in outs {
+        pre.extend_from_slice(&amt.to_le_bytes());
+        let bytes = spk.as_bytes();
+        pre.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        pre.extend_from_slice(bytes);
+    }
+    hex::encode(sha256::Hash::hash(&pre).to_byte_array())
+}
+
+/// Interactive multi-party MuSig2 session for spending all incident pots in one exact cooperative
+/// close transaction (`IncidentSet::cooperative_close_tx`).
+pub struct CoopCloseSession {
+    pub set: IncidentSet,
+    pub outs: Vec<(u64, ScriptBuf)>,
+    pub outs_hash: String,
+    pub tx: Transaction,
+    pub digests: Vec<[u8; 32]>,
+    pub ctx: musig2::KeyAggContext,
+}
+
+impl CoopCloseSession {
+    pub fn new(a: &Alerted, r: &Rostered, outs: Vec<(u64, ScriptBuf)>) -> Self {
+        let set = build_set(a, r);
+        let outs_hash = coop_outs_hash(&outs);
+        let (tx, digests) = set.cooperative_close_tx(&outs);
+        let ctx = bitaid_core::musig::taproot_ctx(&set.terms.signers);
+        Self {
+            set,
+            outs,
+            outs_hash,
+            tx,
+            digests,
+            ctx,
+        }
+    }
+
+    pub fn round1(
+        &self,
+        sk: &musig2::secp::Scalar,
+    ) -> (Vec<musig2::SecNonce>, Vec<musig2::PubNonce>) {
+        let secs: Vec<musig2::SecNonce> = self
+            .digests
+            .iter()
+            .map(|d| bitaid_core::musig::nonce(sk, d))
+            .collect();
+        let pubs = secs.iter().map(|s| s.public_nonce()).collect();
+        (secs, pubs)
+    }
+
+    pub fn round2(
+        &self,
+        sk: &musig2::secp::Scalar,
+        secnonces: Vec<musig2::SecNonce>,
+        all_nonces: &[Vec<musig2::PubNonce>],
+    ) -> Result<Vec<musig2::PartialSignature>, String> {
+        let nsig = self.set.terms.signers.len();
+        let nin = self.digests.len();
+        if all_nonces.len() != nsig || all_nonces.iter().any(|v| v.len() != nin) {
+            return Err("incomplete nonce set for cooperative close".into());
+        }
+        if secnonces.len() != nin {
+            return Err("secret nonce count mismatch".into());
+        }
+        let mut parts = Vec::with_capacity(nin);
+        for (i, sn) in secnonces.into_iter().enumerate() {
+            let input_pubs: Vec<musig2::PubNonce> =
+                all_nonces.iter().map(|v| v[i].clone()).collect();
+            let agg = bitaid_core::musig::agg_nonce(&input_pubs);
+            parts.push(bitaid_core::musig::partial(
+                &self.ctx,
+                sk,
+                sn,
+                &agg,
+                None,
+                &self.digests[i],
+            ));
+        }
+        Ok(parts)
+    }
+
+    pub fn finalize(
+        &self,
+        all_nonces: &[Vec<musig2::PubNonce>],
+        all_partials: &[Vec<musig2::PartialSignature>],
+    ) -> Result<Transaction, String> {
+        let nsig = self.set.terms.signers.len();
+        let nin = self.digests.len();
+        if all_nonces.len() != nsig
+            || all_partials.len() != nsig
+            || all_nonces.iter().any(|v| v.len() != nin)
+            || all_partials.iter().any(|v| v.len() != nin)
+        {
+            return Err("incomplete nonces or partials for cooperative close".into());
+        }
+        let mut tx = self.tx.clone();
+        for i in 0..nin {
+            let input_pubs: Vec<musig2::PubNonce> =
+                all_nonces.iter().map(|v| v[i].clone()).collect();
+            let agg = bitaid_core::musig::agg_nonce(&input_pubs);
+            let mut input_parts = Vec::with_capacity(nsig);
+            for s in 0..nsig {
+                let ps = all_partials[s][i];
+                if !bitaid_core::musig::verify(
+                    &self.ctx,
+                    ps,
+                    &agg,
+                    None,
+                    self.set.terms.signers[s],
+                    &all_nonces[s][i],
+                    &self.digests[i],
+                ) {
+                    return Err(format!("signer {s}: partial signature invalid"));
+                }
+                input_parts.push(ps);
+            }
+            let sig: [u8; 64] = musig2::aggregate_partial_signatures(
+                &self.ctx,
+                &agg,
+                input_parts,
+                &self.digests[i],
+            )
+            .map_err(|e| format!("aggregate partial signatures failed: {e:?}"))?;
+            tx.input[i].witness = bitcoin::Witness::from_slice(&[sig.to_vec()]);
+        }
+        Ok(tx)
+    }
 }
