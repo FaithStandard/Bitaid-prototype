@@ -837,8 +837,9 @@ pub fn handle_forfeit_cosign_request(
         &crate::case::party_keys(&a, &r),
     )
     .ok_or_else(|| "cannot build case seizure output".to_string())?;
-    let ds = crate::arb::attendee_forfeit_digests_for_case(
+    let ds = crate::arb::attendee_forfeit_digests_for_roster(
         &a,
+        r.seats.len(),
         &bond,
         &case_oracle,
         crate::arb::loser_fee(&a),

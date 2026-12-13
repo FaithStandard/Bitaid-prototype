@@ -18,6 +18,7 @@ pub mod outputs;
 pub mod payouts;
 pub mod presign;
 pub mod scripts;
+pub mod sliced;
 pub mod tree;
 pub mod txbuild;
 

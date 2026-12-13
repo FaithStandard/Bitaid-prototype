@@ -54,6 +54,96 @@ fn by_weights(value: u64, weights: &[u32], to: &[ScriptBuf]) -> Vec<(u64, Script
         .collect()
 }
 
+/// Exact integer-satoshi split for `value` using integer numerators `nums` (PR #63: cooperative close
+/// pays exact shares without rounding to 10%/20% payout buckets).
+///
+/// Uses `u128` intermediates to avoid overflow, awards largest-remainder leftover sats in canonical
+/// seat order, merges sub-`DUST` shares into the largest recipient, and preserves `sum == value`.
+pub fn exact_outputs(value: u64, nums: &[u64], _den: u64, to: &[ScriptBuf]) -> Vec<(u64, ScriptBuf)> {
+    if value == 0 || to.is_empty() {
+        return vec![];
+    }
+    let eff: Vec<u64> = if nums.len() == to.len() && nums.iter().any(|&w| w > 0) {
+        nums.to_vec()
+    } else {
+        vec![1; to.len()]
+    };
+    let total: u128 = eff.iter().map(|&w| w as u128).sum();
+    let val = value as u128;
+    let mut shares: Vec<(u64, u128, usize)> = eff
+        .iter()
+        .enumerate()
+        .filter(|(_, &w)| w > 0)
+        .map(|(i, &w)| {
+            let prod = val * w as u128;
+            ((prod / total) as u64, prod % total, i)
+        })
+        .collect();
+    let paid: u64 = shares.iter().map(|s| s.0).sum();
+    let mut rem = value - paid;
+    let mut rem_order: Vec<usize> = (0..shares.len()).collect();
+    rem_order.sort_by(|&a, &b| shares[b].1.cmp(&shares[a].1).then(shares[a].2.cmp(&shares[b].2)));
+    for idx in rem_order {
+        if rem == 0 {
+            break;
+        }
+        shares[idx].0 += 1;
+        rem -= 1;
+    }
+    let big = (0..shares.len())
+        .max_by(|&a, &b| shares[a].0.cmp(&shares[b].0).then(shares[b].2.cmp(&shares[a].2)))
+        .unwrap();
+    let big_id = shares[big].2;
+    let dust: u64 = shares
+        .iter()
+        .filter(|s| s.2 != big_id && s.0 < DUST)
+        .map(|s| s.0)
+        .sum();
+    shares.retain(|s| s.2 == big_id || s.0 >= DUST);
+    if let Some(b) = shares.iter_mut().find(|s| s.2 == big_id) {
+        b.0 += dust;
+    }
+    shares
+        .into_iter()
+        .map(|(v, _, i)| (v, to[i].clone()))
+        .collect()
+}
+
+/// Combines multiple pot outputs destined for the same `ScriptBuf` into one cooperative-close
+/// output list, preserving first-seen script order and merging sub-`DUST` outputs into the largest.
+pub fn merge_outputs(outs: Vec<(u64, ScriptBuf)>) -> Vec<(u64, ScriptBuf)> {
+    let mut merged: Vec<(u64, ScriptBuf)> = Vec::new();
+    for (v, s) in outs {
+        if v == 0 {
+            continue;
+        }
+        if let Some(existing) = merged.iter_mut().find(|(_, es)| es == &s) {
+            existing.0 += v;
+        } else {
+            merged.push((v, s));
+        }
+    }
+    if merged.len() <= 1 {
+        return merged;
+    }
+    let big = (0..merged.len())
+        .max_by(|&a, &b| merged[a].0.cmp(&merged[b].0).then(b.cmp(&a)))
+        .unwrap();
+    let big_spk = merged[big].1.clone();
+    let dust: u64 = merged
+        .iter()
+        .filter(|(v, s)| s != &big_spk && *v < DUST)
+        .map(|(v, _)| *v)
+        .sum();
+    if dust > 0 {
+        merged.retain(|(v, s)| s == &big_spk || *v >= DUST);
+        if let Some(b) = merged.iter_mut().find(|(_, s)| s == &big_spk) {
+            b.0 += dust;
+        }
+    }
+    merged
+}
+
 /// Outputs of `ending` for a pot holding `value` sats (excluding the anchor).
 pub fn outputs(ending: &Ending, value: u64, p: &Parties) -> Vec<(u64, ScriptBuf)> {
     match &ending.kind {
@@ -101,6 +191,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_outputs_conserves_value_without_bucket_rounding() {
+        let spk =
+            |b: u8| ScriptBuf::from_bytes(vec![0x51, 0x20].into_iter().chain([b; 32]).collect());
+        let to = (1..=3).map(spk).collect::<Vec<_>>();
+        // 3 equal seats -> 33.33% each (cannot be expressed in 10% buckets).
+        let outs = exact_outputs(100_000, &[1, 1, 1], 3, &to);
+        assert_eq!(outs[0].0, 33_334);
+        assert_eq!(outs[1].0, 33_333);
+        assert_eq!(outs[2].0, 33_333);
+        assert_eq!(outs.iter().map(|x| x.0).sum::<u64>(), 100_000);
+        // Combining two pots merges identical destinations without losing a sat.
+        let m = merge_outputs(vec![(33_334, to[0].clone()), (50_000, to[0].clone()), (200, to[1].clone())]);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0], (83_534, to[0].clone()));
     }
 }
 

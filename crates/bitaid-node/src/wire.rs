@@ -206,7 +206,7 @@ pub struct Fault {
 }
 
 /// An itemised ballot (§9): every act its author saw, and whether the outcome was achieved.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Ballot {
     pub acts: Vec<Act>,
     pub outcome_achieved: bool,
@@ -215,6 +215,10 @@ pub struct Ballot {
     /// responders this ballot finds at fault; an attendee's finding never seizes, it starts a ruling
     #[serde(default)]
     pub faults: Vec<Fault>,
+    /// Responders on whom Q4 fault is found (excessive/unjustified action; C2.1 Q4): triggers a
+    /// bond fine (`bounty / (2 * signing_seats)`) instead of halving the bounty share (PR #63).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub q4_faults: Vec<u8>,
 }
 
 impl Ballot {

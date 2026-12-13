@@ -177,6 +177,40 @@ impl IncidentSet {
         self.payouts.is_empty()
     }
 
+    /// Builds a single v3 TRUC cooperative close spending all non-empty pots in one tx and paying
+    /// exact merged shares (`outs`), returning `(tx, per_input_digests)`.
+    pub fn cooperative_close_tx(&self, outs: &[(u64, ScriptBuf)]) -> (Transaction, Vec<[u8; 32]>) {
+        let mut ops = Vec::new();
+        let mut prevs = Vec::new();
+        for p in Pot::ALL {
+            let i = p.index();
+            if let Some(op) = self.pot_outpoints[i] {
+                ops.push(op);
+                prevs.push(txbuild::txout(self.terms.pots[i], self.pot_spk.clone()));
+            }
+        }
+        let tx = txbuild::cooperative_close(&ops, outs);
+        let digests = (0..ops.len())
+            .map(|idx| keyspend_digest(&tx, idx, &prevs))
+            .collect();
+        (tx, digests)
+    }
+
+    /// Signs a cooperative close transaction locally using all signers' secret scalars.
+    pub fn sign_cooperative_close_locally(
+        &self,
+        outs: &[(u64, ScriptBuf)],
+        secrets: &[Scalar],
+    ) -> Transaction {
+        let (mut tx, digests) = self.cooperative_close_tx(outs);
+        for (i, d) in digests.iter().enumerate() {
+            if let Signed::Complete(sig) = musig::sign_locally(&self.ctx, secrets, None, d) {
+                tx.input[i].witness = Witness::from_slice(&[sig.to_vec()]);
+            }
+        }
+        tx
+    }
+
     /// Signs the whole set in one process with all signers' secrets (tests, single-machine tools).
     pub fn sign_locally(&mut self, secrets: &[Scalar]) {
         for p in &mut self.payouts {

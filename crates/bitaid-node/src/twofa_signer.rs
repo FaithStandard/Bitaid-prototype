@@ -735,6 +735,7 @@ mod tests {
                 severity: Severity::Misconduct,
                 harmed: None,
             }],
+            q4_faults: vec![],
         };
         let salt = [9u8; 32];
         let vc_msg = Msg::VerdictCommit {
@@ -798,6 +799,7 @@ mod tests {
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let salt = [4u8; 32];
         let case_id = "ab".repeat(32);

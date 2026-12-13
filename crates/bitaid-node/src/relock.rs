@@ -959,16 +959,16 @@ fn verify_pending_forfeitures_moved(
                 false
             });
             let _ = old_forfeit_confirmed;
-            let ds = match caller_spk.as_ref() {
-                Some(cspk) => arb::attendee_forfeit_digests_with_noshow(new_bond, new_oracle, fee, cspk, &seizure_spk),
-                None => arb::attendee_forfeit_digests(new_bond, new_oracle, fee, &seizure_spk),
-            };
+            let _ = caller_spk;
+            let base_ds = arb::attendee_forfeit_digests_for_case(&a, new_bond, new_oracle, fee, &seizure_spk);
+            let full_ds = arb::attendee_forfeit_digests_for_roster(&a, r.seats.len(), new_bond, new_oracle, fee, &seizure_spk);
             let sigs = moved_map
                 .get(&(c.to_string(), 0))
                 .ok_or_else(|| format!("missing moved tier-0 forfeiture for case {} inside hold", crate::pre(c, 8)))?;
-            if sigs.len() != ds.len()
-                || !ds.iter().zip(sigs.iter()).all(|(d, s)| new_bond.verify_forfeit_sig(d, s))
-            {
+            let matches_set = |ds: &[[u8; 32]]| {
+                sigs.len() == ds.len() && ds.iter().zip(sigs.iter()).all(|(d, s)| new_bond.verify_forfeit_sig(d, s))
+            };
+            if !matches_set(&full_ds) && !matches_set(&base_ds) {
                 return Err(format!(
                     "invalid moved tier-0 forfeiture signatures for case {}",
                     crate::pre(c, 8)
@@ -1794,11 +1794,7 @@ pub fn prepare_relock_request_with_signers(
         }) && r.seats.contains(&owner.to_string());
         if responder_backed {
             let fee = arb::loser_fee(&a);
-            let caller_spk = arb::caller_restitution_spk(&a);
-            let ds = match caller_spk.as_ref() {
-                Some(cspk) => arb::attendee_forfeit_digests_with_noshow(&new_bond, &new_oracle, fee, cspk, &seizure_spk),
-                None => arb::attendee_forfeit_digests(&new_bond, &new_oracle, fee, &seizure_spk),
-            };
+            let ds = arb::attendee_forfeit_digests_for_roster(&a, r.seats.len(), &new_bond, &new_oracle, fee, &seizure_spk);
             let sigs = ds
                 .iter()
                 .map(|d| sign_policy_digest(&new_bond, new_scoped_sks, d))
@@ -2042,7 +2038,7 @@ mod tests {
             wire::verify(&wire::sign(&k1, 12, Msg::VerdictReveal {
                 case_id: "case_owner".into(),
                 tier: 1,
-                verdict: wire::Ballot { acts: vec![], outcome_achieved: true, misuse: false, faults: vec![] },
+                verdict: wire::Ballot { acts: vec![], outcome_achieved: true, misuse: false, faults: vec![], q4_faults: vec![] },
                 salt: "cc".repeat(32),
             })).unwrap(),
             wire::verify(&wire::sign(&k2, 13, Msg::SeatOffer {

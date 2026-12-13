@@ -562,6 +562,7 @@ fn settle_tier1_fault_ruling(
         outcome_achieved: false,
         misuse: false,
         faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
+        q4_faults: vec![],
     };
     let mut reveals_in = Vec::new();
     let mut reveals_vec: Vec<(String, Ballot)> = Vec::new();
@@ -752,8 +753,9 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         fx.bond_desc.fallback_height,
         fx.payout_spk.clone(),
     );
-    let ds = arb::attendee_forfeit_digests_for_case(
+    let ds = arb::attendee_forfeit_digests_for_roster(
         &fx.alerted,
+        fx.rostered.seats.len(),
         &bond_2of2,
         &xo(&oracle),
         arb::loser_fee(&fx.alerted),
@@ -770,12 +772,14 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
+        q4_faults: vec![],
     };
     let b_caller = Ballot {
         acts: vec![Act { seat: 0, class: Class::None, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
+        q4_faults: vec![],
     };
     let s1 = [0x11u8; 32];
     let s2 = [0x22u8; 32];
@@ -854,8 +858,9 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         fx.bond_desc.fallback_height,
         fx.payout_spk.clone(),
     );
-    let ds = arb::attendee_forfeit_digests_for_case(
+    let ds = arb::attendee_forfeit_digests_for_roster(
         &fx.alerted,
+        fx.rostered.seats.len(),
         &bond_2of2,
         &xo(&oracle),
         arb::loser_fee(&fx.alerted),
@@ -871,12 +876,14 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
+        q4_faults: vec![],
     };
     let b_caller = Ballot {
         acts: vec![Act { seat: 0, class: Class::None, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
+        q4_faults: vec![],
     };
     let s1 = [0x31u8; 32];
     let s2 = [0x32u8; 32];

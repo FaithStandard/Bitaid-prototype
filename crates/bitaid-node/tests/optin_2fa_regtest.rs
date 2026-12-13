@@ -826,12 +826,14 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         outcome_achieved: false,
         misuse: false,
         faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
+        q4_faults: vec![],
     };
     let clean_ballot = Ballot {
         acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
+        q4_faults: vec![],
     };
     let commit_h = rt.rpc.height() + 1;
 

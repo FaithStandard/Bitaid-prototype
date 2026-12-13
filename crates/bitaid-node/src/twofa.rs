@@ -2397,6 +2397,7 @@ mod tests {
                 severity: Severity::Misconduct,
                 harmed: None,
             }],
+            q4_faults: vec![],
         };
         let salt = [5u8; 32];
         let commit_hex = hex::encode(ballot.commitment(&salt, &hex_pk(&id)));

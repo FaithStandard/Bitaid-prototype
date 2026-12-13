@@ -2956,15 +2956,18 @@ fn pool_member(mut n: Node) -> i32 {
                                 if u.script_pubkey != b.tree(&case_oracle).script_pubkey() {
                                     return None;
                                 }
-                                let ds = arb::attendee_forfeit_digests_for_case(a, &b, &case_oracle, fee, seizure.as_ref()?);
+                                let base_ds = arb::attendee_forfeit_digests_for_case(a, &b, &case_oracle, fee, seizure.as_ref()?);
+                                let full_ds = arb::attendee_forfeit_digests_for_roster(a, r.seats.len(), &b, &case_oracle, fee, seizure.as_ref()?);
+                                let matches_set = |ds: &[[u8; 32]], sigs: &[String]| {
+                                    sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg))
+                                };
                                 n.history.iter().rev().find_map(|e| match &e.msg {
                                     Msg::Forfeits { case_id: cc, tier: 0, sigs, .. }
-                                        if cc == case_id && e.sender == **w && sigs.len() == ds.len() =>
+                                        if cc == case_id
+                                            && e.sender == **w
+                                            && (matches_set(&full_ds, sigs) || matches_set(&base_ds, sigs)) =>
                                     {
-                                        ds.iter()
-                                            .zip(sigs)
-                                            .all(|(d, sg)| b.verify_forfeit_sig(d, sg))
-                                            .then_some(())
+                                        Some(())
                                     }
                                     _ => None,
                                 })
@@ -4504,6 +4507,7 @@ fn ballot_of(seats: usize, classes: &[String], achieved: bool, misuse: bool) -> 
         outcome_achieved: achieved,
         misuse,
         faults: vec![],
+        q4_faults: vec![],
     })
 }
 
@@ -4526,7 +4530,9 @@ fn ballot_from_args(seats: usize, my_seat: usize) -> Ballot {
         return Ballot {
             acts,
             outcome_achieved: !flag("--not-achieved"),
-            misuse: flag("--misuse"), faults: test_faults(),
+            misuse: flag("--misuse"),
+            faults: test_faults(),
+            q4_faults: test_q4_faults(),
         };
     }
     // --ballot "I,I,D" gives every seat's class as this attendee saw it; default: everyone intervened
@@ -4555,8 +4561,17 @@ fn ballot_from_args(seats: usize, my_seat: usize) -> Ballot {
     Ballot {
         acts,
         outcome_achieved: !flag("--not-achieved"),
-        misuse: flag("--misuse"), faults: test_faults(),
+        misuse: flag("--misuse"),
+        faults: test_faults(),
+        q4_faults: test_q4_faults(),
     }
+}
+
+fn test_q4_faults() -> Vec<u8> {
+    let spec = arg("--q4").or_else(|| crate::config::var("BITAID_TEST_Q4").ok()).unwrap_or_default();
+    spec.split(',')
+        .filter_map(|s| s.trim().parse::<u8>().ok())
+        .collect()
 }
 
 /// (tests) Fault findings for a ballot or verdict: `--fault` or BITAID_TEST_FAULT, as
@@ -8685,6 +8700,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     misuse: false,
                     // (tests) what the footage shows of a responder's conduct: BITAID_TEST_FAULT
                     faults: test_faults(),
+                    q4_faults: test_q4_faults(),
                 };
                 n.log(&format!(
                     "reviewed {kib} KiB of footage from {} recorders; verdict {}",
@@ -12271,7 +12287,7 @@ fn responder(mut n: Node) -> i32 {
                 // and, apart from it, the forfeitures a panel's fault finding takes (§11.8) and the
                 // full exposure-bond silent no-show forfeiture (§5.2, §11.5, §12)
                 let fee = arb::loser_fee(&a);
-                let ds = arb::attendee_forfeit_digests_for_case(&a, &my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
+                let ds = arb::attendee_forfeit_digests_for_roster(&a, r.seats.len(), &my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
                 let forfeit_sigs: Vec<String> = if my_bond_pol.devices.len() == 1 && my_bond_pol.threshold == 1 {
                     ds.iter()
                         .map(|d| hex::encode(sign_bip340(&bond_scoped, d)))
