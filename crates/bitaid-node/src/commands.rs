@@ -58,6 +58,34 @@ pub enum Command {
         accuracy_m: f32,
         at: u64,
     },
+    /// User-supplied 2FA signature/assertion across YubiKey FIDO2, hardware wallet `btc-message`,
+    /// or spare-phone `bip340` Signer Mode (§B.4, PR #62).
+    TwoFaSignature {
+        case: String,
+        kind: String,
+        sig_hex: String,
+    },
+    /// Enrol an independent opt-in 2FA key under `registry_case()` (§B.4, PR #62).
+    EnrolTwoFa {
+        scheme: String,
+        twofa_pubkey: String,
+        credential_id: Option<String>,
+        rp_id: Option<String>,
+        derivation_path: Option<String>,
+        proof: String,
+        cold_key: Option<String>,
+    },
+    /// Remove or replace the active opt-in 2FA key under `registry_case()` (§B.4, PR #62).
+    RemoveTwoFa {
+        new_scheme: Option<String>,
+        new_twofa_pubkey: Option<String>,
+        new_credential_id: Option<String>,
+        new_rp_id: Option<String>,
+        new_derivation_path: Option<String>,
+        enrol_height: u32,
+        auth: String,
+        new_proof: Option<String>,
+    },
 }
 
 static QUEUE: Mutex<Vec<Command>> = Mutex::new(Vec::new());

@@ -134,6 +134,11 @@ class BitaidService : Service() {
         val minDeposit: Long = 0L,
         val minReward: Long = 0L,
         val minBounty: Long = 1L,
+        val twofaScheme: String = "bip340",
+        val twofaPubkey: String = "",
+        val twofaCredentialId: String = "",
+        val twofaRpId: String = "bitaid",
+        val twofaDerivationPath: String = "",
         val callerDeposit: Long = 100_000L,
         val callerBounty: Long = 300_000L,
         val callerIntervenerPct: Int = 70,
@@ -202,6 +207,11 @@ class BitaidService : Service() {
                     minDeposit = intent.getLongExtra(EXTRA_MIN_DEPOSIT, 0L),
                     minReward = intent.getLongExtra(EXTRA_MIN_REWARD, 0L),
                     minBounty = intent.getLongExtra(EXTRA_MIN_BOUNTY, 1L),
+                    twofaScheme = intent.getStringExtra(EXTRA_TWOFA_SCHEME).orEmpty().ifBlank { "bip340" },
+                    twofaPubkey = intent.getStringExtra(EXTRA_TWOFA_PUBKEY) ?: "",
+                    twofaCredentialId = intent.getStringExtra(EXTRA_TWOFA_CREDENTIAL_ID) ?: "",
+                    twofaRpId = intent.getStringExtra(EXTRA_TWOFA_RP_ID).orEmpty().ifBlank { "bitaid" },
+                    twofaDerivationPath = intent.getStringExtra(EXTRA_TWOFA_DERIVATION_PATH) ?: "",
                     callerDeposit = intent.getLongExtra(EXTRA_CALLER_DEPOSIT, 100_000L),
                     callerBounty = intent.getLongExtra(EXTRA_CALLER_BOUNTY, 300_000L),
                     callerIntervenerPct = intent.getIntExtra(EXTRA_CALLER_INTERVENER_PCT, 70).coerceIn(50, 90),
@@ -274,6 +284,7 @@ class BitaidService : Service() {
                             status = ServiceStatus.OFF_DUTY,
                             statusDetail = "Going off duty...",
                             alert = null,
+                            pendingTwoFa = null,
                             ballotDue = null,
                         )
                     }
@@ -420,7 +431,19 @@ class BitaidService : Service() {
                     put("--reach-m"); put(cfg.reachM.toString())
                 }
                 put("--mode"); put(cfg.travelMode.ifBlank { "walk" })
-                if (cfg.autoAccept && cfg.maxDistanceM > 0L) {
+                if (cfg.twofaPubkey.isNotBlank()) {
+                    put("--twofa-scheme"); put(cfg.twofaScheme.trim().lowercase().ifBlank { "bip340" })
+                    put("--twofa-pubkey"); put(cfg.twofaPubkey.trim())
+                    if (cfg.twofaCredentialId.isNotBlank()) {
+                        put("--twofa-credential-id"); put(cfg.twofaCredentialId.trim())
+                    }
+                    if (cfg.twofaRpId.isNotBlank()) {
+                        put("--twofa-rp-id"); put(cfg.twofaRpId.trim())
+                    }
+                    if (cfg.twofaDerivationPath.isNotBlank()) {
+                        put("--twofa-derivation-path"); put(cfg.twofaDerivationPath.trim())
+                    }
+                } else if (cfg.autoAccept && cfg.maxDistanceM > 0L) {
                     put("--auto-accept")
                     put("--max-distance-m"); put(cfg.maxDistanceM.toString())
                 }
@@ -574,6 +597,10 @@ class BitaidService : Service() {
                                 val cid = JSONObject(json).optString("case")
                                 if (cid.isNotEmpty()) payoutQueue?.releaseCase(cid)
                             }
+                        }
+                        "TwoFaSignRequired" -> {
+                            acquireWakeLock(60_000L)
+                            updateNotification("Tap your security key or 2FA device")
                         }
                         "SeatStatus" -> {
                             // PR #56: reserve payout address at roster v0 ("seated"), NEVER at Accept;
@@ -856,6 +883,11 @@ class BitaidService : Service() {
             put("min_deposit", cfg.minDeposit)
             put("min_reward", cfg.minReward)
             put("min_bounty", cfg.minBounty)
+            put("twofa_scheme", cfg.twofaScheme)
+            put("twofa_pubkey", cfg.twofaPubkey)
+            put("twofa_credential_id", cfg.twofaCredentialId)
+            put("twofa_rp_id", cfg.twofaRpId)
+            put("twofa_derivation_path", cfg.twofaDerivationPath)
             put("caller_deposit", cfg.callerDeposit)
             put("caller_bounty", cfg.callerBounty)
             put("caller_intervener_pct", cfg.callerIntervenerPct)
@@ -1570,6 +1602,11 @@ class BitaidService : Service() {
         const val EXTRA_MIN_DEPOSIT = "min_deposit"
         const val EXTRA_MIN_REWARD = "min_reward"
         const val EXTRA_MIN_BOUNTY = "min_bounty"
+        const val EXTRA_TWOFA_SCHEME = "twofa_scheme"
+        const val EXTRA_TWOFA_PUBKEY = "twofa_pubkey"
+        const val EXTRA_TWOFA_CREDENTIAL_ID = "twofa_credential_id"
+        const val EXTRA_TWOFA_RP_ID = "twofa_rp_id"
+        const val EXTRA_TWOFA_DERIVATION_PATH = "twofa_derivation_path"
         const val EXTRA_CALLER_DEPOSIT = "caller_deposit"
         const val EXTRA_CALLER_BOUNTY = "caller_bounty"
         const val EXTRA_CALLER_INTERVENER_PCT = "caller_intervener_pct"

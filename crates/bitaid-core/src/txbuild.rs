@@ -54,6 +54,39 @@ pub fn payout(pot: OutPoint, outs: &[(u64, ScriptBuf)]) -> Transaction {
     }
 }
 
+/// Settles all non-empty pot outpoints in ONE v3 TRUC transaction at exact cooperative shares (§11.11, PR #63).
+pub fn cooperative_close(pot_ops: &[OutPoint], outs: &[(u64, ScriptBuf)]) -> Transaction {
+    let mut output: Vec<TxOut> = outs.iter().map(|(v, s)| out(*v, s.clone())).collect();
+    output.push(out(0, p2a()));
+    Transaction {
+        version: VERSION,
+        lock_time: LockTime::ZERO,
+        input: pot_ops.iter().copied().map(input).collect(),
+        output,
+    }
+}
+
+/// Splits a sliced pot (`Reward` or `Bounty`) into `slices` equal outputs (remainder sats on slice 0)
+/// under `pot_spk`, plus a P2A anchor (§11.11, PR #63).
+pub fn fanout(pot: OutPoint, value: u64, slices: usize, pot_spk: &ScriptBuf) -> Transaction {
+    let n = slices.max(1) as u64;
+    let each = value / n;
+    let rem = value % n;
+    let mut output: Vec<TxOut> = (0..slices.max(1))
+        .map(|i| {
+            let v = if i == 0 { each + rem } else { each };
+            out(v, pot_spk.clone())
+        })
+        .collect();
+    output.push(out(0, p2a()));
+    Transaction {
+        version: VERSION,
+        lock_time: LockTime::ZERO,
+        input: vec![input(pot)],
+        output,
+    }
+}
+
 /// Returns one pot to the caller once `height` is reached (the 90-day refund, one per pot).
 pub fn refund(pot: OutPoint, value: u64, caller: &ScriptBuf, height: u32) -> Transaction {
     Transaction {

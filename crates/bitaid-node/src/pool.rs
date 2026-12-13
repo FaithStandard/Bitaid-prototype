@@ -343,7 +343,7 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     let ids = hellos.clone();
     let idx = |m: u16| wire::xonly(&hellos[&m]).unwrap();
     // ---- nonce batch
-    let dealer = nonces::Dealer::new(me, cfg.batch, cfg.t);
+    let dealer = nonces::Dealer::new(me, &key.attest_share(), 1, cfg.batch, cfg.t);
     let mine_c = dealer.commitments(1);
     let commit_msg = Msg::PoolNonceCommit {
         pool: name.clone(),

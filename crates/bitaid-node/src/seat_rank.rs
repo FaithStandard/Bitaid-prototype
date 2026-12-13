@@ -247,6 +247,7 @@ pub fn is_release_timely(claimed_eta_secs: u32, elapsed_secs: u32, block_grace_s
 #[derive(Default)]
 struct CaseReplayAcc {
     caller: Option<String>,
+    template: Option<crate::wire::Template>,
     /// Highest-version roster: (set_version, seats, roster_height)
     final_roster: Option<(u32, Vec<String>, u32)>,
     /// Every pubkey seated in any roster version of this case (for pre-conf release accounting)
@@ -312,19 +313,8 @@ fn release_is_timely(acc: &CaseReplayAcc, pk: &str, rel_h: u32) -> bool {
     )
 }
 
-/// Replays settled cases from signed message history (`n.history`) to compute each responder's
-/// deterministic `(labor_score, ResponderStanding)` (§5.2, §11.5, PR #48).
-///
-/// - Seated responders with Q1+Q2 (`Documentation`) or Q1+Q3 (`Intervention`) attested by the
-///   deciding vote earn `+1` Labor Score and record `AttendedOrExcused`.
-/// - Seated responders who sent `Msg::Release` (including before confirmation in an earlier roster
-///   version) record `TimelyRelease` so the 2-in-20 anti-address-farming cap is enforced.
-/// - Seated responders in a settled case with neither Q1 attendance nor `Msg::Release` record
-///   `SilentNoShow` (driving the 1st-demote / 2nd-cooldown / 3rd-suspend ladder).
-pub fn replay_responder_standings(
-    history: &[crate::wire::Envelope],
-) -> HashMap<String, (u32, ResponderStanding)> {
-    use crate::wire::{Class, Msg};
+fn collect_ordered_cases(history: &[crate::wire::Envelope]) -> Vec<(u32, String, CaseReplayAcc)> {
+    use crate::wire::Msg;
 
     let mut cases: HashMap<String, CaseReplayAcc> = HashMap::new();
     for env in history {
@@ -333,8 +323,9 @@ pub fn replay_responder_standings(
         };
         let acc = cases.entry(cid.to_string()).or_default();
         match &env.msg {
-            Msg::Alert { .. } => {
+            Msg::Alert { template, .. } => {
                 acc.caller.get_or_insert_with(|| env.sender.clone());
+                acc.template.get_or_insert_with(|| template.clone());
             }
             Msg::Roster {
                 set_version,
@@ -406,7 +397,54 @@ pub fn replay_responder_standings(
         })
         .collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ordered
+}
 
+fn deciding_ballots<'a>(
+    acc: &'a CaseReplayAcc,
+    final_seats: &[String],
+) -> (Vec<&'a crate::wire::Ballot>, bool) {
+    let best_tier = acc
+        .verdict_reveals
+        .iter()
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(t, _)| *t)
+        .max();
+
+    if let Some(t) = best_tier {
+        let v: Vec<&crate::wire::Ballot> =
+            acc.verdict_reveals[&t].values().map(|(b, _)| b).collect();
+        (v, true)
+    } else {
+        let seated_reveals: Vec<&crate::wire::Ballot> = acc
+            .ballot_reveals
+            .iter()
+            .filter(|(sender, _)| final_seats.contains(*sender))
+            .map(|(_, (b, _))| b)
+            .collect();
+        if 5 * seated_reveals.len() >= 4 * final_seats.len() && !seated_reveals.is_empty() {
+            (seated_reveals, false)
+        } else {
+            (Vec::new(), false)
+        }
+    }
+}
+
+/// Replays settled cases from signed message history (`n.history`) to compute each responder's
+/// deterministic `(labor_score, ResponderStanding)` (§5.2, §11.5, PR #48).
+///
+/// - Seated responders with Q1+Q2 (`Documentation`) or Q1+Q3 (`Intervention`) attested by the
+///   deciding vote earn `+1` Labor Score and record `AttendedOrExcused`.
+/// - Seated responders who sent `Msg::Release` (including before confirmation in an earlier roster
+///   version) record `TimelyRelease` so the 2-in-20 anti-address-farming cap is enforced.
+/// - Seated responders in a settled case with neither Q1 attendance nor `Msg::Release` record
+///   `SilentNoShow` (driving the 1st-demote / 2nd-cooldown / 3rd-suspend ladder).
+pub fn replay_responder_standings(
+    history: &[crate::wire::Envelope],
+) -> HashMap<String, (u32, ResponderStanding)> {
+    use crate::wire::Class;
+
+    let ordered = collect_ordered_cases(history);
     let mut out: HashMap<String, (u32, ResponderStanding)> = HashMap::new();
 
     for (settled_h, _cid, acc) in ordered {
@@ -436,30 +474,7 @@ pub fn replay_responder_standings(
 
         // 2. Pick authoritative deciding vote: highest arbitration tier verdicts if any, else
         //    attending ballots reaching 80% supermajority of seats.
-        let best_tier = acc
-            .verdict_reveals
-            .iter()
-            .filter(|(_, m)| !m.is_empty())
-            .map(|(t, _)| *t)
-            .max();
-
-        let (ballots, is_panel): (Vec<&crate::wire::Ballot>, bool) = if let Some(t) = best_tier {
-            let v: Vec<&crate::wire::Ballot> =
-                acc.verdict_reveals[&t].values().map(|(b, _)| b).collect();
-            (v, true)
-        } else {
-            let seated_reveals: Vec<&crate::wire::Ballot> = acc
-                .ballot_reveals
-                .iter()
-                .filter(|(sender, _)| final_seats.contains(*sender))
-                .map(|(_, (b, _))| b)
-                .collect();
-            if 5 * seated_reveals.len() >= 4 * final_seats.len() && !seated_reveals.is_empty() {
-                (seated_reveals, false)
-            } else {
-                (Vec::new(), false)
-            }
-        };
+        let (ballots, is_panel) = deciding_ballots(&acc, &final_seats);
 
         if ballots.is_empty() {
             // Cancelled case settled via decide_cancel (no ballots): 0 Labor Score, no no-show
@@ -529,6 +544,163 @@ pub fn replay_responder_standings(
                 // up was over: not coming (§5.2)
                 entry.1.record(settled_h, SettledSeatOutcome::SilentNoShow);
             }
+        }
+    }
+
+    out
+}
+
+/// One settled case's pre-grid exact labor share for a seated responder (`§5.2`, PR #63),
+/// alongside whether the case achieved its intervention outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExactLaborEntry {
+    pub case_id: String,
+    pub settled_height: u32,
+    pub class: crate::wire::Class,
+    pub outcome_achieved: bool,
+    pub share_num: u64,
+    pub share_den: u64,
+}
+
+impl ExactLaborEntry {
+    pub fn share_f64(&self) -> f64 {
+        if self.share_den == 0 {
+            0.0
+        } else {
+            self.share_num as f64 / self.share_den as f64
+        }
+    }
+}
+
+/// Exact-share labor replay summary for one responder across settled cases.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExactLaborSummary {
+    pub entries: Vec<ExactLaborEntry>,
+    pub total_exact_share: f64,
+    pub successful_count: u32,
+    pub failed_attempt_count: u32,
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Replays exact pre-grid labor shares from signed history (`§5.2`, PR #63):
+/// - Uses integer ratios from `settle::exact_weight_ratios` (no 10%-grid rounding).
+/// - Counts genuine failed intervention attempts (`outcome_achieved == false`) while recording
+///   `outcome_achieved` beside each entry.
+/// - Only seats excluded for `faults` are zeroed (`q4_faults` preserves labor credit).
+pub fn replay_exact_labor(
+    history: &[crate::wire::Envelope],
+) -> HashMap<String, ExactLaborSummary> {
+    use crate::wire::Class;
+
+    let ordered = collect_ordered_cases(history);
+    let mut out: HashMap<String, ExactLaborSummary> = HashMap::new();
+
+    for (settled_h, cid, acc) in ordered {
+        let final_seats: Vec<String> = acc
+            .final_roster
+            .as_ref()
+            .map(|(_, s, _)| s.clone())
+            .unwrap_or_default();
+        if final_seats.is_empty() {
+            continue;
+        }
+        let (ballots, is_panel) = deciding_ballots(&acc, &final_seats);
+        if ballots.is_empty() {
+            continue;
+        }
+        let clears = |count: usize| -> bool {
+            if is_panel {
+                2 * count > ballots.len()
+            } else {
+                5 * count >= 4 * final_seats.len()
+            }
+        };
+        let misuse_votes = ballots.iter().filter(|b| b.misuse).count();
+        if clears(misuse_votes) {
+            continue;
+        }
+        let achieved_votes = ballots.iter().filter(|b| b.outcome_achieved).count();
+        let outcome_achieved = clears(achieved_votes);
+
+        let classes: Vec<Class> = (0..final_seats.len())
+            .map(|seat_idx| {
+                let int_votes = ballots
+                    .iter()
+                    .filter(|b| {
+                        b.acts
+                            .iter()
+                            .any(|a| a.seat as usize == seat_idx && a.class == Class::Intervention)
+                    })
+                    .count();
+                if clears(int_votes) {
+                    return Class::Intervention;
+                }
+                let doc_votes = ballots
+                    .iter()
+                    .filter(|b| {
+                        b.acts
+                            .iter()
+                            .any(|a| a.seat as usize == seat_idx && a.class == Class::Documentation)
+                    })
+                    .count();
+                if clears(doc_votes) {
+                    return Class::Documentation;
+                }
+                Class::None
+            })
+            .collect();
+
+        let zero: Vec<usize> = (0..final_seats.len())
+            .filter(|&seat_idx| {
+                let f_votes = ballots
+                    .iter()
+                    .filter(|b| b.faults.iter().any(|f| f.seat as usize == seat_idx))
+                    .count();
+                clears(f_votes)
+            })
+            .collect();
+
+        let intervener_pct = acc
+            .template
+            .as_ref()
+            .map(|t| t.intervener_pct)
+            .unwrap_or(70);
+        let (nums, den) = crate::settle::exact_weight_ratios(&classes, &zero, intervener_pct);
+        if den == 0 {
+            continue;
+        }
+        for (seat_idx, pk) in final_seats.iter().enumerate() {
+            let num = nums[seat_idx];
+            if num == 0 {
+                continue;
+            }
+            let g = gcd_u64(num, den);
+            let share_num = num / g;
+            let share_den = den / g;
+            let entry = ExactLaborEntry {
+                case_id: cid.clone(),
+                settled_height: settled_h,
+                class: classes[seat_idx].clone(),
+                outcome_achieved,
+                share_num,
+                share_den,
+            };
+            let summary = out.entry(pk.clone()).or_default();
+            summary.total_exact_share += entry.share_f64();
+            if outcome_achieved {
+                summary.successful_count = summary.successful_count.saturating_add(1);
+            } else {
+                summary.failed_attempt_count = summary.failed_attempt_count.saturating_add(1);
+            }
+            summary.entries.push(entry);
         }
     }
 
@@ -651,6 +823,7 @@ mod tests {
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let history = vec![
             // Roster v0 had r_early seated; r_early sent Release and was replaced by r_noshow in v1
@@ -707,6 +880,7 @@ mod tests {
             lat: None,
             lon: None,
             accuracy_m: None,
+            twofa_sig: None,
         };
         let mk_release = |cid: &str, h: u32| Msg::Release {
             case_id: cid.into(),
@@ -722,6 +896,7 @@ mod tests {
             outcome_achieved: false,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         // ETA 600 s: deadline 600 + 900 = 1500 s -> 3 blocks at 600 s, +1 grace = accept height + 4
         let history = vec![
@@ -740,5 +915,95 @@ mod tests {
         // Missing Accept falls back to roster height (min 5m margin = 1 block + 1 grace = +2 blocks)
         assert!(release_is_timely_at(None, Some(300), 302));
         assert!(!release_is_timely_at(None, Some(300), 310));
+    }
+
+    #[test]
+    fn replay_exact_labor_computes_pre_grid_fractions_and_counts_failed_interventions() {
+        use crate::wire::{Act, Ballot, Class, Envelope, Msg, Template};
+        let env = |h: u32, sender: &str, msg: Msg| Envelope {
+            v: 1,
+            sender: sender.into(),
+            height: h,
+            msg,
+        };
+        let tmpl = Template {
+            pots: [100_000, 600_000, 300_000],
+            intervener_pct: 70,
+            good_faith_pct: 50,
+            max_signers: 3,
+            joining_window: 20,
+            dispute_blocks: 3,
+            arb_fee: 20_000,
+            refund_delay: 12_960,
+            refund_xpub: String::new(),
+            commit_blocks: 144,
+            reveal_blocks: 3,
+            review_delay: 2,
+            review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
+            endpoint_blocks: 60,
+        };
+        let mk_alert = |cid: &str| Msg::Alert {
+            case_id: cid.into(),
+            cell: "872830828ffffff".into(),
+            registration: String::new(),
+            template: tmpl.clone(),
+            pre_trigger: "00".repeat(32),
+            place: String::new(),
+            sent_ms: 0,
+        };
+        let mk_roster = |cid: &str, seats: Vec<&str>| Msg::Roster {
+            case_id: cid.into(),
+            set_version: 0,
+            seats: seats.into_iter().map(Into::into).collect(),
+            musig_keys: vec![],
+            payout_spks: vec![],
+            oracle_nonces: vec![],
+            refund_height: 500,
+            incident_txid: "aa".repeat(32),
+            sealed_keys: vec![],
+            archivists: vec![],
+            caller_musig: String::new(),
+            dropped_releases: vec![],
+        };
+        // Case 1: 1 Intervener + 2 Documenters at 70% -> 7/10 and 3/20 (0.15, never 10%-rounded),
+        // with genuine failed intervention attempt (outcome_achieved: false) & Q4 fault preserved!
+        let b_fail = Ballot {
+            acts: vec![
+                Act { seat: 0, class: Class::Intervention, footage: None },
+                Act { seat: 1, class: Class::Documentation, footage: None },
+                Act { seat: 2, class: Class::Documentation, footage: None },
+            ],
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![0],
+        };
+        // Case 2: Cancel without deciding ballot -> 0 exact labor share.
+        let history = vec![
+            env(10, "caller", mk_alert("c1")),
+            env(11, "caller", mk_roster("c1", vec!["r0", "r1", "r2"])),
+            env(20, "r0", Msg::BallotReveal { case_id: "c1".into(), ballot: b_fail.clone(), salt: "11".repeat(32) }),
+            env(20, "r1", Msg::BallotReveal { case_id: "c1".into(), ballot: b_fail.clone(), salt: "22".repeat(32) }),
+            env(20, "r2", Msg::BallotReveal { case_id: "c1".into(), ballot: b_fail, salt: "33".repeat(32) }),
+            env(30, "caller", mk_alert("c_cancel")),
+            env(31, "caller", mk_roster("c_cancel", vec!["r0"])),
+            env(32, "caller", Msg::Cancel { case_id: "c_cancel".into(), at_height: 32, reason: "ok".into() }),
+        ];
+
+        let exact = replay_exact_labor(&history);
+        let s0 = &exact["r0"];
+        assert_eq!(s0.entries.len(), 1);
+        assert_eq!((s0.entries[0].share_num, s0.entries[0].share_den), (7, 10));
+        assert!(!s0.entries[0].outcome_achieved);
+        assert_eq!(s0.successful_count, 0);
+        assert_eq!(s0.failed_attempt_count, 1);
+
+        let s1 = &exact["r1"];
+        assert_eq!((s1.entries[0].share_num, s1.entries[0].share_den), (3, 20));
+        assert!((s1.total_exact_share - 0.15).abs() < 1e-12);
+        let s2 = &exact["r2"];
+        assert_eq!((s2.entries[0].share_num, s2.entries[0].share_den), (3, 20));
     }
 }

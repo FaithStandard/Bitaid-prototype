@@ -412,6 +412,7 @@ fn setup_responder_case(
         lat: None,
         lon: None,
         accuracy_m: None,
+        twofa_sig: None,
     };
 
     let nonces = vec![
@@ -537,6 +538,7 @@ fn setup_responder_case(
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let caller_ballot = Ballot {
             acts: vec![Act {
@@ -547,6 +549,7 @@ fn setup_responder_case(
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let salt_r = [0x11u8; 32];
         let salt_c = [0x22u8; 32];
@@ -815,6 +818,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
                 bond_scoped_threshold: None,
                 bond_value: bitaid_node::sats(arb::ENTRY_BOND),
                 payout_spk: pspk.to_hex_string(),
+                twofa_sig: None,
             },
         ));
         offers.push(h32(akp));
@@ -874,6 +878,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
+        q4_faults: vec![],
     };
     let mut reveals_in = Vec::new();
     let mut reveals_vec = Vec::new();
@@ -881,7 +886,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     for (i, akp) in arb_kps.iter().enumerate() {
         let salt = [0x40 + i as u8; 32];
         let comm = clean_verdict.commitment(&salt, &h32(akp));
-        fx.history.push(env_at(akp, commit_h, Msg::VerdictCommit { case_id: fx.case_id.clone(), tier: 1, commitment: hex::encode(comm) }));
+        fx.history.push(env_at(akp, commit_h, Msg::VerdictCommit { case_id: fx.case_id.clone(), tier: 1, commitment: hex::encode(comm), twofa_sig: None }));
         fx.history.push(env_at(akp, commit_h + 1, Msg::VerdictReveal { case_id: fx.case_id.clone(), tier: 1, verdict: clean_verdict.clone(), salt: hex::encode(salt) }));
         reveals_in.push(h32(akp));
         reveals_vec.push((h32(akp), clean_verdict.clone()));
@@ -921,6 +926,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
             bond_scoped_threshold: None,
             bond_value: bitaid_node::sats(arb::ENTRY_BOND),
             payout_spk: p2tr_spk(&k).to_hex_string(),
+            twofa_sig: None,
         }));
     }
     // Wait well past the 12-block hold AND draw_depth.

@@ -47,11 +47,21 @@ impl Batch {
 }
 
 impl Dealer {
-    pub fn new(id: u16, batch_size: usize, t: u16) -> Self {
+    /// Generates one dealer's Feldman-committed nonce polynomials for `batch`.
+    ///
+    /// Every coefficient is hedged with `secret`, OS randomness (`aux`), dealer `id`, `batch`,
+    /// slot `j`, and coefficient index `k` via `Bitaid/pool-nonce`, so a weak or repeated RNG alone
+    /// cannot leak the dealer's share or repeat a nonce across batches/indices.
+    pub fn new(id: u16, secret: &Scalar, batch: u64, batch_size: usize, t: u16) -> Self {
         let poly = (0..batch_size)
-            .map(|_| {
+            .map(|j| {
                 (0..t)
-                    .map(|_| bitaid_core::oracle::random_scalar())
+                    .map(|k| loop {
+                        let aux: [u8; 32] = rand::random();
+                        if let Some(s) = hedged_scalar(secret, &aux, id, batch, j, k) {
+                            break s;
+                        }
+                    })
                     .collect()
             })
             .collect();
@@ -213,13 +223,17 @@ pub fn finish(
 /// Runs a whole batch in one process: every member deals, every share is verified, and every member
 /// derives its view. `bad_dealer` deals one corrupted share to test disqualification.
 pub fn run_local(
-    members: &[u16],
+    keys: &[crate::keygen::MemberKey],
     t: u16,
     size: usize,
     batch: u64,
     bad_dealer: Option<u16>,
 ) -> (Vec<Batch>, BTreeSet<u16>) {
-    let dealers: Vec<Dealer> = members.iter().map(|&d| Dealer::new(d, size, t)).collect();
+    let members: Vec<u16> = keys.iter().map(|k| k.id).collect();
+    let dealers: Vec<Dealer> = keys
+        .iter()
+        .map(|k| Dealer::new(k.id, &k.attest_share(), batch, size, t))
+        .collect();
     let commits: BTreeMap<u16, Commitments> = dealers
         .iter()
         .map(|d| (d.id, d.commitments(batch)))
@@ -227,7 +241,7 @@ pub fn run_local(
     let mut qualified: BTreeSet<u16> = members.iter().copied().collect();
     let mut inbox: BTreeMap<u16, BTreeMap<u16, Shares>> = BTreeMap::new();
     for d in &dealers {
-        for &to in members {
+        for &to in &members {
             let mut s = d.shares_for(to, batch);
             if Some(d.id) == bad_dealer && to == members[0] {
                 s.s[0] = (s.s[0] + Scalar::one()).not_zero().unwrap();
@@ -240,7 +254,46 @@ pub fn run_local(
     }
     let views = members
         .iter()
-        .map(|&m| finish(m, members, &commits, &inbox[&m], &qualified))
+        .map(|&m| finish(m, &members, &commits, &inbox[&m], &qualified))
         .collect();
     (views, qualified)
+}
+
+fn hedged_scalar(
+    secret: &Scalar,
+    aux: &[u8; 32],
+    id: u16,
+    batch: u64,
+    j: usize,
+    k: u16,
+) -> Option<Scalar> {
+    let mut buf = Vec::with_capacity(32 + 32 + 2 + 8 + 8 + 2);
+    buf.extend_from_slice(&secret.serialize());
+    buf.extend_from_slice(aux);
+    buf.extend_from_slice(&id.to_le_bytes());
+    buf.extend_from_slice(&batch.to_le_bytes());
+    buf.extend_from_slice(&(j as u64).to_le_bytes());
+    buf.extend_from_slice(&k.to_le_bytes());
+    Scalar::from_slice(&bitaid_core::hashes::tagged("Bitaid/pool-nonce", &buf)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hedged_nonce_does_not_repeat_under_constant_rng() {
+        let s1 = Scalar::try_from(11u128).unwrap();
+        let s2 = Scalar::try_from(22u128).unwrap();
+        let zero_aux = [0u8; 32];
+        let a = hedged_scalar(&s1, &zero_aux, 1, 1, 0, 0).unwrap();
+        let b = hedged_scalar(&s1, &zero_aux, 1, 1, 0, 1).unwrap();
+        let c = hedged_scalar(&s1, &zero_aux, 1, 1, 1, 0).unwrap();
+        let d = hedged_scalar(&s1, &zero_aux, 1, 2, 0, 0).unwrap();
+        let e = hedged_scalar(&s2, &zero_aux, 1, 1, 0, 0).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_ne!(a, e);
+    }
 }

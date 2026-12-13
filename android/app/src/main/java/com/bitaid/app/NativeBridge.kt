@@ -110,6 +110,69 @@ object NativeBridge {
         stationarySinceFix: Boolean = false,
     )
     external fun sendCallerUpdate(kind: String, body: String)
+    external fun sendTwoFaSignature(caseId: String, kind: String, sigHex: String)
+    external fun enrolTwoFa(
+        scheme: String,
+        twofaPubkey: String,
+        credentialId: String,
+        rpId: String,
+        derivationPath: String,
+        proof: String,
+        coldKey: String,
+    )
+    external fun removeTwoFa(
+        newScheme: String,
+        newTwofaPubkey: String,
+        newCredentialId: String,
+        newRpId: String,
+        newDerivationPath: String,
+        enrolHeight: Int,
+        auth: String,
+        newProof: String,
+    )
+    external fun twoFaEnrolDigest(
+        scheme: String,
+        identityHex: String,
+        twofaPubkeyHex: String,
+        credentialId: String,
+        rpId: String,
+        derivationPath: String,
+        coldKeyHex: String,
+    ): String
+    external fun twoFaRemoveDigest(
+        identityHex: String,
+        currentScheme: String,
+        currentTwofaHex: String,
+        currentCredentialId: String,
+        currentRpId: String,
+        currentDerivationPath: String,
+        newScheme: String,
+        newTwofaHex: String,
+        newCredentialId: String,
+        newRpId: String,
+        newDerivationPath: String,
+        enrolHeight: Int,
+    ): String
+    external fun btcEnrolText(
+        identityHex: String,
+        twofaPubkeyHex: String,
+        derivationPath: String,
+        coldKeyHex: String,
+    ): String
+    external fun btcRemoveText(
+        identityHex: String,
+        currentTwofaHex: String,
+        derivationPath: String,
+        newScheme: String,
+        newTwofaHex: String,
+        enrolHeight: Int,
+    ): String
+    external fun signerGenerateKey(secretHexOrEmpty: String): String
+    external fun signerVerifyRequestJson(requestJson: String): String
+    external fun signerSignRequest(secretHex: String, requestJson: String): String
+    external fun signerEncodeRequestQr(requestJson: String, maxChunkChars: Int): String
+    external fun signerDecodeRequestQrFrames(framesJson: String): String
+    external fun signerDecodeResponseQr(framesJson: String): String
     external fun fetchFiatPrices(currency: String): String
     external fun reachCellPolygons(lat: Double, lon: Double, reachM: Long): String
     external fun derivePubkeyHex(secretHex: String): String

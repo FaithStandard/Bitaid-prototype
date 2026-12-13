@@ -343,6 +343,7 @@ fn setup_closed_responder_case(
         lat: None,
         lon: None,
         accuracy_m: None,
+        twofa_sig: None,
     };
 
     let nonces = vec![
@@ -470,6 +471,7 @@ fn setup_closed_responder_case(
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let ballot_caller = Ballot {
             acts: vec![Act {
@@ -480,6 +482,7 @@ fn setup_closed_responder_case(
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let salt_r = [0x11u8; 32];
         let salt_c = [0x22u8; 32];
@@ -523,6 +526,7 @@ fn setup_closed_responder_case(
             outcome_achieved: false,
             misuse: false,
             faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
+            q4_faults: vec![],
         };
         add_tier1_fault_ruling(rt, &mut fx, &arb_kps, caller_kp, oracle_kp, fault_ballot);
     }
@@ -576,6 +580,7 @@ fn add_tier1_fault_ruling(
                 bond_scoped_threshold: None,
                 bond_value: bitaid_node::sats(arb::ENTRY_BOND),
                 payout_spk: pspk.to_hex_string(),
+                twofa_sig: None,
             },
         ));
         offers.push(h32(akp));
@@ -638,7 +643,7 @@ fn add_tier1_fault_ruling(
     for (i, akp) in arb_kps.iter().enumerate() {
         let salt = [0x40 + i as u8; 32];
         let comm = fault_ballot.commitment(&salt, &h32(akp));
-        fx.history.push(env_at(akp, commit_h, Msg::VerdictCommit { case_id: fx.case_id.clone(), tier: 1, commitment: hex::encode(comm) }));
+        fx.history.push(env_at(akp, commit_h, Msg::VerdictCommit { case_id: fx.case_id.clone(), tier: 1, commitment: hex::encode(comm), twofa_sig: None }));
         fx.history.push(env_at(akp, commit_h + 1, Msg::VerdictReveal { case_id: fx.case_id.clone(), tier: 1, verdict: fault_ballot.clone(), salt: hex::encode(salt) }));
         reveals_in.push(h32(akp));
         reveals_vec.push((h32(akp), fault_ballot.clone()));
@@ -995,6 +1000,8 @@ fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond()
             bond_fallback: fx2.responder_desc.fallback_height,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            twofa_sig: None,
+            twofa_digest: None,
         },
     )]);
     assert!(case::check_roster(
@@ -1005,6 +1012,7 @@ fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond()
         rt.rpc.height(),
         1_000_000,
         100,
+        &HashMap::new(),
     ).is_ok());
 }
 
@@ -1053,6 +1061,7 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             lat: None,
             lon: None,
             accuracy_m: None,
+            twofa_sig: None,
         },
     ));
     hist_tie.push(env_at(&resp_id, h_tie, req_msg.clone()));
@@ -1078,6 +1087,8 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             bond_fallback: fx.responder_desc.fallback_height,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            twofa_sig: None,
+            twofa_digest: None,
         },
     )]);
     assert!(case::check_roster(
@@ -1088,6 +1099,7 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
         h_tie + 1,
         1_000_000,
         100,
+        &HashMap::new(),
     ).is_err());
 }
 
@@ -1344,6 +1356,7 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
             bond_scoped_threshold: None,
             bond_value: val,
             payout_spk: p2tr_spk(&arb_id).to_hex_string(),
+            twofa_sig: None,
         }),
         env_at(&arb_id, h_reg, Msg::Forfeits {
             case_id: reg.clone(),
@@ -1453,6 +1466,7 @@ fn t11_relock_refused_while_review_open() {
             bond_scoped_threshold: None,
             bond_value: bitaid_node::sats(arb::ENTRY_BOND),
             payout_spk: p2tr_spk(&k).to_hex_string(),
+            twofa_sig: None,
         }));
     }
     rt.mine(145);

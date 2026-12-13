@@ -1,5 +1,6 @@
 package com.bitaid.app.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -7,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.provider.Settings as AndroidSettings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import com.google.zxing.BarcodeFormat
@@ -38,6 +40,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -45,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,8 +77,12 @@ import androidx.compose.ui.window.DialogProperties
 import com.bitaid.app.AlertPrompt
 import com.bitaid.app.AppSnapshot
 import com.bitaid.app.NativeBridge
+import com.bitaid.app.NfcFido2Helper
 import com.bitaid.app.OfflineMapStore
 import com.bitaid.app.ServiceStatus
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.cos
@@ -225,7 +233,8 @@ fun ResponderHomeBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                val effectiveAutoOn = snap.nodeAutoAcceptEnabled ?: (form.autoAccept && autoMaxM > 0L)
+                val has2fa = form.twofaPubkeyHex.trim().isNotBlank()
+                val effectiveAutoOn = !has2fa && (snap.nodeAutoAcceptEnabled ?: (form.autoAccept && autoMaxM > 0L))
                 val effectiveAutoM = if (snap.nodeAutoAcceptEnabled != null) snap.nodeAutoAcceptMaxM else autoMaxM
                 Box(
                     modifier = Modifier
@@ -234,7 +243,7 @@ fun ResponderHomeBody(
                         .background(if (effectiveAutoOn) BitaidOrange else BitaidMuted),
                 )
                 Text(
-                    text = if (effectiveAutoOn) "Auto ${formatDistanceLabel(effectiveAutoM)}" else "Auto: off",
+                    text = if (has2fa) "2FA tap" else if (effectiveAutoOn) "Auto ${formatDistanceLabel(effectiveAutoM)}" else "Auto: off",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = BitaidBg,
@@ -352,6 +361,198 @@ fun ResponderHomeBody(
     }
 
     // Active emergency cards stay above the reach map so they never sit below the fold
+    snap.pendingTwoFa?.let { tf ->
+        val ctx = LocalContext.current
+        var sigIn by remember(tf.digestHex) { mutableStateOf("") }
+        var nfcErr by remember(tf.digestHex) { mutableStateOf("") }
+        val isFido = tf.scheme == "fido2-es256" || tf.scheme == "fido2-eddsa"
+        val isBtcMsg = tf.scheme == "btc-message"
+        val isSignerPhone = tf.scheme == "bip340"
+
+        if (isFido) {
+            val act = ctx as? Activity
+            DisposableEffect(tf.digestHex, tf.rpId, tf.credentialId) {
+                if (act != null) {
+                    NfcFido2Helper.startReaderMode(
+                        activity = act,
+                        onTag = { iso ->
+                            val res = NfcFido2Helper.getAssertion(iso, tf.rpId, tf.digestHex, tf.credentialId)
+                            act.runOnUiThread {
+                                when (res) {
+                                    is NfcFido2Helper.NfcResult.Assertion -> {
+                                        NativeBridge.sendTwoFaSignature(tf.caseId, tf.kind, res.json)
+                                    }
+                                    is NfcFido2Helper.NfcResult.Error -> nfcErr = res.message
+                                    else -> {}
+                                }
+                            }
+                        },
+                        onError = { err -> act.runOnUiThread { nfcErr = err } },
+                    )
+                }
+                onDispose { if (act != null) NfcFido2Helper.stopReaderMode(act) }
+            }
+        }
+
+        val qrFrames = remember(tf.signerRequestJson, tf.scheme) {
+            if (isSignerPhone && tf.signerRequestJson.isNotBlank()) {
+                val arr = runCatching { JSONArray(NativeBridge.signerEncodeRequestQr(tf.signerRequestJson, 360)) }.getOrNull()
+                List(arr?.length() ?: 0) { i -> arr!!.optString(i) }.filter { it.isNotBlank() }
+            } else {
+                emptyList()
+            }
+        }
+        val respScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+            val raw = result.contents?.trim().orEmpty()
+            if (raw.isEmpty()) return@rememberLauncherForActivityResult
+            if (raw.startsWith("B2FA1:")) {
+                val decoded = JSONObject(NativeBridge.signerDecodeResponseQr(JSONArray(listOf(raw)).toString()))
+                if (decoded.optBoolean("ok", false)) {
+                    val sigHex = decoded.optJSONObject("response")?.optString("sig_hex").orEmpty()
+                    if (sigHex.length == 128) {
+                        NativeBridge.sendTwoFaSignature(tf.caseId, tf.kind, sigHex)
+                    }
+                } else {
+                    nfcErr = decoded.optString("error", "Invalid response QR")
+                }
+            } else {
+                val hex = runCatching { JSONObject(raw).optString("sig_hex") }.getOrDefault(raw)
+                if (hex.length == 128) {
+                    NativeBridge.sendTwoFaSignature(tf.caseId, tf.kind, hex)
+                } else {
+                    sigIn = raw
+                }
+            }
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = BitaidCard,
+            border = BorderStroke(2.dp, BitaidOrange),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = if (isFido) "Tap Security Key" else "2FA Approval Required (${tf.scheme})",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BitaidOrange,
+                )
+                Text(
+                    text = if (isFido) "Tap your security key to accept case ${tf.caseId.take(8)}" else tf.displayText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = BitaidDark,
+                )
+                if (isFido) {
+                    Text(
+                        "NFC active: hold your YubiKey against the back of the phone. Note: a YubiKey has no screen, so the tap proves you approved an action right now, not which case.",
+                        fontSize = 11.sp,
+                        color = BitaidMuted,
+                    )
+                }
+                if (nfcErr.isNotBlank()) {
+                    Text(nfcErr, fontSize = 11.sp, color = BitaidRed)
+                }
+                if (qrFrames.isNotEmpty()) {
+                    SignerAnimatedQrBox(
+                        title = "Scan with Offline 2FA Signer Phone",
+                        frames = qrFrames,
+                        copyText = tf.signerRequestJson,
+                    )
+                    Button(
+                        onClick = {
+                            val opts = ScanOptions().apply {
+                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                setPrompt("Scan signed response QR from your offline 2FA Signer phone")
+                                setBeepEnabled(false)
+                            }
+                            respScanner.launch(opts)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
+                    ) {
+                        Text("Scan Signed Response QR", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Text(
+                    "Digest: ${tf.digestHex}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = BitaidMuted,
+                )
+                OutlinedButton(
+                    onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = if (isBtcMsg) tf.displayText else if (isSignerPhone && tf.signerRequestJson.isNotBlank()) tf.signerRequestJson else tf.digestHex
+                        cm.setPrimaryClip(ClipData.newPlainText("Bitaid 2FA", clip))
+                        Toast.makeText(ctx, if (isBtcMsg) "Message copied for HWW" else "2FA challenge copied", Toast.LENGTH_SHORT).show()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(
+                        if (isBtcMsg) "Copy Sign Message for Hardware Wallet"
+                        else if (isFido) "Copy Digest for USB Security Key"
+                        else "Copy Signer Request JSON / USB",
+                        fontSize = 12.sp,
+                    )
+                }
+                OutlinedTextField(
+                    value = sigIn,
+                    onValueChange = { sigIn = it.trim() },
+                    label = {
+                        Text(
+                            when {
+                                isFido -> "FIDO2 assertion JSON (or tap NFC above)"
+                                isBtcMsg -> "BIP-137 base64 signature from HWW"
+                                else -> "128-hex BIP-340 sig (or response JSON)"
+                            },
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            NativeBridge.sendDecline(tf.caseId)
+                            com.bitaid.app.BitaidState.update { it.copy(pendingTwoFa = null) }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Cancel", fontSize = 13.sp)
+                    }
+                    Button(
+                        onClick = {
+                            val trimmed = sigIn.trim()
+                            val normalized = if (isSignerPhone && trimmed.startsWith("{")) {
+                                runCatching { JSONObject(trimmed).optString("sig_hex") }.getOrDefault(trimmed)
+                            } else {
+                                trimmed
+                            }
+                            if (normalized.isNotEmpty()) {
+                                NativeBridge.sendTwoFaSignature(tf.caseId, tf.kind, normalized)
+                            } else {
+                                Toast.makeText(ctx, "Provide valid 2FA signature or assertion first", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
+                    ) {
+                        Text("Submit 2FA", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
     snap.alert?.let { a ->
         IncomingAlertCard(
             alert = a,

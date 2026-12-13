@@ -91,16 +91,57 @@ pub fn canon_faults(v: &Ballot) -> Vec<wire::Fault> {
     f
 }
 
-pub fn verdict_key(v: &Ballot) -> Vec<u8> {
-    let mut c = v.clone();
-    for a in &mut c.acts {
+/// Canonical Q4 fault seats (`v.q4_faults`), sorted and deduplicated.
+pub fn canon_q4(v: &Ballot) -> Vec<u8> {
+    let mut q = v.q4_faults.clone();
+    q.sort();
+    q.dedup();
+    q
+}
+
+/// Canonical act classifications (`v.acts` without footage pointers), sorted and deduplicated.
+pub fn canon_acts(v: &Ballot) -> Vec<wire::Act> {
+    let mut acts = v.acts.clone();
+    for a in &mut acts {
         a.footage = None;
     }
-    c.acts.sort_by(|x, y| {
-        (x.seat, format!("{:?}", x.class)).cmp(&(y.seat, format!("{:?}", y.class)))
-    });
-    c.acts.dedup_by(|x, y| x.seat == y.seat && x.class == y.class);
+    acts.sort_by(|x, y| (x.seat, format!("{:?}", x.class)).cmp(&(y.seat, format!("{:?}", y.class))));
+    acts.dedup_by(|x, y| x.seat == y.seat && x.class == y.class);
+    acts
+}
+
+/// Fault-only tally key for staged review (§10.3, PR #63): canonical faults, caller misuse, and Q4 faults.
+pub fn fault_key(v: &Ballot) -> Vec<u8> {
+    let mut b = Vec::new();
+    ciborium::into_writer(&(canon_faults(v), v.misuse, canon_q4(v)), &mut b).unwrap();
+    b
+}
+
+/// Pay-only tally key for staged review (§10.3, PR #63): canonical act classifications and outcome_achieved.
+pub fn pay_key(v: &Ballot) -> Vec<u8> {
+    let mut b = Vec::new();
+    ciborium::into_writer(&(canon_acts(v), v.outcome_achieved), &mut b).unwrap();
+    b
+}
+
+/// Combines `orig` with optional fault-tally and/or pay-tally overrides into the final effective Ballot.
+pub fn merge_review_ballot(orig: &Ballot, fault_ov: Option<&Ballot>, pay_ov: Option<&Ballot>) -> Ballot {
+    let f = fault_ov.unwrap_or(orig);
+    let p = pay_ov.unwrap_or(orig);
+    Ballot {
+        acts: canon_acts(p),
+        outcome_achieved: p.outcome_achieved,
+        misuse: f.misuse,
+        faults: canon_faults(f),
+        q4_faults: canon_q4(f),
+    }
+}
+
+pub fn verdict_key(v: &Ballot) -> Vec<u8> {
+    let mut c = v.clone();
+    c.acts = canon_acts(v);
     c.faults = canon_faults(v);
+    c.q4_faults = canon_q4(v);
     let mut b = Vec::new();
     ciborium::into_writer(&c, &mut b).unwrap();
     b
@@ -879,6 +920,300 @@ impl Tier {
     }
 }
 
+/// Schedule parameters for the gated staged review (§10.3, PR #64 Amendment 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReviewSchedule {
+    pub prelim: usize,
+    pub stage1_full: usize,
+    pub stage2: usize,
+    pub stage3: usize,
+}
+
+impl ReviewSchedule {
+    pub const PROD: Self = Self {
+        prelim: 3,
+        stage1_full: 30,
+        stage2: 30,
+        stage3: 30,
+    };
+    pub const PROTO: Self = Self {
+        prelim: 3,
+        stage1_full: 5,
+        stage2: 5,
+        stage3: 5,
+    };
+    pub fn total_seats(self) -> usize {
+        self.stage1_full + self.stage2 + self.stage3
+    }
+}
+
+/// Revealed votes and payment/completion state for one review group (preliminary or stage).
+#[derive(Clone, Debug, Default)]
+pub struct StageVotes {
+    pub fee_paid: bool,
+    pub committed: bool,
+    pub reveals: Vec<(String, Ballot)>,
+}
+
+/// Final outcome on one review question (`fault` or `pay`), used for two-thirds symmetric
+/// review momentum (§10.4, PR #64 Amendment 2 + PR #65 Amendment 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionResult {
+    pub winner_key: Vec<u8>,
+    pub winner_votes: usize,
+    pub total_cast: usize,
+}
+
+impl QuestionResult {
+    /// True iff the winning side held at least two thirds of the votes cast on this question.
+    pub fn has_two_thirds(&self) -> bool {
+        self.total_cast > 0 && 3 * self.winner_votes >= 2 * self.total_cast
+    }
+}
+
+/// Full deterministic evaluation of a two-key gated staged review with optional 3-seat opening.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedReviewOutcome {
+    pub state: ReviewState,
+    pub fault_overturn: Option<Ballot>,
+    pub pay_overturn: Option<Ballot>,
+    /// True only when `fault_key` itself reaches 80% (72/90 in production) — never on pay-only overturn.
+    pub fault_strong: bool,
+    /// Closed via unanimous 3/3 valid upholds on both questions (never grants future immunity against fresh flags).
+    pub prelim_clear: bool,
+    pub paid_seats: usize,
+    pub fault_result: Option<QuestionResult>,
+    pub pay_result: Option<QuestionResult>,
+}
+
+fn best_alternative_for(
+    fv: &Ballot,
+    stage1_reveals: &[(String, Ballot)],
+    key_fn: fn(&Ballot) -> Vec<u8>,
+) -> Option<(Vec<u8>, Ballot)> {
+    let orig_k = key_fn(fv);
+    let mut counts: std::collections::BTreeMap<Vec<u8>, (usize, Ballot)> = Default::default();
+    for (_, b) in stage1_reveals {
+        let k = key_fn(b);
+        if k != orig_k {
+            counts.entry(k).or_insert((0, b.clone())).0 += 1;
+        }
+    }
+    let best = counts.values().map(|x| x.0).max()?;
+    counts
+        .into_iter()
+        .find(|(_, (c, _))| *c == best)
+        .map(|(k, (_, b))| (k, b))
+}
+
+/// Evaluates a two-key gated staged review across optional 3-seat opening (`prelim`) and stages `1..=3`
+/// (`PR #63` two-key tally, `PR #64` 3-reviewer opening & unpaid sampled duty, `PR #65` 2/3 momentum).
+pub fn evaluate_staged_review(
+    fv: &Ballot,
+    sched: ReviewSchedule,
+    prelim: Option<&StageVotes>,
+    stages: [&Option<StageVotes>; 3],
+    flagged: bool,
+    review_pool: usize,
+) -> StagedReviewOutcome {
+    let fk0 = fault_key(fv);
+    let pk0 = pay_key(fv);
+    let mut paid_seats = 0usize;
+
+    if let Some(pre) = prelim {
+        if flagged && pre.fee_paid {
+            paid_seats += sched.prelim;
+        }
+        if !pre.committed || (flagged && !pre.fee_paid) {
+            return StagedReviewOutcome {
+                state: ReviewState::Pending(0),
+                fault_overturn: None,
+                pay_overturn: None,
+                fault_strong: false,
+                prelim_clear: false,
+                paid_seats,
+                fault_result: None,
+                pay_result: None,
+            };
+        }
+        let all_revealed = pre.reveals.len() == sched.prelim;
+        let all_uphold = pre
+            .reveals
+            .iter()
+            .all(|(_, b)| fault_key(b) == fk0 && pay_key(b) == pk0);
+        if all_revealed && all_uphold {
+            return StagedReviewOutcome {
+                state: ReviewState::Cleared(0),
+                fault_overturn: None,
+                pay_overturn: None,
+                fault_strong: false,
+                prelim_clear: true,
+                paid_seats,
+                fault_result: Some(QuestionResult {
+                    winner_key: fk0,
+                    winner_votes: sched.prelim,
+                    total_cast: sched.prelim,
+                }),
+                pay_result: Some(QuestionResult {
+                    winner_key: pk0,
+                    winner_votes: sched.prelim,
+                    total_cast: sched.prelim,
+                }),
+            };
+        }
+    }
+
+    let mut all_reveals: Vec<(String, Ballot)> = Vec::new();
+    let stage_sizes = [
+        sched.stage1_full - if prelim.is_some() { sched.prelim } else { 0 },
+        sched.stage2,
+        sched.stage3,
+    ];
+    let cum_sizes = [
+        sched.stage1_full,
+        sched.stage1_full + sched.stage2,
+        sched.total_seats(),
+    ];
+
+    let mut stage1_all: Vec<(String, Ballot)> = prelim.map(|p| p.reveals.clone()).unwrap_or_default();
+    let mut best_fault: Option<(Vec<u8>, Ballot)> = None;
+    let mut best_pay: Option<(Vec<u8>, Ballot)> = None;
+
+    for st in 1usize..=3 {
+        let Some(t) = stages[st - 1] else {
+            if review_pool < cum_sizes[st - 1] {
+                return StagedReviewOutcome {
+                    state: ReviewState::Cleared((st - 1) as u32),
+                    fault_overturn: None,
+                    pay_overturn: None,
+                    fault_strong: false,
+                    prelim_clear: false,
+                    paid_seats,
+                    fault_result: None,
+                    pay_result: None,
+                };
+            }
+            return StagedReviewOutcome {
+                state: ReviewState::Pending(st as u32),
+                fault_overturn: None,
+                pay_overturn: None,
+                fault_strong: false,
+                prelim_clear: false,
+                paid_seats,
+                fault_result: None,
+                pay_result: None,
+            };
+        };
+        if flagged && t.fee_paid {
+            paid_seats += stage_sizes[st - 1];
+        }
+        if !t.committed || (flagged && !t.fee_paid) {
+            return StagedReviewOutcome {
+                state: ReviewState::Pending(st as u32),
+                fault_overturn: None,
+                pay_overturn: None,
+                fault_strong: false,
+                prelim_clear: false,
+                paid_seats,
+                fault_result: None,
+                pay_result: None,
+            };
+        }
+        if st == 1 {
+            stage1_all.extend(t.reveals.iter().cloned());
+            all_reveals.extend(stage1_all.iter().cloned());
+            best_fault = best_alternative_for(fv, &stage1_all, fault_key);
+            best_pay = best_alternative_for(fv, &stage1_all, pay_key);
+        } else {
+            all_reveals.extend(t.reveals.iter().cloned());
+        }
+
+        let fc = best_fault
+            .as_ref()
+            .map(|(k, _)| all_reveals.iter().filter(|(_, b)| fault_key(b) == *k).count())
+            .unwrap_or(0);
+        let pc = best_pay
+            .as_ref()
+            .map(|(k, _)| all_reveals.iter().filter(|(_, b)| pay_key(b) == *k).count())
+            .unwrap_or(0);
+
+        let pass = |c: usize| -> bool {
+            match st {
+                1 => 2 * c >= sched.stage1_full,
+                2 => c >= sched.stage1_full,
+                _ => 3 * c >= 2 * sched.total_seats(),
+            }
+        };
+        let f_pass = pass(fc);
+        let p_pass = pass(pc);
+
+        let finalize_question = |orig_k: &Vec<u8>,
+                                 best: &Option<(Vec<u8>, Ballot)>,
+                                 alt_cnt: usize,
+                                 key_fn: fn(&Ballot) -> Vec<u8>,
+                                 won: bool|
+         -> QuestionResult {
+            let cast = all_reveals.len();
+            if won {
+                if let Some((ak, _)) = best {
+                    return QuestionResult {
+                        winner_key: ak.clone(),
+                        winner_votes: alt_cnt,
+                        total_cast: cast,
+                    };
+                }
+            }
+            let keep_cnt = all_reveals.iter().filter(|(_, b)| &key_fn(b) == orig_k).count();
+            QuestionResult {
+                winner_key: orig_k.clone(),
+                winner_votes: keep_cnt,
+                total_cast: cast,
+            }
+        };
+
+        if !f_pass && !p_pass {
+            return StagedReviewOutcome {
+                state: ReviewState::Cleared(st as u32),
+                fault_overturn: None,
+                pay_overturn: None,
+                fault_strong: false,
+                prelim_clear: false,
+                paid_seats,
+                fault_result: Some(finalize_question(&fk0, &best_fault, fc, fault_key, false)),
+                pay_result: Some(finalize_question(&pk0, &best_pay, pc, pay_key, false)),
+            };
+        }
+
+        if st == 3 {
+            let fault_overturn = f_pass.then(|| best_fault.as_ref().unwrap().1.clone());
+            let pay_overturn = p_pass.then(|| best_pay.as_ref().unwrap().1.clone());
+            let merged = merge_review_ballot(fv, fault_overturn.as_ref(), pay_overturn.as_ref());
+            let fault_strong = f_pass && 5 * fc >= 4 * sched.total_seats();
+            return StagedReviewOutcome {
+                state: ReviewState::Confirmed(merged),
+                fault_overturn,
+                pay_overturn,
+                fault_strong,
+                prelim_clear: false,
+                paid_seats,
+                fault_result: Some(finalize_question(&fk0, &best_fault, fc, fault_key, f_pass)),
+                pay_result: Some(finalize_question(&pk0, &best_pay, pc, pay_key, p_pass)),
+            };
+        }
+    }
+
+    StagedReviewOutcome {
+        state: ReviewState::Cleared(3),
+        fault_overturn: None,
+        pay_overturn: None,
+        fault_strong: false,
+        prelim_clear: false,
+        paid_seats,
+        fault_result: None,
+        pay_result: None,
+    }
+}
+
 /// Where a case's staged review stands (§10.3).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum ReviewState {
@@ -937,6 +1272,8 @@ pub struct Replay {
     pub convener: Option<String>,
     /// where the staged review stands, as of the replay
     pub review: ReviewState,
+    /// full two-key staged review outcome when evaluated
+    pub review_outcome: Option<StagedReviewOutcome>,
     /// each registered arbitrator's entry bond and its verified pre-signed seizure
     pub entries: HashMap<String, (Bond, String, Vec<XOnlyPublicKey>)>,
     /// per arbitrator, the other cases in which it voted for a verdict a staged review overturned
@@ -1119,6 +1456,7 @@ impl Replay {
             reviews: BTreeMap::new(),
             convener: r.archivists.first().cloned(),
             review: ReviewState::NotDrawn,
+            review_outcome: None,
             entries: HashMap::new(),
             prior_overturns: HashMap::new(),
             flagger: None,
@@ -1181,10 +1519,14 @@ impl Replay {
                     }
                     let Some(b) = accepted_bond(&mine, &e.sender, rpc) else { continue };
                     // only a complete set counts, every signature valid: the digests are fixed by the
-                    // bond and the case, so any complete set is as good as any other, and neither a
-                    // partial one sent first nor the order of arrival changes what the bond owes
-                    let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
-                    if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg)) {
+                    // bond and the case, so any complete set is as good as any other. Accept either
+                    // the extended roster set (including Q4 fault fine) or the legacy case set.
+                    let base_ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
+                    let full_ds = attendee_forfeit_digests_for_roster(a, r.seats.len(), &b, &oracle, loser_fee(a), &spk);
+                    let matches_set = |ds: &[[u8; 32]]| {
+                        sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg))
+                    };
+                    if matches_set(&full_ds) || matches_set(&base_ds) {
                         if let Some(relock) = rc {
                             let cands = relock.active_forfeit_candidates(&b, oracle, sigs, &case, 0, rpc);
                             for (cb, co, _) in &cands {
@@ -1305,6 +1647,7 @@ impl Replay {
                 }
             }
             let t = read_tier(
+                hist,
                 &mine,
                 &case,
                 k,
@@ -1360,6 +1703,7 @@ impl Replay {
             let mut found = None;
             for conv in convs {
             let mut t = read_tier(
+                hist,
                 &mine,
                 &case,
                 k,
@@ -1418,7 +1762,12 @@ impl Replay {
             let Some(t) = found else { break };
             rp.reviews.insert(k, t);
         }
-        rp.review = rp.review_state(a, rpc);
+        rp.review_outcome = rp.review_outcome(a, rpc);
+        rp.review = rp
+            .review_outcome
+            .as_ref()
+            .map(|o| o.state.clone())
+            .unwrap_or(ReviewState::NotDrawn);
         Some(rp)
     }
 
@@ -1499,58 +1848,56 @@ impl Replay {
         })
     }
 
-    /// Where the case's staged review stands (§10.3): each stage reviews the case afresh; one that finds
-    /// the final verdict (or no verdict at 80%) clears it; three that find the same other verdict confirm.
-    pub fn review_state(&self, a: &Alerted, rpc: &Rpc) -> ReviewState {
-        let Some(dr) = self.review_draw(a, rpc) else {
-            return ReviewState::NotDrawn;
-        };
-        let Some((_, fv)) = self.final_ruling() else {
-            return ReviewState::NotDrawn;
-        };
+    /// Full two-key gated staged review evaluation for this replay (§10.3, PR #63–#65).
+    pub fn review_outcome(&self, a: &Alerted, rpc: &Rpc) -> Option<StagedReviewOutcome> {
+        let dr = self.review_draw(a, rpc)?;
+        let (_, fv) = self.final_ruling()?;
         if !dr.drawn && self.flagger.is_none() {
-            return ReviewState::NotDrawn;
+            return None;
         }
-        let fk = verdict_key(&fv);
-        for st in 1..=REVIEW_STAGES {
-            let Some(t) = self.reviews.get(&(REVIEW_BASE + st)) else {
-                // a pool too small to draw this stage's panel from those who sat on neither the case
-                // nor an earlier stage: the review cannot complete, and the verdict stands (a
-                // prototype-scale or genesis-scale case; it was retried for ever at stage 2 when the
-                // first stage had used up all but a few)
-                if self.review_pool < st as usize * REVIEW_PANEL {
-                    return ReviewState::Cleared(st - 1);
-                }
-                return ReviewState::Pending(st);
-            };
-            if !t.committed || (self.flagger.is_some() && !t.fee_paid) {
-                return ReviewState::Pending(st);
+        let flagged = self.flagger.is_some();
+        let to_votes = |t: &Tier| StageVotes {
+            fee_paid: t.fee_paid,
+            committed: t.committed,
+            reveals: t.reveals.clone(),
+        };
+        let prelim_v = self.reviews.get(&REVIEW_BASE).map(&to_votes);
+        let s1_v = self.reviews.get(&(REVIEW_BASE + 1)).map(&to_votes);
+        let s2_v = self.reviews.get(&(REVIEW_BASE + 2)).map(&to_votes);
+        let s3_v = self.reviews.get(&(REVIEW_BASE + 3)).map(&to_votes);
+        let sched = if prelim_v.is_some() {
+            ReviewSchedule {
+                prelim: 3,
+                stage1_full: 3 + REVIEW_PANEL,
+                stage2: REVIEW_PANEL,
+                stage3: REVIEW_PANEL,
             }
-            // the gated rule (§10.3): the votes for one other verdict are counted across the stages;
-            // the first panel must give it half to go on, the first two together a panel's worth
-            // (below that two thirds of all three is out of reach), and all three two thirds
-            let Some((_, v, n)) = self.review_tally(fk.as_slice()) else {
-                return ReviewState::Cleared(st);
-            };
-            let p = REVIEW_PANEL;
-            let sum: usize = n.iter().take(st as usize).sum();
-            let go_on = match st {
-                1 => 2 * n[0] >= p,
-                2 => sum >= p,
-                _ => 3 * sum >= 2 * (REVIEW_STAGES as usize * p),
-            };
-            if !go_on {
-                return ReviewState::Cleared(st);
+        } else {
+            ReviewSchedule {
+                prelim: 0,
+                stage1_full: REVIEW_PANEL,
+                stage2: REVIEW_PANEL,
+                stage3: REVIEW_PANEL,
             }
-            if st == REVIEW_STAGES {
-                return ReviewState::Confirmed(v);
-            }
-        }
-        ReviewState::Cleared(REVIEW_STAGES)
+        };
+        Some(evaluate_staged_review(
+            &fv,
+            sched,
+            prelim_v.as_ref(),
+            [&s1_v, &s2_v, &s3_v],
+            flagged,
+            self.review_pool,
+        ))
     }
 
-    /// The staged review's count (§10.3): the verdict other than the case's final one (`fk`) that the
-    /// first stage gave most votes (ties to the lowest key), and its votes at each stage held so far.
+    /// Where the case's staged review stands (§10.3): two-key gated tally (fault_key + pay_key).
+    pub fn review_state(&self, a: &Alerted, rpc: &Rpc) -> ReviewState {
+        self.review_outcome(a, rpc)
+            .map(|o| o.state)
+            .unwrap_or(ReviewState::NotDrawn)
+    }
+
+    /// The staged review's count (§10.3): the combined alternative (fault or pay) for legacy callers.
     pub fn review_tally(&self, fk: &[u8]) -> Option<(Vec<u8>, Ballot, [usize; 3])> {
         let first = self.reviews.get(&(REVIEW_BASE + 1)).filter(|t| t.committed)?;
         let mut count: std::collections::BTreeMap<Vec<u8>, (usize, Ballot)> = Default::default();
@@ -1639,16 +1986,44 @@ impl Replay {
             .find_map(|(k, t)| t.verdict().map(|v| (*k, v)))
     }
 
+    /// Seats fined under C2.1 Q4 (`q4_faults` in final ruling, or 80%+ attending consensus).
+    pub fn q4_fined_seats(&self) -> Vec<u8> {
+        if let ReviewState::Confirmed(cv) = &self.review {
+            return canon_q4(cv);
+        }
+        if let Some((_, fv)) = self.final_ruling() {
+            return canon_q4(&fv);
+        }
+        if self.attending_settled && !self.ballots.is_empty() {
+            let need = 4 * self.seats_n.max(1);
+            return (0..self.seats_n)
+                .filter(|&i| {
+                    let c = self
+                        .ballots
+                        .values()
+                        .filter(|b| canon_q4(b).contains(&(i as u8)))
+                        .count();
+                    5 * c >= need
+                })
+                .map(|i| i as u8)
+                .collect();
+        }
+        vec![]
+    }
+
     /// Every incoherent vote, in every tier, settled against the final ruling (§10.4): the isolation
-    /// measured on the final tier's split, rounded down to the half fee, at that vote's own seat fee.
+    /// measured on the final tier's split, rounded down to the half fee, at that vote's own seat fee,
+    /// plus C2.1 Q4 fault fines from the final ruling or settled attending vote.
     pub fn penalties(&self) -> Vec<Penalty> {
-        let (Some((ft, fv)), Some(spk)) = (self.final_ruling(), self.seizure_spk()) else {
+        let Some(spk) = self.seizure_spk() else {
             return vec![];
         };
-        let fk = verdict_key(&fv);
-        let fin = &self.tiers[&ft];
-        let n_f = fin.seats.len();
         let mut out = vec![];
+        let mut faulted: Vec<String> = vec![];
+        if let Some((ft, fv)) = self.final_ruling() {
+            let fk = verdict_key(&fv);
+            let fin = &self.tiers[&ft];
+            let n_f = fin.seats.len();
         for (k, t) in &self.tiers {
             if !t.committed {
                 continue;
@@ -1724,7 +2099,6 @@ impl Replay {
             .collect();
         // a responder the final ruling finds at fault forfeits its bond at the finding's severity
         // (§11.8), by the forfeiture it pre-signed at acceptance; it covers its loser-pays fee
-        let mut faulted: Vec<&str> = vec![];
         let mut owes_fee: Vec<&str> = vec![];
         let cf = canon_faults(&fv);
         for f in &cf {
@@ -1733,7 +2107,7 @@ impl Replay {
             let i = fault_sig_index(f.severity);
             let (tx, digest) = fault_tx(b, &self.bond_oracle(&b.op), f.severity, &spk);
             let Some(sig) = pre.get(i).filter(|sg| b.verify_forfeit_sig(&digest, sg)) else { continue };
-            if faulted.contains(&w) {
+            if faulted.iter().any(|x| x == w) {
                 continue;
             }
             // a finding that would take less than the loser-pays fee takes the fee instead (below)
@@ -1741,7 +2115,7 @@ impl Replay {
                 owes_fee.push(w);
                 continue;
             }
-            faulted.push(w);
+            faulted.push(w.to_string());
             out.push(Penalty {
                 arbitrator: w.to_string(),
                 tier: 0,
@@ -1760,7 +2134,7 @@ impl Replay {
         if !fv.misuse {
             if let Some(caller_spk) = &self.caller_spk {
                 for (seat_idx, (w, _)) in self.parties.iter().skip(1).enumerate() {
-                    if faulted.contains(&w.as_str()) {
+                    if faulted.iter().any(|x| x == w) {
                         continue;
                     }
                     let attended = fv.acts.iter().any(|act| {
@@ -1792,7 +2166,7 @@ impl Replay {
                     let Some(sig) = pre.get(3).filter(|sg| b.verify_forfeit_sig(&digest, sg)) else {
                         continue;
                     };
-                    faulted.push(w.as_str());
+                    faulted.push(w.clone());
                     out.push(Penalty {
                         arbitrator: w.clone(),
                         tier: 0,
@@ -1808,7 +2182,7 @@ impl Replay {
         }
         for (w, (b, pre)) in &self.loser_pays {
             let pre = &pre[0];
-            if faulted.contains(&w.as_str()) {
+            if faulted.iter().any(|x| x == w) {
                 continue;
             }
             let lost = match self.ballots.get(w) {
@@ -1838,6 +2212,43 @@ impl Replay {
                 tx,
                 digest,
             });
+            faulted.push(w.clone());
+        }
+        }
+        // C2.1 Q4 recording/upload fault fine: bounty / (2 * signing_seats) from responder bond
+        // toward evidence retention (without halving the responder bounty).
+        let q4_amt = q4_fault_fine(self.pots[2], self.seats_n);
+        if q4_amt > 0 {
+            let q4_idx = if self.caller_spk.is_some() { 4 } else { 3 };
+            for seat_idx in self.q4_fined_seats() {
+                let Some(w) = self.parties.get(seat_idx as usize + 1).map(|p| p.0.clone()) else {
+                    continue;
+                };
+                if faulted.iter().any(|x| x == &w) {
+                    continue;
+                }
+                let Some((b, pre)) = self.loser_pays.get(&w) else {
+                    continue;
+                };
+                let (tx, digest) =
+                    fault_fine_tx(b, &self.bond_oracle(&b.op), self.pots[2], self.seats_n, &spk);
+                let Some(sig) = pre.get(q4_idx).filter(|sg| b.verify_forfeit_sig(&digest, sg))
+                else {
+                    continue;
+                };
+                let fine_amt = q4_amt.min(b.value);
+                faulted.push(w.clone());
+                out.push(Penalty {
+                    arbitrator: w,
+                    tier: 0,
+                    step: fine_amt,
+                    amount: fine_amt,
+                    bond: b.clone(),
+                    pre: sig.clone(),
+                    tx,
+                    digest,
+                });
+            }
         }
         // the amount is what the transaction pays the seizure output (a sub-dust remainder folded in
         // makes it the whole bond), never the nominal one (review N9)
@@ -1913,6 +2324,43 @@ impl Replay {
         let mut outs: Vec<(u64, ScriptBuf)> = vec![];
         let vind = self.vindicated();
         let mut left = total;
+        let q4_seats = self.q4_fined_seats();
+        let is_q4 = |p: &Penalty| -> bool {
+            p.tier == 0
+                && p.step > 0
+                && self.parties.get(1..).is_some_and(|ps| {
+                    ps.iter()
+                        .enumerate()
+                        .any(|(idx, (w, _))| w == &p.arbitrator && q4_seats.contains(&(idx as u8)))
+                })
+                && p.digest
+                    == fault_fine_tx(&p.bond, &self.bond_oracle(&p.bond.op), self.pots[2], self.seats_n, &spk)
+                        .1
+        };
+        let q4_total: u64 = pens.iter().filter(|p| is_q4(p)).map(|p| p.amount).sum();
+        if q4_total > 0 {
+            let q4_alloc = q4_total.min(left);
+            let mut ks: Vec<XOnlyPublicKey> = self
+                .archivists
+                .iter()
+                .filter_map(|a| wire::xonly(a))
+                .collect();
+            ks.sort();
+            ks.dedup();
+            if !ks.is_empty() && q4_alloc > 0 {
+                let secp = Secp256k1::verification_only();
+                let n = ks.len() as u64;
+                let each = q4_alloc / n;
+                let rem = q4_alloc % n;
+                for (idx, k) in ks.into_iter().enumerate() {
+                    let amt = each + if idx == 0 { rem } else { 0 };
+                    if amt > 0 {
+                        outs.push((amt, ScriptBuf::new_p2tr(&secp, k, None)));
+                    }
+                }
+                left -= q4_alloc;
+            }
+        }
         // a party's payout script, or that of a dissenter who bought a re-roll (from its offer below)
         let payout_of = |who: &str| {
             self.parties
@@ -1951,8 +2399,18 @@ impl Replay {
         }
         // the loser pays (§9): what the losing attendees forfeited goes first to whoever paid the
         // tier-1 panel, up to what that panel cost it, unless the payer is among the losers (review N4)
-        let losers: Vec<&str> = pens.iter().filter(|p| p.tier == 0).map(|p| p.arbitrator.as_str()).collect();
-        let lp: u64 = pens.iter().filter(|p| p.tier == 0).map(|p| p.amount).sum::<u64>().saturating_sub(repaid).min(left);
+        let losers: Vec<&str> = pens
+            .iter()
+            .filter(|p| p.tier == 0 && !is_q4(p))
+            .map(|p| p.arbitrator.as_str())
+            .collect();
+        let lp: u64 = pens
+            .iter()
+            .filter(|p| p.tier == 0 && !is_q4(p))
+            .map(|p| p.amount)
+            .sum::<u64>()
+            .saturating_sub(repaid)
+            .min(left);
         if lp > 0 {
             if let Some(t1) = self.tiers.get(&1) {
                 if t1.fee_paid && !losers.contains(&t1.escalator.as_str()) {
@@ -1971,8 +2429,10 @@ impl Replay {
                 left -= each;
             }
         }
-        let fk = verdict_key(&self.final_ruling()?.1);
-        let (ft, fv) = self.final_ruling()?;
+        let Some((ft, fv)) = self.final_ruling() else {
+            return (!outs.is_empty()).then(|| self.dist_tx(pens, outs, &spk));
+        };
+        let fk = verdict_key(&fv);
         // the verdict standing before tier k, and whether its panel was split
         let before = |k: u32| -> (Option<Ballot>, bool) {
             for (_, t) in self.tiers.range(..k).rev() {
@@ -2149,31 +2609,48 @@ impl Replay {
     /// entry bond or expels (§10.3, two bars). Two thirds at each stage overturns and pays restitution
     /// from the units; the higher bar guards the livelihood.
     pub fn review_strong(&self) -> bool {
-        let ReviewState::Confirmed(cv) = &self.review else {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling())
+        else {
             return false;
         };
-        let ck = verdict_key(cv);
-        // 80% of all three stages' seats together, for the confirmed verdict (the gated rule, §10.3)
-        let votes: usize = (1..=REVIEW_STAGES)
-            .filter_map(|st| self.reviews.get(&(REVIEW_BASE + st)))
-            .map(|t| t.reveals.iter().filter(|x| verdict_key(&x.1) == ck).count())
+        // Expulsion / entry-bond forfeiture requires the fault question itself to overturn at 80%;
+        // pay-only overturns re-split pay through restitution without expelling anyone (PR #63).
+        if fault_key(cv) == fault_key(&fv) {
+            return false;
+        }
+        if let Some(out) = &self.review_outcome {
+            return out.fault_strong;
+        }
+        let ck = fault_key(cv);
+        let votes: usize = self
+            .reviews
+            .values()
+            .map(|t| t.reveals.iter().filter(|x| fault_key(&x.1) == ck).count())
             .sum();
-        5 * votes >= 4 * (REVIEW_STAGES as usize * REVIEW_PANEL)
+        let total: usize = self.reviews.values().map(|t| t.seats.len()).sum();
+        total > 0 && 5 * votes >= 4 * total
     }
 
     /// Who voted, on any arbitration tier, for the verdict a confirmed review overturned (§12).
     pub fn overturned_voters(&self) -> Vec<(u32, String)> {
-        let (ReviewState::Confirmed(_), Some((_, fv))) = (&self.review, self.final_ruling()) else {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling())
+        else {
             return vec![];
         };
-        let fk = verdict_key(&fv);
+        let fault_chg = fault_key(cv) != fault_key(&fv);
+        let pay_chg = pay_key(cv) != pay_key(&fv);
+        let fk0 = fault_key(&fv);
+        let pk0 = pay_key(&fv);
         let mut v: Vec<(u32, String)> = self
             .tiers
             .iter()
             .flat_map(|(k, t)| {
                 t.reveals
                     .iter()
-                    .filter(|x| verdict_key(&x.1) == fk)
+                    .filter(|x| {
+                        (fault_chg && fault_key(&x.1) == fk0)
+                            || (pay_chg && pay_key(&x.1) == pk0)
+                    })
                     .map(move |x| (*k, x.0.clone()))
             })
             .collect();
@@ -2279,18 +2756,24 @@ impl Replay {
         };
         let before = Self::paid_under(a, r, &fv);
         let after = Self::paid_under(a, r, cv);
-        let mut due: u64 = after
+        let due: u64 = after
             .iter()
             .map(|(x, s)| {
                 let had = before.iter().find(|y| y.1 == *s).map(|y| y.0).unwrap_or(0);
                 x.saturating_sub(had)
             })
             .sum();
-        let ck = verdict_key(cv);
+        let fault_chg = fault_key(cv) != fault_key(&fv);
+        let pay_chg = pay_key(cv) != pay_key(&fv);
+        let cfk = fault_key(cv);
+        let cpk = pay_key(cv);
         let first = self.penalties();
+        let mut due = due;
         for (k, t) in &self.tiers {
             for (w, v) in &t.reveals {
-                if verdict_key(v) == ck {
+                let backed_overturn =
+                    (!fault_chg || fault_key(v) == cfk) && (!pay_chg || pay_key(v) == cpk);
+                if backed_overturn {
                     due += first
                         .iter()
                         .filter(|p| p.tier == *k && p.arbitrator == *w)
@@ -2300,15 +2783,11 @@ impl Replay {
                 }
             }
         }
-        for t in self.reviews.values() {
-            due += 3
-                * self.base_fee
-                * t.reveals.iter().filter(|x| verdict_key(&x.1) == ck).count() as u64;
-        }
+        // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
         due + self.flagger_due() + crate::sats(RETENTION_SATS)
     }
 
-    /// The flagger's stake back with the review premium, owed only when the review confirmed (§12).
+    /// The flagger's stake back with the 3× review premium, owed only when the review confirmed (§12).
     pub fn flagger_due(&self) -> u64 {
         if self.flagger.is_none() {
             return 0;
@@ -2319,7 +2798,7 @@ impl Replay {
             .filter(|t| t.fee_paid)
             .map(|t| t.seats.len() as u64 * self.base_fee)
             .sum();
-        paid + 3 * self.base_fee
+        paid + 3 * paid
     }
 
     pub fn review_inputs(&self, a: &Alerted, r: &Rostered) -> Vec<Penalty> {
@@ -2401,12 +2880,16 @@ impl Replay {
                 }
             }
         }
-        // the dissenters vindicated by the review: their penalty back, and the fee it cost them
-        let ck = verdict_key(cv);
+        let fault_chg = fault_key(cv) != fault_key(&fv);
+        let pay_chg = pay_key(cv) != pay_key(&fv);
+        let cfk = fault_key(cv);
+        let cpk = pay_key(cv);
         let first = self.penalties();
         for (k, t) in &self.tiers {
             for (w, v) in &t.reveals {
-                if verdict_key(v) != ck || left == 0 {
+                let backed_overturn =
+                    (!fault_chg || fault_key(v) == cfk) && (!pay_chg || pay_key(v) == cpk);
+                if !backed_overturn || left == 0 {
                     continue;
                 }
                 let Some(b) = t.offers.get(w) else { continue };
@@ -2421,21 +2904,10 @@ impl Replay {
                 left -= x;
             }
         }
-        // the premium to the reviewers whose finding was confirmed
-        for t in self.reviews.values() {
-            for (w, v) in &t.reveals {
-                if verdict_key(v) != ck || left == 0 {
-                    continue;
-                }
-                let Some(b) = t.offers.get(w) else { continue };
-                let x = (3 * self.base_fee).min(left);
-                outs.push((x, b.payout.clone()));
-                left -= x;
-            }
-        }
-        // the flagger: its stake back with the premium (§12 item 3)
+        // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
+        // the flagger: its stake back with the 3× premium (§12 item 3)
         if let (Some(fl), true) = (self.flagger.as_ref(), left > 0) {
-            if let Some(b) = self.reviews.values().next().and_then(|t| t.offers.get(fl)) {
+            if let Some(b) = self.reviews.values().find_map(|t| t.offers.get(fl)) {
                 let x = self.flagger_due().min(left);
                 outs.push((x, b.payout.clone()));
                 left -= x;
@@ -2705,6 +3177,7 @@ impl Replay {
 /// fees, reveals, the on-chain commitment and the seats' pre-signed forfeitures (verified later).
 #[allow(clippy::too_many_arguments)]
 fn read_tier(
+    hist: &[Envelope],
     mine: &[&Envelope],
     case: &str,
     k: u32,
@@ -2742,10 +3215,15 @@ fn read_tier(
     }
     let mut vcommits: HashMap<String, String> = HashMap::new();
     let mut commit_h: HashMap<String, u32> = HashMap::new();
+    let mut btc_msg_commits: HashMap<String, Vec<Envelope>> = HashMap::new();
     for e in mine {
         let s = &e.sender;
         match &e.msg {
             Msg::SeatOffer { tier, .. } if *tier == k => {
+                // Opt-in 2FA (Spec B.4, PR #62): drop missing/bad 2FA signature BEFORE deduplication.
+                if crate::twofa::verify_envelope(hist, e, e.height).is_err() {
+                    continue;
+                }
                 // one offer per bond per tier: one arbitrator cannot take several seats under several
                 // identities backed by one stake (review)
                 if let Some(b) = Bond::from_offer(&e.msg) {
@@ -2758,12 +3236,60 @@ fn read_tier(
             Msg::VerdictCommit {
                 tier, commitment, ..
             } if *tier == k => {
+                // Opt-in 2FA (Spec B.4, PR #62): drop missing/bad 2FA signature BEFORE deduplication.
+                if crate::twofa::verify_envelope(hist, e, e.height).is_err() {
+                    continue;
+                }
                 if !vcommits.iter().any(|(w, c)| *c == *commitment && w != s) {
-                    vcommits.entry(s.clone()).or_insert(commitment.clone());
-                    commit_h.entry(s.clone()).or_insert(e.height);
+                    let is_btc_msg = matches!(
+                        crate::twofa::active_key_at(hist, s, e.height).map(|x| x.key),
+                        Some(crate::twofa::TwoFaKey::BtcMessage { .. })
+                    );
+                    if is_btc_msg {
+                        // Keep candidate commits up to 8 so malware with a junk 65B sig cannot
+                        // shadow the real commit verified at VerdictReveal.
+                        let cands = btc_msg_commits.entry(s.clone()).or_default();
+                        if cands.len() < 8 {
+                            cands.push((*e).clone());
+                        }
+                    } else {
+                        vcommits.entry(s.clone()).or_insert(commitment.clone());
+                        commit_h.entry(s.clone()).or_insert(e.height);
+                    }
                 }
             }
             _ => {}
+        }
+    }
+    for e in mine {
+        if let Msg::VerdictReveal {
+            tier,
+            verdict,
+            salt,
+            ..
+        } = &e.msg
+        {
+            if *tier != k || vcommits.contains_key(&e.sender) {
+                continue;
+            }
+            let Some(cands) = btc_msg_commits.get(&e.sender) else {
+                continue;
+            };
+            let want = hex::encode(verdict.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender));
+            if vcommits.iter().any(|(w, c)| *c == want && w != &e.sender) {
+                continue;
+            }
+            for c_env in cands {
+                if let Msg::VerdictCommit { commitment, .. } = &c_env.msg {
+                    if *commitment == want
+                        && crate::twofa::verify_verdict_reveal_twofa(hist, c_env, e).is_ok()
+                    {
+                        vcommits.insert(e.sender.clone(), commitment.clone());
+                        commit_h.insert(e.sender.clone(), c_env.height);
+                        break;
+                    }
+                }
+            }
         }
     }
     // the draws published, earliest anchored first (ties by sender): the first valid one counts, and
@@ -3534,6 +4060,41 @@ pub fn attendee_forfeit_digests_for_case(
     }
 }
 
+/// C2.1 Q4 recording/upload fault fine: `bounty / (2 * signing_seats)` from the responder's bond
+/// to evidence retention (integer division).
+pub fn q4_fault_fine(bounty_sats: u64, signing_seats: usize) -> u64 {
+    bounty_sats / (2 * signing_seats.max(1) as u64)
+}
+
+/// Pre-signed C2.1 Q4 fault fine transaction and digest toward `seizure`.
+pub fn fault_fine_tx(
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    bounty_sats: u64,
+    signing_seats: usize,
+    seizure: &ScriptBuf,
+) -> (Transaction, [u8; 32]) {
+    let amt = q4_fault_fine(bounty_sats, signing_seats).min(bond.value);
+    bond.penalty_tx(oracle, amt, seizure)
+}
+
+/// Returns the attendee pre-signed forfeiture digests for case `a` and roster size `seats_n`,
+/// appending the C2.1 Q4 fault fine digest when `q4_fault_fine > 0`.
+pub fn attendee_forfeit_digests_for_roster(
+    a: &Alerted,
+    seats_n: usize,
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    fee: u64,
+    seizure: &ScriptBuf,
+) -> Vec<[u8; 32]> {
+    let mut ds = attendee_forfeit_digests_for_case(a, bond, oracle, fee, seizure);
+    if q4_fault_fine(a.template.pots[2], seats_n) > 0 {
+        ds.push(fault_fine_tx(bond, oracle, a.template.pots[2], seats_n, seizure).1);
+    }
+    ds
+}
+
 /// The bond an attendee accepted the case with, as its Accept states it and the chain shows it.
 pub fn accepted_bond(mine: &[&Envelope], who: &str, rpc: &Rpc) -> Option<Bond> {
     mine.iter().find_map(|e| match &e.msg {
@@ -3591,10 +4152,13 @@ pub struct TierLog {
     pub seats: Vec<String>,
     pub committers: Vec<String>,
     pub reveals: Vec<(String, Ballot)>,
-    /// a review stage: only a seat that accepted and never revealed is charged (§10.3)
+    /// a review stage: only a seat that accepted and never revealed, or disagreed with a >= 2/3
+    /// completed review result on either key, is charged (§10.3, PR #64/#65)
     pub review: bool,
     /// a confirmed review: from this height the case stands on this verdict
     pub overturn: Option<Ballot>,
+    /// completed two-key staged review results (fault, pay) for symmetric >= 2/3 momentum
+    pub review_questions: Option<(QuestionResult, QuestionResult)>,
 }
 
 /// Whether `who` may appeal tier `k-1` into tier `k`, and so carry tier `k`: a party to the case, or an
@@ -3675,8 +4239,15 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
                 reveals: t.reveals,
                 review: false,
                 overturn: None,
+                review_questions: None,
             });
         }
+        let completed_qs = rp.review_outcome.as_ref().and_then(|o| match &o.state {
+            ReviewState::Cleared(_) | ReviewState::Confirmed(_) => {
+                o.fault_result.clone().zip(o.pay_result.clone())
+            }
+            _ => None,
+        });
         let mut last = 0;
         for (k, t) in rp.reviews.iter() {
             let Some(h) = t.commit_txid.as_ref().and_then(|x| rpc.tx_height(x)) else {
@@ -3693,6 +4264,7 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
                 reveals: t.reveals.clone(),
                 review: true,
                 overturn: None,
+                review_questions: completed_qs.clone(),
             });
         }
         if let ReviewState::Confirmed(v) = &rp.review {
@@ -3705,6 +4277,7 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
                 reveals: vec![],
                 review: true,
                 overturn: Some(v.clone()),
+                review_questions: completed_qs,
             });
         }
         if complete {
@@ -3745,41 +4318,51 @@ pub fn momentum(logs: &[TierLog], arbitrator: &str, height: u32) -> f64 {
     }
     let (mut d, mut sum, mut votes) = (0.0f64, 0.0f64, 0usize);
     for l in &before {
+        if l.review {
+            for seat in &l.seats {
+                let rev = l.reveals.iter().find(|x| &x.0 == seat);
+                let e = match rev {
+                    None if l.committers.contains(seat) => 1.0,
+                    None => continue,
+                    Some((_, v)) => {
+                        if let Some((fq, pq)) = &l.review_questions {
+                            // Symmetric >= 2/3-only momentum (PR #64 Amendment 2 / PR #65 Amendment 4):
+                            // charge a vote only against a question whose completed winner held >= 2/3
+                            // (whether keeping or overturning). Below 2/3 -> 0 error.
+                            let bad_f = fq.has_two_thirds() && fault_key(v) != fq.winner_key;
+                            let bad_p = pq.has_two_thirds() && pay_key(v) != pq.winner_key;
+                            if bad_f || bad_p { 1.0 } else { 0.0 }
+                        } else if kept
+                            .get(l.case.as_str())
+                            .is_some_and(|ok| verdict_key(v) == *ok)
+                        {
+                            1.0
+                        } else {
+                            // Unfinished or lapsed flag: never charge revealed votes.
+                            continue;
+                        }
+                    }
+                };
+                let mean = if votes > 0 { sum / votes as f64 } else { 0.0 };
+                if seat == arbitrator {
+                    d = (LAMBDA * d + e - MARGIN * mean).max(0.0);
+                }
+                sum += e;
+                votes += 1;
+            }
+            continue;
+        }
         let Some((fin, fv)) = standing.get(l.case.as_str()) else {
             continue;
         };
         let fk = verdict_key(fv);
         // a tier with no two thirds of its own (hung) charges no one for disagreeing (§10.5)
-        let hung = !l.review && supermajority(l.seats.len(), &l.reveals.iter().map(|x| x.1.clone()).collect::<Vec<_>>()).is_none();
+        let hung = supermajority(
+            l.seats.len(),
+            &l.reveals.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
+        )
+        .is_none();
         for seat in &l.seats {
-            if l.review {
-                // a review seat is charged for a finding it owed and never revealed, and, once the
-                // three stages confirm an overturn, for a vote to keep the overturned verdict; a vote
-                // to overturn that was not confirmed is never charged, so a blocking bloc cannot mark
-                // honest reviewers (§10.3, two bars)
-                let kept_vote = kept.get(l.case.as_str()).is_some_and(|ok| {
-                    l.reveals.iter().any(|x| &x.0 == seat && verdict_key(&x.1) == *ok)
-                });
-                if kept_vote {
-                    let mean = if votes > 0 { sum / votes as f64 } else { 0.0 };
-                    if seat == arbitrator {
-                        d = (LAMBDA * d + 1.0 - MARGIN * mean).max(0.0);
-                    }
-                    sum += 1.0;
-                    votes += 1;
-                    continue;
-                }
-                if l.reveals.iter().any(|x| &x.0 == seat) || !l.committers.contains(seat) {
-                    continue;
-                }
-                let mean = if votes > 0 { sum / votes as f64 } else { 0.0 };
-                if seat == arbitrator {
-                    d = (LAMBDA * d + 1.0 - MARGIN * mean).max(0.0);
-                }
-                sum += 1.0;
-                votes += 1;
-                continue;
-            }
             let e = match l.reveals.iter().find(|x| &x.0 == seat) {
                 Some((_, v)) if verdict_key(v) == fk || hung => 0.0,
                 Some((_, v)) => {
@@ -3822,7 +4405,7 @@ mod tests {
                 })
                 .collect(),
             outcome_achieved: true,
-            misuse: false, faults: vec![],
+            misuse: false, faults: vec![], q4_faults: vec![],
         }
     }
 
@@ -4533,5 +5116,181 @@ mod record_tests {
         let e_on2 = env(&s2, 108, Msg::OnScene { case_id: case_hex.clone(), lat: 40.0, lon: -3.0, accuracy_m: 12.0, at_secs: 1010 });
         let e_res2 = env(&s2, 120, Msg::Resolve { case_id: case_hex.clone(), reason: "resolved".into() });
         assert_eq!(resolution_height(&[&e_on1, &e_on2, &e_res1, &e_res2], &a, &r_two, 100), (120, true));
+    }
+
+    #[test]
+    fn q4_fine_computes_integer_share_and_appends_forfeit_digest() {
+        assert_eq!(q4_fault_fine(300_000, 1), 150_000);
+        assert_eq!(q4_fault_fine(300_000, 2), 75_000);
+        assert_eq!(q4_fault_fine(300_001, 2), 75_000);
+    }
+
+    #[test]
+    fn staged_review_two_key_and_astra_prelim_checks() {
+        use crate::wire::{Act, Class};
+        let orig = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+        };
+        let alt_fault = Ballot {
+            acts: orig.acts.clone(),
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: None }],
+            q4_faults: vec![],
+        };
+        let alt_pay = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+        };
+        let votes = |prefix: &str, count: usize, b: &Ballot| -> Vec<(String, Ballot)> {
+            (0..count).map(|i| (format!("{prefix}-{i}"), b.clone())).collect()
+        };
+
+        // Check 1: Unanimous 3/3 keep -> prelim_clear, 3 paid seats, no stage 1 needed.
+        let p3_keep = StageVotes { fee_paid: true, committed: true, reveals: votes("p", 3, &orig) };
+        let o1 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_keep), [&None, &None, &None], true, 120);
+        assert_eq!(o1.state, ReviewState::Cleared(0));
+        assert!(o1.prelim_clear);
+        assert_eq!(o1.paid_seats, 3);
+        assert!(!o1.fault_strong);
+
+        // Check 2: 2/3 valid + 1 abstention -> incomplete, falls through to stage 1 (Pending).
+        let p2_inc = StageVotes { fee_paid: true, committed: true, reveals: votes("p", 2, &orig) };
+        let o2 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p2_inc), [&None, &None, &None], true, 120);
+        assert_eq!(o2.state, ReviewState::Pending(1));
+        assert!(!o2.prelim_clear);
+
+        // Check 3: 2 keep + 1 overturn in 3-seat opening -> does NOT clear; advances to stage 1 (27 seats).
+        let mut p_split = votes("pk", 2, &orig);
+        p_split.push(("po-0".into(), alt_fault.clone()));
+        let p3_split = StageVotes { fee_paid: true, committed: true, reveals: p_split };
+        let o3 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_split), [&None, &None, &None], true, 120);
+        assert_eq!(o3.state, ReviewState::Pending(1));
+        assert!(!o3.prelim_clear);
+
+        // Check 4: Fault stays orig, Pay overturns >= 60/90 ->
+        // Confirmed(pay_only), fault_strong == false (NO expulsion!).
+        let mut s1_pay = p3_split.reveals.clone();
+        s1_pay[2].1 = alt_pay.clone(); // prelim had 1 pay dissent (not fault)
+        let p3_pay = StageVotes { fee_paid: true, committed: true, reveals: s1_pay };
+        let mut st1 = votes("s1o", 19, &alt_pay);
+        st1.extend(votes("s1k", 8, &orig));
+        let mut st2 = votes("s2o", 20, &alt_pay);
+        st2.extend(votes("s2k", 10, &orig));
+        let mut st3 = votes("s3o", 20, &alt_pay);
+        st3.extend(votes("s3k", 10, &orig));
+        let s1v = Some(StageVotes { fee_paid: true, committed: true, reveals: st1 });
+        let s2v = Some(StageVotes { fee_paid: true, committed: true, reveals: st2 });
+        let s3v = Some(StageVotes { fee_paid: true, committed: true, reveals: st3 });
+        let o4 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_pay), [&s1v, &s2v, &s3v], true, 120);
+        match &o4.state {
+            ReviewState::Confirmed(cv) => {
+                assert_eq!(fault_key(cv), fault_key(&orig));
+                assert_eq!(pay_key(cv), pay_key(&alt_pay));
+            }
+            other => panic!("expected pay-only confirmed overturn, got {other:?}"),
+        }
+        assert!(!o4.fault_strong, "pay-only overturn must never expel / reach fault_strong");
+        assert_eq!(o4.paid_seats, 90);
+
+        // Check 5: Fault overturn reaching 72/90 -> fault_strong == true (expulsion gate met).
+        let mut f1 = votes("f1", 22, &alt_fault);
+        f1.extend(votes("k1", 5, &orig));
+        let mut f2 = votes("f2", 25, &alt_fault);
+        f2.extend(votes("k2", 5, &orig));
+        let mut f3 = votes("f3", 25, &alt_fault);
+        f3.extend(votes("k3", 5, &orig));
+        let f_s1 = Some(StageVotes { fee_paid: true, committed: true, reveals: f1 });
+        let f_s2 = Some(StageVotes { fee_paid: true, committed: true, reveals: f2 });
+        let f_s3 = Some(StageVotes { fee_paid: true, committed: true, reveals: f3 });
+        let o5 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_split), [&f_s1, &f_s2, &f_s3], true, 120);
+        assert!(matches!(o5.state, ReviewState::Confirmed(_)));
+        assert!(o5.fault_strong, "73/90 fault overturn must set fault_strong");
+    }
+
+    #[test]
+    fn symmetric_review_momentum_and_unpaid_duty() {
+        use crate::wire::{Act, Class};
+        let orig = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+        };
+        let over = Ballot {
+            acts: orig.acts.clone(),
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+        };
+        let fk_orig = fault_key(&orig);
+        let pk_orig = pay_key(&orig);
+        let pk_over = pay_key(&over);
+        let make_log = |case: &str, h: u32, keeps: usize, overs: usize, q: Option<(QuestionResult, QuestionResult)>, rev_over: Option<Ballot>| {
+            let mut seats = vec![];
+            let mut reveals = vec![];
+            for i in 0..keeps {
+                let s = format!("k{i}");
+                seats.push(s.clone());
+                reveals.push((s, orig.clone()));
+            }
+            for i in 0..overs {
+                let s = format!("o{i}");
+                seats.push(s.clone());
+                reveals.push((s, over.clone()));
+            }
+            TierLog {
+                case: case.into(),
+                tier: REVIEW_BASE + 1,
+                height: h,
+                seats: seats.clone(),
+                committers: seats,
+                reveals,
+                review: true,
+                overturn: rev_over,
+                review_questions: q,
+            }
+        };
+
+        // 1. 59/90 (cleared, neither side >= 2/3) -> error 0 for everyone!
+        let q59 = Some((
+            QuestionResult { winner_key: fk_orig.clone(), winner_votes: 90, total_cast: 90 },
+            QuestionResult { winner_key: pk_orig.clone(), winner_votes: 31, total_cast: 90 }, // < 2/3 (also overturn got 59/90 < 60)
+        ));
+        let l59 = make_log("c1", 10, 31, 59, q59, None);
+        assert_eq!(momentum(&[l59.clone()], "k0", 20), 0.0);
+        assert_eq!(momentum(&[l59], "o0", 20), 0.0);
+
+        // 2. 61/90 overturn (Confirmed, >= 2/3) -> keep voters charged!
+        let q61_over = Some((
+            QuestionResult { winner_key: fk_orig.clone(), winner_votes: 90, total_cast: 90 },
+            QuestionResult { winner_key: pk_over.clone(), winner_votes: 61, total_cast: 90 },
+        ));
+        let l61o = make_log("c2", 10, 29, 61, q61_over, Some(over.clone()));
+        assert!(momentum(&[l61o.clone()], "k0", 20) > 0.0);
+        assert_eq!(momentum(&[l61o], "o0", 20), 0.0);
+
+        // 3. 61/90 keep (Cleared, >= 2/3) -> overturn voters charged symmetrically!
+        let q61_keep = Some((
+            QuestionResult { winner_key: fk_orig.clone(), winner_votes: 90, total_cast: 90 },
+            QuestionResult { winner_key: pk_orig.clone(), winner_votes: 61, total_cast: 90 },
+        ));
+        let l61k = make_log("c3", 10, 61, 29, q61_keep, None);
+        assert_eq!(momentum(&[l61k.clone()], "k0", 20), 0.0);
+        assert!(momentum(&[l61k], "o0", 20) > 0.0);
+
+        // 4. Lapsed flag (review_questions: None, no overturn) -> 0 charge for revealed votes!
+        let l_lapsed = make_log("c4", 10, 1, 2, None, None);
+        assert_eq!(momentum(&[l_lapsed.clone()], "k0", 20), 0.0);
+        assert_eq!(momentum(&[l_lapsed], "o0", 20), 0.0);
     }
 }

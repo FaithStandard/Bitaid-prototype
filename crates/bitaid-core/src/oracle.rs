@@ -71,7 +71,20 @@ impl Oracle {
     }
     /// Commits a fresh nonce for `event` (one pot of one case) and returns R.
     pub fn announce(&mut self, event: &str) -> Point {
-        self.announce_with(event, random_scalar())
+        // Hedged nonce, as BIP-340 recommends: random bytes mixed with the key and the event, so a
+        // weak or repeated RNG output alone cannot leak the key (the Ledger Taproot bug of 2026 was
+        // nonces taken straight from the hardware RNG). One nonce per event is still enforced below.
+        let k = loop {
+            let aux: [u8; 32] = rand::random();
+            let mut buf = Vec::with_capacity(64 + event.len());
+            buf.extend_from_slice(&self.key.serialize());
+            buf.extend_from_slice(&aux);
+            buf.extend_from_slice(event.as_bytes());
+            if let Ok(s) = Scalar::from_slice(&tagged("Bitaid/oracle-nonce", &buf)) {
+                break s;
+            }
+        };
+        self.announce_with(event, k)
     }
     pub fn announce_with(&mut self, event: &str, k: Scalar) -> Point {
         let k = even(k);

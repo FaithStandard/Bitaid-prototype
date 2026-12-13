@@ -1,5 +1,6 @@
 package com.bitaid.app.ui
 
+import android.app.Activity
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -7,6 +8,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.provider.Settings as AndroidSettings
+import android.widget.Toast
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -57,6 +59,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -85,6 +88,8 @@ import com.bitaid.app.BallotPrompt
 import com.bitaid.app.BitaidDeviceAdminReceiver
 import com.bitaid.app.FiatDisplay
 import com.bitaid.app.FiatQuote
+import com.bitaid.app.NativeBridge
+import com.bitaid.app.NfcFido2Helper
 import com.bitaid.app.OfflineMapStore
 import com.bitaid.app.ServiceStatus
 import com.google.zxing.BarcodeFormat
@@ -107,6 +112,11 @@ data class AppFormState(
     val lon: String = "",
     val autoAccept: Boolean = false,
     val autoAcceptAck: Boolean = false,
+    val twofaScheme: String = "fido2-es256",
+    val twofaPubkeyHex: String = "",
+    val twofaCredentialId: String = "",
+    val twofaRpId: String = "bitaid",
+    val twofaDerivationPath: String = "",
     val reachM: String = "1500",
     val travelMode: String = "walk",
     val maxDistanceM: String = "1000",
@@ -180,6 +190,7 @@ fun MainAppScaffold(
     onPasteConfig: () -> Unit,
     onCopyReport: () -> Unit,
     onRunOnboardingAgain: () -> Unit,
+    onOpenSignerMode: () -> Unit,
 ) {
     if (pendingCountdown != null) {
         val (kind, ms) = pendingCountdown
@@ -458,6 +469,7 @@ fun MainAppScaffold(
                     onPasteConfig = onPasteConfig,
                     onCopyReport = onCopyReport,
                     onRunOnboardingAgain = onRunOnboardingAgain,
+                    onOpenSignerMode = onOpenSignerMode,
                 )
             }
         }
@@ -2011,6 +2023,7 @@ private fun SettingsTabBody(
     onPasteConfig: () -> Unit,
     onCopyReport: () -> Unit,
     onRunOnboardingAgain: () -> Unit,
+    onOpenSignerMode: () -> Unit,
 ) {
     var openCategory by remember { mutableStateOf("") }
     var showRpcEditor by remember { mutableStateOf(false) }
@@ -2435,9 +2448,10 @@ private fun SettingsTabBody(
     }
 
     // 5. Responder & Auto-Accept
+    val has2faEnrolled = form.twofaPubkeyHex.trim().isNotBlank()
     SettingsCategoryCard(
         title = "Responder & auto-accept",
-        summary = "${if (form.autoAccept) "Auto ON" else "Auto off"} · ${form.travelMode} · ${form.reachM} m",
+        summary = "${if (has2faEnrolled) "2FA tap required" else if (form.autoAccept) "Auto ON" else "Auto off"} · ${form.travelMode} · ${form.reachM} m",
         expanded = openCategory == "responder",
         onToggle = { openCategory = if (openCategory == "responder") "" else "responder" },
     ) {
@@ -2446,9 +2460,19 @@ private fun SettingsTabBody(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("Accept automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Accept automatically", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+                if (has2faEnrolled) {
+                    Text(
+                        "Disabled — needs your 2FA tap per acceptance",
+                        fontSize = 12.sp,
+                        color = BitaidOrange,
+                    )
+                }
+            }
             Switch(
-                checked = form.autoAccept,
+                checked = if (has2faEnrolled) false else form.autoAccept,
+                enabled = !has2faEnrolled,
                 onCheckedChange = { wantOn ->
                     if (wantOn && !form.autoAcceptAck) {
                         showAutoAcceptDialog = true
@@ -2490,6 +2514,244 @@ private fun SettingsTabBody(
         }
         PlainField("Minimum bounty (sats)", "Applies to all alerts.", form.minBounty, KeyboardType.Number) {
             onFormChange(form.copy(minBounty = it))
+        }
+        HorizontalDivider(color = BitaidBorder, modifier = Modifier.padding(vertical = 6.dp))
+        Text("2FA protection (optional · Spec §B.4)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+        Text(
+            "Choose a YubiKey (NFC/USB), hardware wallet signed message (btc-message), or a spare phone/tablet in offline 2FA Signer Mode (bip340). Enrolling disables auto-accept.",
+            fontSize = 12.sp,
+            color = BitaidMuted,
+        )
+        val sc = form.twofaScheme.ifBlank { "fido2-es256" }
+        val isFido = sc == "fido2-es256" || sc == "fido2-eddsa"
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf(
+                "fido2-es256" to "YubiKey ES256",
+                "fido2-eddsa" to "YubiKey EdDSA",
+                "btc-message" to "HWW Message",
+                "bip340" to "Spare Phone",
+            ).forEach { (id, lbl) ->
+                val sel = sc == id
+                OutlinedButton(
+                    onClick = { onFormChange(form.copy(twofaScheme = id)) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.5.dp, if (sel) BitaidOrange else BitaidBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (sel) BitaidOrange.copy(alpha = 0.14f) else Color.Transparent,
+                    ),
+                ) {
+                    Text(lbl, fontSize = 10.sp, color = BitaidDark, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+        if (isFido) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = BitaidOrange.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, BitaidOrange),
+            ) {
+                Text(
+                    "Limit: a YubiKey has no screen. Tapping proves you approved a request at that moment, not which case. Malware on this phone could substitute another case during the tap; use HWW signed message or an offline Bitaid Signer phone to verify details on a separate screen.",
+                    fontSize = 11.sp,
+                    color = BitaidDark,
+                    modifier = Modifier.padding(8.dp),
+                )
+            }
+        }
+        if (sc == "bip340") {
+            OutlinedButton(
+                onClick = onOpenSignerMode,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.5.dp, BitaidOrange),
+            ) {
+                Text("Open 2FA Signer Mode (for offline spare phone/tablet)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = BitaidOrange)
+            }
+        }
+        var twofaSigInput by remember { mutableStateOf("") }
+        var twofaEnrolHeightInput by remember { mutableStateOf("0") }
+        var twofaDigestPreview by remember { mutableStateOf("") }
+        var nfcEnrolArmed by remember { mutableStateOf(false) }
+
+        val act = ctx as? Activity
+        DisposableEffect(nfcEnrolArmed, sc, phonePubkeyHex) {
+            if (nfcEnrolArmed && act != null && isFido && phonePubkeyHex.length == 64) {
+                val rp = form.twofaRpId.trim().ifBlank { "bitaid" }
+                val cold = form.bondColdKey.trim().lowercase()
+                NfcFido2Helper.startReaderMode(
+                    activity = act,
+                    onTag = { iso ->
+                        val res = NfcFido2Helper.makeCredentialAndSign(iso, rp, sc, phonePubkeyHex, cold)
+                        act.runOnUiThread {
+                            nfcEnrolArmed = false
+                            when (res) {
+                                is NfcFido2Helper.NfcResult.Enrolled -> {
+                                    onFormChange(
+                                        form.copy(
+                                            twofaScheme = res.scheme,
+                                            twofaPubkeyHex = res.coseKeyHex,
+                                            twofaCredentialId = res.credentialIdHex,
+                                            twofaRpId = res.rpId,
+                                            autoAccept = false,
+                                        ),
+                                    )
+                                    NativeBridge.enrolTwoFa(
+                                        res.scheme,
+                                        res.coseKeyHex,
+                                        res.credentialIdHex,
+                                        res.rpId,
+                                        "",
+                                        res.proofJson,
+                                        cold,
+                                    )
+                                    twofaDigestPreview = "YubiKey enrolled over NFC (${res.scheme})."
+                                }
+                                is NfcFido2Helper.NfcResult.Error -> twofaDigestPreview = "NFC error: ${res.message}"
+                                else -> {}
+                            }
+                        }
+                    },
+                    onError = { err ->
+                        act.runOnUiThread {
+                            nfcEnrolArmed = false
+                            twofaDigestPreview = err
+                        }
+                    },
+                )
+            }
+            onDispose { if (act != null) NfcFido2Helper.stopReaderMode(act) }
+        }
+
+        PlainField(
+            label = when {
+                isFido -> "Security key public key (COSE_Key CBOR hex or SEC1/Ed25519 hex)"
+                sc == "btc-message" -> "Hardware wallet Bitcoin address or 66-hex compressed pubkey"
+                else -> "Spare-phone 2FA Signer public key (64-hex BIP-340)"
+            },
+            help = "Enrolling disables auto-accept.",
+            value = form.twofaPubkeyHex,
+        ) {
+            onFormChange(form.copy(twofaPubkeyHex = it.trim()))
+        }
+        if (isFido) {
+            PlainField("Credential ID (hex or base64url, filled automatically by NFC)", "Optional allowList credential ID.", form.twofaCredentialId) {
+                onFormChange(form.copy(twofaCredentialId = it.trim()))
+            }
+            PlainField("FIDO2 RP ID", "Default: bitaid", form.twofaRpId) {
+                onFormChange(form.copy(twofaRpId = it.trim().ifBlank { "bitaid" }))
+            }
+            OutlinedButton(
+                onClick = {
+                    if (phonePubkeyHex.length != 64) {
+                        twofaDigestPreview = "Wait for phone identity key before tapping YubiKey"
+                    } else {
+                        nfcEnrolArmed = !nfcEnrolArmed
+                        twofaDigestPreview = if (nfcEnrolArmed) "Hold your YubiKey against the back of the phone..." else ""
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(if (nfcEnrolArmed) "Cancel NFC Tap" else "Tap YubiKey over NFC to Enrol", fontSize = 12.sp)
+            }
+        }
+        if (sc == "btc-message") {
+            PlainField("Derivation path (recorded at enrolment)", "e.g. m/84'/1'/0'/0/0", form.twofaDerivationPath) {
+                onFormChange(form.copy(twofaDerivationPath = it.trim()))
+            }
+        }
+        PlainField("Proof / Removal Auth", "FIDO2 assertion JSON, BIP-137 base64 sig, or 128-hex BIP-340 sig.", twofaSigInput) {
+            twofaSigInput = it.trim()
+        }
+        PlainField("Active enrolment height (for remove)", "Anchor block height of current enrolment (0 = auto-detect while on duty).", twofaEnrolHeightInput, KeyboardType.Number) {
+            twofaEnrolHeightInput = it.trim()
+        }
+        if (twofaDigestPreview.isNotBlank()) {
+            Text(twofaDigestPreview, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = BitaidDark)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val pk = form.twofaPubkeyHex.trim()
+                    val cold = form.bondColdKey.trim().lowercase()
+                    twofaDigestPreview = if (pk.isNotEmpty() && phonePubkeyHex.length == 64) {
+                        if (sc == "btc-message") {
+                            "Sign message in HWW: " + NativeBridge.btcEnrolText(phonePubkeyHex, pk, form.twofaDerivationPath.trim(), cold)
+                        } else {
+                            "Enrol digest: " + NativeBridge.twoFaEnrolDigest(sc, phonePubkeyHex, pk, form.twofaCredentialId.trim(), form.twofaRpId.trim().ifBlank { "bitaid" }, form.twofaDerivationPath.trim(), cold)
+                        }
+                    } else {
+                        "Enter 2FA key/address (and wait for phone key) first"
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(if (sc == "btc-message") "Enrol Message" else "Enrol Digest", fontSize = 12.sp)
+            }
+            Button(
+                onClick = {
+                    val pk = form.twofaPubkeyHex.trim()
+                    val sig = twofaSigInput.trim()
+                    if (pk.isNotEmpty() && sig.isNotEmpty()) {
+                        NativeBridge.enrolTwoFa(
+                            sc,
+                            pk,
+                            form.twofaCredentialId.trim(),
+                            form.twofaRpId.trim().ifBlank { "bitaid" },
+                            form.twofaDerivationPath.trim(),
+                            sig,
+                            form.bondColdKey.trim().lowercase(),
+                        )
+                        twofaSigInput = ""
+                        onFormChange(form.copy(twofaPubkeyHex = pk, autoAccept = false))
+                        Toast.makeText(ctx, "2FA enrolment sent", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidOrange, contentColor = Color(0xFF19191C)),
+            ) {
+                Text("Enrol 2FA", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val pk = form.twofaPubkeyHex.trim()
+                    val eh = twofaEnrolHeightInput.trim().toIntOrNull() ?: 0
+                    twofaDigestPreview = if (pk.isNotEmpty() && phonePubkeyHex.length == 64) {
+                        if (sc == "btc-message") {
+                            "Sign removal message: " + NativeBridge.btcRemoveText(phonePubkeyHex, pk, form.twofaDerivationPath.trim(), "", "", eh)
+                        } else {
+                            "Remove digest: " + NativeBridge.twoFaRemoveDigest(phonePubkeyHex, sc, pk, form.twofaCredentialId.trim(), form.twofaRpId.trim().ifBlank { "bitaid" }, form.twofaDerivationPath.trim(), "", "", "", "", "", eh)
+                        }
+                    } else {
+                        "Enter current 2FA key/address first"
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("Remove Digest", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = {
+                    val sig = twofaSigInput.trim()
+                    val eh = twofaEnrolHeightInput.trim().toIntOrNull() ?: 0
+                    if (sig.isNotEmpty()) {
+                        NativeBridge.removeTwoFa("", "", "", "", "", eh, sig, "")
+                        twofaSigInput = ""
+                        Toast.makeText(ctx, "2FA removal sent", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("Remove 2FA", fontSize = 12.sp)
+            }
         }
     }
 

@@ -118,6 +118,18 @@ data class CloserStandbyOffer(
     val confirmed: Boolean,
 )
 
+data class TwoFaPrompt(
+    val caseId: String,
+    val kind: String,
+    val scheme: String = "bip340",
+    val digestHex: String,
+    val displayText: String,
+    val credentialId: String = "",
+    val rpId: String = "bitaid",
+    val signerRequestJson: String = "",
+    val receivedAtMs: Long = System.currentTimeMillis(),
+)
+
 data class RecordingState(
     val active: Boolean = false,
     val modeLabel: String = "",
@@ -137,6 +149,7 @@ data class AppSnapshot(
     val lastHomeNodeOkMs: Long = 0L,
     val warning: String? = null,
     val alert: AlertPrompt? = null,
+    val pendingTwoFa: TwoFaPrompt? = null,
     val bondNeedsFunding: BondFundingPrompt? = null,
     val location: VerifiedLocation? = null,
     val activeOffer: ActiveCaseOffer? = null,
@@ -530,6 +543,7 @@ object BitaidState {
                     )
                 }
                 "SeatStatus" -> {
+                    val cid = obj.optString("case")
                     val st = obj.optString("status")
                     val det = obj.optString("detail")
                     val line = "[app] seat: $st ($det)"
@@ -538,6 +552,7 @@ object BitaidState {
                     cur.copy(
                         seatStatus = st,
                         seatStatusDetail = det,
+                        pendingTwoFa = cur.pendingTwoFa?.takeIf { it.caseId != cid },
                         location = if (st == "released") null else cur.location,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
@@ -638,6 +653,7 @@ object BitaidState {
                     val line = "[app] alert ${cid.take(8)} withdrawn (location check failed)"
                     cur.copy(
                         alert = if (cur.alert?.caseId == cid) null else cur.alert,
+                        pendingTwoFa = if (cur.pendingTwoFa?.caseId == cid) null else cur.pendingTwoFa,
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
@@ -655,6 +671,7 @@ object BitaidState {
                     }
                     cur.copy(
                         alert = cur.alert?.takeIf { it.caseId != passedCase },
+                        pendingTwoFa = cur.pendingTwoFa?.takeIf { it.caseId != passedCase },
                         activeOffer = cur.activeOffer?.takeIf { it.caseId != passedCase },
                         location = cur.location?.takeIf { !wasShownJoined },
                         status = if (wasShownJoined) ServiceStatus.ON_DUTY else cur.status,
@@ -860,12 +877,37 @@ object BitaidState {
                         ),
                     )
                 }
+                "TwoFaSignRequired" -> {
+                    val cid = obj.optString("case")
+                    val kind = obj.optString("kind")
+                    val scheme = obj.optString("scheme", "bip340").ifBlank { "bip340" }
+                    val digestHex = obj.optString("digest_hex")
+                    val displayText = obj.optString("display_text")
+                    val credId = obj.optString("credential_id", "")
+                    val rpId = obj.optString("rp_id", "bitaid").ifBlank { "bitaid" }
+                    val reqJson = obj.optString("signer_request_json", "")
+                    val line = "[app] 2FA required ($scheme $kind ${cid.take(8)}): $displayText"
+                    cur.copy(
+                        pendingTwoFa = TwoFaPrompt(
+                            caseId = cid,
+                            kind = kind,
+                            scheme = scheme,
+                            digestHex = digestHex,
+                            displayText = displayText,
+                            credentialId = credId,
+                            rpId = rpId,
+                            signerRequestJson = reqJson,
+                        ),
+                        logs = (cur.logs + line).takeLast(MAX_LOGS),
+                    )
+                }
                 "RoleExited" -> {
                     val code = obj.optInt("code")
                     val line = "[app] role exited with code $code"
                     inCase = false
                     cur.copy(
                         alert = null,
+                        pendingTwoFa = null,
                         location = null,
                         activeOffer = null,
                         ballotDue = null,

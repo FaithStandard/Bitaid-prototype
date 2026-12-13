@@ -7,6 +7,9 @@
 //! case to arbitration, since only a panel can seize a deposit (C1.1).
 use crate::wire::{Ballot, Class, Fault, Template};
 use bitaid_core::endings::{endings, step_for, Ending, EndingKind, Pot};
+use bitaid_core::hashes::tagged;
+use bitaid_core::payouts::{exact_outputs, merge_outputs, Parties, DUST};
+use bitcoin::ScriptBuf;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
@@ -17,6 +20,100 @@ pub enum Decision {
 }
 
 const SUPER: f64 = 0.8;
+
+/// Exact integer share numerators and denominator `(nums, den)` over signing responders,
+/// with zero floating-point rounding (§11.11 / §5.2, PR #63).
+pub fn exact_weight_ratios(classes: &[Class], zero: &[usize], intervener_pct: u8) -> (Vec<u64>, u64) {
+    let is_paid = |i: usize, c: &Class| {
+        !zero.contains(&i) && matches!(c, Class::Intervention | Class::Documentation)
+    };
+    let ni = classes
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| **c == Class::Intervention && is_paid(*i, c))
+        .count() as u64;
+    let nd = classes
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| **c == Class::Documentation && is_paid(*i, c))
+        .count() as u64;
+    let ip = (intervener_pct as u64).min(100);
+    let (wi, wd, den) = match (ni > 0, nd > 0) {
+        (true, true) => (ip * nd, (100 - ip) * ni, 100 * ni * nd),
+        (true, false) => (1, 0, ni),
+        (false, true) => (0, 1, nd),
+        (false, false) => (0, 0, 0),
+    };
+    let nums = classes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if zero.contains(&i) {
+                0
+            } else {
+                match c {
+                    Class::Intervention => wi,
+                    Class::Documentation => wd,
+                    Class::None | Class::Present => 0,
+                }
+            }
+        })
+        .collect();
+    (nums, den)
+}
+
+/// Systematic integer fallback draw across canonical seat order (§11.11, PR #64):
+/// each seat gets the floor of its exact bucket share, remainder buckets are laid end-to-end on a
+/// line of length `rem_units * den`, and one integer offset in `0..den` seeded from
+/// `tagged("Bitaid/fallback-draw", block_hash || case_id)` selects one bucket per `den` step.
+pub fn buckets_systematic(
+    nums: &[u64],
+    den: u64,
+    units: u32,
+    block_hash: &str,
+    case_id: &str,
+) -> Vec<u32> {
+    if nums.is_empty() || units == 0 || den == 0 || nums.iter().all(|&w| w == 0) {
+        return vec![0; nums.len()];
+    }
+    let den_u128 = den as u128;
+    let u = units as u128;
+    let mut base = Vec::with_capacity(nums.len());
+    let mut rem_num = Vec::with_capacity(nums.len());
+    for &w in nums {
+        let num = u * w as u128;
+        base.push((num / den_u128) as u32);
+        rem_num.push(num % den_u128);
+    }
+    let sum_rem: u128 = rem_num.iter().sum();
+    if sum_rem == 0 {
+        return base;
+    }
+    let mut seed_in = hex::decode(block_hash).unwrap_or_else(|_| block_hash.as_bytes().to_vec());
+    seed_in.extend_from_slice(case_id.as_bytes());
+    let h = tagged("Bitaid/fallback-draw", &seed_in);
+    let seed = u64::from_le_bytes(h[..8].try_into().unwrap()) as u128;
+    let off = seed % den_u128;
+
+    let mut cum: u128 = 0;
+    for (i, &r) in rem_num.iter().enumerate() {
+        let prev = cum;
+        let next = cum + r;
+        cum = next;
+        if r > 0 && next > off {
+            let m_start = if prev <= off {
+                0
+            } else {
+                (prev - off).div_ceil(den_u128)
+            };
+            let m_end = (next - 1 - off) / den_u128;
+            if m_start <= m_end {
+                base[i] += (m_end - m_start + 1) as u32;
+            }
+        }
+    }
+    base
+}
 
 /// Converts weights into bucket counts summing to `units` (largest remainder, first on a tie).
 pub fn buckets(weights: &[f64], units: u32) -> Vec<u32> {
@@ -61,8 +158,8 @@ pub fn misconduct_trigger(k: usize, ballots: &[Ballot]) -> Option<Fault> {
             .iter()
             .filter_map(|b| b.faults.iter().filter(|f| f.seat == seat).max_by_key(|f| f.severity))
             .collect();
-        // two thirds of the seats other than the accused (whose own ballot does not count)
-        if 3 * named.len() < 2 * (k - 1).max(1) {
+        // two thirds of the seats other than the accused AND at least two accusers (§9, PR #63)
+        if named.len() < 2 || 3 * named.len() < 2 * (k - 1).max(1) {
             continue;
         }
         // the gravest severity at least two thirds of the seats reach
@@ -87,12 +184,231 @@ pub fn decide(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot]) -> Dec
             f.seat, f.severity
         ));
     }
-    decide_of(k, pots, t, ballots, k.max(ballots.len()), &[])
+    decide_of(k, pots, t, ballots, k.max(ballots.len()), &[], None)
 }
 
 /// `zero`: seats whose bounty and reward share a panel's fault finding removes (§12, bounty split
-/// step 3), redistributed within the same pool.
-fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usize, zero: &[usize]) -> Decision {
+/// step 3), redistributed within the same pool. Optional `fallback_seed` selects the PR #64
+/// systematic integer draw seeded by `(block_hash, case_id)`; `None` retains deterministic tie-break.
+pub fn decide_with_seed(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    ballots: &[Ballot],
+    fallback_seed: Option<(&str, &str)>,
+) -> Decision {
+    if let Some(f) = misconduct_trigger(k, ballots) {
+        return Decision::Escalate(format!(
+            "misconduct: two thirds of the seats find seat {} at fault ({:?}); a panel decides (§9)",
+            f.seat, f.severity
+        ));
+    }
+    decide_of(k, pots, t, ballots, k.max(ballots.len()), &[], fallback_seed)
+}
+
+pub fn decide_panel_with_seed(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    verdict: &Ballot,
+    fallback_seed: Option<(&str, &str)>,
+) -> Decision {
+    let zero: Vec<usize> = crate::arb::canon_faults(verdict)
+        .iter()
+        .map(|f| f.seat as usize)
+        .collect();
+    if !verdict.misuse {
+        return decide_of(
+            k,
+            pots,
+            t,
+            std::slice::from_ref(verdict),
+            1,
+            &zero,
+            fallback_seed,
+        );
+    }
+    let mut plain = verdict.clone();
+    plain.misuse = false;
+    plain.outcome_achieved = true;
+    let Decision::Settled(base) = decide_of(
+        k,
+        pots,
+        t,
+        std::slice::from_ref(&plain),
+        1,
+        &zero,
+        fallback_seed,
+    ) else {
+        return Decision::Escalate("misuse ruling without a split".into());
+    };
+    let units = 100 / step_for(k);
+    let split = base
+        .iter()
+        .find_map(|e| match (&e.pot, &e.kind) {
+            (Pot::Bounty, EndingKind::Split(v)) => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| vec![1; k]);
+    let split = if split.iter().sum::<u32>() == units {
+        split
+    } else if let Some((bh, cid)) = fallback_seed {
+        buckets_systematic(&vec![1; k], k.max(1) as u64, units, bh, cid)
+    } else {
+        buckets(&vec![1.0; k], units)
+    };
+    let mut out = Vec::new();
+    for p in Pot::ALL {
+        if pots[p.index()] == 0 {
+            continue;
+        }
+        let kind = match p {
+            Pot::Deposit => EndingKind::SeizedByMerit,
+            Pot::Reward | Pot::Bounty => EndingKind::Split(split.clone()),
+        };
+        out.push(find(k, p, &kind));
+    }
+    Decision::Settled(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExactSettlement {
+    pub deposit: Vec<(u64, ScriptBuf)>,
+    pub reward: Vec<(u64, ScriptBuf)>,
+    pub bounty: Vec<(u64, ScriptBuf)>,
+    pub merged: Vec<(u64, ScriptBuf)>,
+}
+
+/// Computes exact integer-satoshi cooperative-close payouts across all three pots (§11.11, PR #63),
+/// with no 10%/20% bucket rounding and no Q4 halving (Q4 takes its separate bond fine).
+pub fn exact_cooperative_outputs(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    parties: &Parties,
+    ballots: &[Ballot],
+    zero: &[usize],
+) -> Option<ExactSettlement> {
+    if ballots.is_empty() || parties.responders.len() < k {
+        return None;
+    }
+    let of = k.max(ballots.len());
+    let n = of as f64;
+    if ballots.iter().any(|b| b.misuse) {
+        return None;
+    }
+    let mut classes = Vec::with_capacity(k);
+    for seat in 0..k {
+        let class_of = |b: &Ballot| {
+            b.acts
+                .iter()
+                .find(|a| a.seat as usize == seat)
+                .map(|a| a.class.clone())
+                .unwrap_or(Class::None)
+        };
+        let mut best: Option<(Class, usize)> = None;
+        for c in [Class::Intervention, Class::Documentation, Class::Present, Class::None] {
+            let cnt = ballots.iter().filter(|b| class_of(b) == c).count();
+            if best.as_ref().map(|b| cnt > b.1).unwrap_or(true) {
+                best = Some((c, cnt));
+            }
+        }
+        let (c, cnt) = best.unwrap();
+        if (cnt as f64) < SUPER * n {
+            return None;
+        }
+        classes.push(c);
+    }
+    let yes = ballots.iter().filter(|b| b.outcome_achieved).count() as f64;
+    let no = ballots.len() as f64 - yes;
+    let achieved = if yes >= SUPER * n {
+        true
+    } else if no >= SUPER * n {
+        false
+    } else {
+        return None;
+    };
+
+    let (nums, den) = exact_weight_ratios(&classes, zero, t.intervener_pct);
+    let anyone = nums.iter().any(|&w| w > 0);
+    let interveners = classes
+        .iter()
+        .enumerate()
+        .any(|(i, c)| !zero.contains(&i) && *c == Class::Intervention);
+    let present_nums: Vec<u64> = classes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if !zero.contains(&i) && *c == Class::Present {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+    let empty_present_den: u64 = present_nums.iter().sum();
+
+    let mut deposit = Vec::new();
+    let mut reward = Vec::new();
+    let mut bounty = Vec::new();
+
+    if pots[Pot::Deposit.index()] > 0 {
+        deposit.push((pots[Pot::Deposit.index()], parties.caller.clone()));
+    }
+    let r_val = pots[Pot::Reward.index()];
+    if r_val > 0 {
+        if achieved && interveners && den > 0 {
+            reward = exact_outputs(r_val, &nums, den, &parties.responders[..k]);
+        } else if interveners && den > 0 {
+            let mut paid = r_val * parties.good_faith_pct / 100;
+            if r_val - paid < DUST {
+                paid = r_val;
+            } else if paid < DUST {
+                paid = 0;
+            }
+            if paid > 0 {
+                reward = exact_outputs(paid, &nums, den, &parties.responders[..k]);
+            }
+            if r_val - paid > 0 {
+                reward.push((r_val - paid, parties.caller.clone()));
+            }
+        } else {
+            reward.push((r_val, parties.caller.clone()));
+        }
+    }
+    let b_val = pots[Pot::Bounty.index()];
+    if b_val > 0 {
+        if anyone && den > 0 {
+            bounty = exact_outputs(b_val, &nums, den, &parties.responders[..k]);
+        } else if !achieved && empty_present_den > 0 {
+            bounty = exact_outputs(b_val, &present_nums, empty_present_den, &parties.responders[..k]);
+        } else {
+            bounty.push((b_val, parties.caller.clone()));
+        }
+    }
+
+    let mut all = Vec::new();
+    all.extend(deposit.iter().cloned());
+    all.extend(reward.iter().cloned());
+    all.extend(bounty.iter().cloned());
+    let merged = merge_outputs(all);
+    Some(ExactSettlement {
+        deposit,
+        reward,
+        bounty,
+        merged,
+    })
+}
+
+fn decide_of(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    ballots: &[Ballot],
+    of: usize,
+    zero: &[usize],
+    fallback_seed: Option<(&str, &str)>,
+) -> Decision {
     if ballots.is_empty() {
         return Decision::Escalate("no ballots".into());
     }
@@ -162,7 +478,12 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
         })
         .collect();
     let units = 100 / step_for(k);
-    let v = buckets(&weights, units);
+    let (nums, den) = exact_weight_ratios(&classes, zero, t.intervener_pct);
+    let v = if let Some((bh, cid)) = fallback_seed {
+        buckets_systematic(&nums, den, units, bh, cid)
+    } else {
+        buckets(&weights, units)
+    };
     let anyone = interveners + documenters > 0.0;
     // Empty scene ("no threat found", §11.5, PR #50): when no threat existed for anyone to act on
     // or document (interveners == 0, documenters == 0, !achieved), seated units that arrived
@@ -176,10 +497,16 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
         .collect();
     let empty_scene_split = if !anyone && !achieved && !present_seats.is_empty() {
         let mut pw = vec![0.0; k];
+        let mut pn = vec![0u64; k];
         for &i in &present_seats {
             pw[i] = 1.0;
+            pn[i] = 1;
         }
-        Some(buckets(&pw, units))
+        Some(if let Some((bh, cid)) = fallback_seed {
+            buckets_systematic(&pn, present_seats.len() as u64, units, bh, cid)
+        } else {
+            buckets(&pw, units)
+        })
     } else {
         None
     };
@@ -209,17 +536,28 @@ fn decide_of(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot], of: usi
 /// after seating, the arrival bounty (`Pot::Bounty`, pot[2]) is split equally among `eligible_seats`
 /// (seated units en route or on scene). `Pot::Reward` (outcome reward) and `Pot::Deposit` ALWAYS
 /// return to the caller.
-pub fn decide_cancel(k: usize, pots: [u64; 3], eligible_seats: &[usize]) -> Decision {
+pub fn decide_cancel_with_seed(
+    k: usize,
+    pots: [u64; 3],
+    eligible_seats: &[usize],
+    fallback_seed: Option<(&str, &str)>,
+) -> Decision {
     let units = 100 / step_for(k);
     let mut w = vec![0.0; k];
-    let mut any = false;
+    let mut n = vec![0u64; k];
+    let mut any = 0u64;
     for &i in eligible_seats {
         if i < k {
             w[i] = 1.0;
-            any = true;
+            n[i] = 1;
+            any += 1;
         }
     }
-    let v = buckets(&w, units);
+    let v = if let Some((bh, cid)) = fallback_seed {
+        buckets_systematic(&n, any.max(1), units, bh, cid)
+    } else {
+        buckets(&w, units)
+    };
     let mut out = Vec::new();
     for p in Pot::ALL {
         if pots[p.index()] == 0 {
@@ -227,12 +565,16 @@ pub fn decide_cancel(k: usize, pots: [u64; 3], eligible_seats: &[usize]) -> Deci
         }
         let kind = match p {
             Pot::Deposit | Pot::Reward => EndingKind::ToCaller,
-            Pot::Bounty if any => EndingKind::Split(v.clone()),
+            Pot::Bounty if any > 0 => EndingKind::Split(v.clone()),
             Pot::Bounty => EndingKind::ToCaller,
         };
         out.push(find(k, p, &kind));
     }
     Decision::Settled(out)
+}
+
+pub fn decide_cancel(k: usize, pots: [u64; 3], eligible_seats: &[usize]) -> Decision {
+    decide_cancel_with_seed(k, pots, eligible_seats, None)
 }
 
 /// Deemed consent with an unpaid dissent (§9, "a dissent pays to be heard"): the window closed and
@@ -259,7 +601,7 @@ pub fn decide_unpaid_dissent(k: usize, pots: [u64; 3], t: &Template, ballots: &[
     if 3 * best.len() < 2 * k {
         return first;
     }
-    decide_of(k, pots, t, &best, best.len(), &[])
+    decide_of(k, pots, t, &best, best.len(), &[], None)
 }
 
 /// A panel's ruling (§10.5, §12), as opposed to the attendees' ballots: one verdict decides. A ruling
@@ -267,39 +609,7 @@ pub fn decide_unpaid_dissent(k: usize, pots: [u64; 3], t: &Template, ballots: &[
 /// and the reward to the attendees too, by merit, equally if the ruling classes no one (review finding
 /// D-3: before, a misuse ruling could not settle and the case went to the refund, to the troll).
 pub fn decide_panel(k: usize, pots: [u64; 3], t: &Template, verdict: &Ballot) -> Decision {
-    // a panel's fault findings decide: the seat at fault loses its share (its bond is forfeited at
-    // the finding's severity apart from the pots, §11.8)
-    let zero: Vec<usize> = crate::arb::canon_faults(verdict).iter().map(|f| f.seat as usize).collect();
-    if !verdict.misuse {
-        return decide_of(k, pots, t, std::slice::from_ref(verdict), 1, &zero);
-    }
-    let mut plain = verdict.clone();
-    plain.misuse = false;
-    plain.outcome_achieved = true;
-    let Decision::Settled(base) = decide_of(k, pots, t, std::slice::from_ref(&plain), 1, &zero) else {
-        return Decision::Escalate("misuse ruling without a split".into());
-    };
-    // the split the bounty takes under the panel's classes, or equal shares among the seats
-    let units = 100 / step_for(k);
-    let split = base
-        .iter()
-        .find_map(|e| match (&e.pot, &e.kind) {
-            (Pot::Bounty, EndingKind::Split(v)) => Some(v.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| buckets(&vec![1.0; k], units));
-    let mut out = Vec::new();
-    for p in Pot::ALL {
-        if pots[p.index()] == 0 {
-            continue;
-        }
-        let kind = match p {
-            Pot::Deposit => EndingKind::SeizedByMerit,
-            Pot::Reward | Pot::Bounty => EndingKind::Split(split.clone()),
-        };
-        out.push(find(k, p, &kind));
-    }
-    Decision::Settled(out)
+    decide_panel_with_seed(k, pots, t, verdict, None)
 }
 
 #[cfg(test)]
@@ -339,7 +649,7 @@ mod tests {
                 })
                 .collect(),
             outcome_achieved: ok,
-            misuse: false, faults: vec![],
+            misuse: false, faults: vec![], q4_faults: vec![],
         }
     }
 
@@ -402,7 +712,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
         };
-        let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![] };
+        let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![], q4_faults: vec![] };
         let Decision::Settled(ends) = decide_panel(3, t.pots, &t, &v) else {
             panic!("a misuse ruling must settle");
         };
@@ -430,11 +740,20 @@ mod tests {
         assert_eq!((f.seat, f.severity), (0, Severity::Lapse));
         assert!(matches!(decide(3, [1, 1, 1], &t(), &[acc.clone(), lapse, b.clone()]), Decision::Escalate(m) if m.contains("misconduct")));
         assert_eq!(misconduct_trigger(3, &[acc.clone(), acc.clone(), b]).unwrap().severity, Severity::Misconduct);
-        // two seats: the one other than the accused is the two thirds
+        // two seats: a lone accuser NEVER triggers an automatic panel (needs >= 2 accusers AND 2/3, PR #63)
         let b2 = ballot(&[Intervention, Intervention], true);
         let mut a2 = b2.clone();
         a2.faults = vec![Fault { seat: 1, severity: Severity::Misconduct, harmed: Some(0) }];
-        assert!(matches!(decide(2, [1, 1, 1], &t(), &[a2, b2]), Decision::Escalate(m) if m.contains("misconduct")));
+        assert!(misconduct_trigger(2, &[a2.clone(), b2.clone()]).is_none());
+        assert!(matches!(decide(2, [1, 1, 1], &t(), &[a2, b2]), Decision::Settled(_)));
+        // four seats: two accusers out of 3 non-accused seats (2 >= 2 and 2 >= 2/3 * 3) DOES trigger
+        let b4 = ballot(&[Intervention, Intervention, Intervention, Documentation], true);
+        let mut a4 = b4.clone();
+        a4.faults = vec![Fault { seat: 3, severity: Severity::Lapse, harmed: Option::None }];
+        assert_eq!(
+            misconduct_trigger(4, &[a4.clone(), a4, b4.clone(), b4]).unwrap().seat,
+            3
+        );
     }
 
     #[test]
@@ -475,7 +794,7 @@ mod tests {
         let honest = Ballot {
             acts: vec![act(0, Class::Intervention), act(1, Class::Documentation), act(2, Class::Documentation)],
             outcome_achieved: true,
-            misuse: false, faults: vec![],
+            misuse: false, faults: vec![], q4_faults: vec![],
         };
         let mut dissent = honest.clone();
         dissent.acts[0].class = Class::None;
@@ -516,6 +835,7 @@ mod tests {
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let present = decide(2, t.pots, &t, &[with(Class::Present), with(Class::Present)]);
         let none = decide(2, t.pots, &t, &[with(Class::None), with(Class::None)]);
@@ -567,6 +887,7 @@ mod tests {
             outcome_achieved: false,
             misuse: false,
             faults: vec![],
+            q4_faults: vec![],
         };
         let Decision::Settled(empty_ends) = decide(2, t.pots, &t, &[empty_ballot.clone(), empty_ballot]) else {
             panic!("empty scene should settle");
@@ -574,5 +895,60 @@ mod tests {
         assert_eq!(empty_ends[0].kind, EndingKind::ToCaller); // Deposit
         assert_eq!(empty_ends[1].kind, EndingKind::ToCaller); // Reward NEVER paid on empty scene
         assert!(matches!(empty_ends[2].kind, EndingKind::Split(ref v) if v[0] == v[1] && v[0] > 0));
+    }
+
+    #[test]
+    fn systematic_draw_exact_integer_bounds_and_solo_q4_gets_full_bounty() {
+        let spk = |b: u8| {
+            ScriptBuf::from_bytes(vec![0x51, 0x20].into_iter().chain([b; 32]).collect())
+        };
+        // 3 equal weights into 10 buckets => exact share is 3.333... each -> every seat is 3 or 4, summing to 10.
+        let mut counts_seat0_four = 0usize;
+        let mut counts_seat1_four = 0usize;
+        let mut counts_seat2_four = 0usize;
+        for s in 0..300usize {
+            let bh = format!("{s:064x}");
+            let v = buckets_systematic(&[1, 1, 1], 3, 10, &bh, "case-sys");
+            assert_eq!(v.iter().sum::<u32>(), 10);
+            assert!(v.iter().all(|&x| x == 3 || x == 4));
+            assert_eq!(buckets_systematic(&[1, 1, 1], 3, 10, &bh, "case-sys"), v);
+            counts_seat0_four += usize::from(v[0] == 4);
+            counts_seat1_four += usize::from(v[1] == 4);
+            counts_seat2_four += usize::from(v[2] == 4);
+        }
+        // Each seat must win the leftover ~1/3 of the time (never seat-order deterministic!).
+        assert!(counts_seat0_four > 60 && counts_seat1_four > 60 && counts_seat2_four > 60);
+
+        // Solo responder with Q4 fault STILL receives 100% of the bounty (fine comes from bond, not halving).
+        let mut b1 = ballot(&[Class::Intervention], true);
+        b1.q4_faults = vec![0];
+        let mut tmpl = t();
+        tmpl.max_signers = 1;
+        let parties = Parties {
+            caller: spk(0),
+            responders: vec![spk(1)],
+            merit: vec![1],
+            good_faith_pct: 50,
+        };
+        let exact = exact_cooperative_outputs(1, [50_000, 100_000, 200_000], &tmpl, &parties, &[b1.clone()], &[]).unwrap();
+        assert_eq!(exact.bounty, vec![(200_000, spk(1))]);
+        assert_eq!(exact.reward, vec![(100_000, spk(1))]);
+        let Decision::Settled(ends) = decide_with_seed(1, [50_000, 100_000, 200_000], &tmpl, &[b1], Some(("00".repeat(32).as_str(), "c"))) else {
+            panic!("solo Q4 settles without halving");
+        };
+        assert_eq!(ends[2].label, "split (10,)");
+
+        // Exact cooperative close pays non-bucket shares across 3 responders without rounding!
+        let b3 = ballot(&[Class::Intervention, Class::Intervention, Class::Documentation], true);
+        let p3 = Parties {
+            caller: spk(0),
+            responders: vec![spk(1), spk(2), spk(3)],
+            merit: vec![1, 1, 1],
+            good_faith_pct: 50,
+        };
+        let ex3 = exact_cooperative_outputs(3, [10_000, 100_000, 200_000], &t(), &p3, &[b3.clone(), b3.clone(), b3], &[]).unwrap();
+        // 70% split across two interveners = 35% each (70_000 of 200_000, vs 40% bucket = 80_000); documenter gets 30% (60_000)
+        assert_eq!(ex3.bounty, vec![(70_000, spk(1)), (70_000, spk(2)), (60_000, spk(3))]);
+        assert_eq!(ex3.merged.iter().map(|x| x.0).sum::<u64>(), 310_000);
     }
 }

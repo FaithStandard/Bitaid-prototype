@@ -871,8 +871,6 @@ echo "BITAID_NODE_BUILT"
         default_policy = {
             "cosign_mode": "auto_within_limits",
             "caller_key_policy": "2of3",  # single | 2of2 | 2of3
-            "twofa_tier": "none",  # none | nfc | hww (applied at roster co-sign, never Accept)
-            "twofa_pubkey": "",  # independent 64-hex x-only BIP-340 pubkey when 2FA is active
             "max_open_cases": 1,
             "max_24h_noshow_sats": 1000000,
             "min_offer_sats": 0,
@@ -899,27 +897,12 @@ echo "BITAID_NODE_BUILT"
             mode = str(body.get("cosign_mode", "auto_within_limits"))
             if mode not in ("auto_within_limits", "manual_confirm"):
                 mode = "auto_within_limits"
-            twofa = str(body.get("twofa_tier", "none")).strip().lower()
-            if twofa not in ("none", "nfc", "hww"):
-                twofa = "none"
-            twofa_pk = str(body.get("twofa_pubkey", "")).strip().lower()
-            if twofa_pk:
-                if not re.fullmatch(r"[0-9a-f]{64}", twofa_pk):
-                    return False, "2FA public key must be a 64-character hex BIP-340 x-only pubkey", {}
-                rc_k, out_k = self._run_sh(
-                    'cat "$HOME/.bitaid-home/core.pub" "$HOME/.bitaid-home/own.keys" 2>/dev/null || true',
-                    timeout=5,
-                )
-                if rc_k == 0 and any(ln.strip().lower() == twofa_pk for ln in out_k.splitlines() if ln.strip()):
-                    return False, "2FA public key must be independent — do not reuse your phone or Home Node key", {}
             ckp = str(body.get("caller_key_policy", "2of3")).strip().lower()
             if ckp not in ("single", "2of2", "2of3"):
                 ckp = "2of3"
             policy = {
                 "cosign_mode": mode,
                 "caller_key_policy": ckp,
-                "twofa_tier": twofa,
-                "twofa_pubkey": twofa_pk,
                 "max_open_cases": max(1, min(int(body.get("max_open_cases", 1)), 10)),
                 "max_24h_noshow_sats": max(10000, min(int(body.get("max_24h_noshow_sats", 1000000)), 500_000_000)),
                 "min_offer_sats": max(0, min(int(body.get("min_offer_sats", 0)), 100_000_000)),

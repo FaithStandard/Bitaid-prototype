@@ -24,11 +24,10 @@ fn main() {
     let secp = Secp256k1::new();
     let mut rep = Report(0, 0);
     let (n, t) = (7u16, 4usize);
-    let members: Vec<u16> = (1..=n).collect();
     let keys = keygen::run_local(n, t as u16);
     let q = keys[0].pool_key();
     let qx = XOnlyPublicKey::from_slice(&keys[0].xonly()).unwrap();
-    let (views, _) = nonces::run_local(&members, t as u16, 3, 1, None);
+    let (views, _) = nonces::run_local(&keys, t as u16, 3, 1, None);
     let mut views: BTreeMap<u16, nonces::Batch> = views.into_iter().map(|v| (v.me, v)).collect();
     rep.check(
         "Pool key by DKG (7 members, threshold 4) and a batch of jointly generated nonces",
