@@ -20,7 +20,6 @@ fn spk(b: u8) -> ScriptBuf {
 #[test]
 fn pool_end_to_end() {
     let (n, t) = (7u16, 4usize);
-    let members: Vec<u16> = (1..=n).collect();
     // ---------------------------------------------------------------- key
     let keys = keygen::run_local(n, t as u16);
     let q = keys[0].pool_key();
@@ -31,7 +30,7 @@ fn pool_end_to_end() {
     let q_even = if q.has_even_y() { q } else { -q };
 
     // ---------------------------------------------------------------- nonce batch, member 5 deals a bad share
-    let (views, qualified) = nonces::run_local(&members, t as u16, 6, 1, Some(5));
+    let (views, qualified) = nonces::run_local(&keys, t as u16, 6, 1, Some(5));
     assert!(
         !qualified.contains(&5) && qualified.len() == 6,
         "the cheating dealer is disqualified"

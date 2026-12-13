@@ -124,7 +124,7 @@ fn main() {
     log(&format!("pool key {}", hex::encode(key.xonly())));
 
     // ---------------------------------------------------------------- nonce batch
-    let dealer = nonces::Dealer::new(me, batch_size, t);
+    let dealer = nonces::Dealer::new(me, &key.attest_share(), 1, batch_size, t);
     c.send(&Msg::NonceCommit {
         c: dealer.commitments(1),
     });
