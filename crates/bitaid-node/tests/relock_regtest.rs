@@ -364,6 +364,9 @@ fn setup_closed_responder_case(
         archivists: vec![h32(arch_kp)],
         caller_musig: caller_musig_hex.clone(),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -381,6 +384,9 @@ fn setup_closed_responder_case(
         archivists: vec![h32(arch_kp)],
         caller_musig: caller_musig_hex.clone(),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
 
     // Spend funding into incident tx on regtest!

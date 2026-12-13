@@ -704,6 +704,7 @@ pub fn format_ballot_words(ballot: &Ballot) -> String {
                 let sw = match s {
                     Severity::Lapse => "lapse",
                     Severity::Misconduct => "misconduct",
+                    Severity::GrossNegligence => "gross-negligence",
                     Severity::Bannable => "bannable",
                 };
                 seat_s.push('+');
@@ -717,6 +718,7 @@ pub fn format_ballot_words(ballot: &Ballot) -> String {
             let sw = match f.severity {
                 Severity::Lapse => "lapse",
                 Severity::Misconduct => "misconduct",
+                Severity::GrossNegligence => "gross-negligence",
                 Severity::Bannable => "bannable",
             };
             parts.push(format!("R{}:{sw}", f.seat as usize + 1));

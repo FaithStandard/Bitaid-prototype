@@ -433,6 +433,9 @@ fn setup_responder_case(
         archivists: vec![h32(arch_kp)],
         caller_musig: caller_musig_hex.clone(),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -450,6 +453,9 @@ fn setup_responder_case(
         archivists: vec![h32(arch_kp)],
         caller_musig: caller_musig_hex,
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
 
     let mut inc_signed = inc_tx;

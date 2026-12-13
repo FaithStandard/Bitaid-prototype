@@ -191,6 +191,8 @@ pub enum Severity {
     Lapse,
     /// the whole bond and layer 0
     Misconduct,
+    /// gross negligence (C2.1 Q6, panel-only): 100% of bond and layer 0, labor reset to 0, not excluded
+    GrossNegligence,
     /// the whole bond and layer 0, and exclusion
     Bannable,
 }
@@ -469,6 +471,14 @@ pub enum Msg {
         /// gossip reordering (§5.2, PR #48)
         #[serde(default)]
         dropped_releases: Vec<String>,
+        /// Optional PR #64 split-pot slice count (`10` or `20`) and distinct per-slice oracle nonces
+        /// for Reward and Bounty pots (never reusing the 3 top-level `oracle_nonces`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pot_slices: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slice_nonces_reward: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slice_nonces_bounty: Vec<String>,
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:
@@ -494,6 +504,24 @@ pub enum Msg {
         partials: Vec<String>,
         /// a hash of the nonces this signer signed with, every signer's in order: views that differ
         /// mean a signer sent different nonces to different parties, and the log shows which
+        #[serde(default)]
+        seen: String,
+    },
+    /// Interactive MuSig2 cooperative close round 1 (PR #64, exact shared outputs in one tx).
+    CoopCloseNonces {
+        case_id: Hex32,
+        set_version: u32,
+        outs_hash: String,
+        signer: u8,
+        nonces: Vec<String>,
+    },
+    /// Interactive MuSig2 cooperative close round 2: partial signatures bound to `outs_hash`.
+    CoopClosePartials {
+        case_id: Hex32,
+        set_version: u32,
+        outs_hash: String,
+        signer: u8,
+        partials: Vec<String>,
         #[serde(default)]
         seen: String,
     },
@@ -1221,6 +1249,8 @@ impl Msg {
             Msg::RosterAck { .. } => "roster-ack",
             Msg::SigNonces { .. } => "sig-nonces",
             Msg::SigPartials { .. } => "sig-partials",
+            Msg::CoopCloseNonces { .. } => "coop-close-nonces",
+            Msg::CoopClosePartials { .. } => "coop-close-partials",
             Msg::CosignRequest { .. } => "cosign-request",
             Msg::PoolCommit { .. } => "pool-commit",
             Msg::PoolPackage { .. } => "pool-package",
@@ -1307,6 +1337,8 @@ impl Msg {
             | Msg::RosterAck { case_id, .. }
             | Msg::SigNonces { case_id, .. }
             | Msg::SigPartials { case_id, .. }
+            | Msg::CoopCloseNonces { case_id, .. }
+            | Msg::CoopClosePartials { case_id, .. }
             | Msg::CosignRequest { case_id, .. }
             | Msg::PoolCommit { case_id, .. }
             | Msg::PoolPackage { case_id, .. }

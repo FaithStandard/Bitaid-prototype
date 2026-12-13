@@ -18,6 +18,9 @@ pub const RELEASE_WINDOW_CASES: usize = 20;
 pub const FREE_RELEASES_IN_WINDOW: usize = 2;
 /// Cooldown length (in blocks, ~24 h on mainnet) after a 2nd silent no-show or release-cap breach.
 pub const NOSHOW_COOLDOWN_BLOCKS: u32 = 144;
+/// Base cooldown length (in blocks, ~7 days on mainnet) after a 3rd honest Q4=False finding
+/// within the rolling 20-case window (doubling on each further Q4=False, PR #68).
+pub const Q4_BASE_COOLDOWN_BLOCKS: u32 = 1_008;
 /// Minimum deadline grace margin in seconds (5 minutes) on top of claimed ETA.
 pub const MIN_DEADLINE_MARGIN_SECS: u32 = 300;
 
@@ -166,6 +169,8 @@ pub fn rank_seats(
 pub enum SettledSeatOutcome {
     /// Responder arrived and had Q1 attendance attested (or arbitration excused force majeure).
     AttendedOrExcused,
+    /// Non-malicious C2.1 Q4=False failure: unpaid, zero labor credit, standing recurrence ladder (PR #68).
+    Q4Fault,
     /// Responder logged `Release` before its seat deadline (plus block-spacing grace).
     TimelyRelease,
     /// Seated in final roster, no timely `Release`, Q1 not attested, and not excused.
@@ -186,10 +191,25 @@ pub struct ResponderStanding {
     recent: VecDeque<(u32, SettledSeatOutcome)>,
     cooldown_until: u32,
     suspended: bool,
+    total_q4_faults: u32,
 }
 
 impl ResponderStanding {
+    pub fn q4_faults_in_window(&self) -> usize {
+        self.recent
+            .iter()
+            .filter(|(_, o)| *o == SettledSeatOutcome::Q4Fault)
+            .count()
+    }
+
+    pub fn total_q4_faults(&self) -> u32 {
+        self.total_q4_faults
+    }
+
     pub fn record(&mut self, settled_height: u32, outcome: SettledSeatOutcome) {
+        if outcome == SettledSeatOutcome::Q4Fault {
+            self.total_q4_faults = self.total_q4_faults.saturating_add(1);
+        }
         self.recent.push_back((settled_height, outcome));
         while self.recent.len() > RELEASE_WINDOW_CASES {
             self.recent.pop_front();
@@ -204,6 +224,7 @@ impl ResponderStanding {
             .iter()
             .filter(|(_, o)| *o == SettledSeatOutcome::TimelyRelease)
             .count();
+        let q4_win = self.q4_faults_in_window();
 
         if silent_strikes >= 3 {
             self.suspended = true;
@@ -211,6 +232,13 @@ impl ResponderStanding {
             self.cooldown_until = self
                 .cooldown_until
                 .max(settled_height.saturating_add(NOSHOW_COOLDOWN_BLOCKS));
+        }
+        if q4_win >= 3 {
+            let mult = 1u32 << (q4_win - 3).min(10);
+            let blocks = Q4_BASE_COOLDOWN_BLOCKS.saturating_mul(mult);
+            self.cooldown_until = self
+                .cooldown_until
+                .max(settled_height.saturating_add(blocks));
         }
     }
 
@@ -225,7 +253,7 @@ impl ResponderStanding {
             .recent
             .iter()
             .any(|(_, o)| *o == SettledSeatOutcome::SilentNoShow);
-        if has_strike {
+        if has_strike || self.q4_faults_in_window() >= 2 {
             StandingStatus::Demoted
         } else {
             StandingStatus::Clean
@@ -528,8 +556,35 @@ pub fn replay_responder_standings(
             } else {
                 5 * (attended_votes + present_votes) >= 4 * final_seats.len()
             };
+            let q4_votes = ballots
+                .iter()
+                .filter(|b| b.q4_faults.contains(&(seat_idx as u8)))
+                .count();
+            let q4_at_fault = if is_panel {
+                2 * q4_votes > ballots.len()
+            } else {
+                5 * q4_votes >= 4 * final_seats.len()
+            };
+            // Panel-only C2.1 Q6 GrossNegligence finding: resets labor standing to zero (never suspended).
+            let gross_q6 = is_panel
+                && 2 * ballots
+                    .iter()
+                    .filter(|b| {
+                        b.faults.iter().any(|f| {
+                            f.seat as usize == seat_idx
+                                && f.severity == crate::wire::Severity::GrossNegligence
+                        })
+                    })
+                    .count()
+                    > ballots.len();
             let entry = out.entry(pk.clone()).or_default();
-            if attended {
+            if gross_q6 {
+                entry.0 = 0;
+                entry.1.record(settled_h, SettledSeatOutcome::AttendedOrExcused);
+            } else if q4_at_fault {
+                // PR #68: honest Q4=False earns zero labor credit and enters the standing recurrence ladder.
+                entry.1.record(settled_h, SettledSeatOutcome::Q4Fault);
+            } else if attended {
                 // Ballots settled a real threat: earn +1 Labor Score
                 entry.0 = entry.0.saturating_add(1);
                 entry
@@ -667,6 +722,33 @@ pub fn replay_exact_labor(
                 clears(f_votes)
             })
             .collect();
+        let q4_seats: Vec<usize> = (0..final_seats.len())
+            .filter(|&seat_idx| {
+                let q4_votes = ballots
+                    .iter()
+                    .filter(|b| b.q4_faults.contains(&(seat_idx as u8)))
+                    .count();
+                clears(q4_votes)
+            })
+            .collect();
+        let gross_q6_seats: Vec<usize> = if is_panel {
+            (0..final_seats.len())
+                .filter(|&seat_idx| {
+                    let q6_votes = ballots
+                        .iter()
+                        .filter(|b| {
+                            b.faults.iter().any(|f| {
+                                f.seat as usize == seat_idx
+                                    && f.severity == crate::wire::Severity::GrossNegligence
+                            })
+                        })
+                        .count();
+                    clears(q6_votes)
+                })
+                .collect()
+        } else {
+            vec![]
+        };
 
         let intervener_pct = acc
             .template
@@ -674,10 +756,18 @@ pub fn replay_exact_labor(
             .map(|t| t.intervener_pct)
             .unwrap_or(70);
         let (nums, den) = crate::settle::exact_weight_ratios(&classes, &zero, intervener_pct);
-        if den == 0 {
-            continue;
-        }
         for (seat_idx, pk) in final_seats.iter().enumerate() {
+            if gross_q6_seats.contains(&seat_idx) {
+                let summary = out.entry(pk.clone()).or_default();
+                summary.entries.clear();
+                summary.total_exact_share = 0.0;
+                summary.successful_count = 0;
+                summary.failed_attempt_count = 0;
+                continue;
+            }
+            if den == 0 || q4_seats.contains(&seat_idx) {
+                continue;
+            }
             let num = nums[seat_idx];
             if num == 0 {
                 continue;
@@ -814,6 +904,9 @@ mod tests {
             archivists: vec![],
             caller_musig: String::new(),
             dropped_releases: vec![],
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
         };
         let ballot_case1 = Ballot {
             acts: vec![
@@ -966,9 +1059,12 @@ mod tests {
             archivists: vec![],
             caller_musig: String::new(),
             dropped_releases: vec![],
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
         };
         // Case 1: 1 Intervener + 2 Documenters at 70% -> 7/10 and 3/20 (0.15, never 10%-rounded),
-        // with genuine failed intervention attempt (outcome_achieved: false) & Q4 fault preserved!
+        // with genuine failed intervention attempt (outcome_achieved: false, Q4=True).
         let b_fail = Ballot {
             acts: vec![
                 Act { seat: 0, class: Class::Intervention, footage: None },
@@ -978,9 +1074,21 @@ mod tests {
             outcome_achieved: false,
             misuse: false,
             faults: vec![],
-            q4_faults: vec![0],
+            q4_faults: vec![],
         };
         // Case 2: Cancel without deciding ballot -> 0 exact labor share.
+        // Case 3: r1 takes Q4=False -> earns 0 labor share; r0 & r2 keep exact shares without gain.
+        let b_q4 = Ballot {
+            acts: vec![
+                Act { seat: 0, class: Class::Intervention, footage: None },
+                Act { seat: 1, class: Class::Documentation, footage: None },
+                Act { seat: 2, class: Class::Documentation, footage: None },
+            ],
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![1],
+        };
         let history = vec![
             env(10, "caller", mk_alert("c1")),
             env(11, "caller", mk_roster("c1", vec!["r0", "r1", "r2"])),
@@ -990,20 +1098,135 @@ mod tests {
             env(30, "caller", mk_alert("c_cancel")),
             env(31, "caller", mk_roster("c_cancel", vec!["r0"])),
             env(32, "caller", Msg::Cancel { case_id: "c_cancel".into(), at_height: 32, reason: "ok".into() }),
+            env(40, "caller", mk_alert("c_q4")),
+            env(41, "caller", mk_roster("c_q4", vec!["r0", "r1", "r2"])),
+            env(50, "r0", Msg::BallotReveal { case_id: "c_q4".into(), ballot: b_q4.clone(), salt: "44".repeat(32) }),
+            env(50, "r1", Msg::BallotReveal { case_id: "c_q4".into(), ballot: b_q4.clone(), salt: "55".repeat(32) }),
+            env(50, "r2", Msg::BallotReveal { case_id: "c_q4".into(), ballot: b_q4, salt: "66".repeat(32) }),
         ];
 
         let exact = replay_exact_labor(&history);
         let s0 = &exact["r0"];
-        assert_eq!(s0.entries.len(), 1);
+        assert_eq!(s0.entries.len(), 2);
         assert_eq!((s0.entries[0].share_num, s0.entries[0].share_den), (7, 10));
         assert!(!s0.entries[0].outcome_achieved);
         assert_eq!(s0.successful_count, 0);
-        assert_eq!(s0.failed_attempt_count, 1);
+        assert_eq!(s0.failed_attempt_count, 2);
 
+        // r1 earned 3/20 in c1 and 0 in c_q4 (Q4=False earns no labor; total stays 0.15)
         let s1 = &exact["r1"];
+        assert_eq!(s1.entries.len(), 1);
         assert_eq!((s1.entries[0].share_num, s1.entries[0].share_den), (3, 20));
         assert!((s1.total_exact_share - 0.15).abs() < 1e-12);
+        // r2 keeps 3/20 in c_q4 (does NOT capture r1's share)
         let s2 = &exact["r2"];
-        assert_eq!((s2.entries[0].share_num, s2.entries[0].share_den), (3, 20));
+        assert_eq!(s2.entries.len(), 2);
+        assert_eq!((s2.entries[1].share_num, s2.entries[1].share_den), (3, 20));
+    }
+
+    #[test]
+    fn q4_standing_recurrence_ladder_and_q6_labor_reset() {
+        let mut st = ResponderStanding::default();
+        // 1st Q4=False: publicly recorded, still Clean.
+        st.record(100, SettledSeatOutcome::Q4Fault);
+        assert_eq!(st.total_q4_faults(), 1);
+        assert_eq!(st.q4_faults_in_window(), 1);
+        assert_eq!(st.status_at(105), StandingStatus::Clean);
+
+        // 2nd Q4=False in 20-case window: Demoted behind clean responders.
+        st.record(120, SettledSeatOutcome::Q4Fault);
+        assert_eq!(st.q4_faults_in_window(), 2);
+        assert_eq!(st.status_at(125), StandingStatus::Demoted);
+
+        // 3rd Q4=False: 1,008-block cooldown.
+        st.record(150, SettledSeatOutcome::Q4Fault);
+        assert_eq!(st.status_at(150 + Q4_BASE_COOLDOWN_BLOCKS - 1), StandingStatus::CooldownUntil(150 + Q4_BASE_COOLDOWN_BLOCKS));
+        assert_eq!(st.status_at(150 + Q4_BASE_COOLDOWN_BLOCKS), StandingStatus::Demoted);
+
+        // 4th Q4=False: doubles to 2,016-block cooldown.
+        st.record(1_300, SettledSeatOutcome::Q4Fault);
+        assert_eq!(st.status_at(1_300 + 2 * Q4_BASE_COOLDOWN_BLOCKS - 1), StandingStatus::CooldownUntil(1_300 + 2 * Q4_BASE_COOLDOWN_BLOCKS));
+
+        // Panel Q6 GrossNegligence resets prior accumulated labor_score & exact labor to 0 without exclusion.
+        use crate::wire::{Act, Ballot, Class, Envelope, Fault, Msg, Severity, Template};
+        let env = |h: u32, sender: &str, msg: Msg| Envelope {
+            v: 1,
+            sender: sender.into(),
+            height: h,
+            msg,
+        };
+        let b_clean = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+        };
+        let b_q6 = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![Fault { seat: 0, severity: Severity::GrossNegligence, harmed: None }],
+            q4_faults: vec![0],
+        };
+        let tmpl = Template {
+            pots: [10_000, 100_000, 50_000],
+            intervener_pct: 70,
+            good_faith_pct: 50,
+            max_signers: 1,
+            joining_window: 10,
+            dispute_blocks: 3,
+            arb_fee: 10_000,
+            refund_delay: 200,
+            refund_xpub: String::new(),
+            commit_blocks: 6,
+            reveal_blocks: 3,
+            review_delay: 2,
+            review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
+            endpoint_blocks: 10,
+        };
+        let mk_alert = |cid: &str| Msg::Alert {
+            case_id: cid.into(),
+            cell: "872830828ffffff".into(),
+            registration: String::new(),
+            template: tmpl.clone(),
+            pre_trigger: "00".repeat(32),
+            place: String::new(),
+            sent_ms: 0,
+        };
+        let mk_roster = |cid: &str| Msg::Roster {
+            case_id: cid.into(),
+            set_version: 0,
+            seats: vec!["r0".into()],
+            musig_keys: vec![],
+            payout_spks: vec![],
+            oracle_nonces: vec![],
+            refund_height: 500,
+            incident_txid: "aa".repeat(32),
+            sealed_keys: vec![],
+            archivists: vec![],
+            caller_musig: String::new(),
+            dropped_releases: vec![],
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
+        };
+        let h = vec![
+            env(10, "c", mk_alert("win1")),
+            env(11, "c", mk_roster("win1")),
+            env(20, "r0", Msg::BallotReveal { case_id: "win1".into(), ballot: b_clean, salt: "11".repeat(32) }),
+            env(30, "c", mk_alert("bad_q6")),
+            env(31, "c", mk_roster("bad_q6")),
+            env(40, "a1", Msg::VerdictReveal { case_id: "bad_q6".into(), tier: 1, verdict: b_q6.clone(), salt: "22".repeat(32) }),
+            env(40, "a2", Msg::VerdictReveal { case_id: "bad_q6".into(), tier: 1, verdict: b_q6, salt: "33".repeat(32) }),
+        ];
+        let standings = replay_responder_standings(&h);
+        assert_eq!(standings["r0"].0, 0, "panel Q6 resets labor_score to 0");
+        assert_ne!(standings["r0"].1.status_at(50), StandingStatus::Suspended, "Q6 never excludes identity");
+        let exact = replay_exact_labor(&h);
+        assert_eq!(exact["r0"].total_exact_share, 0.0, "panel Q6 resets exact labor share to 0");
+        assert!(exact["r0"].entries.is_empty());
     }
 }

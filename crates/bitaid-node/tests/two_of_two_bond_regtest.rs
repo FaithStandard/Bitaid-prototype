@@ -370,6 +370,9 @@ fn setup_2of2_case(
         archivists: vec![h32(arch_kp)],
         caller_musig: caller_musig_hex.clone(),
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -387,6 +390,9 @@ fn setup_2of2_case(
         archivists: vec![h32(arch_kp)],
         caller_musig: caller_musig_hex,
         dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
     };
     let roster_raw = wire::sign(caller_kp, h_funded, roster_msg.clone());
     let roster_env = wire::verify(&roster_raw).unwrap();
@@ -753,9 +759,8 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         fx.bond_desc.fallback_height,
         fx.payout_spk.clone(),
     );
-    let ds = arb::attendee_forfeit_digests_for_roster(
+    let ds = arb::attendee_forfeit_digests_for_case(
         &fx.alerted,
-        fx.rostered.seats.len(),
         &bond_2of2,
         &xo(&oracle),
         arb::loser_fee(&fx.alerted),
@@ -858,9 +863,8 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         fx.bond_desc.fallback_height,
         fx.payout_spk.clone(),
     );
-    let ds = arb::attendee_forfeit_digests_for_roster(
+    let ds = arb::attendee_forfeit_digests_for_case(
         &fx.alerted,
-        fx.rostered.seats.len(),
         &bond_2of2,
         &xo(&oracle),
         arb::loser_fee(&fx.alerted),
