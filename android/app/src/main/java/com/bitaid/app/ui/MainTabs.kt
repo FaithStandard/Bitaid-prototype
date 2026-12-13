@@ -88,6 +88,7 @@ import com.bitaid.app.BallotPrompt
 import com.bitaid.app.BitaidDeviceAdminReceiver
 import com.bitaid.app.FiatDisplay
 import com.bitaid.app.FiatQuote
+import com.bitaid.app.NativeBridge
 import com.bitaid.app.NfcFido2Helper
 import com.bitaid.app.OfflineMapStore
 import com.bitaid.app.ServiceStatus
