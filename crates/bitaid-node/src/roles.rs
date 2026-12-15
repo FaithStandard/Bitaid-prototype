@@ -2034,6 +2034,19 @@ fn pool_member(mut n: Node) -> i32 {
             match decision {
                 Decision::Settled(ends) => {
                     for e in ends {
+                        // Appendix B.1: the parent of a protected distribution is released only once
+                        // its exact child is signed by the archivists and the oracle and replicated.
+                        // The node does not build that child yet, so it never attests a protected
+                        // parent: the pot waits for the cooperative close or the refund (interim,
+                        // review of de7e56f; `protected::verify_child_before_parent_release`).
+                        if e.kind == bitaid_core::endings::EndingKind::Protected {
+                            n.log(&format!(
+                                "not attesting {} \"{}\": no signed, replicated distribution child yet (B.1)",
+                                e.pot.name(),
+                                e.label
+                            ));
+                            continue;
+                        }
                         // built on the set-bound case id: it completes only this roster's payouts
                         let msg = e.message(&case::bound_id(a, r), r.set_version);
                         let index = assigned[&c][e.pot.index()] as usize;
