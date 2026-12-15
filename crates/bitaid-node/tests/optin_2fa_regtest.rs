@@ -840,6 +840,7 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let clean_ballot = Ballot {
         acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
@@ -848,6 +849,7 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         faults: vec![],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let commit_h = rt.rpc.height() + 1;
 

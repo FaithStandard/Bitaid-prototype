@@ -548,6 +548,7 @@ fn setup_responder_case(
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
+        disputed_items: vec![],
         };
         let caller_ballot = Ballot {
             acts: vec![Act {
@@ -560,6 +561,7 @@ fn setup_responder_case(
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
+        disputed_items: vec![],
         };
         let salt_r = [0x11u8; 32];
         let salt_c = [0x22u8; 32];
@@ -890,6 +892,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
         faults: vec![],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let mut reveals_in = Vec::new();
     let mut reveals_vec = Vec::new();

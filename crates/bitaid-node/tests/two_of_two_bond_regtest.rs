@@ -573,6 +573,7 @@ fn settle_tier1_fault_ruling(
         faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let mut reveals_in = Vec::new();
     let mut reveals_vec: Vec<(String, Ballot)> = Vec::new();
@@ -783,6 +784,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         faults: vec![],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let b_caller = Ballot {
         acts: vec![Act { seat: 0, class: Class::None, footage: None }],
@@ -791,6 +793,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         faults: vec![],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let s1 = [0x11u8; 32];
     let s2 = [0x22u8; 32];
@@ -888,6 +891,7 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         faults: vec![],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let b_caller = Ballot {
         acts: vec![Act { seat: 0, class: Class::None, footage: None }],
@@ -896,6 +900,7 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         faults: vec![],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     };
     let s1 = [0x31u8; 32];
     let s2 = [0x32u8; 32];

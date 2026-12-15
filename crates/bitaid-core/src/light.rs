@@ -404,6 +404,13 @@ impl HeaderChain {
         self.headers.get(idx)
     }
 
+    pub fn raw_header_at(&self, height: u32) -> Option<[u8; 80]> {
+        let h = self.header_at(height)?;
+        let mut out = Vec::with_capacity(80);
+        bitcoin::consensus::Encodable::consensus_encode(h, &mut out).ok()?;
+        out.try_into().ok()
+    }
+
     pub fn hash_at(&self, height: u32) -> Option<BlockHash> {
         let idx = height.checked_sub(self.start_height)? as usize;
         self.hashes.get(idx).copied()

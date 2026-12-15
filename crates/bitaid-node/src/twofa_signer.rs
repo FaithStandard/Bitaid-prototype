@@ -738,6 +738,7 @@ mod tests {
             }],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let salt = [9u8; 32];
         let vc_msg = Msg::VerdictCommit {
@@ -803,6 +804,7 @@ mod tests {
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let salt = [4u8; 32];
         let case_id = "ab".repeat(32);

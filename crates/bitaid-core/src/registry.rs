@@ -10,6 +10,7 @@ use bitcoin::consensus::encode::deserialize;
 use bitcoin::hashes::{sha256, sha256d, Hash, HashEngine};
 use bitcoin::secp256k1::{schnorr, Keypair, Message, Secp256k1, XOnlyPublicKey};
 use bitcoin::Transaction;
+use serde::{Deserialize, Serialize};
 
 /// SHA-256 of an ASCII tag followed by `data` (plain concatenation, as §5.1.1 specifies; not a
 /// BIP340 tagged hash).
@@ -182,7 +183,7 @@ pub fn verify_record<'a>(
 // ---------------------------------------------------------------------------------------------
 
 /// How the item was acquired (§5.1.1 "Acquisition evidence"), labelled separately from the item type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Acquisition {
     PurchaseReceipt = 1,
     BillOfSale = 2,
@@ -190,11 +191,33 @@ pub enum Acquisition {
     PriorPossessionOnly = 4,
 }
 
+impl Acquisition {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Acquisition::PurchaseReceipt),
+            2 => Some(Acquisition::BillOfSale),
+            3 => Some(Acquisition::SignedTransfer),
+            4 => Some(Acquisition::PriorPossessionOnly),
+            _ => None,
+        }
+    }
+}
+
 /// How the item is identified: a serial number, or several close photographs of distinguishing marks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarkType {
     Serial = 1,
     DistinguishingMarks = 2,
+}
+
+impl MarkType {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(MarkType::Serial),
+            2 => Some(MarkType::DistinguishingMarks),
+            _ => None,
+        }
+    }
 }
 
 /// `SHA256("bitaid-asset-file-v1" || file_id || role || salt || SHA256(original bytes))`, with the
@@ -257,6 +280,55 @@ impl Manifest {
         }
         Some(sign_record(RecordType::Manifest, &self.body()?, item))
     }
+
+    /// Parses a canonical length-delimited manifest body back into a [`Manifest`].
+    pub fn parse(body: &[u8]) -> Result<Self, RegistryError> {
+        let fields = split_fields(body).ok_or(RegistryError::WrongType)?;
+        if fields.len() < 6
+            || fields[0].len() != 1
+            || fields[3].len() != 1
+            || fields[4].len() != 1
+            || fields[5].len() != 4
+        {
+            return Err(RegistryError::WrongType);
+        }
+        let version = fields[0][0];
+        if version != 1 {
+            return Err(RegistryError::WrongType);
+        }
+        let item_key = XOnlyPublicKey::from_slice(fields[1]).map_err(|_| RegistryError::WrongType)?;
+        let salt: [u8; 32] = fields[2].try_into().map_err(|_| RegistryError::WrongType)?;
+        let acquisition = Acquisition::from_u8(fields[3][0]).ok_or(RegistryError::WrongType)?;
+        let mark = MarkType::from_u8(fields[4][0]).ok_or(RegistryError::WrongType)?;
+        let count = u32::from_le_bytes(fields[5].try_into().unwrap()) as usize;
+        if fields.len() != 6 + count * 3 {
+            return Err(RegistryError::WrongType);
+        }
+        let mut attachments = Vec::with_capacity(count);
+        for chunk in fields[6..].chunks_exact(3) {
+            let file_id = chunk[0].to_vec();
+            if attachments.last().is_some_and(|prev: &Attachment| prev.file_id >= file_id) {
+                return Err(RegistryError::WrongType);
+            }
+            let role = std::str::from_utf8(chunk[1])
+                .map_err(|_| RegistryError::WrongType)?
+                .to_string();
+            let commitment: [u8; 32] = chunk[2].try_into().map_err(|_| RegistryError::WrongType)?;
+            attachments.push(Attachment {
+                file_id,
+                role,
+                commitment,
+            });
+        }
+        Ok(Manifest {
+            version,
+            item_key,
+            salt,
+            acquisition,
+            mark,
+            attachments,
+        })
+    }
 }
 
 /// Checks that a disclosed file matches the manifest's commitment for `file_id`.
@@ -271,7 +343,7 @@ pub fn check_file(manifest: &Manifest, file_id: &[u8], salt: &[u8; 32], bytes: &
 // ---------------------------------------------------------------------------------------------
 
 /// Leaf types; item, transfer, release, history and summary leaves are never interchangeable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeafKind {
     Item,
     Transfer,
@@ -321,7 +393,7 @@ pub fn batch_root(leaves: &[[u8; 32]]) -> Option<[u8; 32]> {
 }
 
 /// What a wallet keeps to show its leaf is in a batch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchPath {
     pub index: u32,
     pub size: u32,
@@ -409,7 +481,7 @@ pub fn header_hash(header: &[u8; 80]) -> [u8; 32] {
 }
 
 /// A direct BAAR v1 proof as saved after confirmation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectProof {
     pub raw_tx: Vec<u8>,
     pub height: u32,
@@ -682,6 +754,398 @@ pub mod ots {
         ok.dedup();
         Ok((ok, unverifiable))
     }
+
+    /// Validated operation in an OpenTimestamps tree under the §5.1.1 profile.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Op {
+        Sha256,
+        Append(Vec<u8>),
+        Prepend(Vec<u8>),
+    }
+
+    /// Raw attestation carried at a terminal branch of an OpenTimestamps tree.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum RawAttestation {
+        Bitcoin { height: u32 },
+        Pending { uri: String },
+        Unknown { tag: [u8; 8], payload: Vec<u8> },
+    }
+
+    /// One child branch in an OpenTimestamps timestamp node.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum NodeItem {
+        Op {
+            op: Op,
+            digest: Vec<u8>,
+            next: Timestamp,
+        },
+        Attestation {
+            digest: Vec<u8>,
+            attestation: RawAttestation,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Timestamp {
+        pub items: Vec<NodeItem>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DetachedProof {
+        pub file_digest: [u8; 32],
+        pub timestamp: Timestamp,
+    }
+
+    fn write_varuint(out: &mut Vec<u8>, mut n: u64) {
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn write_varbytes(out: &mut Vec<u8>, b: &[u8]) {
+        write_varuint(out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+
+    impl Reader<'_> {
+        fn parse_ts(&mut self, msg: Vec<u8>, depth: usize, terminals: &mut usize) -> Result<Timestamp, RegistryError> {
+            let mut items = Vec::new();
+            let mut tag = self.byte()?;
+            while tag == 0xff {
+                let t = self.byte()?;
+                items.push(self.parse_item(t, msg.clone(), depth, terminals)?);
+                tag = self.byte()?;
+            }
+            items.push(self.parse_item(tag, msg, depth, terminals)?);
+            Ok(Timestamp { items })
+        }
+
+        fn parse_item(&mut self, tag: u8, msg: Vec<u8>, depth: usize, terminals: &mut usize) -> Result<NodeItem, RegistryError> {
+            if tag == 0x00 {
+                let atag: [u8; 8] = self.take(8)?.try_into().unwrap();
+                let payload = self.varbytes(MAX_BYTES)?;
+                let attestation = if atag == BITCOIN_TAG {
+                    let mut r = Reader { b: &payload, pos: 0, tree_ops: 0 };
+                    let h = r.varuint()?;
+                    if r.pos != payload.len() || h > u32::MAX as u64 {
+                        return err("malformed Bitcoin attestation");
+                    }
+                    RawAttestation::Bitcoin { height: h as u32 }
+                } else if atag == PENDING_TAG {
+                    let mut r = Reader { b: &payload, pos: 0, tree_ops: 0 };
+                    let uri_bytes = r.varbytes(MAX_BYTES)?;
+                    if r.pos != payload.len() {
+                        return err("malformed pending attestation");
+                    }
+                    let uri = String::from_utf8(uri_bytes)
+                        .map_err(|_| RegistryError::Ots("non-utf8 pending calendar URI".into()))?;
+                    RawAttestation::Pending { uri }
+                } else {
+                    RawAttestation::Unknown { tag: atag, payload }
+                };
+                if *terminals >= MAX_TERMINALS {
+                    return err("too many terminal branches");
+                }
+                *terminals += 1;
+                return Ok(NodeItem::Attestation { digest: msg, attestation });
+            }
+            if depth >= MAX_PATH_OPS {
+                return err("path over operation limit");
+            }
+            self.tree_ops += 1;
+            if self.tree_ops > MAX_TREE_OPS {
+                return err("tree over operation limit");
+            }
+            let (op, next_msg) = match tag {
+                0x08 => (Op::Sha256, sha(&msg).to_vec()),
+                0xf0 | 0xf1 => {
+                    let arg = self.varbytes(MAX_BYTES)?;
+                    if arg.is_empty() {
+                        return err("empty operand");
+                    }
+                    let mut m = Vec::with_capacity(msg.len() + arg.len());
+                    if tag == 0xf0 {
+                        m.extend_from_slice(&msg);
+                        m.extend_from_slice(&arg);
+                        (Op::Append(arg), m)
+                    } else {
+                        m.extend_from_slice(&arg);
+                        m.extend_from_slice(&msg);
+                        (Op::Prepend(arg), m)
+                    }
+                }
+                t => return Err(RegistryError::Ots(format!("prohibited operation 0x{t:02x}"))),
+            };
+            if next_msg.len() > MAX_BYTES {
+                return err("intermediate result over limit");
+            }
+            let next = self.parse_ts(next_msg.clone(), depth + 1, terminals)?;
+            Ok(NodeItem::Op { op, digest: next_msg, next })
+        }
+    }
+
+    /// Parses a detached `.ots` file into a full AST under the §5.1.1 profile.
+    pub fn parse_tree(file: &[u8]) -> Result<DetachedProof, RegistryError> {
+        if file.len() > MAX_FILE {
+            return err("file over 64 KiB");
+        }
+        let mut r = Reader { b: file, pos: 0, tree_ops: 0 };
+        if r.take(MAGIC.len())? != MAGIC {
+            return err("not an OpenTimestamps proof");
+        }
+        if r.varuint()? != 1 {
+            return err("unsupported version");
+        }
+        if r.byte()? != 0x08 {
+            return err("file hash is not SHA-256");
+        }
+        let file_digest: [u8; 32] = r.take(32)?.try_into().unwrap();
+        let mut terms = 0usize;
+        let timestamp = r.parse_ts(file_digest.to_vec(), 0, &mut terms)?;
+        if r.pos != file.len() {
+            return err("trailing bytes");
+        }
+        Ok(DetachedProof { file_digest, timestamp })
+    }
+
+    /// Parses a raw calendar response (`POST /digest` or `GET /timestamp/<hex>`) starting from `start_msg`.
+    pub fn parse_fragment(start_msg: &[u8], fragment: &[u8]) -> Result<Timestamp, RegistryError> {
+        if fragment.len() > MAX_FILE {
+            return err("calendar fragment over 64 KiB");
+        }
+        if start_msg.len() > MAX_BYTES {
+            return err("start digest over limit");
+        }
+        let mut r = Reader { b: fragment, pos: 0, tree_ops: 0 };
+        let mut terms = 0usize;
+        let ts = r.parse_ts(start_msg.to_vec(), 0, &mut terms)?;
+        if r.pos != fragment.len() {
+            return err("trailing bytes in calendar fragment");
+        }
+        Ok(ts)
+    }
+
+    fn serialize_ts(ts: &Timestamp, out: &mut Vec<u8>) -> Result<(), RegistryError> {
+        if ts.items.is_empty() {
+            return err("empty timestamp node");
+        }
+        for (i, item) in ts.items.iter().enumerate() {
+            if i + 1 < ts.items.len() {
+                out.push(0xff);
+            }
+            match item {
+                NodeItem::Op { op, next, .. } => {
+                    match op {
+                        Op::Sha256 => out.push(0x08),
+                        Op::Append(arg) => {
+                            if arg.is_empty() || arg.len() > MAX_BYTES {
+                                return err("invalid append operand");
+                            }
+                            out.push(0xf0);
+                            write_varbytes(out, arg);
+                        }
+                        Op::Prepend(arg) => {
+                            if arg.is_empty() || arg.len() > MAX_BYTES {
+                                return err("invalid prepend operand");
+                            }
+                            out.push(0xf1);
+                            write_varbytes(out, arg);
+                        }
+                    }
+                    serialize_ts(next, out)?;
+                }
+                NodeItem::Attestation { attestation, .. } => {
+                    out.push(0x00);
+                    match attestation {
+                        RawAttestation::Bitcoin { height } => {
+                            out.extend_from_slice(&BITCOIN_TAG);
+                            let mut payload = Vec::new();
+                            write_varuint(&mut payload, *height as u64);
+                            write_varbytes(out, &payload);
+                        }
+                        RawAttestation::Pending { uri } => {
+                            out.extend_from_slice(&PENDING_TAG);
+                            let mut payload = Vec::new();
+                            write_varbytes(&mut payload, uri.as_bytes());
+                            write_varbytes(out, &payload);
+                        }
+                        RawAttestation::Unknown { tag, payload } => {
+                            out.extend_from_slice(tag);
+                            write_varbytes(out, payload);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes a detached proof and validates it against the §5.1.1 reader profile.
+    pub fn serialize_proof(proof: &DetachedProof) -> Result<Vec<u8>, RegistryError> {
+        let mut out = Vec::with_capacity(MAGIC.len() + 34);
+        out.extend_from_slice(MAGIC);
+        write_varuint(&mut out, 1);
+        out.push(0x08);
+        out.extend_from_slice(&proof.file_digest);
+        serialize_ts(&proof.timestamp, &mut out)?;
+        parse(&out)?;
+        Ok(out)
+    }
+
+    /// Computes `(file_digest = SHA256(baar_payload), blinded = SHA256(file_digest || nonce_16))`
+    /// so calendars only see a fresh blinded digest (§5.1.1).
+    pub fn blinded_commitment(baar_payload: &[u8; 37], nonce_16: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
+        let file_digest = sha(baar_payload);
+        let mut pre = [0u8; 48];
+        pre[..32].copy_from_slice(&file_digest);
+        pre[32..].copy_from_slice(nonce_16);
+        (file_digest, sha(&pre))
+    }
+
+    /// Assembles one or more blinded calendar branches (`Append(nonce_16) -> SHA256 -> calendar_ts`)
+    /// into a detached `.ots` file for `baar_payload`.
+    pub fn build_blinded_proof(
+        baar_payload: &[u8; 37],
+        branches: &[([u8; 16], Timestamp)],
+    ) -> Result<Vec<u8>, RegistryError> {
+        if branches.is_empty() {
+            return err("no calendar branches to assemble");
+        }
+        let mut items = Vec::with_capacity(branches.len());
+        let file_digest = sha(baar_payload);
+        for (nonce_16, cal_ts) in branches {
+            let mut appended = Vec::with_capacity(48);
+            appended.extend_from_slice(&file_digest);
+            appended.extend_from_slice(nonce_16);
+            let blinded = sha(&appended).to_vec();
+            items.push(NodeItem::Op {
+                op: Op::Append(nonce_16.to_vec()),
+                digest: appended,
+                next: Timestamp {
+                    items: vec![NodeItem::Op {
+                        op: Op::Sha256,
+                        digest: blinded,
+                        next: cal_ts.clone(),
+                    }],
+                },
+            });
+        }
+        serialize_proof(&DetachedProof {
+            file_digest,
+            timestamp: Timestamp { items },
+        })
+    }
+
+    fn collect_pending(ts: &Timestamp, out: &mut Vec<(String, Vec<u8>)>) {
+        for item in &ts.items {
+            match item {
+                NodeItem::Op { next, .. } => collect_pending(next, out),
+                NodeItem::Attestation { digest, attestation: RawAttestation::Pending { uri } } => {
+                    out.push((uri.clone(), digest.clone()));
+                }
+                NodeItem::Attestation { .. } => {}
+            }
+        }
+    }
+
+    /// Lists `(calendar_uri, reaching_commitment_bytes)` for every `Pending` terminal branch.
+    pub fn pending_commitments(proof: &DetachedProof) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        collect_pending(&proof.timestamp, &mut out);
+        out
+    }
+
+    fn replace_pending(ts: &Timestamp, commitment: &[u8], upgraded: &Timestamp, count: &mut usize) -> Timestamp {
+        let mut items = Vec::new();
+        for item in &ts.items {
+            match item {
+                NodeItem::Op { op, digest, next } => items.push(NodeItem::Op {
+                    op: op.clone(),
+                    digest: digest.clone(),
+                    next: replace_pending(next, commitment, upgraded, count),
+                }),
+                NodeItem::Attestation { digest, attestation: RawAttestation::Pending { .. } }
+                    if digest.as_slice() == commitment =>
+                {
+                    *count += 1;
+                    items.extend(upgraded.items.clone());
+                }
+                other => items.push(other.clone()),
+            }
+        }
+        Timestamp { items }
+    }
+
+    /// Replaces matching pending branch(es) with `upgraded` and re-validates the whole proof.
+    pub fn splice_upgrade(
+        proof: &DetachedProof,
+        commitment: &[u8],
+        upgraded: &Timestamp,
+    ) -> Result<DetachedProof, RegistryError> {
+        let mut replaced = 0usize;
+        let next_ts = replace_pending(&proof.timestamp, commitment, upgraded, &mut replaced);
+        if replaced == 0 {
+            return err("no pending branch matched upgraded commitment");
+        }
+        let candidate = DetachedProof {
+            file_digest: proof.file_digest,
+            timestamp: next_ts,
+        };
+        let bytes = serialize_proof(&candidate)?;
+        parse_tree(&bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Disputed property ballot findings (Specification §5.1.1 R1-R3)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TriState {
+    True,
+    False,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum R1Finding {
+    True,
+    False,
+    Uncertain,
+    Inapplicable,
+}
+
+/// Separate R1-R3 findings for one disputed item on an incident or arbitration ballot (§5.1.1).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DisputedItemFinding {
+    pub item_id: String,
+    /// R1: verified signature, inclusion proof & disclosed evidence predate the incident (Inapplicable if unoffered).
+    pub r1: R1Finding,
+    /// R2: physical item matches the identifying evidence.
+    pub r2: TriState,
+    /// R3: present right to custody established (never inferred from R1 & R2 alone).
+    pub r3: TriState,
+    /// True if disputed possession rests ONLY on registration or tracker data (denies recovery credit per §5.1.1).
+    #[serde(default)]
+    pub registration_or_tracker_only: bool,
+}
+
+impl DisputedItemFinding {
+    /// Authorized custody requires explicit `R3 == True`, independent of R1/R2.
+    pub fn authorized_custody(&self) -> bool {
+        self.r3 == TriState::True && !self.registration_or_tracker_only
+    }
+
+    /// Recovery credit is eligible only with `R3 == True` supported beyond registration/tracker alone.
+    pub fn recovery_credit_eligible(&self) -> bool {
+        self.authorized_custody()
+    }
 }
 
 #[cfg(test)]
@@ -819,5 +1283,115 @@ mod tests {
         assert!(!prior_credit(100, 104));
         assert!(prior_credit(100, 105));
         assert!(!prior_credit(100, 99));
+    }
+
+    #[test]
+    fn manifest_parse_roundtrips_and_rejects_bad_encodings() {
+        let item = key(3);
+        let (m, _) = manifest(&item);
+        let signed = m.sign(&item).unwrap();
+        let body = verify_record(RecordType::Manifest, &signed, &item.x_only_public_key().0).unwrap();
+        let parsed = Manifest::parse(body).unwrap();
+        assert_eq!(parsed, m);
+        // Unsorted attachment list is non-canonical and rejected.
+        let mut swapped = m.clone();
+        swapped.attachments.swap(0, 1);
+        let bad_body = Fields::new()
+            .u8(swapped.version)
+            .bytes(&swapped.item_key.serialize())
+            .bytes(&swapped.salt)
+            .u8(swapped.acquisition as u8)
+            .u8(swapped.mark as u8)
+            .u32(2)
+            .bytes(&swapped.attachments[0].file_id)
+            .bytes(swapped.attachments[0].role.as_bytes())
+            .bytes(&swapped.attachments[0].commitment)
+            .bytes(&swapped.attachments[1].file_id)
+            .bytes(swapped.attachments[1].role.as_bytes())
+            .bytes(&swapped.attachments[1].commitment)
+            .into_vec();
+        assert_eq!(Manifest::parse(&bad_body), Err(RegistryError::WrongType));
+    }
+
+    #[test]
+    fn ots_tree_serialize_blind_and_splice_upgrade_roundtrip() {
+        let payload = baar_payload(&[0x42; 32]);
+        let nonce = [0x11u8; 16];
+        let (_, blinded) = ots::blinded_commitment(&payload, &nonce);
+
+        // Simulated calendar pending response (`0x00 || PENDING_TAG || varbytes(varbytes(uri))`)
+        let pending_frag = ots::Timestamp {
+            items: vec![ots::NodeItem::Attestation {
+                digest: blinded.to_vec(),
+                attestation: ots::RawAttestation::Pending {
+                    uri: "https://alice.btc.calendar.opentimestamps.org".into(),
+                },
+            }],
+        };
+        let ots_pending = ots::build_blinded_proof(&payload, &[(nonce, pending_frag)]).unwrap();
+        let tree = ots::parse_tree(&ots_pending).unwrap();
+        assert_eq!(ots::serialize_proof(&tree).unwrap(), ots_pending);
+        let pendings = ots::pending_commitments(&tree);
+        assert_eq!(pendings.len(), 1);
+        assert_eq!(pendings[0].0, "https://alice.btc.calendar.opentimestamps.org");
+        assert_eq!(pendings[0].1, blinded);
+
+        // Simulated upgraded calendar fragment (append 4 bytes -> sha256 -> Bitcoin(800001))
+        let tail = [0xaa, 0xbb, 0xcc, 0xdd];
+        let mut combined = blinded.to_vec();
+        combined.extend_from_slice(&tail);
+        let merkle_root = tag_hash("", &combined);
+        let mut upg_raw = vec![0xf0, 4];
+        upg_raw.extend_from_slice(&tail);
+        upg_raw.push(0x08);
+        upg_raw.push(0x00);
+        upg_raw.extend_from_slice(&ots::BITCOIN_TAG);
+        upg_raw.extend_from_slice(&[3, 0x81, 0xea, 0x30]); // 800001 = (0x30 << 14) | (0x6a << 7) | 0x01
+        let upg_frag = ots::parse_fragment(&blinded, &upg_raw).unwrap();
+        let upgraded = ots::splice_upgrade(&tree, &pendings[0].1, &upg_frag).unwrap();
+        let upg_bytes = ots::serialize_proof(&upgraded).unwrap();
+        assert!(ots::pending_commitments(&upgraded).is_empty());
+
+        let mut hdr = [0u8; 80];
+        hdr[36..68].copy_from_slice(&merkle_root);
+        let (ok, unv) = ots::verify(&payload, &upg_bytes, &|h| (h == 800_001).then_some(hdr)).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].height, 800_001);
+        assert!(unv.is_empty());
+
+        // Prohibited RIPEMD-160 (0x03) fragment must be rejected by parse_fragment.
+        assert!(ots::parse_fragment(&blinded, &[0x03, 0x00]).is_err());
+    }
+
+    #[test]
+    fn r1_r3_rules_never_infer_r3_or_credit_registration_only() {
+        let f_no_r3 = DisputedItemFinding {
+            item_id: "watch-1".into(),
+            r1: R1Finding::True,
+            r2: TriState::True,
+            r3: TriState::Uncertain,
+            registration_or_tracker_only: false,
+        };
+        assert!(!f_no_r3.authorized_custody());
+        assert!(!f_no_r3.recovery_credit_eligible());
+
+        let f_reg_only = DisputedItemFinding {
+            item_id: "watch-1".into(),
+            r1: R1Finding::True,
+            r2: TriState::True,
+            r3: TriState::True,
+            registration_or_tracker_only: true,
+        };
+        assert!(!f_reg_only.recovery_credit_eligible());
+
+        let f_ok = DisputedItemFinding {
+            item_id: "watch-1".into(),
+            r1: R1Finding::Inapplicable,
+            r2: TriState::True,
+            r3: TriState::True,
+            registration_or_tracker_only: false,
+        };
+        assert!(f_ok.authorized_custody());
+        assert!(f_ok.recovery_credit_eligible());
     }
 }

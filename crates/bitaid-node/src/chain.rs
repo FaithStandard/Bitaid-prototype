@@ -207,6 +207,12 @@ impl Rpc {
         (bytes.len() == 80).then_some(bytes)
     }
 
+    /// Raw 80-byte consensus-encoded active-chain block header at `height`.
+    pub fn raw_header_at(&self, height: u32) -> Option<[u8; 80]> {
+        let bh = self.block_hash_at(height)?;
+        self.raw_header(&bh)?.try_into().ok()
+    }
+
     /// Height of `block_hash` if it is on the active chain (`confirmations >= 1`).
     pub fn active_header_height(&self, block_hash: &str) -> Option<u32> {
         let v = self.call("getblockheader", json!([block_hash, true])).ok()?;

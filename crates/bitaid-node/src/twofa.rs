@@ -2408,6 +2408,7 @@ mod tests {
             }],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let salt = [5u8; 32];
         let commit_hex = hex::encode(ballot.commitment(&salt, &hex_pk(&id)));

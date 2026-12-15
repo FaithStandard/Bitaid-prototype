@@ -5397,6 +5397,7 @@ fn ballot_of(seats: usize, classes: &[String], achieved: bool, misuse: bool) -> 
         faults: vec![],
         q4_faults: vec![],
         package_ballots: vec![],
+        disputed_items: vec![],
     })
 }
 
@@ -5423,6 +5424,7 @@ fn ballot_from_args(seats: usize, my_seat: usize) -> Ballot {
             faults: test_faults(),
             q4_faults: test_q4_faults(),
             package_ballots: test_package_ballots(),
+            disputed_items: vec![],
         };
     }
     // --ballot "I,I,D" gives every seat's class as this attendee saw it; default: everyone intervened
@@ -5455,6 +5457,7 @@ fn ballot_from_args(seats: usize, my_seat: usize) -> Ballot {
         faults: test_faults(),
         q4_faults: test_q4_faults(),
         package_ballots: test_package_ballots(),
+        disputed_items: vec![],
     }
 }
 
@@ -9713,6 +9716,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     faults: test_faults(),
                     q4_faults: test_q4_faults(),
                     package_ballots: test_package_ballots(),
+                    disputed_items: vec![],
                 };
                 n.log(&format!(
                     "reviewed {kib} KiB of footage from {} recorders; verdict {}",

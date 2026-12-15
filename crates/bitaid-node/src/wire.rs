@@ -241,6 +241,9 @@ pub struct Ballot {
     /// SP1 per-package objective ballots (Specification §11.4.1, PR #69/#70). Empty for legacy cases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_ballots: Vec<bitaid_core::packages::PackageBallot>,
+    /// R1-R3 disputed property item findings (Specification §5.1.1, PR #71/#72). Empty for non-property cases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disputed_items: Vec<bitaid_core::registry::DisputedItemFinding>,
 }
 
 impl Ballot {

@@ -481,6 +481,7 @@ fn setup_closed_responder_case(
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let ballot_caller = Ballot {
             acts: vec![Act {
@@ -493,6 +494,7 @@ fn setup_closed_responder_case(
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let salt_r = [0x11u8; 32];
         let salt_c = [0x22u8; 32];
@@ -538,6 +540,7 @@ fn setup_closed_responder_case(
             faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         add_tier1_fault_ruling(rt, &mut fx, &arb_kps, caller_kp, oracle_kp, fault_ballot);
     }

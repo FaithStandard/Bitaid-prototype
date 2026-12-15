@@ -1238,6 +1238,7 @@ mod tests {
             outcome_achieved: ok,
             misuse: false, faults: vec![], q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         }
     }
 
@@ -1301,7 +1302,7 @@ mod tests {
             endpoint_blocks: 0,
             service_offer: None,
         };
-        let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![], q4_faults: vec![], package_ballots: vec![] };
+        let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![], q4_faults: vec![], package_ballots: vec![], disputed_items: vec![] };
         let Decision::Settled(ends) = decide_panel(3, t.pots, &t, &v) else {
             panic!("a misuse ruling must settle");
         };
@@ -1386,6 +1387,7 @@ mod tests {
             outcome_achieved: true,
             misuse: false, faults: vec![], q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let mut dissent = honest.clone();
         dissent.acts[0].class = Class::None;
@@ -1429,6 +1431,7 @@ mod tests {
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let present = decide(2, t.pots, &t, &[with(Class::Present), with(Class::Present)]);
         let none = decide(2, t.pots, &t, &[with(Class::None), with(Class::None)]);
@@ -1483,6 +1486,7 @@ mod tests {
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
+            disputed_items: vec![],
         };
         let Decision::Settled(empty_ends) = decide(2, t.pots, &t, &[empty_ballot.clone(), empty_ballot]) else {
             panic!("empty scene should settle");
@@ -1760,9 +1764,11 @@ mod tests {
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![med_ok.clone(), tr_fail.clone()],
+            disputed_items: vec![],
         };
         let b_reversed = Ballot {
             package_ballots: vec![tr_fail.clone(), med_ok.clone()],
+            disputed_items: vec![],
             ..b_agree.clone()
         };
 
