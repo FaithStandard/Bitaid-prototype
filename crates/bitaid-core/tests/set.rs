@@ -1,4 +1,4 @@
-//! The full incident set for six signers (caller + five responders): 387 payouts and three refunds,
+//! The full incident set for six signers (caller + five responders): 390 payouts and three refunds,
 //! every partial signature verified, every pre-signature checked against its attestation point, the
 //! right attestation completing its payout and every other outcome's attestation failing.
 use bitaid_core::endings::Pot;
@@ -31,6 +31,7 @@ fn full_set_six_signers() {
             responders: (1..=5).map(spk).collect(),
             merit: vec![3, 1, 2, 1, 1],
             good_faith_pct: 50,
+            protected: spk(99),
         },
         signers,
         oracle: oracle.pubkey(),
@@ -38,14 +39,21 @@ fn full_set_six_signers() {
         refund_height: 1_000,
     };
     let mut set = IncidentSet::build(terms, Txid::all_zeros());
-    assert_eq!(set.len(), 387);
+    assert_eq!(set.len(), 390);
     let t0 = Instant::now();
     set.sign_locally(&secrets);
     eprintln!(
-        "signed 387 payouts + 3 refunds for six signers in {:.2} s",
+        "signed 390 payouts + 3 refunds for six signers in {:.2} s",
         t0.elapsed().as_secs_f64()
     );
     assert!(set.verify_all());
+    // All three pots carry a protected distribution ending.
+    for pot in Pot::ALL {
+        assert!(
+            set.find(pot, "protected distribution").is_some(),
+            "missing protected route on {pot:?}"
+        );
+    }
     // settle the reward on one ending: only its attestation completes it
     let label = "paid (2, 1, 1, 1, 0)";
     let m = set.message(Pot::Reward, label).unwrap();
@@ -55,7 +63,7 @@ fn full_set_six_signers() {
         .payouts
         .iter()
         .filter(|p| p.ending.pot == Pot::Reward && p.ending.label != label);
-    assert!(wrong.clone().count() == 252);
+    assert!(wrong.clone().count() == 253);
     for p in wrong {
         assert!(
             set.complete(Pot::Reward, &p.ending.label, s).is_none(),
@@ -63,6 +71,12 @@ fn full_set_six_signers() {
             p.ending.label
         );
     }
+    // attesting Bounty's protected distribution route completes payout to parties.protected
+    let bm = set.message(Pot::Bounty, "protected distribution").unwrap();
+    let bs = oracle.attest(&event_id(&case, Pot::Bounty), &bm).unwrap();
+    let btx = set.complete(Pot::Bounty, "protected distribution", bs).unwrap();
+    assert_eq!(btx.output[0].script_pubkey, spk(99));
+    assert_eq!(btx.output[0].value.to_sat(), 300_000);
     // a second, different attestation under the same nonce is refused by the oracle
     assert!(oracle
         .attest(
@@ -92,6 +106,7 @@ fn distributed_signing_matches_and_catches_bad_partials() {
             responders: (1..=3).map(spk).collect(),
             merit: vec![1, 1, 1],
             good_faith_pct: 50,
+            protected: spk(99),
         },
         signers,
         oracle: oracle.pubkey(),
@@ -163,6 +178,7 @@ fn messages_bound_to_the_set() {
             responders: vec![spk(1), spk(r2)],
             merit: vec![1, 1],
             good_faith_pct: 50,
+            protected: spk(99),
         },
         signers: signers.clone(),
         oracle: oracle.pubkey(),

@@ -460,8 +460,38 @@ pub fn incident_tx(a: &Alerted, r: &Rostered) -> Transaction {
     t
 }
 
+/// Protected distribution output for this case (Appendix B.1 / §11.7.1): oracle threshold + majority
+/// of committed archivists, or caller's cold key (`wallet_key`) after `PROTECTED_COLD_DELAY` blocks.
+pub fn protected_tree(
+    a: &Alerted,
+    r: &Rostered,
+) -> Option<(bitaid_core::tree::ScriptTree, bitaid_core::scripts::KeyPolicy)> {
+    let mut ks: Vec<bitcoin::XOnlyPublicKey> = r
+        .archivists
+        .iter()
+        .filter_map(|x| wire::xonly(x))
+        .collect();
+    ks.sort();
+    ks.dedup();
+    if ks.is_empty() {
+        return None;
+    }
+    let pol = bitaid_core::scripts::KeyPolicy::of(ks.len() / 2 + 1, ks);
+    let oracle = wire::xonly(&a.oracle_key)?;
+    let wallet = wire::xonly(&a.wallet_key)?;
+    let secp = Secp256k1::verification_only();
+    let tree = bitaid_core::outputs::protected(&secp, &pol, &oracle, &wallet);
+    Some((tree, pol))
+}
+
 pub fn terms(a: &Alerted, r: &Rostered) -> IncidentTerms {
     let xpub = bitcoin::bip32::Xpub::from_str(&a.template.refund_xpub).expect("refund xpub");
+    let protected = protected_tree(a, r)
+        .map(|(t, _)| t.script_pubkey())
+        .unwrap_or_else(|| {
+            let secp = Secp256k1::verification_only();
+            ScriptBuf::new_p2tr(&secp, bitaid_core::scripts::nums(), None)
+        });
     IncidentTerms {
         case_id: a.case_id,
         set_version: r.set_version,
@@ -471,6 +501,7 @@ pub fn terms(a: &Alerted, r: &Rostered) -> IncidentTerms {
             responders: r.payout_spks.clone(),
             merit: vec![1; r.seats.len()],
             good_faith_pct: a.template.good_faith_pct as u64,
+            protected,
         },
         signers: signers(a, r),
         oracle: point_from(&format!("02{}", a.attest_key)).unwrap(),

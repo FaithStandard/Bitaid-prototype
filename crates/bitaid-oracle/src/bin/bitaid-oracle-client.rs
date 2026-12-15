@@ -316,6 +316,7 @@ fn main() {
                     responders: (0..3).map(|_| rpc.new_spk()).collect(),
                     merit: vec![1, 1, 1],
                     good_faith_pct: 50,
+                    protected: rpc.new_spk(),
                 },
                 signers,
                 oracle: p.pool.even_key(),
