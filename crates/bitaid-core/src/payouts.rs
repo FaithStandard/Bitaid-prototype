@@ -17,6 +17,8 @@ pub struct Parties {
     /// Merit weights fixed at acceptance, one per signing responder.
     pub merit: Vec<u32>,
     pub good_faith_pct: u64,
+    /// Protected distribution script for split/partial claims settled after ruling (Appendix B.1).
+    pub protected: ScriptBuf,
 }
 
 fn by_weights(value: u64, weights: &[u32], to: &[ScriptBuf]) -> Vec<(u64, ScriptBuf)> {
@@ -165,6 +167,7 @@ pub fn outputs(ending: &Ending, value: u64, p: &Parties) -> Vec<(u64, ScriptBuf)
             }
             o
         }
+        EndingKind::Protected => vec![(value, p.protected.clone())],
     }
 }
 
@@ -181,6 +184,7 @@ mod tests {
             responders: (1..=5).map(spk).collect(),
             merit: vec![3, 1, 2, 0, 1],
             good_faith_pct: 50,
+            protected: spk(99),
         };
         for v in [1_000u64, 100_001, 600_000, 9_999_999] {
             for e in endings(5) {

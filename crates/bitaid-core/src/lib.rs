@@ -11,12 +11,14 @@
 pub mod endings;
 pub mod eventlog;
 pub mod hashes;
+pub mod indemnity;
 pub mod light;
 pub mod musig;
 pub mod oracle;
 pub mod outputs;
 pub mod payouts;
 pub mod presign;
+pub mod protected;
 pub mod scripts;
 pub mod sliced;
 pub mod tree;

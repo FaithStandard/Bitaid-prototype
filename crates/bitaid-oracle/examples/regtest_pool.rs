@@ -79,6 +79,7 @@ fn main() {
             responders: responders.clone(),
             merit: vec![1, 1, 1],
             good_faith_pct: 50,
+            protected: rpc.new_spk(),
         },
         signers,
         oracle: q_even,

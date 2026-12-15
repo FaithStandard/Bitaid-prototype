@@ -39,6 +39,8 @@ pub enum EndingKind {
     Split(Vec<u32>),
     /// Reward paid at the good-faith share by a bucket vector; the rest back to the caller.
     GoodFaith(Vec<u32>),
+    /// Protected distribution route for split or partial payouts that cannot use a bucket vector (§11.11, #66/#67/#68).
+    Protected,
 }
 
 /// Outcome classes as encoded in the outcome message (one byte each).
@@ -51,6 +53,9 @@ pub mod class {
     pub const REWARD_WITHHELD: u8 = 5;
     pub const BOUNTY_SPLIT: u8 = 6;
     pub const BOUNTY_RETURNED: u8 = 7;
+    pub const DEPOSIT_PROTECTED: u8 = 8;
+    pub const REWARD_PROTECTED: u8 = 9;
+    pub const BOUNTY_PROTECTED: u8 = 10;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,11 +73,14 @@ impl Ending {
             (Pot::Deposit, EndingKind::ToCaller) => DEPOSIT_RETURNED,
             (Pot::Deposit, EndingKind::SeizedByMerit) => DEPOSIT_SEIZED_BY_MERIT,
             (Pot::Deposit, EndingKind::SeizedToHarmed(_)) => DEPOSIT_SEIZED_TO_HARMED,
+            (Pot::Deposit, EndingKind::Protected) => DEPOSIT_PROTECTED,
             (Pot::Reward, EndingKind::Split(_)) => REWARD_PAID,
             (Pot::Reward, EndingKind::GoodFaith(_)) => REWARD_GOOD_FAITH,
             (Pot::Reward, EndingKind::ToCaller) => REWARD_WITHHELD,
+            (Pot::Reward, EndingKind::Protected) => REWARD_PROTECTED,
             (Pot::Bounty, EndingKind::Split(_)) => BOUNTY_SPLIT,
             (Pot::Bounty, EndingKind::ToCaller) => BOUNTY_RETURNED,
+            (Pot::Bounty, EndingKind::Protected) => BOUNTY_PROTECTED,
             _ => unreachable!("no such ending"),
         }
     }
@@ -160,6 +168,11 @@ pub fn endings(k: usize) -> Vec<Ending> {
             kind: EndingKind::SeizedToHarmed(i),
         });
     }
+    e.push(Ending {
+        pot: d,
+        label: "protected distribution".into(),
+        kind: EndingKind::Protected,
+    });
     let r = Pot::Reward;
     for v in &vs {
         e.push(Ending {
@@ -180,6 +193,11 @@ pub fn endings(k: usize) -> Vec<Ending> {
         label: "withheld".into(),
         kind: EndingKind::ToCaller,
     });
+    e.push(Ending {
+        pot: r,
+        label: "protected distribution".into(),
+        kind: EndingKind::Protected,
+    });
     let b = Pot::Bounty;
     for v in &vs {
         e.push(Ending {
@@ -192,6 +210,11 @@ pub fn endings(k: usize) -> Vec<Ending> {
         pot: b,
         label: "returned whole to the caller".into(),
         kind: EndingKind::ToCaller,
+    });
+    e.push(Ending {
+        pot: b,
+        label: "protected distribution".into(),
+        kind: EndingKind::Protected,
     });
     e
 }
@@ -208,9 +231,9 @@ mod tests {
     use super::*;
     #[test]
     fn published_counts() {
-        assert_eq!(counts(5), (7, 253, 127));
+        assert_eq!(counts(5), (8, 254, 128));
         let (a, b, c) = counts(5);
-        assert_eq!(a + b + c, 387);
+        assert_eq!(a + b + c, 390);
         assert_eq!(vectors(5, 20).len(), 126);
     }
     #[test]

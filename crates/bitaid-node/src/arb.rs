@@ -2292,9 +2292,9 @@ impl Replay {
     }
 
     /// What seat `i` receives from the pots when the case settles by verdict `v` (§12: the measure of
-    /// a harmed responder's loss).
+    /// a harmed responder's loss). Recomputes protected-route shares from exact integer splits.
     pub fn pot_share(&self, v: &Ballot, i: usize) -> u64 {
-        use bitaid_core::endings::EndingKind;
+        use bitaid_core::endings::{EndingKind, Pot};
         let crate::settle::Decision::Settled(e) = crate::settle::decide_panel_with_seed(
             self.seats_n,
             self.pots,
@@ -2304,12 +2304,49 @@ impl Replay {
         ) else {
             return 0;
         };
+        let exact = if e.iter().any(|x| x.kind == EndingKind::Protected) {
+            let spk = |tag: u8| {
+                let mut bytes = vec![0x51, 0x20];
+                bytes.extend_from_slice(&[tag; 32]);
+                ScriptBuf::from_bytes(bytes)
+            };
+            let seat_spks: Vec<ScriptBuf> = (0..self.seats_n).map(|j| spk((j + 1) as u8)).collect();
+            let p = bitaid_core::payouts::Parties {
+                caller: spk(0),
+                responders: seat_spks.clone(),
+                merit: vec![1; self.seats_n],
+                good_faith_pct: self.template.good_faith_pct as u64,
+                protected: spk(255),
+            };
+            crate::settle::exact_panel_outputs(self.seats_n, self.pots, &self.template, &p, v)
+                .map(|s| (s, seat_spks.get(i).cloned()))
+        } else {
+            None
+        };
         let step = bitaid_core::endings::step_for(self.seats_n) as u64;
         e.iter()
             .map(|x| match &x.kind {
                 EndingKind::Split(w) | EndingKind::GoodFaith(w) => {
                     self.pots[x.pot.index()] * w.get(i).copied().unwrap_or(0) as u64 * step / 100
                 }
+                EndingKind::Protected => exact
+                    .as_ref()
+                    .and_then(|(s, seat_spk)| {
+                        let target = seat_spk.as_ref()?;
+                        let vec_outs = match x.pot {
+                            Pot::Deposit => &s.deposit,
+                            Pot::Reward => &s.reward,
+                            Pot::Bounty => &s.bounty,
+                        };
+                        Some(
+                            vec_outs
+                                .iter()
+                                .filter(|(_, spk)| spk == target)
+                                .map(|(v, _)| *v)
+                                .sum::<u64>(),
+                        )
+                    })
+                    .unwrap_or(0),
                 _ => 0,
             })
             .sum()
@@ -2810,7 +2847,9 @@ impl Replay {
     }
 
     /// What each payout script receives under `v` (the attending-vote payout rules, §9).
-    fn paid_under(&self, a: &Alerted, r: &Rostered, v: &Ballot) -> Vec<(u64, ScriptBuf)> {
+    /// Resolves `EndingKind::Protected` pots to exact child shares via `exact_panel_outputs`.
+    pub fn paid_under(&self, a: &Alerted, r: &Rostered, v: &Ballot) -> Vec<(u64, ScriptBuf)> {
+        use bitaid_core::endings::{EndingKind, Pot};
         let parties = crate::case::terms(a, r).parties;
         let crate::settle::Decision::Settled(ends) = crate::settle::decide_panel_with_seed(
             r.seats.len(),
@@ -2821,11 +2860,27 @@ impl Replay {
         ) else {
             return vec![];
         };
+        let exact = if ends.iter().any(|e| e.kind == EndingKind::Protected) {
+            crate::settle::exact_panel_outputs(r.seats.len(), a.template.pots, &a.template, &parties, v)
+        } else {
+            None
+        };
         let mut m: Vec<(u64, ScriptBuf)> = vec![];
         for e in ends {
-            for (x, s) in
+            let outs = if e.kind == EndingKind::Protected {
+                if let Some(ref s) = exact {
+                    match e.pot {
+                        Pot::Deposit => s.deposit.clone(),
+                        Pot::Reward => s.reward.clone(),
+                        Pot::Bounty => s.bounty.clone(),
+                    }
+                } else {
+                    vec![]
+                }
+            } else {
                 bitaid_core::payouts::outputs(&e, a.template.pots[e.pot.index()], &parties)
-            {
+            };
+            for (x, s) in outs {
                 match m.iter_mut().find(|y| y.1 == s) {
                     Some(y) => y.0 += x,
                     None => m.push((x, s)),

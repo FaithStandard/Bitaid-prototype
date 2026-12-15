@@ -378,6 +378,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         responders: vec![p2tr_spk(&r0), p2tr_spk(&r1), p2tr_spk(&r2)],
         merit: vec![1, 1, 1],
         good_faith_pct: tmpl.good_faith_pct as u64,
+        protected: p2tr_spk(&caller),
     };
     let ballots3 = [q4_ballot.clone(), q4_ballot.clone(), q4_ballot.clone()];
     let exact = exact_cooperative_outputs(3, pots, &tmpl, &parties, &ballots3, &[])
@@ -639,6 +640,7 @@ fn p02_cooperative_close_pays_exact_shares_all_three_pots_one_tx() {
         responders: vec![p2tr_spk(&r0), p2tr_spk(&r1), p2tr_spk(&r2)],
         merit: vec![1, 1, 1],
         good_faith_pct: tmpl.good_faith_pct as u64,
+        protected: p2tr_spk(&caller),
     };
     let ballots = [ballot.clone(), ballot.clone(), ballot];
     let exact = exact_cooperative_outputs(3, pots, &tmpl, &parties, &ballots, &[])

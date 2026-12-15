@@ -54,6 +54,7 @@ fn pool_end_to_end() {
             responders: (1..=3).map(spk).collect(),
             merit: vec![1, 1, 1],
             good_faith_pct: 50,
+            protected: spk(99),
         },
         signers: secrets.iter().map(|s| *s * G).collect::<Vec<Point>>(),
         oracle: q_even,

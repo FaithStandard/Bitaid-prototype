@@ -312,6 +312,9 @@ pub fn decide_panel_with_seed(
     ) else {
         return Decision::Escalate("misuse ruling without a split".into());
     };
+    let protected_bounty = base
+        .iter()
+        .any(|e| e.pot == Pot::Bounty && e.kind == EndingKind::Protected);
     let units = 100 / step_for(k);
     let split = base
         .iter()
@@ -334,6 +337,7 @@ pub fn decide_panel_with_seed(
         }
         let kind = match p {
             Pot::Deposit => EndingKind::SeizedByMerit,
+            Pot::Reward | Pot::Bounty if protected_bounty => EndingKind::Protected,
             Pot::Reward | Pot::Bounty => EndingKind::Split(split.clone()),
         };
         out.push(find(k, p, &kind));
@@ -359,14 +363,62 @@ pub fn exact_cooperative_outputs(
     ballots: &[Ballot],
     zero: &[usize],
 ) -> Option<ExactSettlement> {
+    if ballots.is_empty() || ballots.iter().any(|b| b.misuse) {
+        return None;
+    }
+    exact_outputs_for(
+        k,
+        pots,
+        t,
+        parties,
+        ballots,
+        k.max(ballots.len()),
+        zero,
+        &[],
+        false,
+    )
+}
+
+/// Computes exact integer-satoshi payouts for a single panel verdict (§11.11, PR #66–#68),
+/// routing Q4 and Q6 (gross negligence) shares back to the payer (`parties.caller`) so the
+/// protected distribution child can settle partial splits without rounding or colleague windfall.
+pub fn exact_panel_outputs(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    parties: &Parties,
+    verdict: &Ballot,
+) -> Option<ExactSettlement> {
+    let (zero, q6) = fault_seat_routes(verdict);
+    exact_outputs_for(
+        k,
+        pots,
+        t,
+        parties,
+        std::slice::from_ref(verdict),
+        1,
+        &zero,
+        &q6,
+        verdict.misuse,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exact_outputs_for(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    parties: &Parties,
+    ballots: &[Ballot],
+    of: usize,
+    zero: &[usize],
+    to_payer_extra: &[usize],
+    misuse: bool,
+) -> Option<ExactSettlement> {
     if ballots.is_empty() || parties.responders.len() < k {
         return None;
     }
-    let of = k.max(ballots.len());
     let n = of as f64;
-    if ballots.iter().any(|b| b.misuse) {
-        return None;
-    }
     let mut classes = Vec::with_capacity(k);
     for seat in 0..k {
         let class_of = |b: &Ballot| {
@@ -389,17 +441,26 @@ pub fn exact_cooperative_outputs(
         }
         classes.push(c);
     }
-    let yes = ballots.iter().filter(|b| b.outcome_achieved).count() as f64;
-    let no = ballots.len() as f64 - yes;
-    let achieved = if yes >= SUPER * n {
+    let achieved = if misuse {
         true
-    } else if no >= SUPER * n {
-        false
     } else {
-        return None;
+        let yes = ballots.iter().filter(|b| b.outcome_achieved).count() as f64;
+        let no = ballots.len() as f64 - yes;
+        if yes >= SUPER * n {
+            true
+        } else if no >= SUPER * n {
+            false
+        } else {
+            return None;
+        }
     };
 
-    let q4_seats = q4_seats_from_ballots(k, ballots, of);
+    let mut q4_seats = q4_seats_from_ballots(k, ballots, of);
+    for &i in to_payer_extra {
+        if i < k && !q4_seats.contains(&i) {
+            q4_seats.push(i);
+        }
+    }
     let (mut nums, den) = exact_weight_ratios(&classes, zero, t.intervener_pct);
     let mut caller_weight = 0u64;
     for &i in &q4_seats {
@@ -408,8 +469,8 @@ pub fn exact_cooperative_outputs(
             nums[i] = 0;
         }
     }
-    // PR #68: Q4=False shares are unpaid and returned directly to the payer (never redistributed
-    // to co-responders). Only disciplinary faults (`zero`) redistribute.
+    // PR #68: Q4=False and Q6 (gross negligence) shares are unpaid and returned directly to the
+    // payer (never redistributed to co-responders). Only other disciplinary faults redistribute.
     let mut ext_nums = nums.clone();
     ext_nums.push(caller_weight);
     let mut all_dest = parties.responders[..k].to_vec();
@@ -438,11 +499,38 @@ pub fn exact_cooperative_outputs(
     let mut bounty = Vec::new();
 
     if pots[Pot::Deposit.index()] > 0 {
-        deposit.push((pots[Pot::Deposit.index()], parties.caller.clone()));
+        if misuse {
+            let merit_u64: Vec<u64> = parties.merit[..k].iter().map(|&m| m as u64).collect();
+            let merit_den: u64 = merit_u64.iter().sum();
+            deposit = exact_outputs(
+                pots[Pot::Deposit.index()],
+                &merit_u64,
+                merit_den,
+                &parties.responders[..k],
+            );
+        } else {
+            deposit.push((pots[Pot::Deposit.index()], parties.caller.clone()));
+        }
     }
     let r_val = pots[Pot::Reward.index()];
     if r_val > 0 {
-        if achieved && interveners && den > 0 {
+        if misuse && (!anyone || den == 0) {
+            let merit_u64: Vec<u64> = (0..k)
+                .map(|i| {
+                    if q4_seats.contains(&i) || zero.contains(&i) {
+                        0
+                    } else {
+                        1
+                    }
+                })
+                .collect();
+            let md: u64 = merit_u64.iter().sum();
+            if md > 0 {
+                reward = exact_outputs(r_val, &merit_u64, md, &parties.responders[..k]);
+            } else {
+                reward.push((r_val, parties.caller.clone()));
+            }
+        } else if achieved && interveners && den > 0 {
             reward = merge_outputs(exact_outputs(r_val, &ext_nums, den, &all_dest));
         } else if interveners && den > 0 {
             let mut paid = r_val * parties.good_faith_pct / 100;
@@ -464,7 +552,23 @@ pub fn exact_cooperative_outputs(
     }
     let b_val = pots[Pot::Bounty.index()];
     if b_val > 0 {
-        if anyone && den > 0 {
+        if misuse && (!anyone || den == 0) {
+            let merit_u64: Vec<u64> = (0..k)
+                .map(|i| {
+                    if q4_seats.contains(&i) || zero.contains(&i) {
+                        0
+                    } else {
+                        1
+                    }
+                })
+                .collect();
+            let md: u64 = merit_u64.iter().sum();
+            if md > 0 {
+                bounty = exact_outputs(b_val, &merit_u64, md, &parties.responders[..k]);
+            } else {
+                bounty.push((b_val, parties.caller.clone()));
+            }
+        } else if anyone && den > 0 {
             bounty = merge_outputs(exact_outputs(b_val, &ext_nums, den, &all_dest));
         } else if !achieved && empty_present_den > 0 {
             bounty = exact_outputs(b_val, &present_nums, empty_present_den, &parties.responders[..k]);
@@ -578,18 +682,10 @@ fn decide_of(
         .iter()
         .enumerate()
         .all(|(i, &w)| w == 0 || q4_seats.contains(&i));
-    // A bucket vector pays only seats: it cannot return part of a pot to the payer. When an at-fault
-    // seat would hold a positive share beside other paid seats, fail closed: attest nothing and leave
-    // the case to the exact cooperative close, a panel or the refund timeout (interim until the
-    // protected exact route, PR #66/#67/#68).
-    let payer_share = q4_seats.iter().any(|&i| i < k && nums[i] > 0);
-    if payer_share && !all_q4_zeroed {
-        return Decision::Escalate(
-            "a seat at fault under C2.1 Q4/Q6 must return its share to the payer; the unsliced \
-             vector cannot express that (exact close or protected route required, PR #68)"
-                .into(),
-        );
-    }
+    // A bucket vector pays only seats: it cannot return part of a pot to the payer. When a Q4/Q6
+    // seat holds a positive share beside innocent paid seats and parties do not close cooperatively,
+    // settle that pot onto the protected distribution route (PR #66/#67/#68).
+    let use_protected = q4_seats.iter().any(|&i| i < k && nums[i] > 0) && !all_q4_zeroed;
     let v = if let Some((bh, cid)) = fallback_seed {
         buckets_systematic(&nums, den, units, bh, cid)
     } else {
@@ -630,9 +726,11 @@ fn decide_of(
         let kind = match p {
             Pot::Deposit => EndingKind::ToCaller,
             // the reward follows the bounty split; a genuine attempt that failed earns the good-faith share
+            Pot::Reward if use_protected && has_paid_intervener => EndingKind::Protected,
             Pot::Reward if achieved && has_paid_intervener => EndingKind::Split(v.clone()),
             Pot::Reward if has_paid_intervener => EndingKind::GoodFaith(v.clone()),
             Pot::Reward => EndingKind::ToCaller,
+            Pot::Bounty if use_protected => EndingKind::Protected,
             Pot::Bounty if anyone => EndingKind::Split(v.clone()),
             Pot::Bounty if empty_scene_split.is_some() => {
                 EndingKind::Split(empty_scene_split.clone().unwrap())
@@ -1052,6 +1150,7 @@ mod tests {
             responders: vec![spk(1)],
             merit: vec![1],
             good_faith_pct: 50,
+            protected: spk(99),
         };
         let exact = exact_cooperative_outputs(1, [50_000, 100_000, 200_000], &tmpl, &parties, &[b1.clone()], &[]).unwrap();
         assert_eq!(exact.bounty, vec![(200_000, spk(0))]);
@@ -1070,6 +1169,7 @@ mod tests {
             responders: vec![spk(1), spk(2)],
             merit: vec![1, 1],
             good_faith_pct: 50,
+            protected: spk(99),
         };
         let ex2 = exact_cooperative_outputs(2, [10_000, 100_000, 200_000], &t(), &p2, &[b2.clone(), b2], &[]).unwrap();
         assert_eq!(ex2.reward, vec![(30_000, spk(2)), (70_000, spk(0))]);
@@ -1086,6 +1186,7 @@ mod tests {
             responders: vec![spk(1), spk(2), spk(3)],
             merit: vec![1, 1, 1],
             good_faith_pct: 50,
+            protected: spk(99),
         };
         let ex3 = exact_cooperative_outputs(3, [10_000, 100_000, 200_000], &t(), &p3, &[b3.clone(), b3.clone(), b3], &[]).unwrap();
         // 70% split across two interveners = 35% each (70_000 of 200_000, vs 40% bucket = 80_000); documenter gets 30% (60_000)
@@ -1109,21 +1210,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn panel_q4_seat_beside_paid_seats_fails_closed() {
-        let mut v = ballot(&[Class::Intervention, Class::Documentation], true);
-        v.q4_faults = vec![0];
-        let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, Some(("00".repeat(32).as_str(), "c")));
-        assert!(matches!(d, Decision::Escalate(ref m) if m.contains("Q4/Q6")), "{d:?}");
-        assert!(!pays_seat(&d, 0));
+    fn spk(b: u8) -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51, 0x20].into_iter().chain([b; 32]).collect())
     }
 
     #[test]
-    fn attending_q4_seat_beside_paid_seats_fails_closed() {
+    fn panel_q4_seat_beside_paid_seats_routes_protected() {
+        let mut v = ballot(&[Class::Intervention, Class::Documentation], true);
+        v.q4_faults = vec![0];
+        let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, Some(("00".repeat(32).as_str(), "c")));
+        let Decision::Settled(ends) = d else { panic!("expected protected settlement, got {d:?}") };
+        assert_eq!(ends[0].kind, EndingKind::ToCaller);
+        assert_eq!(ends[1].kind, EndingKind::Protected);
+        assert_eq!(ends[2].kind, EndingKind::Protected);
+        let p2 = Parties {
+            caller: spk(0),
+            responders: vec![spk(1), spk(2)],
+            merit: vec![1, 1],
+            good_faith_pct: 50,
+            protected: spk(99),
+        };
+        let exact = exact_panel_outputs(2, [10_000, 100_000, 200_000], &t(), &p2, &v).unwrap();
+        assert_eq!(exact.reward, vec![(30_000, spk(2)), (70_000, spk(0))]);
+        assert_eq!(exact.bounty, vec![(60_000, spk(2)), (140_000, spk(0))]);
+    }
+
+    #[test]
+    fn attending_q4_seat_beside_paid_seats_routes_protected() {
         let mut b = ballot(&[Class::Intervention, Class::Documentation], true);
         b.q4_faults = vec![0];
         let d = decide_with_seed(2, [10_000, 100_000, 200_000], &t(), &[b.clone(), b], None);
-        assert!(matches!(d, Decision::Escalate(_)), "{d:?}");
+        let Decision::Settled(ends) = d else { panic!("expected protected settlement, got {d:?}") };
+        assert_eq!(ends[1].kind, EndingKind::Protected);
+        assert_eq!(ends[2].kind, EndingKind::Protected);
+        assert!(!pays_seat(&Decision::Settled(ends), 0));
     }
 
     #[test]
@@ -1131,9 +1251,22 @@ mod tests {
         let mut v = ballot(&[Class::Intervention, Class::Documentation], true);
         v.faults = vec![gn(0)];
         let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, None);
-        // before the fix: Bounty Split (0, 10) -- seat 1 took seat 0's share
-        assert!(matches!(d, Decision::Escalate(_)), "{d:?}");
+        // Batch 2 (#66/#67/#68): Q6 returns seat 0's share to the payer via the protected route;
+        // colleague keeps 30% exact, never takes seat 0's 70%.
+        let Decision::Settled(ref ends) = d else { panic!("expected protected settlement, got {d:?}") };
+        assert_eq!(ends[1].kind, EndingKind::Protected);
+        assert_eq!(ends[2].kind, EndingKind::Protected);
         assert!(!pays_seat(&d, 1) && !pays_seat(&d, 0));
+        let p2 = Parties {
+            caller: spk(0),
+            responders: vec![spk(1), spk(2)],
+            merit: vec![1, 1],
+            good_faith_pct: 50,
+            protected: spk(99),
+        };
+        let exact = exact_panel_outputs(2, [10_000, 100_000, 200_000], &t(), &p2, &v).unwrap();
+        assert_eq!(exact.reward, vec![(30_000, spk(2)), (70_000, spk(0))]);
+        assert_eq!(exact.bounty, vec![(60_000, spk(2)), (140_000, spk(0))]);
     }
 
     #[test]

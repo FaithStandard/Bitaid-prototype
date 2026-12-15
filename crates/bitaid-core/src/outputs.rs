@@ -168,6 +168,48 @@ pub fn seizure<C: Verification>(
     )
 }
 
+/// Maximum BIP68 block-based relative recovery delay for protected outputs (Appendix B.1).
+pub const PROTECTED_COLD_DELAY: u32 = 65_535;
+
+/// Leaf indices of a protected distribution output (Appendix B.1 / §11.7.1).
+pub mod protected_leaf {
+    /// Threshold of the case's committed archivists + the oracle pool: signs the distribution child first.
+    pub const DISTRIBUTE: usize = 0;
+    /// Original source owner's cold key alone after `PROTECTED_COLD_DELAY` blocks relative to parent confirmation.
+    pub const RECOVERY: usize = 1;
+}
+
+/// Protected distribution output (Appendix B.1): no key path (`NUMS`), ordinary spend needs the
+/// oracle pool and a majority of committed archivists, and fallback returns to `source_cold` after
+/// `PROTECTED_COLD_DELAY` blocks (`65,535`, about 15 months). No claimant-only branch exists.
+pub fn protected<C: Verification>(
+    secp: &Secp256k1<C>,
+    archivists: &KeyPolicy,
+    oracle: &XOnlyPublicKey,
+    source_cold: &XOnlyPublicKey,
+) -> ScriptTree {
+    protected_with_delay(secp, archivists, oracle, source_cold, PROTECTED_COLD_DELAY)
+}
+
+/// Same as [`protected`] with an explicit BIP68 block delay (`1..=65_535`) for boundary tests.
+pub fn protected_with_delay<C: Verification>(
+    secp: &Secp256k1<C>,
+    archivists: &KeyPolicy,
+    oracle: &XOnlyPublicKey,
+    source_cold: &XOnlyPublicKey,
+    cold_delay: u32,
+) -> ScriptTree {
+    assert!((1..=0xffff).contains(&cold_delay), "invalid BIP68 block delay");
+    ScriptTree::new(
+        secp,
+        nums(),
+        vec![
+            policy_and(archivists, oracle),
+            after_relative(cold_delay, source_cold),
+        ],
+    )
+}
+
 /// Insurer buffer whose client's scoped key is held on several devices.
 pub fn buffer_with<C: Verification>(
     secp: &Secp256k1<C>,

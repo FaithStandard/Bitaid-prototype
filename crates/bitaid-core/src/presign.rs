@@ -36,6 +36,7 @@ pub fn set_bound_id(terms: &IncidentTerms, incident: &bitcoin::Txid) -> [u8; 32]
     for s in &terms.parties.responders {
         script(&mut b, s);
     }
+    script(&mut b, &terms.parties.protected);
     b.extend_from_slice(&terms.refund_height.to_le_bytes());
     for r in &terms.oracle_nonces {
         b.extend_from_slice(&r.serialize());
