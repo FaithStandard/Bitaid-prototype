@@ -2038,7 +2038,7 @@ mod tests {
             wire::verify(&wire::sign(&k1, 12, Msg::VerdictReveal {
                 case_id: "case_owner".into(),
                 tier: 1,
-                verdict: wire::Ballot { acts: vec![], outcome_achieved: true, misuse: false, faults: vec![], q4_faults: vec![] },
+                verdict: wire::Ballot { acts: vec![], outcome_achieved: true, misuse: false, faults: vec![], q4_faults: vec![], package_ballots: vec![] },
                 salt: "cc".repeat(32),
             })).unwrap(),
             wire::verify(&wire::sign(&k2, 13, Msg::SeatOffer {

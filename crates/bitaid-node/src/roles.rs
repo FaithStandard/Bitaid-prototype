@@ -5396,6 +5396,7 @@ fn ballot_of(seats: usize, classes: &[String], achieved: bool, misuse: bool) -> 
         misuse,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
     })
 }
 
@@ -5421,6 +5422,7 @@ fn ballot_from_args(seats: usize, my_seat: usize) -> Ballot {
             misuse: flag("--misuse"),
             faults: test_faults(),
             q4_faults: test_q4_faults(),
+            package_ballots: test_package_ballots(),
         };
     }
     // --ballot "I,I,D" gives every seat's class as this attendee saw it; default: everyone intervened
@@ -5452,7 +5454,106 @@ fn ballot_from_args(seats: usize, my_seat: usize) -> Ballot {
         misuse: flag("--misuse"),
         faults: test_faults(),
         q4_faults: test_q4_faults(),
+        package_ballots: test_package_ballots(),
     }
+}
+
+fn parse_package_code(s: &str) -> Option<bitaid_core::packages::PackageCode> {
+    use bitaid_core::packages::PackageCode;
+    let norm = s.trim().to_ascii_lowercase();
+    if let Ok(n) = norm.parse::<u8>() {
+        return PackageCode::from_u8(n);
+    }
+    match norm.as_str() {
+        "security" | "personal-security" | "personal_security" => Some(PackageCode::PersonalSecurity),
+        "property" => Some(PackageCode::Property),
+        "medical" => Some(PackageCode::Medical),
+        "fire" | "hazards" | "fire-and-hazards" | "fire_and_hazards" => {
+            Some(PackageCode::FireAndHazards)
+        }
+        "search" => Some(PackageCode::Search),
+        "transport" | "rescue" | "rescue-and-transport" | "rescue_and_transport" => {
+            Some(PackageCode::RescueAndTransport)
+        }
+        "animal" | "animal-rescue" | "animal_rescue" => Some(PackageCode::AnimalRescue),
+        "essential" | "assistance" | "essential-assistance" | "essential_assistance" => {
+            Some(PackageCode::EssentialAssistance)
+        }
+        _ => None,
+    }
+}
+
+fn parse_package_list(spec: &str) -> Vec<bitaid_core::packages::PackageCode> {
+    let mut out = Vec::new();
+    for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
+        if let Some(code) = parse_package_code(item) {
+            if !out.contains(&code) {
+                out.push(code);
+            }
+        }
+    }
+    out
+}
+
+fn parse_sp1_offer(
+    spec: &str,
+    pots: [u64; 3],
+    intervener_pct: u8,
+    good_faith_pct: u8,
+    max_seats: usize,
+) -> Result<bitaid_core::packages::ServiceOffer, String> {
+    let mut packages = Vec::new();
+    for part in spec.split(',').filter(|s| !s.trim().is_empty()) {
+        let segs: Vec<&str> = part.trim().splitn(3, ':').collect();
+        if segs.len() < 2 {
+            return Err(format!("invalid SP1 package spec \"{part}\" (expected code:bps[:endpoint])"));
+        }
+        let code = parse_package_code(segs[0])
+            .ok_or_else(|| format!("unknown SP1 package code \"{}\"", segs[0]))?;
+        let split_bps: u16 = segs[1]
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid split_bps \"{}\"", segs[1]))?;
+        let endpoint = segs
+            .get(2)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{:?}-endpoint", code));
+        packages.push(bitaid_core::packages::PackageSpec {
+            code,
+            endpoint,
+            split_bps,
+        });
+    }
+    let offer = bitaid_core::packages::ServiceOffer {
+        catalogue_version: bitaid_core::packages::SP1_CATALOGUE_VERSION,
+        packages,
+        caller_bounty: pots[2],
+        caller_reward: pots[1],
+        intervener_pct,
+        good_faith_pct,
+        max_seats,
+        frozen: false,
+    };
+    offer.validate()?;
+    Ok(offer)
+}
+
+fn test_package_ballots() -> Vec<bitaid_core::packages::PackageBallot> {
+    let Some(raw) = arg("--sp1-ballots")
+        .or_else(|| crate::config::var("BITAID_TEST_SP1_BALLOTS").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return vec![];
+    };
+    let json_text = if let Some(path) = raw.strip_prefix('@') {
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"))
+    } else {
+        raw
+    };
+    serde_json::from_str(&json_text)
+        .unwrap_or_else(|e| panic!("invalid --sp1-ballots / BITAID_TEST_SP1_BALLOTS JSON: {e}"))
 }
 
 fn test_q4_faults() -> Vec<u8> {
@@ -9611,6 +9712,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     // (tests) what the footage shows of a responder's conduct: BITAID_TEST_FAULT
                     faults: test_faults(),
                     q4_faults: test_q4_faults(),
+                    package_ballots: test_package_ballots(),
                 };
                 n.log(&format!(
                     "reviewed {kib} KiB of footage from {} recorders; verdict {}",
@@ -10270,12 +10372,30 @@ fn caller(mut n: Node) -> i32 {
         &wire::xonly(&okey).unwrap(),
         fallback,
     );
+    let intervener_pct = num("--intervener-pct", 70u8).clamp(50, 90);
+    let good_faith_pct = num("--good-faith-pct", 50u8).clamp(0, 100);
+    let max_seats_opt = arg("--max-seats").and_then(|x| x.parse::<usize>().ok());
+    let default_signers = max_seats_opt.unwrap_or(5).clamp(1, 255) as u8;
+    let max_signers = num("--max-signers", default_signers);
+    let service_offer = match arg("--sp1-offer") {
+        Some(spec) => {
+            let ms = max_seats_opt.unwrap_or(max_signers as usize);
+            match parse_sp1_offer(&spec, pots, intervener_pct, good_faith_pct, ms) {
+                Ok(offer) => Some(offer),
+                Err(e) => {
+                    n.check("valid SP1 offer", false, &e);
+                    return n.summary();
+                }
+            }
+        }
+        None => None,
+    };
     let template = Template {
         pots,
         // interveners' share of the bounty (the rest to documenters), as the caller chose: 50..=90
-        intervener_pct: num("--intervener-pct", 70u8).clamp(50, 90),
-        good_faith_pct: 50,
-        max_signers: num("--max-signers", 5u8),
+        intervener_pct,
+        good_faith_pct,
+        max_signers,
         joining_window: num("--window", 20u32),
         dispute_blocks,
         arb_fee: amt("--arb-fee", 20_000),
@@ -10288,7 +10408,7 @@ fn caller(mut n: Node) -> i32 {
         min_labor_score: num("--min-labor-score", 0u32),
         stepdown_if_unfilled: !flag("--no-stepdown"),
         endpoint_blocks,
-        service_offer: None,
+        service_offer,
     };
     if flag("--mine") {
         n.rpc.mine(1).ok();
@@ -10443,7 +10563,11 @@ fn caller(mut n: Node) -> i32 {
     };
 
     // ------------------------------------------------ joining window
-    let max = template.max_signers as usize;
+    let max = template
+        .service_offer
+        .as_ref()
+        .map(|o| o.max_seats.min(template.max_signers as usize))
+        .unwrap_or(template.max_signers as usize);
     let c = case_hex.clone();
     let rpc_view = |op: &OutPoint| n.rpc.utxo(op);
     let _ = rpc_view;
@@ -10561,6 +10685,7 @@ fn caller(mut n: Node) -> i32 {
             accept_hash: String,
             acc_lat: Option<f64>,
             acc_lon: Option<f64>,
+            offered_packages: Vec<bitaid_core::packages::PackageCode>,
         },
         Release {
             who: String,
@@ -10569,6 +10694,8 @@ fn caller(mut n: Node) -> i32 {
         },
     }
     let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> = std::collections::HashMap::new();
+    let mut accept_bonds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut accept_packages: std::collections::HashMap<String, Vec<bitaid_core::packages::PackageCode>> = std::collections::HashMap::new();
     let mut tight_radius_accepts: std::collections::HashSet<String> = std::collections::HashSet::new();
     const TIGHT_EARLY_CLOSE_RADIUS_M: f64 = 1_500.0;
     let mut released_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -10754,6 +10881,7 @@ fn caller(mut n: Node) -> i32 {
                 claimed_eta_secs,
                 lat: acc_lat,
                 lon: acc_lon,
+                offered_packages,
                 ..
             } if *case_id == c => Some(CallerJoinMsg::Accept {
                 env: env.clone(),
@@ -10770,6 +10898,7 @@ fn caller(mut n: Node) -> i32 {
                 accept_hash: ev.id.clone(),
                 acc_lat: *acc_lat,
                 acc_lon: *acc_lon,
+                offered_packages: offered_packages.clone(),
             }),
             Msg::Release { case_id, reason, .. } if *case_id == c => Some(CallerJoinMsg::Release {
                 who: env.sender.clone(),
@@ -10840,8 +10969,17 @@ fn caller(mut n: Node) -> i32 {
                 accept_hash,
                 acc_lat,
                 acc_lon,
+                offered_packages,
             } => {
                 if accepts.iter().any(|x| x.0 == who) {
+                    continue;
+                }
+                if accept_bonds.values().any(|b| b == &bond) {
+                    n.log(&format!(
+                        "acceptance from {} refused: bond {} already accepted by another responder",
+                        crate::pre(&who, 8),
+                        crate::pre(&bond, 12)
+                    ));
                     continue;
                 }
                 let tip_h = n.tip();
@@ -10892,6 +11030,8 @@ fn caller(mut n: Node) -> i32 {
                     eta_secs
                 ));
                 rank_meta.insert(who.clone(), (eta_secs, accept_hash, bond_sats));
+                accept_bonds.insert(who.clone(), bond.clone());
+                accept_packages.insert(who.clone(), offered_packages);
                 // If an older responder skipped LocationRequest, still seal the location on Accept.
                 if sealed_bonds.insert(bond.clone()) {
                     if let Some(to) = wire::xonly(&who) {
@@ -11024,27 +11164,70 @@ fn caller(mut n: Node) -> i32 {
             })
         })
         .collect();
-    let (ranked_seated, ranked_standby) = crate::seat_rank::rank_seats(
-        &rank_cands,
-        template.max_signers as usize,
-        template.min_labor_score,
-        template.stepdown_if_unfilled,
-    );
-    let mut seated: Vec<_> = ranked_seated
-        .iter()
-        .filter_map(|rc| accepts.iter().find(|a| a.0 == rc.pubkey).cloned())
-        .collect();
+    let mut seated: Vec<_> = if let Some(ref offer) = template.service_offer {
+        let (ranked_all, _) = crate::seat_rank::rank_seats(
+            &rank_cands,
+            rank_cands.len().max(1),
+            template.min_labor_score,
+            template.stepdown_if_unfilled,
+        );
+        let sp1_cands: Vec<bitaid_core::packages::SeatCandidate> = ranked_all
+            .iter()
+            .enumerate()
+            .map(|(idx, rc)| bitaid_core::packages::SeatCandidate {
+                bond_id: accept_bonds
+                    .get(&rc.pubkey)
+                    .cloned()
+                    .unwrap_or_else(|| rc.pubkey.clone()),
+                rank_score: (ranked_all.len() - idx) as u64,
+                offered_packages: accept_packages.get(&rc.pubkey).cloned().unwrap_or_default(),
+            })
+            .collect();
+        match bitaid_core::packages::reserve_seats(offer, &sp1_cands) {
+            Ok(plan) => {
+                if !plan.uncovered_packages.is_empty() {
+                    n.log(&format!(
+                        "SP1 roster left {:?} uncovered among {} candidate(s)",
+                        plan.uncovered_packages,
+                        sp1_cands.len()
+                    ));
+                }
+                plan.seated
+                    .iter()
+                    .filter_map(|bid| {
+                        let pk = accept_bonds.iter().find(|(_, b)| *b == bid).map(|(k, _)| k)?;
+                        accepts.iter().find(|a| &a.0 == pk).cloned()
+                    })
+                    .collect()
+            }
+            Err(e) => {
+                n.check("SP1 seat reservation succeeded", false, &e);
+                return n.summary();
+            }
+        }
+    } else {
+        let (ranked_seated, ranked_standby) = crate::seat_rank::rank_seats(
+            &rank_cands,
+            template.max_signers as usize,
+            template.min_labor_score,
+            template.stepdown_if_unfilled,
+        );
+        if !ranked_standby.is_empty() {
+            n.log(&format!(
+                "ranked {} accept(s): {} seated, {} on standby",
+                accepts.len(),
+                ranked_seated.len(),
+                ranked_standby.len()
+            ));
+        }
+        ranked_seated
+            .iter()
+            .filter_map(|rc| accepts.iter().find(|a| a.0 == rc.pubkey).cloned())
+            .collect()
+    };
     if seated.is_empty() {
         n.check("at least one eligible responder seated", false, "all responders released or ineligible");
         return n.summary();
-    }
-    if !ranked_standby.is_empty() {
-        n.log(&format!(
-            "ranked {} accept(s): {} seated, {} on standby",
-            accepts.len(),
-            seated.len(),
-            ranked_standby.len()
-        ));
     }
     let mut version = 0u32;
     let mut cosign_session = 1u32;
@@ -11338,6 +11521,7 @@ fn caller(mut n: Node) -> i32 {
                 claimed_eta_secs,
                 lat: acc_lat,
                 lon: acc_lon,
+                offered_packages,
                 ..
             } if *case_id == c => Some(CallerJoinMsg::Accept {
                 env: env.clone(),
@@ -11354,6 +11538,7 @@ fn caller(mut n: Node) -> i32 {
                 accept_hash: ev.id.clone(),
                 acc_lat: *acc_lat,
                 acc_lon: *acc_lon,
+                offered_packages: offered_packages.clone(),
             }),
             _ => None,
         });
@@ -11386,11 +11571,13 @@ fn caller(mut n: Node) -> i32 {
                 spk,
                 eta_secs,
                 accept_hash,
+                offered_packages,
                 ..
             }) => {
                 let tip_h = n.tip();
                 if !released_pks.contains(&who)
                     && !accepts.iter().any(|x| x.0 == who)
+                    && !accept_bonds.values().any(|b| b == &bond)
                     && crate::twofa::verify_envelope(&n.history, &env, tip_h).is_ok()
                     && bitcoin::ScriptBuf::from_hex(&spk).is_ok()
                     && verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf)
@@ -11402,6 +11589,8 @@ fn caller(mut n: Node) -> i32 {
                             .map(|(v, _)| v)
                             .unwrap_or(0);
                         rank_meta.insert(who.clone(), (eta_secs, accept_hash, bond_sats));
+                        accept_bonds.insert(who.clone(), bond.clone());
+                        accept_packages.insert(who.clone(), offered_packages);
                         if sealed_bonds.insert(bond.clone()) {
                             if let Some(to) = wire::xonly(&who) {
                                 let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
@@ -11430,7 +11619,7 @@ fn caller(mut n: Node) -> i32 {
                             send_update_to(&mut n, &who, uk, ub);
                         }
                         accepts.push((who, p, spk));
-                        if seated.len() < template.max_signers as usize {
+                        if seated.len() < max {
                             if !changed {
                                 batch_end = Instant::now() + Duration::from_secs(preconf_batch_secs);
                             }
@@ -11455,17 +11644,27 @@ fn caller(mut n: Node) -> i32 {
         .filter(|x| !released_pks.contains(&x.0))
         .cloned()
         .collect();
-    let open_slots = (template.max_signers as usize).saturating_sub(pinned.len());
+    let open_slots = max.saturating_sub(pinned.len());
     if open_slots > 0 {
         let standings_now = crate::seat_rank::replay_responder_standings(&n.history);
         let h_now = light
             .as_ref()
             .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
             .unwrap_or_else(|| n.rpc.height());
+        let funded_sp1: Option<Vec<bitaid_core::packages::PackageCode>> = template
+            .service_offer
+            .as_ref()
+            .map(|o| o.packages.iter().filter(|p| p.split_bps > 0).map(|p| p.code).collect());
         let pool_cands: Vec<crate::seat_rank::SeatCandidate> = accepts
             .iter()
             .filter(|(who, _, _)| {
-                !released_pks.contains(who) && !pinned.iter().any(|p| p.0 == *who)
+                !released_pks.contains(who)
+                    && !pinned.iter().any(|p| p.0 == *who)
+                    && funded_sp1.as_ref().is_none_or(|funded| {
+                        accept_packages
+                            .get(who)
+                            .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
+                    })
             })
             .filter_map(|(who, _, _)| {
                 let (ls, clean) = match standings_now.get(who) {
@@ -11490,15 +11689,58 @@ fn caller(mut n: Node) -> i32 {
                 })
             })
             .collect();
-        let (promoted, _) = crate::seat_rank::rank_seats(
-            &pool_cands,
-            open_slots,
-            template.min_labor_score,
-            template.stepdown_if_unfilled,
-        );
-        for rc in promoted {
-            if let Some(entry) = accepts.iter().find(|a| a.0 == rc.pubkey).cloned() {
-                pinned.push(entry);
+        if let Some(funded) = funded_sp1 {
+            let (ranked, _) = crate::seat_rank::rank_seats(
+                &pool_cands,
+                pool_cands.len().max(1),
+                template.min_labor_score,
+                template.stepdown_if_unfilled,
+            );
+            let mut covered: std::collections::HashSet<bitaid_core::packages::PackageCode> = pinned
+                .iter()
+                .flat_map(|p| accept_packages.get(&p.0).into_iter().flatten().copied())
+                .collect();
+            let mut picked: Vec<String> = Vec::new();
+            for &pkg in &funded {
+                if covered.contains(&pkg) || picked.len() >= open_slots {
+                    continue;
+                }
+                if let Some(rc) = ranked.iter().find(|rc| {
+                    !picked.contains(&rc.pubkey)
+                        && accept_packages
+                            .get(&rc.pubkey)
+                            .is_some_and(|pkgs| pkgs.contains(&pkg))
+                }) {
+                    picked.push(rc.pubkey.clone());
+                    if let Some(pkgs) = accept_packages.get(&rc.pubkey) {
+                        covered.extend(pkgs.iter().copied());
+                    }
+                }
+            }
+            for rc in &ranked {
+                if picked.len() >= open_slots {
+                    break;
+                }
+                if !picked.contains(&rc.pubkey) {
+                    picked.push(rc.pubkey.clone());
+                }
+            }
+            for pk in picked {
+                if let Some(entry) = accepts.iter().find(|a| a.0 == pk).cloned() {
+                    pinned.push(entry);
+                }
+            }
+        } else {
+            let (promoted, _) = crate::seat_rank::rank_seats(
+                &pool_cands,
+                open_slots,
+                template.min_labor_score,
+                template.stepdown_if_unfilled,
+            );
+            for rc in promoted {
+                if let Some(entry) = accepts.iter().find(|a| a.0 == rc.pubkey).cloned() {
+                    pinned.push(entry);
+                }
             }
         }
     }
@@ -12124,6 +12366,7 @@ fn responder(mut n: Node) -> i32 {
     let mut min_deposit = num("--min-deposit", 0u64);
     let mut min_reward = num("--min-reward", 0u64);
     let mut min_bounty = num("--min-bounty", 1u64);
+    let my_packages = parse_package_list(&arg("--packages").unwrap_or_default());
     let mut auto_accept = flag("--auto-accept");
     let twofa_enrolled_now = enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref()).is_some();
     if twofa_enrolled_now && auto_accept {
@@ -12461,6 +12704,16 @@ fn responder(mut n: Node) -> i32 {
                 && amt("--bond", RESPONDER_BOND) < case::exposure_bond(&a, crate::sats(BOND_FLOOR)) =>
             {
                 n.log("alert above what my bond backs (twice the reward and bounty); ignored")
+            }
+            Ok(a) if a.template.service_offer.as_ref().is_some_and(|o| {
+                !my_packages.is_empty()
+                    && !flag("--force-accept")
+                    && !o.packages.iter().any(|p| p.split_bps > 0 && my_packages.contains(&p.code))
+            }) => {
+                n.log(&format!(
+                    "alert {}: offers no SP1 package I cover; ignored",
+                    crate::pre(&a.case_hex, 8)
+                ))
             }
             Ok(a) if a.template.pots[2] >= min_bounty => {
                 // Drop replayed alerts for cases already closed/cancelled or past their expiry
@@ -12982,6 +13235,7 @@ fn responder(mut n: Node) -> i32 {
         } else {
             None
         },
+        offered_packages: my_packages.clone(),
         twofa_sig: None,
     };
     let active_twofa = enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref());

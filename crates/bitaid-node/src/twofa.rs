@@ -1066,6 +1066,7 @@ pub fn action_digest(msg: &Msg) -> Option<[u8; 32]> {
             lat,
             lon,
             accuracy_m,
+            offered_packages,
             ..
         } => (
             case_id,
@@ -1085,6 +1086,7 @@ pub fn action_digest(msg: &Msg) -> Option<[u8; 32]> {
                 lat: *lat,
                 lon: *lon,
                 accuracy_m: *accuracy_m,
+                offered_packages: offered_packages.clone(),
                 twofa_sig: None,
             },
         ),
@@ -1310,6 +1312,7 @@ pub fn attach_sig(msg: Msg, sig_str: String) -> Msg {
             lat,
             lon,
             accuracy_m,
+            offered_packages,
             ..
         } => Msg::Accept {
             case_id,
@@ -1326,6 +1329,7 @@ pub fn attach_sig(msg: Msg, sig_str: String) -> Msg {
             lat,
             lon,
             accuracy_m,
+            offered_packages,
             twofa_sig: Some(sig_str),
         },
         Msg::SeatOffer {
@@ -2145,6 +2149,7 @@ mod tests {
             lat: Some(13.7),
             lon: Some(-89.2),
             accuracy_m: Some(10.0),
+            offered_packages: vec![],
             twofa_sig: None,
         };
         assert!(verify_envelope(&hist, &sign_env(&id, 10, acc_unsigned.clone()), 10).is_err());
@@ -2238,6 +2243,7 @@ mod tests {
             lat: Some(13.7),
             lon: Some(-89.2),
             accuracy_m: Some(5.0),
+            offered_packages: vec![],
             twofa_sig: None,
         };
         let d_acc = action_digest(&acc).unwrap();
@@ -2355,6 +2361,7 @@ mod tests {
             lat: Some(13.7),
             lon: Some(-89.2),
             accuracy_m: Some(8.0),
+            offered_packages: vec![],
             twofa_sig: None,
         };
         let d_acc = action_digest(&acc).unwrap();
@@ -2400,6 +2407,7 @@ mod tests {
                 harmed: None,
             }],
             q4_faults: vec![],
+            package_ballots: vec![],
         };
         let salt = [5u8; 32];
         let commit_hex = hex::encode(ballot.commitment(&salt, &hex_pk(&id)));

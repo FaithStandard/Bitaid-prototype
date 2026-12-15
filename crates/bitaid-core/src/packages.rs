@@ -483,7 +483,7 @@ pub fn property_valuation_median(estimates: &[u64], quorum: usize) -> Option<u64
     Some(((v[(n - 1) / 2] as u128 + v[n / 2] as u128) / 2) as u64)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UnitOutcome {
     pub applicable: bool,
     pub achieved: bool,
@@ -492,7 +492,7 @@ pub struct UnitOutcome {
     pub contributors: BTreeMap<usize, u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PropertyAsset {
     pub id: String,
     pub value_sats: u64,
@@ -502,13 +502,13 @@ pub struct PropertyAsset {
     pub contributors: BTreeMap<usize, u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ObjectiveOutcome {
     Equal { units: Vec<UnitOutcome> },
     Property { assets: Vec<PropertyAsset> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PackageBallot {
     pub code: PackageCode,
     /// Seat index -> best intervention material contribution weight (`2` / `1` / `0`).

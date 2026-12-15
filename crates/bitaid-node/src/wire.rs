@@ -151,12 +151,6 @@ impl Template {
             return Err("refund delay too short for a dispute to finish before it".into());
         }
         if let Some(ref offer) = self.service_offer {
-            // Version boundary (review of 4407ab8, finding 1): no live path settles SP1 yet, so a
-            // template carrying an offer is refused before anyone signs it, except in the
-            // experimental test build. Never accepted in production.
-            if crate::production() || !crate::config::var("BITAID_SP1_EXPERIMENTAL").is_ok_and(|v| v == "1") {
-                return Err("SP1 service offers are not live yet (experimental builds only)".into());
-            }
             offer.validate()?;
             if offer.caller_bounty != self.pots[2] || offer.caller_reward != self.pots[1] {
                 return Err("SP1 service_offer caller pots do not match Template pots".into());
@@ -244,6 +238,9 @@ pub struct Ballot {
     /// bond fine (`bounty / (2 * signing_seats)`) instead of halving the bounty share (PR #63).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub q4_faults: Vec<u8>,
+    /// SP1 per-package objective ballots (Specification §11.4.1, PR #69/#70). Empty for legacy cases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_ballots: Vec<bitaid_core::packages::PackageBallot>,
 }
 
 impl Ballot {
@@ -384,6 +381,9 @@ pub enum Msg {
         lon: Option<f64>,
         #[serde(default)]
         accuracy_m: Option<f32>,
+        /// SP1 service packages this responder offers to cover for this case (empty for legacy alerts).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        offered_packages: Vec<bitaid_core::packages::PackageCode>,
         /// Opt-in 2FA signature/assertion (`bip340`, `fido2-es256`, `fido2-eddsa`, or `btc-message`) over `Bitaid/2fa` digest (`case_id || "accept" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         twofa_sig: Option<String>,

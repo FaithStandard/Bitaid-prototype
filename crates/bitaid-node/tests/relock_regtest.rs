@@ -344,6 +344,7 @@ fn setup_closed_responder_case(
         lat: None,
         lon: None,
         accuracy_m: None,
+        offered_packages: vec![],
         twofa_sig: None,
     };
 
@@ -479,6 +480,7 @@ fn setup_closed_responder_case(
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
         };
         let ballot_caller = Ballot {
             acts: vec![Act {
@@ -490,6 +492,7 @@ fn setup_closed_responder_case(
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
         };
         let salt_r = [0x11u8; 32];
         let salt_c = [0x22u8; 32];
@@ -534,6 +537,7 @@ fn setup_closed_responder_case(
             misuse: false,
             faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
             q4_faults: vec![],
+            package_ballots: vec![],
         };
         add_tier1_fault_ruling(rt, &mut fx, &arb_kps, caller_kp, oracle_kp, fault_ballot);
     }
@@ -1007,6 +1011,7 @@ fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond()
             bond_fallback: fx2.responder_desc.fallback_height,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            offered_packages: vec![],
             twofa_sig: None,
             twofa_digest: None,
         },
@@ -1068,6 +1073,7 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             lat: None,
             lon: None,
             accuracy_m: None,
+            offered_packages: vec![],
             twofa_sig: None,
         },
     ));
@@ -1094,6 +1100,7 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             bond_fallback: fx.responder_desc.fallback_height,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            offered_packages: vec![],
             twofa_sig: None,
             twofa_digest: None,
         },

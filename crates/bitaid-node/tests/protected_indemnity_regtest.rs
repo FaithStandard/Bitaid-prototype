@@ -360,6 +360,7 @@ fn t01_protected_payout_end_to_end() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![0],
+        package_ballots: vec![],
     };
     let Decision::Settled(ends) =
         decide_panel_with_seed(5, pots, &tmpl, &verdict, None)

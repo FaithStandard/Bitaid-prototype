@@ -682,6 +682,7 @@ mod tests {
             lat: Some(13.7),
             lon: Some(-89.2),
             accuracy_m: Some(8.0),
+            offered_packages: vec![],
             twofa_sig: None,
         };
         let acc_digest = twofa::action_digest(&acc_msg).unwrap();
@@ -736,6 +737,7 @@ mod tests {
                 harmed: None,
             }],
             q4_faults: vec![],
+            package_ballots: vec![],
         };
         let salt = [9u8; 32];
         let vc_msg = Msg::VerdictCommit {
@@ -800,6 +802,7 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
         };
         let salt = [4u8; 32];
         let case_id = "ab".repeat(32);

@@ -298,6 +298,7 @@ fn setup_case_with_accepts(
         lat: Some(13.6930),
         lon: Some(-89.2182),
         accuracy_m: Some(10.0),
+        offered_packages: vec![],
         twofa_sig: None,
     };
     let acc1 = match r1_twofa {
@@ -319,6 +320,7 @@ fn setup_case_with_accepts(
         lat: Some(13.6931),
         lon: Some(-89.2182),
         accuracy_m: Some(10.0),
+        offered_packages: vec![],
         twofa_sig: None,
     };
 
@@ -481,6 +483,7 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
             lat,
             lon,
             accuracy_m,
+            offered_packages,
             ..
         } => Msg::Accept {
             case_id: case_id.clone(),
@@ -497,6 +500,7 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
             lat: *lat,
             lon: *lon,
             accuracy_m: *accuracy_m,
+            offered_packages: offered_packages.clone(),
             twofa_sig: None,
         },
         _ => unreachable!(),
@@ -629,6 +633,7 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
             lat: Some(13.6931),
             lon: Some(-89.2182),
             accuracy_m: Some(10.0),
+            offered_packages: vec![],
             twofa_sig: None,
         },
     };
@@ -834,6 +839,7 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         misuse: false,
         faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
         q4_faults: vec![],
+        package_ballots: vec![],
     };
     let clean_ballot = Ballot {
         acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
@@ -841,6 +847,7 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
     };
     let commit_h = rt.rpc.height() + 1;
 
