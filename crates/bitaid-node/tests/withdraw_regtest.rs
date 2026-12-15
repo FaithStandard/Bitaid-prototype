@@ -298,6 +298,7 @@ fn test_template(refund_xpub: String) -> Template {
         min_labor_score: 0,
         stepdown_if_unfilled: true,
         refund_xpub,
+        service_offer: None,
     }
 }
 

@@ -227,6 +227,7 @@ fn t01_protected_payout_end_to_end() {
         min_labor_score: 0,
         refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string(),
         stepdown_if_unfilled: false,
+        service_offer: None,
     };
 
     let tip = rt.rpc.height();

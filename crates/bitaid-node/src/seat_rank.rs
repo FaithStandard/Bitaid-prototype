@@ -1036,6 +1036,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 60,
+            service_offer: None,
         };
         let mk_alert = |cid: &str| Msg::Alert {
             case_id: cid.into(),
@@ -1186,6 +1187,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 10,
+            service_offer: None,
         };
         let mk_alert = |cid: &str| Msg::Alert {
             case_id: cid.into(),

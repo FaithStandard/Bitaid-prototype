@@ -112,6 +112,9 @@ pub struct Template {
     /// Zero means the commit window opens immediately at the incident block (legacy / regtest).
     #[serde(default)]
     pub endpoint_blocks: u32,
+    /// Optional SP1 multi-package offer & split rules (§3.6, #69/#70).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_offer: Option<bitaid_core::packages::ServiceOffer>,
 }
 
 impl Template {
@@ -146,6 +149,20 @@ impl Template {
                 + self.endpoint_blocks as u64
         {
             return Err("refund delay too short for a dispute to finish before it".into());
+        }
+        if let Some(ref offer) = self.service_offer {
+            offer.validate()?;
+            if offer.caller_bounty != self.pots[2] || offer.caller_reward != self.pots[1] {
+                return Err("SP1 service_offer caller pots do not match Template pots".into());
+            }
+            if offer.intervener_pct != self.intervener_pct
+                || offer.good_faith_pct != self.good_faith_pct
+            {
+                return Err("SP1 service_offer percentages do not match Template".into());
+            }
+            if offer.max_seats > self.max_signers as usize {
+                return Err("SP1 service_offer max_seats exceeds Template max_signers".into());
+            }
         }
         if crate::production() {
             if self.dispute_blocks < 288 || self.commit_blocks < 1_008 || self.reveal_blocks < 144 {

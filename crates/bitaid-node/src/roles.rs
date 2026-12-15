@@ -9635,6 +9635,7 @@ fn caller(mut n: Node) -> i32 {
         min_labor_score: num("--min-labor-score", 0u32),
         stepdown_if_unfilled: !flag("--no-stepdown"),
         endpoint_blocks,
+        service_offer: None,
     };
     if flag("--mine") {
         n.rpc.mine(1).ok();

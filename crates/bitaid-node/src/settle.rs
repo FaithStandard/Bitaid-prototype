@@ -590,6 +590,63 @@ pub fn exact_outputs_for(
     })
 }
 
+/// Computes exact integer-satoshi settlement outputs for an SP1 single-source multi-package offer
+/// (§3.6, §11.4.1): deposit returns to `parties.caller`, while reward and bounty are settled per
+/// funded package, rounded across seats (`0..parties.responders.len()`) and `parties.caller`
+/// (unearned balance) by canonical largest-remainder tie-break.
+pub fn exact_sp1_single_source_outputs(
+    pots: [u64; 3],
+    offer: &bitaid_core::packages::ServiceOffer,
+    parties: &Parties,
+    ballots: &[bitaid_core::packages::PackageBallot],
+) -> Result<ExactSettlement, String> {
+    if pots[Pot::Reward.index()] != offer.caller_reward
+        || pots[Pot::Bounty.index()] != offer.caller_bounty
+    {
+        return Err("SP1 offer pots do not match incident reward/bounty pots".into());
+    }
+    let k = parties.responders.len();
+    let sp1 = bitaid_core::packages::settle_single_source(offer, k, ballots)?;
+    let deposit = if pots[Pot::Deposit.index()] > 0 {
+        vec![(pots[Pot::Deposit.index()], parties.caller.clone())]
+    } else {
+        vec![]
+    };
+    let mut raw_reward = Vec::new();
+    for (i, &amt) in sp1.seat_reward_sats.iter().enumerate() {
+        if amt > 0 {
+            raw_reward.push((amt, parties.responders[i].clone()));
+        }
+    }
+    if sp1.caller_unearned_reward > 0 {
+        raw_reward.push((sp1.caller_unearned_reward, parties.caller.clone()));
+    }
+    let reward = merge_outputs(raw_reward);
+
+    let mut raw_bounty = Vec::new();
+    for (i, &amt) in sp1.seat_bounty_sats.iter().enumerate() {
+        if amt > 0 {
+            raw_bounty.push((amt, parties.responders[i].clone()));
+        }
+    }
+    if sp1.caller_unearned_bounty > 0 {
+        raw_bounty.push((sp1.caller_unearned_bounty, parties.caller.clone()));
+    }
+    let bounty = merge_outputs(raw_bounty);
+
+    let mut all = Vec::new();
+    all.extend(deposit.iter().cloned());
+    all.extend(reward.iter().cloned());
+    all.extend(bounty.iter().cloned());
+    let merged = merge_outputs(all);
+    Ok(ExactSettlement {
+        deposit,
+        reward,
+        bounty,
+        merged,
+    })
+}
+
 fn decide_of(
     k: usize,
     pots: [u64; 3],
@@ -855,6 +912,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         }
     }
     fn ballot(classes: &[Class], ok: bool) -> Ballot {
@@ -931,6 +989,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
         let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![], q4_faults: vec![] };
         let Decision::Settled(ends) = decide_panel(3, t.pots, &t, &v) else {
@@ -1008,6 +1067,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
         t.max_signers = 3;
         let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };
@@ -1048,6 +1108,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
         let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };
         let with = |c: Class| Ballot {
@@ -1089,6 +1150,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
         // 1. Cancellation: seat 0 en route, seat 1 stationary -> bounty to seat 0, reward & deposit to caller
         let Decision::Settled(cancel_ends) = decide_cancel(2, t.pots, &[0]) else {

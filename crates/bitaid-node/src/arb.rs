@@ -5094,6 +5094,7 @@ mod record_tests {
                 min_labor_score: 0,
                 stepdown_if_unfilled: true,
                 endpoint_blocks: 60,
+                service_offer: None,
             },
             funding: op(1),
             funding_value: 1_000_000,
