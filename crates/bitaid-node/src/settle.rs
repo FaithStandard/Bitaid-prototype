@@ -239,7 +239,7 @@ pub fn decide(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot]) -> Dec
             f.seat, f.severity
         ));
     }
-    decide_of(k, pots, t, ballots, k.max(ballots.len()), &[], None)
+    decide_of(k, pots, t, ballots, k.max(ballots.len()), &[], &[], None)
 }
 
 /// `zero`: seats whose bounty and reward share a panel's fault finding removes (§12, bounty split
@@ -258,7 +258,23 @@ pub fn decide_with_seed(
             f.seat, f.severity
         ));
     }
-    decide_of(k, pots, t, ballots, k.max(ballots.len()), &[], fallback_seed)
+    decide_of(k, pots, t, ballots, k.max(ballots.len()), &[], &[], fallback_seed)
+}
+
+/// Splits a panel verdict's fault seats (PR #68): seats whose gravest finding is C2.1 Q6 gross
+/// negligence return their share to the payer like Q4; every other severity finding zeroes the share
+/// for redistribution within its pool (§11.11 step 3). Returns `(redistribute, to_payer)`.
+pub fn fault_seat_routes(verdict: &Ballot) -> (Vec<usize>, Vec<usize>) {
+    let mut redistribute = Vec::new();
+    let mut to_payer = Vec::new();
+    for f in crate::arb::canon_faults(verdict) {
+        if f.severity == crate::wire::Severity::GrossNegligence {
+            to_payer.push(f.seat as usize);
+        } else {
+            redistribute.push(f.seat as usize);
+        }
+    }
+    (redistribute, to_payer)
 }
 
 pub fn decide_panel_with_seed(
@@ -268,10 +284,7 @@ pub fn decide_panel_with_seed(
     verdict: &Ballot,
     fallback_seed: Option<(&str, &str)>,
 ) -> Decision {
-    let zero: Vec<usize> = crate::arb::canon_faults(verdict)
-        .iter()
-        .map(|f| f.seat as usize)
-        .collect();
+    let (zero, q6) = fault_seat_routes(verdict);
     if !verdict.misuse {
         return decide_of(
             k,
@@ -280,6 +293,7 @@ pub fn decide_panel_with_seed(
             std::slice::from_ref(verdict),
             1,
             &zero,
+            &q6,
             fallback_seed,
         );
     }
@@ -293,6 +307,7 @@ pub fn decide_panel_with_seed(
         std::slice::from_ref(&plain),
         1,
         &zero,
+        &q6,
         fallback_seed,
     ) else {
         return Decision::Escalate("misuse ruling without a split".into());
@@ -478,6 +493,7 @@ fn decide_of(
     ballots: &[Ballot],
     of: usize,
     zero: &[usize],
+    to_payer_extra: &[usize],
     fallback_seed: Option<(&str, &str)>,
 ) -> Decision {
     if ballots.is_empty() {
@@ -549,12 +565,31 @@ fn decide_of(
         })
         .collect();
     let units = 100 / step_for(k);
-    let q4_seats = q4_seats_from_ballots(k, ballots, of);
+    // PR #68: seats at fault under C2.1 Q4, and panel Q6 (gross negligence) seats, are paid nothing
+    // and their share returns to the payer, never to colleagues
+    let mut q4_seats = q4_seats_from_ballots(k, ballots, of);
+    for &i in to_payer_extra {
+        if i < k && !q4_seats.contains(&i) {
+            q4_seats.push(i);
+        }
+    }
     let (nums, den) = exact_weight_ratios(&classes, zero, t.intervener_pct);
     let all_q4_zeroed = nums
         .iter()
         .enumerate()
         .all(|(i, &w)| w == 0 || q4_seats.contains(&i));
+    // A bucket vector pays only seats: it cannot return part of a pot to the payer. When an at-fault
+    // seat would hold a positive share beside other paid seats, fail closed: attest nothing and leave
+    // the case to the exact cooperative close, a panel or the refund timeout (interim until the
+    // protected exact route, PR #66/#67/#68).
+    let payer_share = q4_seats.iter().any(|&i| i < k && nums[i] > 0);
+    if payer_share && !all_q4_zeroed {
+        return Decision::Escalate(
+            "a seat at fault under C2.1 Q4/Q6 must return its share to the payer; the unsliced \
+             vector cannot express that (exact close or protected route required, PR #68)"
+                .into(),
+        );
+    }
     let v = if let Some((bh, cid)) = fallback_seed {
         buckets_systematic(&nums, den, units, bh, cid)
     } else {
@@ -684,7 +719,7 @@ pub fn decide_unpaid_dissent_with_seed(
     if 3 * best.len() < 2 * k {
         return first;
     }
-    decide_of(k, pots, t, &best, best.len(), &[], fallback_seed)
+    decide_of(k, pots, t, &best, best.len(), &[], &[], fallback_seed)
 }
 
 pub fn decide_unpaid_dissent(k: usize, pots: [u64; 3], t: &Template, ballots: &[Ballot]) -> Decision {
@@ -1056,5 +1091,84 @@ mod tests {
         // 70% split across two interveners = 35% each (70_000 of 200_000, vs 40% bucket = 80_000); documenter gets 30% (60_000)
         assert_eq!(ex3.bounty, vec![(70_000, spk(1)), (70_000, spk(2)), (60_000, spk(3))]);
         assert_eq!(ex3.merged.iter().map(|x| x.0).sum::<u64>(), 310_000);
+    }
+
+    // --- PR #68 follow-up (Claude, 15 Dec): Q4/Q6 shares never reach the at-fault seat or colleagues ---
+
+    fn gn(seat: u8) -> Fault {
+        Fault { seat, severity: crate::wire::Severity::GrossNegligence, harmed: None }
+    }
+
+    fn pays_seat(d: &Decision, seat: usize) -> bool {
+        match d {
+            Decision::Settled(ends) => ends.iter().any(|e| match &e.kind {
+                EndingKind::Split(v) | EndingKind::GoodFaith(v) => v.get(seat).copied().unwrap_or(0) > 0,
+                _ => false,
+            }),
+            Decision::Escalate(_) => false,
+        }
+    }
+
+    #[test]
+    fn panel_q4_seat_beside_paid_seats_fails_closed() {
+        let mut v = ballot(&[Class::Intervention, Class::Documentation], true);
+        v.q4_faults = vec![0];
+        let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, Some(("00".repeat(32).as_str(), "c")));
+        assert!(matches!(d, Decision::Escalate(ref m) if m.contains("Q4/Q6")), "{d:?}");
+        assert!(!pays_seat(&d, 0));
+    }
+
+    #[test]
+    fn attending_q4_seat_beside_paid_seats_fails_closed() {
+        let mut b = ballot(&[Class::Intervention, Class::Documentation], true);
+        b.q4_faults = vec![0];
+        let d = decide_with_seed(2, [10_000, 100_000, 200_000], &t(), &[b.clone(), b], None);
+        assert!(matches!(d, Decision::Escalate(_)), "{d:?}");
+    }
+
+    #[test]
+    fn panel_q6_share_is_not_redistributed_to_colleagues() {
+        let mut v = ballot(&[Class::Intervention, Class::Documentation], true);
+        v.faults = vec![gn(0)];
+        let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, None);
+        // before the fix: Bounty Split (0, 10) -- seat 1 took seat 0's share
+        assert!(matches!(d, Decision::Escalate(_)), "{d:?}");
+        assert!(!pays_seat(&d, 1) && !pays_seat(&d, 0));
+    }
+
+    #[test]
+    fn other_severities_still_redistribute_within_the_pool() {
+        let mut v = ballot(&[Class::Intervention, Class::Intervention], true);
+        v.faults = vec![Fault { seat: 0, severity: crate::wire::Severity::Misconduct, harmed: None }];
+        let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, None);
+        assert!(matches!(d, Decision::Settled(_)), "{d:?}");
+        assert!(!pays_seat(&d, 0) && pays_seat(&d, 1));
+    }
+
+    #[test]
+    fn sole_paid_seat_at_fault_returns_pots_to_caller() {
+        for fault_q6 in [false, true] {
+            let mut v = ballot(&[Class::Intervention, Class::Present], true);
+            if fault_q6 { v.faults = vec![gn(0)]; } else { v.q4_faults = vec![0]; }
+            let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, None);
+            let Decision::Settled(ends) = d else { panic!("expected settlement, got {d:?}") };
+            for e in &ends {
+                assert_eq!(e.kind, EndingKind::ToCaller, "pot {:?} (q6={fault_q6})", e.pot);
+            }
+        }
+    }
+
+    #[test]
+    fn fault_seat_routes_splits_q6_from_other_findings() {
+        let mut v = ballot(&[Class::Intervention, Class::Intervention, Class::Intervention], true);
+        v.faults = vec![gn(1), Fault { seat: 2, severity: crate::wire::Severity::Lapse, harmed: None }];
+        assert_eq!(fault_seat_routes(&v), (vec![2], vec![1]));
+    }
+
+    #[test]
+    fn sliced_q6_seat_slices_go_to_payer() {
+        let a = sliced_assignments(2, &[Class::Intervention, Class::Documentation], &[], &[0], 70, 10, Some(("aa".repeat(32).as_str(), "c")));
+        assert!(!a.contains(&Some(0)));
+        assert!(a.contains(&None) && a.contains(&Some(1)));
     }
 }
