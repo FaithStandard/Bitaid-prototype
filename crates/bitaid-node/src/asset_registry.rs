@@ -19,7 +19,6 @@ use bitaid_core::registry::{
     verify_record, Acquisition, Attachment, BatchPath, DirectProof, Fields, LeafKind, Manifest,
     MarkType, RecordType,
 };
-use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::secp256k1::{Keypair, Parity, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -106,8 +105,17 @@ fn labeled_expand(suite_id: &[u8], prk: &[u8; 32], label: &[u8], info: &[u8], le
     hkdf_expand(prk, &labeled, len)
 }
 
-const KEM_SUITE_SECP256K1: &[u8] = b"KEM\x00\x20";
-const HPKE_SUITE_BASE_CHACHA: &[u8] = b"HPKE\x00\x20\x00\x01\x00\x03";
+// DHKEM(secp256k1, HKDF-SHA256) = 0x0016 (the secp256k1 HPKE KEM draft); KDF HKDF-SHA256 = 0x0001;
+// AEAD ChaCha20Poly1305 = 0x0003. Not 0x0020, which is X25519.
+const KEM_SUITE_SECP256K1: &[u8] = b"KEM\x00\x16";
+const HPKE_SUITE_BASE_CHACHA: &[u8] = b"HPKE\x00\x16\x00\x01\x00\x03";
+
+/// DHKEM shared secret input: the raw x-coordinate of the ECDH point (RFC 9180 §7.1.3), not
+/// libsecp256k1's default hashed ECDH output.
+fn dh_x(pk: &PublicKey, sk: &SecretKey) -> [u8; 32] {
+    let xy = bitcoin::secp256k1::ecdh::shared_secret_point(pk, sk);
+    xy[..32].try_into().expect("64-byte point")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HpkeCiphertext {
@@ -166,7 +174,7 @@ pub fn hpke_seal(
     let secp = Secp256k1::new();
     let eph = Keypair::new(&secp, &mut rand::thread_rng());
     let enc = eph.public_key().serialize();
-    let dh = SharedSecret::new(recipient_pk, &eph.secret_key()).secret_bytes();
+    let dh = dh_x(recipient_pk, &eph.secret_key());
     let pk_r_ser = recipient_pk.serialize();
     let shared_secret = kem_derive_secret(&dh, &enc, &pk_r_ser);
     let (key, nonce) = hpke_key_nonce(&shared_secret, info);
@@ -194,7 +202,7 @@ pub fn hpke_open(
     let pk_e = PublicKey::from_slice(&enc).map_err(|_| "invalid HPKE ephemeral key".to_string())?;
     let secp = Secp256k1::new();
     let pk_r = PublicKey::from_secret_key(&secp, recipient_sk).serialize();
-    let dh = SharedSecret::new(&pk_e, recipient_sk).secret_bytes();
+    let dh = dh_x(&pk_e, recipient_sk);
     let shared_secret = kem_derive_secret(&dh, &enc, &pk_r);
     let (key, nonce) = hpke_key_nonce(&shared_secret, info);
     ChaCha20Poly1305::new(&key.into())
@@ -1072,12 +1080,18 @@ impl OtsTorClient {
             .map_err(|e| format!("invalid SOCKS5 proxy config: {e}"))?;
         Ok(ureq::AgentBuilder::new()
             .proxy(proxy)
+            // Never follow a redirect: a calendar (or a Tor exit on a plain-http calendar) could
+            // otherwise send the client to a host that is not in `self.calendars`.
+            .redirects(0)
             .timeout(OTS_HTTP_TIMEOUT)
             .user_agent(OTS_TOR_UA)
             .build())
     }
 
     fn read_capped(resp: ureq::Response) -> Result<Vec<u8>, String> {
+        if resp.status() != 200 {
+            return Err(format!("OTS calendar answered HTTP {} (redirects are not followed)", resp.status()));
+        }
         let mut buf = Vec::with_capacity(1024);
         resp.into_reader()
             .take((ots::MAX_FILE + 1) as u64)

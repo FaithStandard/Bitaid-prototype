@@ -343,6 +343,9 @@ fn encode_ripemd160_fragment() -> Vec<u8> {
 struct AuthRecordingSocks5 {
     addr: String,
     creds: Arc<Mutex<Vec<(String, String)>>>,
+    /// (SOCKS5 address type, requested host) for every CONNECT: 3 means the client sent the
+    /// hostname unresolved, so no local DNS lookup happened.
+    targets: Arc<Mutex<Vec<(u8, String)>>>,
     stop: Arc<Mutex<bool>>,
 }
 
@@ -355,12 +358,15 @@ impl AuthRecordingSocks5 {
         let stop = Arc::new(Mutex::new(false));
         let creds_cl = Arc::clone(&creds);
         let stop_cl = Arc::clone(&stop);
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let targets_cl = Arc::clone(&targets);
 
         thread::spawn(move || {
             while !*stop_cl.lock().unwrap() {
                 match listener.accept() {
                     Ok((mut client, _)) => {
                         let creds_conn = Arc::clone(&creds_cl);
+                        let targets_conn = Arc::clone(&targets_cl);
                         thread::spawn(move || {
                             let _ = client.set_nonblocking(false);
                             let mut hdr = [0u8; 2];
@@ -427,6 +433,7 @@ impl AuthRecordingSocks5 {
                                 }
                                 _ => return,
                             };
+                            targets_conn.lock().unwrap().push((req[3], host.clone()));
                             let mut port_b = [0u8; 2];
                             if client.read_exact(&mut port_b).is_err() {
                                 return;
@@ -464,7 +471,7 @@ impl AuthRecordingSocks5 {
                 }
             }
         });
-        Self { addr, creds, stop }
+        Self { addr, creds, targets, stop }
     }
 }
 
@@ -1316,4 +1323,48 @@ fn a04_wallet_vault_hpke_grants_delegation_reencrypt_and_r1_r3_ballots() {
     ciborium::into_writer(&b1, &mut cbor).unwrap();
     let decoded: Ballot = ciborium::from_reader(cbor.as_slice()).unwrap();
     assert_eq!(decoded, b1);
+}
+
+#[test]
+fn a05_ots_hostname_sent_unresolved_and_redirects_not_followed() {
+    let (_root, _paths, payload) = form_local_batch(&[[7u8; 32]]).expect("batch");
+    let socks = AuthRecordingSocks5::start();
+
+    // The redirect target counts every request that reaches it.
+    let target_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let target_addr = target_srv.server_addr().to_string();
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits_cl = Arc::clone(&hits);
+    let stop = Arc::new(Mutex::new(false));
+    let (stop_t, stop_c) = (Arc::clone(&stop), Arc::clone(&stop));
+    let ht = thread::spawn(move || {
+        while !*stop_t.lock().unwrap() {
+            if let Ok(Some(req)) = target_srv.recv_timeout(Duration::from_millis(50)) {
+                *hits_cl.lock().unwrap() += 1;
+                let _ = req.respond(tiny_http::Response::empty(404));
+            }
+        }
+    });
+    // The configured calendar, addressed by hostname, answers every request with a redirect.
+    let cal_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let cal_port = cal_srv.server_addr().to_ip().unwrap().port();
+    let loc = format!("http://{target_addr}/digest");
+    let hc = thread::spawn(move || {
+        while !*stop_c.lock().unwrap() {
+            if let Ok(Some(req)) = cal_srv.recv_timeout(Duration::from_millis(50)) {
+                let h = tiny_http::Header::from_bytes(&b"Location"[..], loc.as_bytes()).unwrap();
+                let _ = req.respond(tiny_http::Response::empty(302).with_header(h));
+            }
+        }
+    });
+
+    let client = OtsTorClient::new(socks.addr.clone(), vec![format!("http://localhost:{cal_port}")]).unwrap();
+    let err = client.submit_baar(&payload).unwrap_err();
+    assert!(err.contains("302"), "{err}");
+    *stop.lock().unwrap() = true;
+    let _ = (ht.join(), hc.join());
+
+    assert_eq!(*hits.lock().unwrap(), 0, "a calendar redirect must never be followed");
+    let t = socks.targets.lock().unwrap().clone();
+    assert_eq!(t, vec![(3u8, "localhost".to_string())], "hostname must reach SOCKS5 unresolved (ATYP 3)");
 }

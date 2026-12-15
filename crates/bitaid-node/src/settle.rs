@@ -901,8 +901,17 @@ pub fn settle_sp1_with_faults(
                 sp1.seat_bounty_sats[s] = 0;
             }
             sp1.seat_total_sats[s] = 0;
+            // keep the per-pot draw ratios in step: the faulted seat's share is the caller's
+            for ratio in [&mut sp1.reward_ratio, &mut sp1.bounty_ratio] {
+                let moved = std::mem::take(&mut ratio.0[s]);
+                *ratio.0.last_mut().expect("caller slot") += moved;
+            }
         }
     }
+    debug_assert_eq!(sp1.reward_ratio.0.iter().sum::<u64>(), sp1.reward_ratio.1);
+    debug_assert_eq!(sp1.bounty_ratio.0.iter().sum::<u64>(), sp1.bounty_ratio.1);
+    debug_assert_eq!(sp1.reward_ratio.0[k], sp1.caller_unearned_reward);
+    debug_assert_eq!(sp1.bounty_ratio.0[k], sp1.caller_unearned_bounty);
     sp1.caller_unearned_total = sp1.caller_unearned_bounty + sp1.caller_unearned_reward;
     Ok(sp1)
 }
