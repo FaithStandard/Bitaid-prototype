@@ -2,8 +2,9 @@
 //! cover pots / opt-in life cover (Specification §4, §11.7.1).
 //!
 //! All monetary calculations run in integer satoshis (`u64` / `u128` intermediates). Awards are
-//! assessed before selecting spends; shared cover layers retire upon a confirmed spend; routine fees
-//! and C2.1 Q4 fines never consume shared liability cover.
+//! assessed before selecting spends; shared cover layers retire upon a confirmed spend; punitive
+//! forfeitures reach only `punitive_eligible` layers and personal bond; routine unpaid fees draw
+//! strictly from personal bond residual.
 
 use bitcoin::{OutPoint, ScriptBuf};
 use std::collections::{BTreeMap, HashSet};
@@ -288,23 +289,23 @@ pub struct IndemnityAccount {
 /// Settles §11.7.1 contractual indemnity and §12 forfeiture from `layers` (eligible liability cover
 /// first in committed order) then `personal_bond`:
 /// - `lost_outcome_claims` have priority ahead of `indemnity_claims` (pro-rata within each tier);
-/// - overlapping `seizure` credits every sat already drawn toward claimant awards against the same
-///   backing (`covered = available.min(total_awards.max(seizure))`);
-/// - `q4_fine` and `unpaid_fees` draw ONLY from personal bond residual and NEVER consume shared cover;
-/// - any confirmed spend from a `BackingLayer` retires that outpoint (`layer.retired = true`) so no
-///   stale un-authorized change counts as live coverage (`indemnity_vectors.py::settle` + §11.7.1).
+/// - `awards` draw from live cover in committed layer order, then `personal_bond`;
+/// - overlapping `seizure` credits ONLY awards drawn from `punitive_eligible` cover and
+///   `personal_bond` (`§11.7.1` same-backing rule);
+/// - `punitive_excess = seizure - credited_overlap` draws ONLY from remaining `punitive_eligible`
+///   layers and remaining `personal_bond` (never from non-punitive shared cover!);
+/// - `unpaid_fees` draw strictly from remaining `personal_bond`, never from cover layers;
+/// - any confirmed spend retires that layer (`layer.retired = true`).
 pub fn settle_indemnity_and_forfeiture(
     layers: &mut [BackingLayer],
     personal_bond: u64,
     lost_outcome_claims: &BTreeMap<usize, u64>,
     indemnity_claims: &BTreeMap<usize, u64>,
     seizure: u64,
-    q4_fine: u64,
     unpaid_fees: u64,
 ) -> IndemnityAccount {
-    let eligible_cover: u64 = layers
-        .iter()
-        .fold(0u64, |acc, l| acc.saturating_add(l.eligible_cap()));
+    let mut rem_cap: Vec<u64> = layers.iter().map(BackingLayer::eligible_cap).collect();
+    let eligible_cover: u64 = rem_cap.iter().fold(0u64, |acc, &c| acc.saturating_add(c));
     let available = eligible_cover.saturating_add(personal_bond);
 
     // Priority: lost outcome first, then contractual indemnity pro-rata on remaining capacity.
@@ -315,42 +316,77 @@ pub fn settle_indemnity_and_forfeiture(
     let ind_sum: u64 = indemnity_paid.values().sum();
     let awards = lost_sum.saturating_add(ind_sum);
 
-    // One accounting per source for overlapping indemnity + disciplinary seizure.
-    let covered = available.min(awards.max(seizure));
-
-    let mut need_from_cover = covered;
-    let mut from_cover = 0u64;
-    let mut layer_draws = Vec::new();
-    for (idx, layer) in layers.iter_mut().enumerate() {
-        if need_from_cover == 0 {
+    let mut drawn_per_layer = vec![0u64; layers.len()];
+    let mut need_awards_cover = awards;
+    let mut from_cover_awards = 0u64;
+    let mut credited_punitive_cover = 0u64;
+    for (idx, layer) in layers.iter().enumerate() {
+        if need_awards_cover == 0 {
             break;
         }
-        let cap = layer.eligible_cap();
-        if cap == 0 {
+        let draw = need_awards_cover.min(rem_cap[idx]);
+        if draw == 0 {
             continue;
         }
-        let draw = need_from_cover.min(cap);
-        layer.balance -= draw;
-        // Confirmed partial or full spend retires the outpoint until fresh authorizations exist.
-        layer.retired = true;
-        from_cover += draw;
-        need_from_cover -= draw;
-        layer_draws.push(LayerDraw {
-            layer_idx: idx,
-            outpoint: layer.outpoint.clone(),
-            drawn: draw,
-            remaining_change: layer.balance,
-            retired: layer.retired,
-        });
+        rem_cap[idx] -= draw;
+        drawn_per_layer[idx] += draw;
+        from_cover_awards += draw;
+        need_awards_cover -= draw;
+        if layer.punitive_eligible {
+            credited_punitive_cover += draw;
+        }
     }
 
-    // Q4 fine and routine unpaid fees draw strictly from personal bond residual, never shared cover.
-    let bond_claim = covered
-        .saturating_sub(from_cover)
-        .saturating_add(q4_fine)
-        .saturating_add(unpaid_fees);
-    let bond_used = personal_bond.min(bond_claim);
-    let total_drawn = from_cover.saturating_add(bond_used);
+    let bond_for_awards = personal_bond.min(awards.saturating_sub(from_cover_awards));
+    let mut bond_rem = personal_bond - bond_for_awards;
+
+    // One accounting per source: credit only overlap against punitive-eligible backing.
+    let credited_overlap = credited_punitive_cover.saturating_add(bond_for_awards);
+    let mut need_punitive = seizure.saturating_sub(credited_overlap);
+    let mut from_cover_punitive = 0u64;
+    for (idx, layer) in layers.iter().enumerate() {
+        if need_punitive == 0 {
+            break;
+        }
+        if !layer.punitive_eligible {
+            continue;
+        }
+        let draw = need_punitive.min(rem_cap[idx]);
+        if draw == 0 {
+            continue;
+        }
+        rem_cap[idx] -= draw;
+        drawn_per_layer[idx] += draw;
+        from_cover_punitive += draw;
+        need_punitive -= draw;
+    }
+
+    let bond_for_punitive = bond_rem.min(need_punitive);
+    bond_rem -= bond_for_punitive;
+
+    let bond_for_fees = bond_rem.min(unpaid_fees);
+    bond_rem -= bond_for_fees;
+
+    let mut layer_draws = Vec::new();
+    for (idx, layer) in layers.iter_mut().enumerate() {
+        let d = drawn_per_layer[idx];
+        if d > 0 {
+            layer.balance -= d;
+            layer.retired = true;
+            layer_draws.push(LayerDraw {
+                layer_idx: idx,
+                outpoint: layer.outpoint.clone(),
+                drawn: d,
+                remaining_change: layer.balance,
+                retired: layer.retired,
+            });
+        }
+    }
+
+    let bond_used = bond_for_awards + bond_for_punitive + bond_for_fees;
+    let total_drawn = from_cover_awards
+        .saturating_add(from_cover_punitive)
+        .saturating_add(bond_used);
 
     let lost_req: u64 = lost_outcome_claims.values().sum();
     let ind_req: u64 = indemnity_claims.values().sum();
@@ -361,7 +397,7 @@ pub fn settle_indemnity_and_forfeiture(
         layer_draws,
         bond_used,
         seizure_residual: total_drawn.saturating_sub(awards),
-        bond_remaining: personal_bond.saturating_sub(bond_used),
+        bond_remaining: bond_rem,
         uncovered_lost_outcome: lost_req.saturating_sub(lost_sum),
         uncovered_indemnity: ind_req.saturating_sub(ind_sum),
     }
@@ -482,12 +518,11 @@ mod tests {
         bond: u64,
         claims: &BTreeMap<usize, u64>,
         seizure: u64,
-        fine: u64,
         fees: u64,
     ) -> IndemnityAccount {
         let mut layers = single_layer(buf, cap);
         let empty = BTreeMap::new();
-        settle_indemnity_and_forfeiture(&mut layers, bond, &empty, claims, seizure, fine, fees)
+        settle_indemnity_and_forfeiture(&mut layers, bond, &empty, claims, seizure, fees)
     }
 
     #[test]
@@ -496,7 +531,7 @@ mod tests {
         let amount = BTC / 5;
         let mut c1 = BTreeMap::new();
         c1.insert(1, amount);
-        let r = settle_one(0, 0, 10 * BTC, &c1, 0, 0, 0);
+        let r = settle_one(0, 0, 10 * BTC, &c1, 0, 0);
         assert_eq!(r.indemnity_paid[&1], amount);
         assert_eq!(r.seizure_residual, 0);
         assert_eq!(r.bond_remaining, 10 * BTC - amount);
@@ -505,7 +540,7 @@ mod tests {
         // test_shared_buffer
         let mut c_btc = BTreeMap::new();
         c_btc.insert(1, BTC);
-        let r = settle_one(100 * BTC, BTC, 0, &c_btc, 0, 0, 0);
+        let r = settle_one(100 * BTC, BTC, 0, &c_btc, 0, 0);
         assert_eq!(r.indemnity_paid[&1], BTC);
         assert_eq!(r.layer_draws[0].drawn, BTC);
         assert_eq!(r.layer_draws[0].remaining_change, 99 * BTC);
@@ -514,7 +549,7 @@ mod tests {
         // test_large_forfeiture
         let mut c2 = BTreeMap::new();
         c2.insert(2, amount);
-        let r = settle_one(0, 0, 10 * BTC, &c2, 5 * BTC, 0, 0);
+        let r = settle_one(0, 0, 10 * BTC, &c2, 5 * BTC, 0);
         assert_eq!(r.indemnity_paid[&2], amount);
         assert_eq!(r.seizure_residual, 5 * BTC - amount);
         assert_eq!(r.bond_remaining, 5 * BTC);
@@ -538,7 +573,6 @@ mod tests {
                 &c35,
                 0,
                 0,
-                0,
             );
             let buf_rem = layers.first().map(|l| l.balance).unwrap_or(0);
             assert_eq!((buf_rem, r.bond_remaining, r.uncovered_indemnity), (exp_buf_rem, exp_bond_rem, exp_uncov));
@@ -546,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn python_indemnity_vectors_pro_rata_q4_and_routine_debits() {
+    fn python_indemnity_vectors_pro_rata_and_routine_debits() {
         // test_multiple_claimants
         let mut mc = BTreeMap::new();
         mc.insert(1, 4);
@@ -557,16 +591,14 @@ mod tests {
         assert_eq!(alloc[&2], 2);
         assert_eq!(alloc[&3], 1);
 
-        // test_q4_once & test_routine_debits_preserve_shared_input
-        let q4 = 100_001 / 6;
-        let r = settle_one(0, 0, BTC, &BTreeMap::new(), 0, q4, 0);
-        assert_eq!(r.seizure_residual, q4);
+        // PR #68 removed the flat Q4 bond fine (Q4 shares return to payer); keep routine unpaid_fees
+        // check drawing strictly from personal bond residual and preserving shared buffer.
         let mut c5k = BTreeMap::new();
         c5k.insert(1, 5_000);
-        let r2 = settle_one(0, 0, BTC, &c5k, 0, q4, 500);
+        let r2 = settle_one(0, 0, BTC, &c5k, 0, 500);
         assert_eq!(r2.indemnity_paid[&1], 5_000);
-        assert_eq!(r2.seizure_residual, q4 + 500);
-        assert_eq!(r2.bond_remaining, BTC - 5_500 - q4);
+        assert_eq!(r2.seizure_residual, 500);
+        assert_eq!(r2.bond_remaining, BTC - 5_500);
 
         let mut layers = single_layer(10 * BTC, BTC);
         let r3 = settle_indemnity_and_forfeiture(
@@ -575,13 +607,84 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             0,
-            5_000,
-            1_000,
+            6_000,
         );
         assert_eq!(r3.seizure_residual, 6_000);
         assert_eq!(layers[0].balance, 10 * BTC);
         assert!(!layers[0].retired);
         assert_eq!(r3.bond_remaining, 2_000);
+    }
+
+    #[test]
+    fn punitive_seizure_never_draws_non_punitive_shared_cover() {
+        // Claude Batch 2 Fix 2 probe: L0 10,000 (punitive_eligible), L1 100,000 (!punitive_eligible),
+        // no claims, seizure = 50,000 -> L1 must stay untouched at 100,000!
+        for (bond, exp_bond_used, exp_res) in [(40_000, 40_000, 50_000), (10_000, 10_000, 20_000)] {
+            let mut layers = vec![
+                BackingLayer {
+                    outpoint: "L0:0".into(),
+                    balance: 10_000,
+                    case_cap: 10_000,
+                    shared: false,
+                    retired: false,
+                    punitive_eligible: true,
+                },
+                BackingLayer {
+                    outpoint: "L1:0".into(),
+                    balance: 100_000,
+                    case_cap: 100_000,
+                    shared: true,
+                    retired: false,
+                    punitive_eligible: false,
+                },
+            ];
+            let r = settle_indemnity_and_forfeiture(
+                &mut layers,
+                bond,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                50_000,
+                0,
+            );
+            assert_eq!(layers[0].balance, 0);
+            assert!(layers[0].retired);
+            assert_eq!(layers[1].balance, 100_000);
+            assert!(!layers[1].retired);
+            assert_eq!(r.layer_draws.len(), 1);
+            assert_eq!(r.layer_draws[0].outpoint, "L0:0");
+            assert_eq!(r.layer_draws[0].drawn, 10_000);
+            assert_eq!(r.bond_used, exp_bond_used);
+            assert_eq!(r.seizure_residual, exp_res);
+        }
+
+        // Also test overlap credit under same-backing rule when awards draw from L1 (non-punitive)
+        // while seizure reaches L0 (punitive_eligible) + personal_bond.
+        let mut layers2 = vec![
+            BackingLayer {
+                outpoint: "L1_non_pun:0".into(),
+                balance: 20_000,
+                case_cap: 20_000,
+                shared: true,
+                retired: false,
+                punitive_eligible: false,
+            },
+            BackingLayer {
+                outpoint: "L0_pun:0".into(),
+                balance: 15_000,
+                case_cap: 15_000,
+                shared: false,
+                retired: false,
+                punitive_eligible: true,
+            },
+        ];
+        let mut claims = BTreeMap::new();
+        claims.insert(1, 20_000);
+        let r2 = settle_indemnity_and_forfeiture(&mut layers2, 10_000, &BTreeMap::new(), &claims, 20_000, 0);
+        assert_eq!(r2.indemnity_paid[&1], 20_000);
+        assert_eq!(layers2[0].balance, 0);
+        assert_eq!(layers2[1].balance, 0);
+        assert_eq!(r2.bond_used, 5_000);
+        assert_eq!(r2.seizure_residual, 20_000);
     }
 
     #[test]
@@ -640,8 +743,8 @@ mod tests {
             (s >> 32) % 1_000_000_000
         };
         for _ in 0..1000 {
-            let (buf, cap, bond, seizure, fine, fees) =
-                (next(), next(), next(), next(), next(), next());
+            let (buf, cap, bond, seizure, fees) =
+                (next(), next(), next(), next(), next());
             let mut claims = BTreeMap::new();
             for k in 0..5 {
                 claims.insert(k, next());
@@ -653,7 +756,6 @@ mod tests {
                 &BTreeMap::new(),
                 &claims,
                 seizure,
-                fine,
                 fees,
             );
             let paid_sum: u64 = r.indemnity_paid.values().sum();
@@ -694,7 +796,7 @@ mod tests {
         let mut ind = BTreeMap::new();
         ind.insert(1, DEFAULT_INJURY_SCHEDULE[InjuryClass::Serious as usize]); // 500_000_000 sats
         let mut layers = single_layer(200_000, 200_000);
-        let res = settle_indemnity_and_forfeiture(&mut layers, 500_000, &lost, &ind, 0, 0, 0);
+        let res = settle_indemnity_and_forfeiture(&mut layers, 500_000, &lost, &ind, 0, 0);
         assert_eq!(res.lost_outcome_paid[&0], 100_000); // Lost outcome satisfied in full FIRST
         assert_eq!(res.indemnity_paid[&1], 600_000);
         assert_eq!(res.uncovered_indemnity, 5 * BTC - 600_000);

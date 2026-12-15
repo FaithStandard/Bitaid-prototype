@@ -297,6 +297,36 @@ pub fn decide_panel_with_seed(
             fallback_seed,
         );
     }
+    if t.service_offer.is_some() && verdict.package_ballots.is_empty() {
+        let units = 100 / step_for(k);
+        let non_fault: Vec<u64> = (0..k)
+            .map(|i| if zero.contains(&i) || q6.contains(&i) { 0 } else { 1 })
+            .collect();
+        let nf_den: u64 = non_fault.iter().sum();
+        let split = if nf_den > 0 {
+            if let Some((bh, cid)) = fallback_seed {
+                buckets_systematic(&non_fault, nf_den, units, bh, cid)
+            } else {
+                let w: Vec<f64> = non_fault.iter().map(|&x| x as f64).collect();
+                buckets(&w, units)
+            }
+        } else {
+            vec![0; k]
+        };
+        let mut out = Vec::new();
+        for p in Pot::ALL {
+            if pots[p.index()] == 0 {
+                continue;
+            }
+            let kind = match p {
+                Pot::Deposit => EndingKind::SeizedByMerit,
+                Pot::Reward | Pot::Bounty if nf_den > 0 => EndingKind::Split(split.clone()),
+                Pot::Reward | Pot::Bounty => EndingKind::ToCaller,
+            };
+            out.push(find(k, p, &kind));
+        }
+        return Decision::Settled(out);
+    }
     let mut plain = verdict.clone();
     plain.misuse = false;
     plain.outcome_achieved = true;
@@ -312,6 +342,9 @@ pub fn decide_panel_with_seed(
     ) else {
         return Decision::Escalate("misuse ruling without a split".into());
     };
+    let protected_reward = base
+        .iter()
+        .any(|e| e.pot == Pot::Reward && e.kind == EndingKind::Protected);
     let protected_bounty = base
         .iter()
         .any(|e| e.pot == Pot::Bounty && e.kind == EndingKind::Protected);
@@ -337,7 +370,8 @@ pub fn decide_panel_with_seed(
         }
         let kind = match p {
             Pot::Deposit => EndingKind::SeizedByMerit,
-            Pot::Reward | Pot::Bounty if protected_bounty => EndingKind::Protected,
+            Pot::Reward if protected_reward || protected_bounty => EndingKind::Protected,
+            Pot::Bounty if protected_bounty => EndingKind::Protected,
             Pot::Reward | Pot::Bounty => EndingKind::Split(split.clone()),
         };
         out.push(find(k, p, &kind));
@@ -403,6 +437,46 @@ pub fn exact_panel_outputs(
     )
 }
 
+/// Computes exact integer-satoshi payouts for an un-escalated deemed-consent/unpaid-dissent
+/// settlement (§9, §11.11, Appendix B.1), matching `decide_unpaid_dissent_with_seed`.
+pub fn exact_unpaid_dissent_outputs(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    parties: &Parties,
+    ballots: &[Ballot],
+) -> Option<ExactSettlement> {
+    if ballots.is_empty() || misconduct_trigger(k, ballots).is_some() {
+        return None;
+    }
+    let first = decide_with_seed(k, pots, t, ballots, None);
+    if matches!(first, Decision::Settled(_)) {
+        return exact_outputs_for(
+            k,
+            pots,
+            t,
+            parties,
+            ballots,
+            k.max(ballots.len()),
+            &[],
+            &[],
+            false,
+        );
+    }
+    let key = |b: &Ballot| crate::arb::verdict_key(b);
+    let mut best: Vec<Ballot> = vec![];
+    for b in ballots {
+        let g: Vec<Ballot> = ballots.iter().filter(|x| key(x) == key(b)).cloned().collect();
+        if g.len() > best.len() {
+            best = g;
+        }
+    }
+    if 3 * best.len() < 2 * k {
+        return None;
+    }
+    exact_outputs_for(k, pots, t, parties, &best, best.len(), &[], &[], false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn exact_outputs_for(
     k: usize,
@@ -417,6 +491,71 @@ pub fn exact_outputs_for(
 ) -> Option<ExactSettlement> {
     if ballots.is_empty() || parties.responders.len() < k {
         return None;
+    }
+    if !misuse && ballots.iter().any(|b| b.misuse) {
+        return None;
+    }
+    if let Some(ref offer) = t.service_offer {
+        if pots[Pot::Reward.index()] != offer.caller_reward
+            || pots[Pot::Bounty.index()] != offer.caller_bounty
+        {
+            return None;
+        }
+        let mut q4_seats = q4_seats_from_ballots(k, ballots, of);
+        for &i in to_payer_extra {
+            if i < k && !q4_seats.contains(&i) {
+                q4_seats.push(i);
+            }
+        }
+        if misuse && ballots.iter().all(|b| b.package_ballots.is_empty()) {
+            let deposit = if pots[Pot::Deposit.index()] > 0 {
+                let merit_u64: Vec<u64> = parties.merit[..k].iter().map(|&m| m as u64).collect();
+                let merit_den: u64 = merit_u64.iter().sum();
+                exact_outputs(
+                    pots[Pot::Deposit.index()],
+                    &merit_u64,
+                    merit_den,
+                    &parties.responders[..k],
+                )
+            } else {
+                vec![]
+            };
+            let nf: Vec<u64> = (0..k)
+                .map(|i| if q4_seats.contains(&i) || zero.contains(&i) { 0 } else { 1 })
+                .collect();
+            let nf_den: u64 = nf.iter().sum();
+            let reward = if pots[Pot::Reward.index()] > 0 {
+                if nf_den > 0 {
+                    exact_outputs(pots[Pot::Reward.index()], &nf, nf_den, &parties.responders[..k])
+                } else {
+                    vec![(pots[Pot::Reward.index()], parties.caller.clone())]
+                }
+            } else {
+                vec![]
+            };
+            let bounty = if pots[Pot::Bounty.index()] > 0 {
+                if nf_den > 0 {
+                    exact_outputs(pots[Pot::Bounty.index()], &nf, nf_den, &parties.responders[..k])
+                } else {
+                    vec![(pots[Pot::Bounty.index()], parties.caller.clone())]
+                }
+            } else {
+                vec![]
+            };
+            let mut all = Vec::new();
+            all.extend(deposit.iter().cloned());
+            all.extend(reward.iter().cloned());
+            all.extend(bounty.iter().cloned());
+            return Some(ExactSettlement {
+                deposit,
+                reward,
+                bounty,
+                merged: merge_outputs(all),
+            });
+        }
+        let pkg_ballots = agreed_sp1_package_ballots(ballots, of).ok()?;
+        let sp1 = settle_sp1_with_faults(offer, k, &pkg_ballots, zero, &q4_seats).ok()?;
+        return Some(sp1_exact_from_settlement(pots, parties, &sp1, misuse));
     }
     let n = of as f64;
     let mut classes = Vec::with_capacity(k);
@@ -477,6 +616,9 @@ pub fn exact_outputs_for(
     all_dest.push(parties.caller.clone());
 
     let anyone = nums.iter().any(|&w| w > 0) || caller_weight > 0;
+    let scene_had_action = classes
+        .iter()
+        .any(|c| matches!(c, Class::Intervention | Class::Documentation));
     let interveners = classes
         .iter()
         .enumerate()
@@ -570,7 +712,7 @@ pub fn exact_outputs_for(
             }
         } else if anyone && den > 0 {
             bounty = merge_outputs(exact_outputs(b_val, &ext_nums, den, &all_dest));
-        } else if !achieved && empty_present_den > 0 {
+        } else if !achieved && !scene_had_action && empty_present_den > 0 {
             bounty = exact_outputs(b_val, &present_nums, empty_present_den, &parties.responders[..k]);
         } else {
             bounty.push((b_val, parties.caller.clone()));
@@ -590,6 +732,190 @@ pub fn exact_outputs_for(
     })
 }
 
+fn sp1_exact_from_settlement(
+    pots: [u64; 3],
+    parties: &Parties,
+    sp1: &bitaid_core::packages::Sp1Settlement,
+    seize_deposit: bool,
+) -> ExactSettlement {
+    let k = parties.responders.len();
+    let deposit = if pots[Pot::Deposit.index()] > 0 {
+        if seize_deposit {
+            let merit_u64: Vec<u64> = parties.merit[..k].iter().map(|&m| m as u64).collect();
+            let merit_den: u64 = merit_u64.iter().sum();
+            exact_outputs(
+                pots[Pot::Deposit.index()],
+                &merit_u64,
+                merit_den,
+                &parties.responders[..k],
+            )
+        } else {
+            vec![(pots[Pot::Deposit.index()], parties.caller.clone())]
+        }
+    } else {
+        vec![]
+    };
+    let mut raw_reward = Vec::new();
+    for (i, &amt) in sp1.seat_reward_sats.iter().enumerate() {
+        if amt > 0 {
+            raw_reward.push((amt, parties.responders[i].clone()));
+        }
+    }
+    if sp1.caller_unearned_reward > 0 {
+        raw_reward.push((sp1.caller_unearned_reward, parties.caller.clone()));
+    }
+    let reward = merge_outputs(raw_reward);
+
+    let mut raw_bounty = Vec::new();
+    for (i, &amt) in sp1.seat_bounty_sats.iter().enumerate() {
+        if amt > 0 {
+            raw_bounty.push((amt, parties.responders[i].clone()));
+        }
+    }
+    if sp1.caller_unearned_bounty > 0 {
+        raw_bounty.push((sp1.caller_unearned_bounty, parties.caller.clone()));
+    }
+    let bounty = merge_outputs(raw_bounty);
+
+    let mut all = Vec::new();
+    all.extend(deposit.iter().cloned());
+    all.extend(reward.iter().cloned());
+    all.extend(bounty.iter().cloned());
+    let merged = merge_outputs(all);
+    ExactSettlement {
+        deposit,
+        reward,
+        bounty,
+        merged,
+    }
+}
+
+/// Computes exact integer-satoshi settlement outputs for an SP1 single-source multi-package offer
+/// (§3.6, §11.4.1): deposit returns to `parties.caller`, while reward and bounty are settled per
+/// funded package, rounded across seats (`0..parties.responders.len()`) and `parties.caller`
+/// (unearned balance) by canonical largest-remainder tie-break.
+pub fn exact_sp1_single_source_outputs(
+    pots: [u64; 3],
+    offer: &bitaid_core::packages::ServiceOffer,
+    parties: &Parties,
+    ballots: &[bitaid_core::packages::PackageBallot],
+) -> Result<ExactSettlement, String> {
+    if pots[Pot::Reward.index()] != offer.caller_reward
+        || pots[Pot::Bounty.index()] != offer.caller_bounty
+    {
+        return Err("SP1 offer pots do not match incident reward/bounty pots".into());
+    }
+    let k = parties.responders.len();
+    let sp1 = bitaid_core::packages::settle_single_source(offer, k, ballots)?;
+    Ok(sp1_exact_from_settlement(pots, parties, &sp1, false))
+}
+
+/// Extracts the 80%-agreed canonical SP1 `PackageBallot` vector across `ballots` out of `of` seats.
+fn agreed_sp1_package_ballots(
+    ballots: &[Ballot],
+    of: usize,
+) -> Result<Vec<bitaid_core::packages::PackageBallot>, String> {
+    if ballots.is_empty() {
+        return Err("SP1 settlement requires at least one ballot".into());
+    }
+    let canon: Vec<Vec<bitaid_core::packages::PackageBallot>> = ballots
+        .iter()
+        .map(crate::arb::canon_package_ballots)
+        .collect();
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, pbs) in canon.iter().enumerate() {
+        if pbs.is_empty() {
+            continue;
+        }
+        let cnt = canon.iter().filter(|x| *x == pbs).count();
+        if best.is_none_or(|(_, bcnt)| cnt > bcnt) {
+            best = Some((idx, cnt));
+        }
+    }
+    let Some((best_idx, best_cnt)) = best else {
+        return Err("SP1 ballots carry empty package_ballots".into());
+    };
+    if 5 * best_cnt < 4 * of.max(1) {
+        return Err("no 80% agreement on SP1 package ballots".into());
+    }
+    Ok(canon[best_idx].clone())
+}
+
+/// Settles SP1 single-source packages with #68 fault routing:
+/// - `zero` (`Lapse` / `Misconduct` / `Bannable`): stripped before SP1 settlement so their
+///   credits redistribute within the same funded package (§11.11 step 3);
+/// - `q4_and_q6` (`C2.1 Q4` / `GrossNegligence`): computed shares move to `caller_unearned_*`
+///   without boosting teammates.
+pub fn settle_sp1_with_faults(
+    offer: &bitaid_core::packages::ServiceOffer,
+    k: usize,
+    pkg_ballots: &[bitaid_core::packages::PackageBallot],
+    zero: &[usize],
+    q4_and_q6: &[usize],
+) -> Result<bitaid_core::packages::Sp1Settlement, String> {
+    bitaid_core::packages::validate_ballots(offer, k, pkg_ballots)?;
+    let filtered: Vec<bitaid_core::packages::PackageBallot> = if zero.is_empty() {
+        pkg_ballots.to_vec()
+    } else {
+        pkg_ballots
+            .iter()
+            .map(|pb| {
+                let mut out = pb.clone();
+                for &s in zero {
+                    out.intervention_weights.remove(&s);
+                    out.documentation_grades.remove(&s);
+                }
+                for obj in &mut out.objectives {
+                    match obj {
+                        bitaid_core::packages::ObjectiveOutcome::Equal { units } => {
+                            for u in units {
+                                for &s in zero {
+                                    u.contributors.remove(&s);
+                                }
+                            }
+                        }
+                        bitaid_core::packages::ObjectiveOutcome::Property { assets } => {
+                            for a in assets {
+                                for &s in zero {
+                                    a.contributors.remove(&s);
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            })
+            .collect()
+    };
+    let mut sp1 = bitaid_core::packages::settle_single_source(offer, k, &filtered)?;
+    for &s in q4_and_q6 {
+        if s < k {
+            let r = sp1.seat_reward_sats[s];
+            let b = sp1.seat_bounty_sats[s];
+            if r > 0 {
+                sp1.caller_unearned_reward += r;
+                sp1.seat_reward_sats[s] = 0;
+            }
+            if b > 0 {
+                sp1.caller_unearned_bounty += b;
+                sp1.seat_bounty_sats[s] = 0;
+            }
+            sp1.seat_total_sats[s] = 0;
+            // keep the per-pot draw ratios in step: the faulted seat's share is the caller's
+            for ratio in [&mut sp1.reward_ratio, &mut sp1.bounty_ratio] {
+                let moved = std::mem::take(&mut ratio.0[s]);
+                *ratio.0.last_mut().expect("caller slot") += moved;
+            }
+        }
+    }
+    debug_assert_eq!(sp1.reward_ratio.0.iter().sum::<u64>(), sp1.reward_ratio.1);
+    debug_assert_eq!(sp1.bounty_ratio.0.iter().sum::<u64>(), sp1.bounty_ratio.1);
+    debug_assert_eq!(sp1.reward_ratio.0[k], sp1.caller_unearned_reward);
+    debug_assert_eq!(sp1.bounty_ratio.0[k], sp1.caller_unearned_bounty);
+    sp1.caller_unearned_total = sp1.caller_unearned_bounty + sp1.caller_unearned_reward;
+    Ok(sp1)
+}
+
 fn decide_of(
     k: usize,
     pots: [u64; 3],
@@ -606,6 +932,52 @@ fn decide_of(
     let n = of as f64;
     if ballots.iter().any(|b| b.misuse) {
         return Decision::Escalate("misuse claimed: a panel decides the deposit (C1.1)".into());
+    }
+    if let Some(ref offer) = t.service_offer {
+        if pots[Pot::Reward.index()] != offer.caller_reward
+            || pots[Pot::Bounty.index()] != offer.caller_bounty
+        {
+            return Decision::Escalate("SP1 offer pots do not match incident pots".into());
+        }
+        let pkg_ballots = match agreed_sp1_package_ballots(ballots, of) {
+            Ok(pb) => pb,
+            Err(e) => return Decision::Escalate(e),
+        };
+        let mut q4_seats = q4_seats_from_ballots(k, ballots, of);
+        for &i in to_payer_extra {
+            if i < k && !q4_seats.contains(&i) {
+                q4_seats.push(i);
+            }
+        }
+        let sp1 = match settle_sp1_with_faults(offer, k, &pkg_ballots, zero, &q4_seats) {
+            Ok(s) => s,
+            Err(e) => return Decision::Escalate(e),
+        };
+        let mut out = Vec::new();
+        for p in Pot::ALL {
+            if pots[p.index()] == 0 {
+                continue;
+            }
+            let kind = match p {
+                Pot::Deposit => EndingKind::ToCaller,
+                Pot::Reward => {
+                    if sp1.seat_reward_sats.iter().any(|&s| s > 0) {
+                        EndingKind::Protected
+                    } else {
+                        EndingKind::ToCaller
+                    }
+                }
+                Pot::Bounty => {
+                    if sp1.seat_bounty_sats.iter().any(|&s| s > 0) {
+                        EndingKind::Protected
+                    } else {
+                        EndingKind::ToCaller
+                    }
+                }
+            };
+            out.push(find(k, p, &kind));
+        }
+        return Decision::Settled(out);
     }
     // class of each seat by supermajority
     let mut classes = Vec::with_capacity(k);
@@ -692,17 +1064,20 @@ fn decide_of(
         buckets(&weights, units)
     };
     let anyone = !all_q4_zeroed && (interveners + documenters > 0.0);
-    // Empty scene ("no threat found", §11.5, PR #50): when no threat existed for anyone to act on
-    // or document (interveners == 0, documenters == 0, !achieved), seated units that arrived
-    // (Class::Present, not faulted) share the arrival bounty (pot[2]) equally; pot[1] (outcome
-    // reward) and pot[0] (deposit) return to the caller.
+    let scene_had_action = classes
+        .iter()
+        .any(|c| matches!(c, Class::Intervention | Class::Documentation));
+    // Empty scene ("no threat found", §11.5, PR #50): only when no seat had Intervention or
+    // Documentation BEFORE fault removal (`!scene_had_action`) and `!achieved` do merely-present
+    // seats split the arrival bounty; removing the sole paid responder for misconduct returns
+    // the bounty to the caller.
     let present_seats: Vec<usize> = classes
         .iter()
         .enumerate()
         .filter(|(i, c)| **c == Class::Present && !zero.contains(i) && !q4_seats.contains(i))
         .map(|(i, _)| i)
         .collect();
-    let empty_scene_split = if !anyone && !achieved && !present_seats.is_empty() {
+    let empty_scene_split = if !anyone && !achieved && !scene_had_action && !present_seats.is_empty() {
         let mut pw = vec![0.0; k];
         let mut pn = vec![0u64; k];
         for &i in &present_seats {
@@ -855,6 +1230,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         }
     }
     fn ballot(classes: &[Class], ok: bool) -> Ballot {
@@ -870,6 +1246,8 @@ mod tests {
                 .collect(),
             outcome_achieved: ok,
             misuse: false, faults: vec![], q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         }
     }
 
@@ -931,8 +1309,9 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
-        let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![], q4_faults: vec![] };
+        let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![], q4_faults: vec![], package_ballots: vec![], disputed_items: vec![] };
         let Decision::Settled(ends) = decide_panel(3, t.pots, &t, &v) else {
             panic!("a misuse ruling must settle");
         };
@@ -1008,6 +1387,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
         t.max_signers = 3;
         let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };
@@ -1015,6 +1395,8 @@ mod tests {
             acts: vec![act(0, Class::Intervention), act(1, Class::Documentation), act(2, Class::Documentation)],
             outcome_achieved: true,
             misuse: false, faults: vec![], q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let mut dissent = honest.clone();
         dissent.acts[0].class = Class::None;
@@ -1048,6 +1430,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
         let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };
         let with = |c: Class| Ballot {
@@ -1056,6 +1439,8 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let present = decide(2, t.pots, &t, &[with(Class::Present), with(Class::Present)]);
         let none = decide(2, t.pots, &t, &[with(Class::None), with(Class::None)]);
@@ -1089,6 +1474,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
+            service_offer: None,
         };
         // 1. Cancellation: seat 0 en route, seat 1 stationary -> bounty to seat 0, reward & deposit to caller
         let Decision::Settled(cancel_ends) = decide_cancel(2, t.pots, &[0]) else {
@@ -1108,6 +1494,8 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let Decision::Settled(empty_ends) = decide(2, t.pots, &t, &[empty_ballot.clone(), empty_ballot]) else {
             panic!("empty scene should settle");
@@ -1303,5 +1691,169 @@ mod tests {
         let a = sliced_assignments(2, &[Class::Intervention, Class::Documentation], &[], &[0], 70, 10, Some(("aa".repeat(32).as_str(), "c")));
         assert!(!a.contains(&Some(0)));
         assert!(a.contains(&None) && a.contains(&Some(1)));
+    }
+
+    #[test]
+    fn misconduct_removal_never_pays_merely_present_seats_on_failed_scene() {
+        let mut v = ballot(&[Class::Intervention, Class::Present], false);
+        v.faults = vec![Fault { seat: 0, severity: crate::wire::Severity::Misconduct, harmed: None }];
+        let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, None);
+        let Decision::Settled(ends) = d else { panic!("expected settlement, got {d:?}") };
+        let bounty_end = ends.iter().find(|e| e.pot == Pot::Bounty).expect("bounty ending");
+        assert_eq!(bounty_end.kind, EndingKind::ToCaller);
+        assert!(!pays_seat(&Decision::Settled(ends), 1));
+        let p2 = Parties {
+            caller: spk(0),
+            responders: vec![spk(1), spk(2)],
+            merit: vec![1, 1],
+            good_faith_pct: 50,
+            protected: spk(99),
+        };
+        let exact = exact_panel_outputs(2, [10_000, 100_000, 200_000], &t(), &p2, &v).unwrap();
+        assert_eq!(exact.bounty, vec![(200_000, spk(0))]);
+    }
+
+    #[test]
+    fn sp1_live_settlement_routes_protected_unpaid_dissent_faults_and_fail_closed() {
+        use bitaid_core::packages::{
+            ObjectiveOutcome, PackageBallot, PackageCode, PackageSpec, ServiceOffer, UnitOutcome,
+            SP1_CATALOGUE_VERSION,
+        };
+        use std::collections::BTreeMap;
+
+        let offer = ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![
+                PackageSpec { code: PackageCode::Medical, endpoint: "med".into(), split_bps: 6_000 },
+                PackageSpec { code: PackageCode::RescueAndTransport, endpoint: "tr".into(), split_bps: 4_000 },
+            ],
+            caller_bounty: 100_000,
+            caller_reward: 400_000,
+            intervener_pct: 70,
+            good_faith_pct: 0,
+            max_seats: 3,
+            frozen: false,
+        };
+        let mut tmpl = t();
+        tmpl.pots = [50_000, 400_000, 100_000];
+        tmpl.good_faith_pct = 0;
+        tmpl.max_signers = 3;
+        tmpl.service_offer = Some(offer);
+
+        let med_ok = PackageBallot {
+            code: PackageCode::Medical,
+            intervention_weights: [(0, 2), (2, 1)].into(),
+            documentation_grades: BTreeMap::new(),
+            objectives: vec![ObjectiveOutcome::Equal {
+                units: vec![UnitOutcome {
+                    applicable: true,
+                    achieved: true,
+                    good_faith_eligible: false,
+                    contributors: [(0, 2), (2, 1)].into(),
+                }],
+            }],
+        };
+        let tr_fail = PackageBallot {
+            code: PackageCode::RescueAndTransport,
+            intervention_weights: [(1, 2)].into(),
+            documentation_grades: BTreeMap::new(),
+            objectives: vec![ObjectiveOutcome::Equal {
+                units: vec![UnitOutcome {
+                    applicable: true,
+                    achieved: false,
+                    good_faith_eligible: false,
+                    contributors: [(1, 2)].into(),
+                }],
+            }],
+        };
+        let b_agree = Ballot {
+            acts: vec![],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+            package_ballots: vec![med_ok.clone(), tr_fail.clone()],
+            disputed_items: vec![],
+        };
+        let b_reversed = Ballot {
+            package_ballots: vec![tr_fail.clone(), med_ok.clone()],
+            disputed_items: vec![],
+            ..b_agree.clone()
+        };
+
+        // 1. Attending vote: canonical package order matches; both Reward & Bounty settle Protected.
+        let d = decide_with_seed(3, tmpl.pots, &tmpl, &[b_agree.clone(), b_reversed.clone(), b_agree.clone()], None);
+        let Decision::Settled(ends) = d else { panic!("expected SP1 settlement, got {d:?}") };
+        assert_eq!(ends[0].kind, EndingKind::ToCaller);
+        assert_eq!(ends[1].kind, EndingKind::Protected);
+        assert_eq!(ends[2].kind, EndingKind::Protected);
+
+        // 2. Unpaid dissent (2 of 3 agree vs 1 dissenter): settles exact outputs via agreed ballots.
+        let mut b_dissent = b_agree.clone();
+        b_dissent.package_ballots[0].objectives = vec![ObjectiveOutcome::Equal {
+            units: vec![UnitOutcome {
+                applicable: true,
+                achieved: false,
+                good_faith_eligible: false,
+                contributors: [(0, 2)].into(),
+            }],
+        }];
+        assert!(matches!(decide_with_seed(3, tmpl.pots, &tmpl, &[b_agree.clone(), b_reversed.clone(), b_dissent.clone()], None), Decision::Escalate(_)));
+        let parties = Parties {
+            caller: spk(0),
+            responders: vec![spk(1), spk(2), spk(3)],
+            merit: vec![1, 1, 1],
+            good_faith_pct: 0,
+            protected: spk(99),
+        };
+        let ud_ballots = [b_agree.clone(), b_reversed, b_dissent];
+        let Decision::Settled(ud_ends) = decide_unpaid_dissent_with_seed(3, tmpl.pots, &tmpl, &ud_ballots, None) else {
+            panic!("expected unpaid dissent settlement");
+        };
+        assert_eq!(ud_ends[1].kind, EndingKind::Protected);
+        let ud_exact = exact_unpaid_dissent_outputs(3, tmpl.pots, &tmpl, &parties, &ud_ballots).unwrap();
+        // Medical reward (240_000) split 2:1 across seat 0 & 2 -> (160_000, 80_000); Transport reward (160_000) unearned -> caller.
+        assert_eq!(ud_exact.reward, vec![(160_000, spk(1)), (80_000, spk(3)), (160_000, spk(0))]);
+        assert_eq!(ud_exact.bounty, vec![(40_000, spk(1)), (40_000, spk(2)), (20_000, spk(3))]);
+
+        // 3. Panel verdict with Q6 (GrossNegligence) on seat 2 -> seat 2's 80k+20k moves to caller, NEVER to seat 0!
+        let mut v_q6 = b_agree.clone();
+        v_q6.faults = vec![gn(2)];
+        let ex_q6 = exact_panel_outputs(3, tmpl.pots, &tmpl, &parties, &v_q6).unwrap();
+        assert_eq!(ex_q6.reward, vec![(160_000, spk(1)), (240_000, spk(0))]);
+        assert_eq!(ex_q6.bounty, vec![(40_000, spk(1)), (40_000, spk(2)), (20_000, spk(0))]);
+
+        // 4. Panel verdict with Misconduct on seat 2 -> stripped before SP1, so seat 0 takes all 240k+60k of Medical.
+        let mut v_misc = b_agree.clone();
+        v_misc.faults = vec![Fault { seat: 2, severity: crate::wire::Severity::Misconduct, harmed: None }];
+        let ex_misc = exact_panel_outputs(3, tmpl.pots, &tmpl, &parties, &v_misc).unwrap();
+        assert_eq!(ex_misc.reward, vec![(240_000, spk(1)), (160_000, spk(0))]);
+        assert_eq!(ex_misc.bounty, vec![(60_000, spk(1)), (40_000, spk(2))]);
+
+        // 5. All unearned -> Pot::Reward settles directly via ToCaller (no Protected child needed).
+        let med_fail = PackageBallot {
+            objectives: vec![ObjectiveOutcome::Equal {
+                units: vec![UnitOutcome {
+                    applicable: true,
+                    achieved: false,
+                    good_faith_eligible: false,
+                    contributors: [(0, 2)].into(),
+                }],
+            }],
+            ..med_ok
+        };
+        let mut b_zero_rew = b_agree.clone();
+        b_zero_rew.package_ballots = vec![med_fail, tr_fail];
+        let Decision::Settled(z_ends) = decide_panel_with_seed(3, tmpl.pots, &tmpl, &b_zero_rew, None) else {
+            panic!("expected settlement");
+        };
+        assert_eq!(z_ends[1].kind, EndingKind::ToCaller);
+        assert_eq!(z_ends[2].kind, EndingKind::Protected);
+
+        // 6. Empty or invalid package_ballots fails closed (Escalate + None exact outputs).
+        let mut b_empty = b_agree;
+        b_empty.package_ballots.clear();
+        assert!(matches!(decide_with_seed(3, tmpl.pots, &tmpl, &[b_empty.clone(), b_empty.clone(), b_empty.clone()], None), Decision::Escalate(_)));
+        assert!(exact_cooperative_outputs(3, tmpl.pots, &tmpl, &parties, &[b_empty], &[]).is_none());
     }
 }

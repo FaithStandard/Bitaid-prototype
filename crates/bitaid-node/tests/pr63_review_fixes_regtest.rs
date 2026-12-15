@@ -198,6 +198,7 @@ fn base_template(pots: [u64; 3], max_signers: u8) -> Template {
         min_labor_score: 0,
         refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string(),
         stepdown_if_unfilled: false,
+        service_offer: None,
     }
 }
 
@@ -372,6 +373,8 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![0],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let parties = Parties {
         caller: p2tr_spk(&caller),
@@ -398,6 +401,8 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![0],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let bh_hex = "99".repeat(32);
     let blocked3 = [blocked_ballot.clone(), blocked_ballot.clone(), blocked_ballot];
@@ -425,6 +430,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
                 lat: None,
                 lon: None,
                 accuracy_m: None,
+                offered_packages: vec![],
                 twofa_sig: None,
             },
         )
@@ -579,6 +585,8 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
             misuse: false,
             faults: vec![],
             q4_faults: vec![0],
+            package_ballots: vec![],
+        disputed_items: vec![],
         };
         stand_hist.push(env_at(&r0, h_i + 5, Msg::BallotReveal { case_id: c_i, ballot: b_i, salt: "11".repeat(32) }));
         let st = seat_rank::replay_responder_standings(&stand_hist);
@@ -630,6 +638,8 @@ fn p02_cooperative_close_pays_exact_shares_all_three_pots_one_tx() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let (nums, den) = exact_weight_ratios(&classes, &[], tmpl.intervener_pct);
     assert_eq!(nums, vec![140, 30, 30]);
@@ -860,6 +870,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
             bond_scoped_threshold: Some(1),
             bond_cold: h32(&r0),
             bond_fallback: tip_s + 15_000,
+            offered_packages: vec![],
             twofa_digest: None,
             twofa_sig: None,
         }),
@@ -872,6 +883,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
             bond_scoped_threshold: Some(1),
             bond_cold: h32(&r1),
             bond_fallback: tip_s + 15_000,
+            offered_packages: vec![],
             twofa_digest: None,
             twofa_sig: None,
         }),
@@ -1001,6 +1013,8 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let pay_over = Ballot {
         acts: vec![
@@ -1011,6 +1025,8 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let fault_over = Ballot {
         acts: pay_over.acts.clone(),
@@ -1018,6 +1034,8 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         misuse: false,
         faults: vec![Fault { seat: 1, severity: Severity::Misconduct, harmed: None }],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
 
     let (seizure_tree, _) = arb::seizure_tree(

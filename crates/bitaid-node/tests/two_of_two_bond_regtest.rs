@@ -214,6 +214,7 @@ fn test_template(refund_xpub: String) -> Template {
         min_labor_score: 0,
         refund_xpub,
         stepdown_if_unfilled: false,
+        service_offer: None,
     }
 }
 
@@ -337,6 +338,7 @@ fn setup_2of2_case(
         lat: None,
         lon: None,
         accuracy_m: None,
+        offered_packages: vec![],
         twofa_sig: None,
     };
     let accept_info = AcceptInfo {
@@ -348,6 +350,7 @@ fn setup_2of2_case(
         bond_fallback: bond_desc.fallback_height,
         bond_scoped_keys: bond_desc.scoped_keys.clone(),
         bond_scoped_threshold: Some(2),
+        offered_packages: vec![],
         twofa_sig: None,
         twofa_digest: None,
     };
@@ -569,6 +572,8 @@ fn settle_tier1_fault_ruling(
         misuse: false,
         faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let mut reveals_in = Vec::new();
     let mut reveals_vec: Vec<(String, Ballot)> = Vec::new();
@@ -778,6 +783,8 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let b_caller = Ballot {
         acts: vec![Act { seat: 0, class: Class::None, footage: None }],
@@ -785,6 +792,8 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let s1 = [0x11u8; 32];
     let s2 = [0x22u8; 32];
@@ -881,6 +890,8 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let b_caller = Ballot {
         acts: vec![Act { seat: 0, class: Class::None, footage: None }],
@@ -888,6 +899,8 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         misuse: false,
         faults: vec![],
         q4_faults: vec![],
+        package_ballots: vec![],
+        disputed_items: vec![],
     };
     let s1 = [0x31u8; 32];
     let s2 = [0x32u8; 32];

@@ -249,6 +249,7 @@ pub struct AcceptInfo {
     pub bond_fallback: u32,
     pub bond_scoped_keys: Vec<String>,
     pub bond_scoped_threshold: Option<u8>,
+    pub offered_packages: Vec<bitaid_core::packages::PackageCode>,
     pub twofa_sig: Option<String>,
     pub twofa_digest: Option<[u8; 32]>,
 }
@@ -264,6 +265,7 @@ impl AcceptInfo {
             bond_fallback,
             bond_scoped_keys,
             bond_scoped_threshold,
+            offered_packages,
             twofa_sig,
             ..
         } = m
@@ -279,6 +281,7 @@ impl AcceptInfo {
             bond_fallback: *bond_fallback,
             bond_scoped_keys: bond_scoped_keys.clone(),
             bond_scoped_threshold: *bond_scoped_threshold,
+            offered_packages: offered_packages.clone(),
             twofa_sig: twofa_sig.clone(),
             twofa_digest: crate::twofa::action_digest(m),
         })
@@ -302,8 +305,14 @@ pub fn check_roster(
     twofa_keys: &std::collections::HashMap<String, crate::twofa::TwoFaKey>,
 ) -> Result<(), String> {
     use std::collections::HashSet;
-    if r.seats.is_empty() || r.seats.len() > a.template.max_signers as usize {
-        return Err(format!("{} seats", r.seats.len()));
+    let max_seats = a
+        .template
+        .service_offer
+        .as_ref()
+        .map(|o| o.max_seats.min(a.template.max_signers as usize))
+        .unwrap_or(a.template.max_signers as usize);
+    if r.seats.is_empty() || r.seats.len() > max_seats {
+        return Err(format!("{} seats (max {max_seats})", r.seats.len()));
     }
     if r.seats.iter().collect::<HashSet<_>>().len() != r.seats.len() {
         return Err("a seat listed twice".into());
@@ -325,12 +334,23 @@ pub fn check_roster(
             r.refund_height
         ));
     }
+    let funded_sp1_pkgs: Option<Vec<bitaid_core::packages::PackageCode>> = a
+        .template
+        .service_offer
+        .as_ref()
+        .map(|o| o.packages.iter().filter(|p| p.split_bps > 0).map(|p| p.code).collect());
     let secp = Secp256k1::verification_only();
     let oracle = wire::xonly(&a.oracle_key).ok_or("oracle key")?;
+    let mut seen_bonds: HashSet<OutPoint> = HashSet::new();
     for (i, who) in r.seats.iter().enumerate() {
         let acc = accepts
             .get(who)
             .ok_or_else(|| format!("seat {} never accepted this case", &who[..8.min(who.len())]))?;
+        if let Some(ref funded) = funded_sp1_pkgs {
+            if !acc.offered_packages.iter().any(|c| funded.contains(c)) {
+                return Err(format!("seat {i}: offered_packages has no overlap with funded SP1 packages"));
+            }
+        }
         if point_hex(&r.musig_keys[i]) != acc.musig_key {
             return Err(format!("seat {i}: not the signing key it accepted with"));
         }
@@ -341,6 +361,9 @@ pub fn check_roster(
             return Err(format!("seat {i}: its bond's fallback (block {}) is too near", acc.bond_fallback));
         }
         let op: OutPoint = acc.bond.parse().map_err(|_| format!("seat {i}: bond outpoint"))?;
+        if !seen_bonds.insert(op) {
+            return Err(format!("seat {i}: duplicate bond outpoint across roster seats"));
+        }
         let out = utxo(&op).ok_or_else(|| format!("seat {i}: its bond is not an unspent output"))?;
         let pol = wire::bond_policy_from_fields(
             &acc.bond_scoped,
@@ -460,12 +483,12 @@ pub fn incident_tx(a: &Alerted, r: &Rostered) -> Transaction {
     t
 }
 
-/// Protected distribution output for this case (Appendix B.1 / §11.7.1): oracle threshold + majority
+/// Protected distribution template for this case (Appendix B.1 / §11.7.1): oracle threshold + majority
 /// of committed archivists, or caller's cold key (`wallet_key`) after `PROTECTED_COLD_DELAY` blocks.
-pub fn protected_tree(
+pub fn protected_template(
     a: &Alerted,
     r: &Rostered,
-) -> Option<(bitaid_core::tree::ScriptTree, bitaid_core::scripts::KeyPolicy)> {
+) -> Option<bitaid_core::protected::ProtectedTemplate> {
     let mut ks: Vec<bitcoin::XOnlyPublicKey> = r
         .archivists
         .iter()
@@ -479,9 +502,86 @@ pub fn protected_tree(
     let pol = bitaid_core::scripts::KeyPolicy::of(ks.len() / 2 + 1, ks);
     let oracle = wire::xonly(&a.oracle_key)?;
     let wallet = wire::xonly(&a.wallet_key)?;
-    let secp = Secp256k1::verification_only();
-    let tree = bitaid_core::outputs::protected(&secp, &pol, &oracle, &wallet);
-    Some((tree, pol))
+    bitaid_core::protected::ProtectedTemplate::new(pol, oracle, wallet).ok()
+}
+
+/// Protected distribution output for this case (Appendix B.1 / §11.7.1): oracle threshold + majority
+/// of committed archivists, or caller's cold key (`wallet_key`) after `PROTECTED_COLD_DELAY` blocks.
+pub fn protected_tree(
+    a: &Alerted,
+    r: &Rostered,
+) -> Option<(bitaid_core::tree::ScriptTree, bitaid_core::scripts::KeyPolicy)> {
+    protected_template(a, r).map(|t| (t.tree, t.archivists))
+}
+
+#[derive(Clone, Debug)]
+pub struct ProtectedChildPlan {
+    pub pot: bitaid_core::endings::Pot,
+    pub pot_val: u64,
+    pub parent_txid: bitcoin::Txid,
+    pub tpl: bitaid_core::protected::ProtectedTemplate,
+    pub outs: Vec<(u64, ScriptBuf)>,
+    pub child: Transaction,
+    pub child_txid: bitcoin::Txid,
+    pub digest: [u8; 32],
+}
+
+/// Builds deterministic protected distribution child plans for every `EndingKind::Protected` pot
+/// in `ends` using exact integer-satoshi shares from `exact`.
+pub fn protected_child_plans(
+    a: &Alerted,
+    r: &Rostered,
+    ends: &[bitaid_core::endings::Ending],
+    exact: &crate::settle::ExactSettlement,
+) -> Result<Vec<ProtectedChildPlan>, String> {
+    use bitaid_core::endings::{EndingKind, Pot};
+    if !ends.iter().any(|e| e.kind == EndingKind::Protected) {
+        return Ok(vec![]);
+    }
+    let tpl = protected_template(a, r).ok_or("case has no valid protected template")?;
+    let set = build_set(a, r);
+    let mut plans = Vec::new();
+    for e in ends {
+        if e.kind != EndingKind::Protected {
+            continue;
+        }
+        let pot = e.pot;
+        let pot_val = a.template.pots[pot.index()];
+        let parent_tx = &set
+            .find(pot, &e.label)
+            .ok_or("missing protected parent in set")?
+            .tx;
+        if !parent_tx
+            .output
+            .first()
+            .is_some_and(|o| o.value.to_sat() == pot_val && o.script_pubkey == tpl.script_pubkey())
+        {
+            return Err(format!(
+                "protected parent output mismatch for {}",
+                pot.name()
+            ));
+        }
+        let parent_txid = parent_tx.compute_txid();
+        let outs = match pot {
+            Pot::Reward => exact.reward.clone(),
+            Pot::Bounty => exact.bounty.clone(),
+            Pot::Deposit => exact.deposit.clone(),
+        };
+        let child = bitaid_core::protected::build_distribution_child(parent_txid, pot_val, &outs)?;
+        let child_txid = child.compute_txid();
+        let digest = bitaid_core::protected::child_sighash(&tpl, &child, pot_val);
+        plans.push(ProtectedChildPlan {
+            pot,
+            pot_val,
+            parent_txid,
+            tpl: tpl.clone(),
+            outs,
+            child,
+            child_txid,
+            digest,
+        });
+    }
+    Ok(plans)
 }
 
 pub fn terms(a: &Alerted, r: &Rostered) -> IncidentTerms {
@@ -707,5 +807,190 @@ impl CoopCloseSession {
             tx.input[i].witness = bitcoin::Witness::from_slice(&[sig.to_vec()]);
         }
         Ok(tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitaid_core::packages::{PackageCode, PackageSpec, ServiceOffer, SP1_CATALOGUE_VERSION};
+    use bitcoin::secp256k1::{Keypair, SecretKey};
+    use bitcoin::TxOut;
+    use std::collections::HashMap;
+
+    fn kp(seed: u8) -> Keypair {
+        let secp = Secp256k1::new();
+        Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap())
+    }
+
+    fn xo_hex(k: &Keypair) -> String {
+        hex::encode(k.x_only_public_key().0.serialize())
+    }
+
+    #[test]
+    fn sp1_check_roster_enforces_package_eligibility_max_seats_and_unique_bonds() {
+        let secp = Secp256k1::new();
+        let (caller, caller_w, oracle_kp, attest_kp) = (kp(11), kp(12), kp(13), kp(14));
+        let (r0_id, r1_id, r2_id) = (kp(21), kp(22), kp(23));
+        let (r0_mk, r1_mk, r2_mk) = (kp(31), kp(32), kp(33));
+        let (r0_sc, r1_sc, r2_sc) = (kp(41), kp(42), kp(43));
+        let (r0_c, r1_c, r2_c) = (kp(51), kp(52), kp(53));
+
+        let tip = 500u32;
+        let bf = tip + 2_000;
+        let oracle_xo = oracle_kp.x_only_public_key().0;
+
+        let mk_bond = |idx: u8, sc: &Keypair, c: &Keypair| {
+            let op = OutPoint {
+                txid: Txid::from_str(&format!("{:064x}", idx as u32 + 1)).unwrap(),
+                vout: 0,
+            };
+            let pol = bitaid_core::scripts::KeyPolicy::single(sc.x_only_public_key().0);
+            let t = bitaid_core::outputs::bond_with(&secp, &pol, &c.x_only_public_key().0, &oracle_xo, bf);
+            (
+                op,
+                TxOut {
+                    value: bitcoin::Amount::from_sat(1_500_000),
+                    script_pubkey: t.script_pubkey(),
+                },
+            )
+        };
+        let (b0_op, b0_out) = mk_bond(0, &r0_sc, &r0_c);
+        let (b1_op, b1_out) = mk_bond(1, &r1_sc, &r1_c);
+        let (b2_op, b2_out) = mk_bond(2, &r2_sc, &r2_c);
+        let utxos: HashMap<OutPoint, TxOut> = [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
+
+        let offer = ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![
+                PackageSpec {
+                    code: PackageCode::Medical,
+                    endpoint: "med-ep".into(),
+                    split_bps: 6_000,
+                },
+                PackageSpec {
+                    code: PackageCode::RescueAndTransport,
+                    endpoint: "tr-ep".into(),
+                    split_bps: 4_000,
+                },
+            ],
+            caller_bounty: 100_000,
+            caller_reward: 400_000,
+            intervener_pct: 70,
+            good_faith_pct: 0,
+            max_seats: 2,
+            frozen: false,
+        };
+        let tmpl = Template {
+            pots: [50_000, 400_000, 100_000],
+            intervener_pct: 70,
+            good_faith_pct: 0,
+            max_signers: 4,
+            joining_window: 10,
+            dispute_blocks: 3,
+            arb_fee: 10_000,
+            refund_delay: 200,
+            refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".into(),
+            commit_blocks: 6,
+            reveal_blocks: 3,
+            review_delay: 2,
+            review_pct: Some(0),
+            min_labor_score: 0,
+            stepdown_if_unfilled: false,
+            endpoint_blocks: 0,
+            service_offer: Some(offer),
+        };
+        let alerted = Alerted {
+            case_hex: "aa".repeat(32),
+            case_id: [0xaa; 32],
+            caller: xo_hex(&caller),
+            cell: "8866441103fffff".into(),
+            place: String::new(),
+            template: tmpl,
+            funding: OutPoint {
+                txid: Txid::from_str(&"11".repeat(32)).unwrap(),
+                vout: 0,
+            },
+            funding_value: 550_000,
+            wallet_key: xo_hex(&caller_w),
+            scoped_key: xo_hex(&caller),
+            oracle_key: xo_hex(&oracle_kp),
+            attest_key: xo_hex(&attest_kp),
+            fallback_height: bf + 500,
+        };
+
+        let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>| AcceptInfo {
+            musig_key: hex::encode(mk.public_key().serialize()),
+            payout_spk: ScriptBuf::new_p2tr(&secp, c.x_only_public_key().0, None).to_hex_string(),
+            bond: op.to_string(),
+            bond_scoped: xo_hex(sc),
+            bond_cold: xo_hex(c),
+            bond_fallback: bf,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
+            offered_packages: pkgs,
+            twofa_sig: None,
+            twofa_digest: None,
+        };
+        let acc0 = mk_acc(&r0_mk, &r0_sc, &r0_c, b0_op, vec![PackageCode::Medical]);
+        let acc1 = mk_acc(&r1_mk, &r1_sc, &r1_c, b1_op, vec![PackageCode::RescueAndTransport]);
+        let acc2_bad_pkg = mk_acc(&r2_mk, &r2_sc, &r2_c, b2_op, vec![PackageCode::PersonalSecurity]);
+        let acc2_dup_bond = mk_acc(&r2_mk, &r0_sc, &r0_c, b0_op, vec![PackageCode::RescueAndTransport]);
+
+        let mk_roster = |seats: Vec<String>, mks: Vec<&Keypair>, accs: &[&AcceptInfo]| {
+            let mut r = Rostered {
+                set_version: 0,
+                seats,
+                musig_keys: mks.iter().map(|k| point_from(&hex::encode(k.public_key().serialize())).unwrap()).collect(),
+                payout_spks: accs.iter().map(|a| ScriptBuf::from_hex(&a.payout_spk).unwrap()).collect(),
+                oracle_nonces: [
+                    point_from(&hex::encode(kp(60).public_key().serialize())).unwrap(),
+                    point_from(&hex::encode(kp(61).public_key().serialize())).unwrap(),
+                    point_from(&hex::encode(kp(62).public_key().serialize())).unwrap(),
+                ],
+                refund_height: tip + alerted.template.refund_delay,
+                incident_txid: Txid::from_str(&"00".repeat(32)).unwrap(),
+                sealed_keys: vec![],
+                archivists: vec![],
+                caller_musig: None,
+                pot_slices: None,
+                slice_nonces_reward: vec![],
+                slice_nonces_bounty: vec![],
+            };
+            r.incident_txid = incident_tx(&alerted, &r).compute_txid();
+            r
+        };
+
+        // 1. Valid 2-seat SP1 roster passes.
+        let r_ok = mk_roster(vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![&r0_mk, &r1_mk], &[&acc0, &acc1]);
+        let map_ok: HashMap<String, AcceptInfo> =
+            [(xo_hex(&r0_id), acc0.clone()), (xo_hex(&r1_id), acc1.clone())].into();
+        assert!(check_roster(&alerted, &r_ok, &map_ok, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).is_ok());
+
+        // 2. Seat with incompatible offered_packages is refused.
+        let r_bad_pkg = mk_roster(vec![xo_hex(&r0_id), xo_hex(&r2_id)], vec![&r0_mk, &r2_mk], &[&acc0, &acc2_bad_pkg]);
+        let map_bad_pkg: HashMap<String, AcceptInfo> =
+            [(xo_hex(&r0_id), acc0.clone()), (xo_hex(&r2_id), acc2_bad_pkg)].into();
+        let err = check_roster(&alerted, &r_bad_pkg, &map_bad_pkg, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).unwrap_err();
+        assert!(err.contains("offered_packages"), "unexpected error: {err}");
+
+        // 3. Duplicate bond across two seats is refused.
+        let r_dup = mk_roster(vec![xo_hex(&r0_id), xo_hex(&r2_id)], vec![&r0_mk, &r2_mk], &[&acc0, &acc2_dup_bond]);
+        let map_dup: HashMap<String, AcceptInfo> =
+            [(xo_hex(&r0_id), acc0.clone()), (xo_hex(&r2_id), acc2_dup_bond)].into();
+        let err = check_roster(&alerted, &r_dup, &map_dup, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).unwrap_err();
+        assert!(err.contains("duplicate bond"), "unexpected error: {err}");
+
+        // 4. Roster exceeding offer.max_seats (3 > 2, even though Template.max_signers == 4) is refused.
+        let acc2_ok = mk_acc(&r2_mk, &r2_sc, &r2_c, b2_op, vec![PackageCode::Medical]);
+        let r_too_many = mk_roster(
+            vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![&r0_mk, &r1_mk, &r2_mk],
+            &[&acc0, &acc1, &acc2_ok],
+        );
+        let map_too_many: HashMap<String, AcceptInfo> =
+            [(xo_hex(&r0_id), acc0), (xo_hex(&r1_id), acc1), (xo_hex(&r2_id), acc2_ok)].into();
+        let err = check_roster(&alerted, &r_too_many, &map_too_many, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).unwrap_err();
+        assert!(err.contains("max 2"), "unexpected error: {err}");
     }
 }

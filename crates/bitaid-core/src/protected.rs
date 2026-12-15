@@ -197,8 +197,22 @@ pub fn attach_distribute_witness(
         items.push(sig.to_vec());
     } else {
         // Witness order matches `scripts::policy_and`: [sig_b, sig_dn_or_empty, ..., sig_d1_or_empty, script, control].
+        // `policy_and` uses exact OP_NUMEQUALVERIFY on `threshold`, so include at most `threshold` sigs.
+        let mut given = 0usize;
         for slot in archivist_sigs.iter().rev() {
-            items.push(slot.map(|s| s.to_vec()).unwrap_or_default());
+            match slot.filter(|_| given < tpl.archivists.threshold) {
+                Some(s) => {
+                    items.push(s.to_vec());
+                    given += 1;
+                }
+                None => items.push(Vec::new()),
+            }
+        }
+        if given < tpl.archivists.threshold {
+            return Err(format!(
+                "insufficient archivist signatures to attach: got {given}, need {}",
+                tpl.archivists.threshold
+            ));
         }
     }
     items.push(tpl.tree.scripts[protected_leaf::DISTRIBUTE].as_bytes().to_vec());
@@ -323,9 +337,9 @@ pub fn verify_child_before_parent_release(
             valid_archivists += 1;
         }
     }
-    if valid_archivists < tpl.archivists.threshold {
+    if valid_archivists != tpl.archivists.threshold {
         return Err(format!(
-            "insufficient archivist signatures: got {valid_archivists}, need {}",
+            "archivist signature count must equal threshold {} (OP_NUMEQUALVERIFY), got {valid_archivists}",
             tpl.archivists.threshold
         ));
     }
@@ -476,13 +490,74 @@ mod tests {
             &[(1_500_000, spk(1)), (2_500_000, spk(2))],
         )
         .unwrap();
-        attach_distribute_witness(&tpl, &mut under, osig, &[Some(asig0), None, None]).unwrap();
+        assert!(attach_distribute_witness(&tpl, &mut under, osig, &[Some(asig0), None, None]).is_err());
+        under.input[0].witness = Witness::from_slice(&[
+            osig.to_vec(),
+            Vec::new(),
+            Vec::new(),
+            asig0.to_vec(),
+            tpl.tree.scripts[protected_leaf::DISTRIBUTE].as_bytes().to_vec(),
+            tpl.tree.control(protected_leaf::DISTRIBUTE).serialize(),
+        ]);
         assert!(
             verify_child_before_parent_release(
                 &tpl,
                 parent_txid,
                 prot_val,
                 &under,
+                true,
+                PROTECTED_COLD_DELAY
+            )
+            .is_err()
+        );
+
+        // Passing 3-of-3 archivist signatures to `attach_distribute_witness` caps to threshold 2
+        // so `OP_NUMEQUALVERIFY` succeeds; a manually over-signed 3-of-2 witness is rejected.
+        let asig1 = sign_bip340(&a_secs[1], &digest);
+        let mut capped = build_distribution_child(
+            parent_txid,
+            prot_val,
+            &[(1_500_000, spk(1)), (2_500_000, spk(2))],
+        )
+        .unwrap();
+        attach_distribute_witness(
+            &tpl,
+            &mut capped,
+            osig,
+            &[Some(asig0), Some(asig1), Some(asig2)],
+        )
+        .unwrap();
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &capped,
+                true,
+                PROTECTED_COLD_DELAY
+            )
+            .is_ok()
+        );
+        let mut over = build_distribution_child(
+            parent_txid,
+            prot_val,
+            &[(1_500_000, spk(1)), (2_500_000, spk(2))],
+        )
+        .unwrap();
+        over.input[0].witness = Witness::from_slice(&[
+            osig.to_vec(),
+            asig2.to_vec(),
+            asig1.to_vec(),
+            asig0.to_vec(),
+            tpl.tree.scripts[protected_leaf::DISTRIBUTE].as_bytes().to_vec(),
+            tpl.tree.control(protected_leaf::DISTRIBUTE).serialize(),
+        ]);
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &over,
                 true,
                 PROTECTED_COLD_DELAY
             )

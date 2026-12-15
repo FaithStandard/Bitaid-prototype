@@ -79,6 +79,39 @@ pub struct ProvenRecord {
     pub payload: Vec<u8>,
 }
 
+/// Validated §7.2 block header store for offline BAAR/OTS proof verification (§5.1.1).
+pub trait HeaderStore {
+    fn raw_header_at(&self, height: u32) -> Option<[u8; 80]>;
+    fn tip_height(&self) -> u32;
+}
+
+impl HeaderStore for HeaderChain {
+    fn raw_header_at(&self, height: u32) -> Option<[u8; 80]> {
+        HeaderChain::raw_header_at(self, height)
+    }
+    fn tip_height(&self) -> u32 {
+        self.tip().0
+    }
+}
+
+impl HeaderStore for CoreLight {
+    fn raw_header_at(&self, height: u32) -> Option<[u8; 80]> {
+        CoreLight::raw_header_at(self, height)
+    }
+    fn tip_height(&self) -> u32 {
+        ChainSource::height(self)
+    }
+}
+
+impl HeaderStore for Rpc {
+    fn raw_header_at(&self, height: u32) -> Option<[u8; 80]> {
+        Rpc::raw_header_at(self, height)
+    }
+    fn tip_height(&self) -> u32 {
+        Rpc::height(self)
+    }
+}
+
 /// Read-only chain interface shared by `Rpc` (full node) and `CoreLight` (phone light client).
 /// Wallet operations (funding bonds, payout addresses, fee-bumping packages) stay on `Rpc`.
 pub trait ChainSource: Send + Sync {
@@ -642,6 +675,11 @@ impl CoreLight {
     pub fn anchored(&self, root_hex: &str) -> Option<u32> {
         let st = self.state.lock().unwrap();
         st.anchors.get(root_hex).map(|(h, _, _)| *h)
+    }
+
+    /// Raw 80-byte consensus-encoded block header at `height` from the verified §7.2 `HeaderChain`.
+    pub fn raw_header_at(&self, height: u32) -> Option<[u8; 80]> {
+        self.state.lock().unwrap().headers.raw_header_at(height)
     }
 
     /// Advances an inclusive `(height, tx_pos)` cursor to the next record position to request.

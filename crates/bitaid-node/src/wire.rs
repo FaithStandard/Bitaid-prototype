@@ -112,6 +112,9 @@ pub struct Template {
     /// Zero means the commit window opens immediately at the incident block (legacy / regtest).
     #[serde(default)]
     pub endpoint_blocks: u32,
+    /// Optional SP1 multi-package offer & split rules (§3.6, #69/#70).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_offer: Option<bitaid_core::packages::ServiceOffer>,
 }
 
 impl Template {
@@ -146,6 +149,20 @@ impl Template {
                 + self.endpoint_blocks as u64
         {
             return Err("refund delay too short for a dispute to finish before it".into());
+        }
+        if let Some(ref offer) = self.service_offer {
+            offer.validate()?;
+            if offer.caller_bounty != self.pots[2] || offer.caller_reward != self.pots[1] {
+                return Err("SP1 service_offer caller pots do not match Template pots".into());
+            }
+            if offer.intervener_pct != self.intervener_pct
+                || offer.good_faith_pct != self.good_faith_pct
+            {
+                return Err("SP1 service_offer percentages do not match Template".into());
+            }
+            if offer.max_seats > self.max_signers as usize {
+                return Err("SP1 service_offer max_seats exceeds Template max_signers".into());
+            }
         }
         if crate::production() {
             if self.dispute_blocks < 288 || self.commit_blocks < 1_008 || self.reveal_blocks < 144 {
@@ -221,6 +238,12 @@ pub struct Ballot {
     /// bond fine (`bounty / (2 * signing_seats)`) instead of halving the bounty share (PR #63).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub q4_faults: Vec<u8>,
+    /// SP1 per-package objective ballots (Specification §11.4.1, PR #69/#70). Empty for legacy cases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_ballots: Vec<bitaid_core::packages::PackageBallot>,
+    /// R1-R3 disputed property item findings (Specification §5.1.1, PR #71/#72). Empty for non-property cases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disputed_items: Vec<bitaid_core::registry::DisputedItemFinding>,
 }
 
 impl Ballot {
@@ -361,6 +384,9 @@ pub enum Msg {
         lon: Option<f64>,
         #[serde(default)]
         accuracy_m: Option<f32>,
+        /// SP1 service packages this responder offers to cover for this case (empty for legacy alerts).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        offered_packages: Vec<bitaid_core::packages::PackageCode>,
         /// Opt-in 2FA signature/assertion (`bip340`, `fido2-es256`, `fido2-eddsa`, or `btc-message`) over `Bitaid/2fa` digest (`case_id || "accept" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         twofa_sig: Option<String>,
@@ -779,6 +805,25 @@ pub enum Msg {
         case_id: Hex32,
         txid: String,
         sigs: Vec<String>,
+    },
+    /// Committed archivist's BIP340 signature on the DISTRIBUTE leaf of a protected distribution child (B.1).
+    ProtectedChildSig {
+        case_id: Hex32,
+        pot: u8,
+        txid: String,
+        sig: String,
+    },
+    /// Fully signed zero-fee v3 TRUC protected distribution child (oracle + majority committed archivists).
+    ProtectedChild {
+        case_id: Hex32,
+        pot: u8,
+        tx: String,
+    },
+    /// Committed archivist's signed acknowledgement that it verified and persisted the protected child.
+    ProtectedChildAck {
+        case_id: Hex32,
+        pot: u8,
+        txid: String,
     },
     /// The tier's commitment (roster and answers) is in this transaction's OP_RETURN (B.2).
     TierCommitted {
@@ -1285,6 +1330,9 @@ impl Msg {
             Msg::Checkpoint { .. } => "checkpoint",
             Msg::SeizureRequest { .. } => "seizure-request",
             Msg::SeizureSig { .. } => "seizure-sig",
+            Msg::ProtectedChildSig { .. } => "protected-child-sig",
+            Msg::ProtectedChild { .. } => "protected-child",
+            Msg::ProtectedChildAck { .. } => "protected-child-ack",
             Msg::LightAsk { .. } => "light-ask",
             Msg::LightAnswer { .. } => "light-answer",
             Msg::PairRequest { .. } => "pair-request",
@@ -1364,6 +1412,9 @@ impl Msg {
             | Msg::ReviewSeats { case_id, .. }
             | Msg::SeizureRequest { case_id, .. }
             | Msg::SeizureSig { case_id, .. }
+            | Msg::ProtectedChildSig { case_id, .. }
+            | Msg::ProtectedChild { case_id, .. }
+            | Msg::ProtectedChildAck { case_id, .. }
             | Msg::RelockRequest { case_id, .. }
             | Msg::Relocked { case_id, .. }
             | Msg::WithdrawalRequest { case_id, .. }

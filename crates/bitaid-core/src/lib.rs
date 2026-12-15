@@ -16,6 +16,7 @@ pub mod light;
 pub mod musig;
 pub mod oracle;
 pub mod outputs;
+pub mod packages;
 pub mod payouts;
 pub mod presign;
 pub mod protected;

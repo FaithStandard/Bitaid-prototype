@@ -166,6 +166,18 @@ pub fn canon_acts(v: &Ballot) -> Vec<wire::Act> {
     acts
 }
 
+pub fn canon_package_ballots(v: &Ballot) -> Vec<bitaid_core::packages::PackageBallot> {
+    let mut pb = v.package_ballots.clone();
+    pb.sort_by_key(|b| b.code);
+    pb
+}
+
+pub fn canon_disputed_items(v: &Ballot) -> Vec<bitaid_core::registry::DisputedItemFinding> {
+    let mut di = v.disputed_items.clone();
+    di.sort();
+    di
+}
+
 /// Fault-only tally key for staged review (§10.3, PR #63 / #68): canonical faults and caller misuse.
 pub fn fault_key(v: &Ballot) -> Vec<u8> {
     let mut b = Vec::new();
@@ -174,10 +186,20 @@ pub fn fault_key(v: &Ballot) -> Vec<u8> {
 }
 
 /// Pay-only tally key for staged review (§10.3, PR #63 / #68): canonical act classifications,
-/// outcome_achieved, and non-disciplinary C2.1 Q4 fault seats.
+/// outcome_achieved, non-disciplinary C2.1 Q4 fault seats, SP1 package ballots, and disputed items.
 pub fn pay_key(v: &Ballot) -> Vec<u8> {
     let mut b = Vec::new();
-    ciborium::into_writer(&(canon_acts(v), v.outcome_achieved, canon_q4(v)), &mut b).unwrap();
+    ciborium::into_writer(
+        &(
+            canon_acts(v),
+            v.outcome_achieved,
+            canon_q4(v),
+            canon_package_ballots(v),
+            canon_disputed_items(v),
+        ),
+        &mut b,
+    )
+    .unwrap();
     b
 }
 
@@ -191,6 +213,8 @@ pub fn merge_review_ballot(orig: &Ballot, fault_ov: Option<&Ballot>, pay_ov: Opt
         misuse: f.misuse,
         faults: canon_faults(f),
         q4_faults: canon_q4(p),
+        package_ballots: canon_package_ballots(p),
+        disputed_items: canon_disputed_items(p),
     }
 }
 
@@ -199,6 +223,8 @@ pub fn verdict_key(v: &Ballot) -> Vec<u8> {
     c.acts = canon_acts(v);
     c.faults = canon_faults(v);
     c.q4_faults = canon_q4(v);
+    c.package_ballots = canon_package_ballots(v);
+    c.disputed_items = canon_disputed_items(v);
     let mut b = Vec::new();
     ciborium::into_writer(&c, &mut b).unwrap();
     b
@@ -4424,6 +4450,8 @@ mod tests {
                 .collect(),
             outcome_achieved: true,
             misuse: false, faults: vec![], q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         }
     }
 
@@ -5094,6 +5122,7 @@ mod record_tests {
                 min_labor_score: 0,
                 stepdown_if_unfilled: true,
                 endpoint_blocks: 60,
+                service_offer: None,
             },
             funding: op(1),
             funding_value: 1_000_000,
@@ -5146,6 +5175,8 @@ mod record_tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let q4_only = Ballot {
             q4_faults: vec![0],
@@ -5167,6 +5198,8 @@ mod record_tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let alt_fault = Ballot {
             acts: orig.acts.clone(),
@@ -5174,6 +5207,8 @@ mod record_tests {
             misuse: false,
             faults: vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: None }],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let alt_pay = Ballot {
             acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
@@ -5181,6 +5216,8 @@ mod record_tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let votes = |prefix: &str, count: usize, b: &Ballot| -> Vec<(String, Ballot)> {
             (0..count).map(|i| (format!("{prefix}-{i}"), b.clone())).collect()
@@ -5257,6 +5294,8 @@ mod record_tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let over = Ballot {
             acts: orig.acts.clone(),
@@ -5264,6 +5303,8 @@ mod record_tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let fk_orig = fault_key(&orig);
         let pk_orig = pay_key(&orig);

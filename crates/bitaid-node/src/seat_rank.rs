@@ -917,6 +917,8 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let history = vec![
             // Roster v0 had r_early seated; r_early sent Release and was replaced by r_noshow in v1
@@ -973,6 +975,7 @@ mod tests {
             lat: None,
             lon: None,
             accuracy_m: None,
+            offered_packages: vec![],
             twofa_sig: None,
         };
         let mk_release = |cid: &str, h: u32| Msg::Release {
@@ -990,6 +993,8 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         // ETA 600 s: deadline 600 + 900 = 1500 s -> 3 blocks at 600 s, +1 grace = accept height + 4
         let history = vec![
@@ -1036,6 +1041,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 60,
+            service_offer: None,
         };
         let mk_alert = |cid: &str| Msg::Alert {
             case_id: cid.into(),
@@ -1075,6 +1081,8 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         // Case 2: Cancel without deciding ballot -> 0 exact labor share.
         // Case 3: r1 takes Q4=False -> earns 0 labor share; r0 & r2 keep exact shares without gain.
@@ -1088,6 +1096,8 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![1],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let history = vec![
             env(10, "caller", mk_alert("c1")),
@@ -1161,6 +1171,8 @@ mod tests {
             misuse: false,
             faults: vec![],
             q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let b_q6 = Ballot {
             acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
@@ -1168,6 +1180,8 @@ mod tests {
             misuse: false,
             faults: vec![Fault { seat: 0, severity: Severity::GrossNegligence, harmed: None }],
             q4_faults: vec![0],
+            package_ballots: vec![],
+            disputed_items: vec![],
         };
         let tmpl = Template {
             pots: [10_000, 100_000, 50_000],
@@ -1186,6 +1200,7 @@ mod tests {
             min_labor_score: 0,
             stepdown_if_unfilled: true,
             endpoint_blocks: 10,
+            service_offer: None,
         };
         let mk_alert = |cid: &str| Msg::Alert {
             case_id: cid.into(),
