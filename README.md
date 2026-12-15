@@ -13,7 +13,7 @@ never hold real funds.**
 | M1 | `bitaid-core`: outputs, endings, pre-signed adaptor payouts, oracle attestation, event-log replay | **done** — see below |
 | M2 | Oracle node: FROST key generation, nonce batches, attestation, ROAST co-signing across machines | **done** — across two machines on a LAN, see below |
 | M3 | Node daemon: caller, responder, archivist and oracle-pool roles; Core-to-Core gossip over Tor (the Specification's transport); evidence on Blossom | **done** — a full disputed case and the staged review on Bitcoin's public signet over Tor across three devices, a hostile peer, the escrows on Liquid testnet; see below |
-| M4 | Minimal Android app over the same core | |
+| M4 | Minimal Android app over the same core | **in progress**: the app, the Home Node and the Specification's changes through PR #68 run on regtest and signet; see below |
 | M5 | Testnet pilot with independent operators, Tor, attack scripts | |
 | M6 | Review package: frozen spec, test vectors, threat model, external review | |
 
@@ -27,7 +27,7 @@ staging agents over thousands of cases; `sh sim/run_all.sh` reproduces every pub
 | Module | Specification |
 |---|---|
 | `outputs`, `scripts`, `tree` | Funding, bond and insurer-buffer outputs (Appendix B.1): no key path, two keys on every leaf that can move funds early, single-key fallback after a height |
-| `endings`, `payouts` | Every ending of each pot (§11.11): 7 / 253 / 127 = 387 at five signing responders; deterministic amounts (remainder and dust to the largest share) |
+| `endings`, `payouts` | Every ending of each pot (§11.11): 7 / 253 / 127 = 387 at five signing responders; deterministic amounts (remainder and dust to the largest share). The Specification's protected exact routes (390) are not built yet (see M4) |
 | `musig`, `presign` | Incident outputs as MuSig2 (BIP327) key-path outputs; the whole set pre-signed as adaptor signatures to the oracle's attestation points; one refund per pot (§3.2) |
 | `oracle` | Attestation points `S = R + e·X` and BIP340 attestations; a nonce never signs two outcomes (§3.3, B.3). Single key in M1; the pool's FROST key in M2 |
 | `txbuild` | Version-3 zero-fee transactions with pay-to-anchor outputs; BIP341/342 digests |
@@ -141,7 +141,7 @@ Specification B.2 over Nostr relays, with evidence on Blossom-compatible servers
 | `blossom` | BUD-01/02 server and client: uploads only with a Nostr authorisation naming the blob and a live case, from a party to it; range requests; slice roots |
 | `pool` | The M2 oracle pool behind the node: FROST key generation and a Feldman-verified nonce batch over the relays (stored events, so late nodes check the setup themselves); nonce indices reserved by t members per case; ROAST-style FROST co-signing of the incident, each member checking the transaction first; members attest from the ballots on their own and anyone combines t public shares |
 | `settle` | Deemed consent from blind ballots (commit, reveal): class per seat by 80%, the 70/30 split into buckets, the reward following the bounty; misuse or no supermajority escalates |
-| `arb` | Arbitration (§10): panel sizes and fees per tier, the seat draw from a block hash, two-thirds verdicts, the asymmetric penalty, the tier commitment; the daemon adds seat offers with bonds checked on chain, the case key sealed to the seats, commit-reveal verdicts, appeals by any party, and hung tiers that decide nothing. Penalties are taken from bonds: each seat pre-signs its forfeitures (2× to 4× the fee in half steps) into the case's seizure output when it takes the seat; after the final ruling the pool co-signs only the ones its replay of the log calls for (`Replay`), and the pool and the case's archivists co-sign the distribution of §12 (vindicated dissenters, the appeal subsidy, the excess). Each seat's penalties come from a seat stake of its own (4× the fee), so seats held at once never pre-sign the same coin. A dissenting arbitrator may buy the re-roll itself on a party's terms (`--challenge`): it opens the next tier and pays its fees, refunded as the appeal subsidy only if the larger panel agrees. An escalation never seated lapses. A seat with no committed vote by the template's deadline is forfeit: its pre-signed seat forfeiture (signed with its stake's penalties) refunds the fee, the pool co-signing only once its own record shows the deadline passed, and a replacement is drawn from the offers left (`Reseated`; test arbitrators: `--no-vote`). Not yet: momentum, the reveal deadline, review sampling |
+| `arb` | Arbitration (§10): panel sizes and fees per tier, the seat draw from a block hash, two-thirds verdicts, the asymmetric penalty, the tier commitment; the daemon adds seat offers with bonds checked on chain, the case key sealed to the seats, commit-reveal verdicts, appeals by any party, and hung tiers that decide nothing. Penalties are taken from bonds: each seat pre-signs its forfeitures (2× to 4× the fee in half steps) into the case's seizure output when it takes the seat; after the final ruling the pool co-signs only the ones its replay of the log calls for (`Replay`), and the pool and the case's archivists co-sign the distribution of §12 (vindicated dissenters, the appeal subsidy, the excess). Each seat's penalties come from a seat stake of its own (4× the fee), so seats held at once never pre-sign the same coin. A dissenting arbitrator may buy the re-roll itself on a party's terms (`--challenge`): it opens the next tier and pays its fees, refunded as the appeal subsidy only if the larger panel agrees. An escalation never seated lapses. A seat with no committed vote by the template's deadline is forfeit: its pre-signed seat forfeiture (signed with its stake's penalties) refunds the fee, the pool co-signing only once its own record shows the deadline passed, and a replacement is drawn from the offers left (`Reseated`; test arbitrators: `--no-vote`). Momentum, the reveal deadline and the staged review were added later in M3 (below) |
 | `chain` | Bitcoin Core JSON-RPC over HTTP, so a phone can use a node elsewhere; zero-fee version-3 packages with a fee-paying child |
 
 Runs:
@@ -182,6 +182,108 @@ Runs:
 * **Protocol deadlines in blocks** (after M3): the case template's commit, reveal and dispute deadlines are block counts (`commit_blocks`, `reveal_blocks`, `dispute_blocks`; production 1,008, 144 and 288), judged by each node's chain tip. A seat's commit deadline runs from the block that confirmed its fee, and a tier's appeal window from the block that confirmed its commitment, so every member computes the same height whenever it saw the payment; a commit seen after its seat's deadline is not counted. Deemed consent and the reveal deadline run from the height at which a member saw the last ballot or commit (one block either way between members; the Specification's checkpoints, §7.2, make that height common too). Local runs make a block every 2 s on regtest beside the blocks nodes mine on demand (`BLOCK`): `results/deadlines_local_2026-11-09.txt`. On Bitcoin's public signet, with 3-block deadlines, the staged review overturned a captured verdict and seized the wrong arbitrators' units: 81 passed, 1 failed (a fee coin, fixed) (`results/m3_public_signet_blocks_2026-11-09.txt`). `TIME_SCALE` now only stretches the prototype's own waits (how long a node stays up, retries), not the protocol's deadlines.
 * **Anchored on the chain** (2026-11-13 to 11-14): every fact that decides money is a confirmed Bitcoin transaction, a signature of the party it binds, or the pool's co-signature, and gossip only carries what those point to. Postings, entry-bond registrations, the incident (with the pool's signature visible in its witness) and each tier's commitment are records on the chain (`ledger.rs`); seat offers, ballots, vote commitments, review answers, flags and appeals count from the block that anchors them (checkpoints by the pool's members in turn, or the sender's own anchor); archivists keep each case's signed log, and a node that lacks a tier reads and replays it (`results/anchor_local_2026-11-13.txt`, `anchored_timing_local_2026-11-14.txt`, `chain_and_archive_local_2026-11-14.txt`: seven suites, no failed check). A hostile outsider with coins forging postings, an incident record, tier records, anchors, a seat offer and an appeal moves nothing: 5/0 beside the suite's own nodes (`results/hostile_outsider_local_2026-11-14.txt`).
 * **Bonded links** (`gossip`, `node::link_credential`): no free tier on the transport. A Core opens every incoming link with a fresh challenge; within 30 s the peer must sign it, with the address it dialled, by a link key whose stake is an unspent, confirmed output paying at least the link stake (Specification §7.1: 20,000 sats for a receiving link; 1,000 on the public signet, the dust floor) to that key alone. Until then it is sent nothing and what it sends is dropped. A key cut for flooding, junk or oversized messages is banned for an hour; one key holds at most two links; a stranger can only take the slot of another stranger still without a proof after 10 s, never a staked peer's. Each node locks its stake once and reuses it while unspent (`BITAID_LINK_DIR`, default `~/.bitaid`). The stake is a fidelity bond, by design: link abuse is witnessed only by the Core that suffered it, so it is answered with a ban, not a slash; provable offences fall on the role bonds. Not yet built: accepting a key's escrowed offer or bond as its link stake (the Specification allows it; it matters once offers and bonds outlive a run, in the app), and the larger stake for Core-to-Core links. The hostile peer tests the handshake too: no stake, a wrong signature, another key's stake, a proof signed for another Core, a banned key returning, one key opening eight links.
+
+## M4 — the Android app, the Home Node and the Specification since M3
+
+M4 puts the node in people's hands: an Android app for callers and responders (`android/`, over
+`crates/bitaid-jni` and `crates/bitaid-tor`), and a Home Node that holds the second key of a 2-of-2
+bond (`core-app/`, `crates/bitaid-node/src/core_app.rs`, `home_policy.rs`). Alongside it the node
+follows the Specification as it changed (PRs #48 to #68). Test chains only. Every push builds the
+native library and a debug APK in CI (`.github/workflows/android.yml`, with `cc` held at 1.7.0).
+Build steps and security notes are in [`android/README.md`](android/README.md); design notes are in
+[`design/`](design/).
+
+**The app** (Kotlin, Jetpack Compose):
+
+* **Caller:** one-press SOS with a live GPS fix. Lock-screen action and quick-settings tile,
+  volume-key double flip, opt-in failed-unlock duress trigger. A 3-second countdown and a clear
+  "I'm safe" cancel (normal PIN).
+* **Responder:**
+  * on duty with a low-power stationary GPS fix and opt-in auto-accept;
+  * accept or pass with a joining window;
+  * a map-first en-route screen and an "I'm here" arrival claim checked against the 100 m rule;
+  * the tactical scene channel: chat, stills, push-to-talk voice and live position;
+  * a step-by-step incident ballot following §9 and §11.
+* **Evidence:** local dual-camera recording in 60 s segments with a SHA-256 manifest, uploaded as
+  encrypted 256 KiB chunks to Blossom with a committed Merkle root (§8). Never simulated footage
+  after a real upload failed.
+* **Keys and money:**
+  * secrets wrapped by the hardware-backed Android Keystore (Tink AES-256-GCM);
+  * the staked-bond bar and bond QR card;
+  * an encrypted payout-address queue;
+  * opt-in network 2FA (PR #62) with a YubiKey over NFC or USB (FIDO2), a hardware wallet's signed
+    message, or a spare phone in signer mode.
+* **Practical:**
+  * offline multi-region maps (Mapsforge);
+  * boot auto-resume of an armed caller or an on-duty responder;
+  * screen-off alert delivery;
+  * battery and cold-start instrumentation;
+  * a checklist for phones that kill background apps.
+
+**The Home Node and Core app** (`core-app/`, a zero-dependency desktop app, WSL compatible):
+
+* **Setup:** a guided Home Node setup; the local Core API refuses cross-site and DNS-rebinding
+  requests.
+* **Bonds:**
+  * 2-of-2 bonds (phone plus Home Node) with per-policy co-signing caps;
+  * the bond's cold key from a separate Taproot account (`m/86'/c'/M'/0/i`), any hardware wallet;
+  * the payout descriptor encrypted at rest (scrypt plus ChaCha20-Poly1305);
+  * withdrawal and re-lock by a cold-key PSBT with the oracle (`withdraw.rs`, `relock.rs`; PRs #59 to #61);
+  * the fallback leaf in miniscript form, so Bitcoin Core can recover a bond on its own.
+* **Workspaces:** a desktop responder alert desk, caller SOS with geofenced CCTV, and an arbitrator workspace.
+* **Simulations** stay in the separate `sim-toolkit/`.
+
+**The protocol, as the Specification changed since M3:**
+
+* **Seating and cancellation:**
+  * seat ranking, timely seat release and no-show forfeiture (#48);
+  * caller cancellation and the arrival-bounty-only empty scene (#50);
+  * the scene channel (#49).
+* **Bond re-lock** inside the hold, with both forfeiture sets live, and refused during an open review (#60, #61).
+* **Opt-in 2FA** on accept, seat offer and verdict commit (#62).
+* **The #63 to #65 changes:**
+  * the exact cooperative close, an interactive MuSig2 exchange (`--coop-close`);
+  * the chain-seeded systematic fallback draw;
+  * sliced pots with a distinct oracle nonce per slice;
+  * the two-key staged review opening with 3 seats;
+  * symmetric momentum charged only on a two-thirds result.
+* **C2.1 Q4 and Q6 (#68):**
+  * an at-fault responder is unpaid and its share returns to the payer;
+  * gross negligence takes the whole bond and resets labor without exclusion;
+  * repeated honest mistakes count on standing only.
+
+  Until the protected exact route exists, a pre-signed vector that would have to pay part of a pot
+  back to the payer refuses to settle, and the case goes to the cooperative close, a panel or the
+  refund.
+* **Hedged nonces** for the oracle's announcements and the pool's nonce batches. This answers the
+  Ledger Taproot nonce bug: never a raw random nonce alone.
+
+**Tests** (each merge to `main` is checked with all of these):
+
+* `cargo test --release --workspace`: 197 tests, 0 failed.
+* The regtests below, all passing with Bitcoin Core 31.1:
+
+  | Regtest | Checks |
+  |---|---|
+  | `pr63_review_fixes_regtest` | 4 |
+  | `optin_2fa_regtest` | 3 |
+  | `two_of_two_bond_regtest` | 2 |
+  | `withdraw_regtest` | 10 |
+  | `relock_regtest` | 12 |
+
+* The end-to-end runs of M3 still pass on every merge, with 0 failed checks:
+  * `scripts/m3_local.sh`, plain, ranked seating (`RANKED_SEAT=1`) and light clients (`LIGHT_R1=1 LIGHT_CALLER=1`);
+  * `scripts/m3_arb_local.sh`, plain and with responder misconduct (`MISCONDUCT=1`).
+
+**Not built yet** (merged in the Specification, queued in this order):
+
+1. The protected exact payout route and the §11.7.1 indemnity (PRs #66 and #67), taking the default
+   set to 390.
+2. Service packages and the per-objective ballot (PRs #69 and #70).
+3. The private asset registry with Bitcoin-anchored and OpenTimestamps proofs (PRs #71 and #72).
+
+Device runs of the app (results files like those of M3), hardware-wallet signing tests and the
+Sparrow-and-phone end-to-end run come next.
 
 ## Licence
 

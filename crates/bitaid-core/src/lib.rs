@@ -19,6 +19,7 @@ pub mod outputs;
 pub mod payouts;
 pub mod presign;
 pub mod protected;
+pub mod registry;
 pub mod scripts;
 pub mod sliced;
 pub mod tree;
