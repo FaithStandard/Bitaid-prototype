@@ -460,12 +460,12 @@ pub fn incident_tx(a: &Alerted, r: &Rostered) -> Transaction {
     t
 }
 
-/// Protected distribution output for this case (Appendix B.1 / §11.7.1): oracle threshold + majority
+/// Protected distribution template for this case (Appendix B.1 / §11.7.1): oracle threshold + majority
 /// of committed archivists, or caller's cold key (`wallet_key`) after `PROTECTED_COLD_DELAY` blocks.
-pub fn protected_tree(
+pub fn protected_template(
     a: &Alerted,
     r: &Rostered,
-) -> Option<(bitaid_core::tree::ScriptTree, bitaid_core::scripts::KeyPolicy)> {
+) -> Option<bitaid_core::protected::ProtectedTemplate> {
     let mut ks: Vec<bitcoin::XOnlyPublicKey> = r
         .archivists
         .iter()
@@ -479,9 +479,86 @@ pub fn protected_tree(
     let pol = bitaid_core::scripts::KeyPolicy::of(ks.len() / 2 + 1, ks);
     let oracle = wire::xonly(&a.oracle_key)?;
     let wallet = wire::xonly(&a.wallet_key)?;
-    let secp = Secp256k1::verification_only();
-    let tree = bitaid_core::outputs::protected(&secp, &pol, &oracle, &wallet);
-    Some((tree, pol))
+    bitaid_core::protected::ProtectedTemplate::new(pol, oracle, wallet).ok()
+}
+
+/// Protected distribution output for this case (Appendix B.1 / §11.7.1): oracle threshold + majority
+/// of committed archivists, or caller's cold key (`wallet_key`) after `PROTECTED_COLD_DELAY` blocks.
+pub fn protected_tree(
+    a: &Alerted,
+    r: &Rostered,
+) -> Option<(bitaid_core::tree::ScriptTree, bitaid_core::scripts::KeyPolicy)> {
+    protected_template(a, r).map(|t| (t.tree, t.archivists))
+}
+
+#[derive(Clone, Debug)]
+pub struct ProtectedChildPlan {
+    pub pot: bitaid_core::endings::Pot,
+    pub pot_val: u64,
+    pub parent_txid: bitcoin::Txid,
+    pub tpl: bitaid_core::protected::ProtectedTemplate,
+    pub outs: Vec<(u64, ScriptBuf)>,
+    pub child: Transaction,
+    pub child_txid: bitcoin::Txid,
+    pub digest: [u8; 32],
+}
+
+/// Builds deterministic protected distribution child plans for every `EndingKind::Protected` pot
+/// in `ends` using exact integer-satoshi shares from `exact`.
+pub fn protected_child_plans(
+    a: &Alerted,
+    r: &Rostered,
+    ends: &[bitaid_core::endings::Ending],
+    exact: &crate::settle::ExactSettlement,
+) -> Result<Vec<ProtectedChildPlan>, String> {
+    use bitaid_core::endings::{EndingKind, Pot};
+    if !ends.iter().any(|e| e.kind == EndingKind::Protected) {
+        return Ok(vec![]);
+    }
+    let tpl = protected_template(a, r).ok_or("case has no valid protected template")?;
+    let set = build_set(a, r);
+    let mut plans = Vec::new();
+    for e in ends {
+        if e.kind != EndingKind::Protected {
+            continue;
+        }
+        let pot = e.pot;
+        let pot_val = a.template.pots[pot.index()];
+        let parent_tx = &set
+            .find(pot, &e.label)
+            .ok_or("missing protected parent in set")?
+            .tx;
+        if !parent_tx
+            .output
+            .first()
+            .is_some_and(|o| o.value.to_sat() == pot_val && o.script_pubkey == tpl.script_pubkey())
+        {
+            return Err(format!(
+                "protected parent output mismatch for {}",
+                pot.name()
+            ));
+        }
+        let parent_txid = parent_tx.compute_txid();
+        let outs = match pot {
+            Pot::Reward => exact.reward.clone(),
+            Pot::Bounty => exact.bounty.clone(),
+            Pot::Deposit => exact.deposit.clone(),
+        };
+        let child = bitaid_core::protected::build_distribution_child(parent_txid, pot_val, &outs)?;
+        let child_txid = child.compute_txid();
+        let digest = bitaid_core::protected::child_sighash(&tpl, &child, pot_val);
+        plans.push(ProtectedChildPlan {
+            pot,
+            pot_val,
+            parent_txid,
+            tpl: tpl.clone(),
+            outs,
+            child,
+            child_txid,
+            digest,
+        });
+    }
+    Ok(plans)
 }
 
 pub fn terms(a: &Alerted, r: &Rostered) -> IncidentTerms {

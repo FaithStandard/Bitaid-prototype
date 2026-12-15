@@ -35,10 +35,19 @@ for i in 1 2 3 4; do
   D=""; X=""; [ -n "$DEAF" ] && [ $i = 3 ] && D="tier-committed"; [ -n "$DEAF" ] && [ $i = 4 ] && X="--liar"
   BITAID_DEAF_AFTER=$D BITAID_WALLET=w $BIN/bitaid-node --role pool-member --name pool$i --id $i --n 4 --t 3 $X $P --exit-after 300 2>$L/pool$i.log & PIDS="$PIDS $!"
 done
-BITAID_WALLET=w $BIN/bitaid-node --role archivist --name archivist $P --listen 127.0.0.1:7481 --exit-after 600 >$L/archivist.out 2>$L/archivist.log & PIDS="$PIDS $!"
+[ -n "$Q4_PROTECTED" ] && ARCHIVISTS=${ARCHIVISTS:-3}
+for i in $(seq 1 ${ARCHIVISTS:-1}); do
+  aname="archivist"; [ $i -gt 1 ] && aname="archivist$i"
+  aout="$L/archivist.out"; alog="$L/archivist.log"
+  [ $i -gt 1 ] && { aout="$L/archivist$i.out"; alog="$L/archivist$i.log"; }
+  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
+done
 # MISCONDUCT=1: r3 (seat 0) finds r1-liar (seat 1) at fault, having harmed it; so does the panel's
 # footage. r1-liar's whole bond is forfeited and r3 repaid its pot share from it first (§11.8, §12)
 [ -n "$MISCONDUCT" ] && export BITAID_TEST_FAULT="1:misconduct:0"
+# Q4_PROTECTED=1: seat 0 (r3 Intervention) draws a Q4 safety/conduct breach beside paid documenter r1;
+# reward and bounty route onto protected outputs and settle via signed, replicated distribution children
+[ -n "$Q4_PROTECTED" ] && export BITAID_TEST_Q4="0"
 # ARBS=16: enough arbitrators beyond the case's panels for review panels of 5 (REVIEW_PCT=100)
 for i in $(seq 1 ${ARBS:-10}); do
   extra=""; [ $i = 4 ] && extra="--corrupt"; [ $i = 8 ] && extra="--corrupt"
@@ -79,9 +88,10 @@ for i in $(seq 1 ${ARBS:-10}); do
   BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name arb$i $P $extra --offer-window 8 --exit-after 600 >$L/arb$i.out 2>$L/arb$i.log & PIDS="$PIDS $!"
 done
 sleep 2
-COMMON="$P --mine --settle-wait ${SETTLE_WAIT:-600}"
+COMMON="$P --mine --archivists ${ARCHIVISTS:-1} --settle-wait ${SETTLE_WAIT:-600}"
 R3APPEAL="--appeal --greedy"; [ -n "$CHALLENGE" ] && R3APPEAL=""
 [ -n "$MISCONDUCT" ] && R3APPEAL="--fault 1:misconduct:0"
+[ -n "$Q4_PROTECTED" ] && R3APPEAL=""
 # DOUBLE=1: r3 posts the case on the fee market too. The posting first on the chain opens the tier and
 # pays the panel; the other party stands down and the pool lets its escrow go, whole (§10.6)
 [ -n "$DOUBLE" ] && R3APPEAL="$R3APPEAL --escalate"
@@ -91,6 +101,7 @@ R3APPEAL="--appeal --greedy"; [ -n "$CHALLENGE" ] && R3APPEAL=""
 # NOAPPEAL=1: a captured tier 1 stands; with REVIEW_PCT=100 the staged review must catch it
 [ -n "$NOAPPEAL" ] && R3APPEAL=""
 R1APPEAL="--appeal"; [ "$CHALLENGE" = bad ] && R1APPEAL=""
+[ -n "$Q4_PROTECTED" ] && R1APPEAL=""
 # STALLAPPEAL=1 (with CAPTURE and CHALLENGE): r1-liar, favoured by the captured tier 1, opens tier 2
 # itself and never draws it; the dissenter, appealing too, must carry the tier from its draw block
 [ -n "$STALLAPPEAL" ] && R1APPEAL="$R1APPEAL --stall-appeal"
@@ -111,9 +122,9 @@ for c in $(seq 1 ${CASES:-1}); do
 # posting for the real case before its parties', an incident record and posting for an invented case,
 # tier records no panel made, an empty anchor and checkpoint, a seat offer on no bond, an escalation
 # that is not a party's. The case must be heard as if none of it existed.
-[ -n "$HOSTILE" ] && [ $c = 1 ] && { BITAID_TEST_FAULT= BITAID_WALLET=w $BIN/bitaid-node --role hostile --name hostile $P --wait 900 > $L/hostile.out 2>$L/hostile.log & HP="$!"; }
-BITAID_TEST_FAULT= BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --act I --claim I --others D $R3APPEAL --offer-window 8 --broadcast > $L/r3.out 2>$L/r3.log & RP="$!"
-BITAID_TEST_FAULT= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D --claim I --others D --escalate $R1APPEAL --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
+[ -n "$HOSTILE" ] && [ $c = 1 ] && { BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=w $BIN/bitaid-node --role hostile --name hostile $P --wait 900 > $L/hostile.out 2>$L/hostile.log & HP="$!"; }
+BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --act I --claim I --others D $R3APPEAL --offer-window 8 --broadcast > $L/r3.out 2>$L/r3.log & RP="$!"
+BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D --claim I --others D --escalate $R1APPEAL --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
 sleep 2
 BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --window ${WINDOW:-6} --dispute-blocks ${DISPUTE_BLOCKS:-6} --alert-delay 4 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} ${REVIEW_PCT:+--review-pct $REVIEW_PCT} ${ARB_FEE:+--arb-fee $ARB_FEE} > $L/caller.out 2>$L/caller.log
 for p in $RP; do wait $p; done

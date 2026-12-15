@@ -1694,6 +1694,10 @@ fn pool_member(mut n: Node) -> i32 {
     let mut released: std::collections::HashSet<String> = Default::default();
     const RELEASE_BLOCKS: u32 = 144;
     let mut done: std::collections::HashSet<String> = Default::default();
+    let mut protected_pending: HashMap<(String, u8), (bitaid_core::endings::Ending, case::ProtectedChildPlan)> =
+        HashMap::new();
+    let mut protected_cosign: HashMap<(String, bitcoin::Txid), ([u8; 32], u8)> = HashMap::new();
+    let mut last_prot_fetch: HashMap<String, Instant> = HashMap::new();
     let mut exit_store = pool::ExitStore::open(&m.cosign_key)
         .unwrap_or_else(|e| crate::stop(1, format!("pool exit store unreadable: {e}")));
     let mut stalled_once = false;
@@ -1767,7 +1771,7 @@ fn pool_member(mut n: Node) -> i32 {
     let every = Duration::from_secs(num("--reannounce", crate::config::var("BITAID_REANNOUNCE").ok().and_then(|v| v.parse().ok()).unwrap_or(3600u64)));
     let mut announced = Instant::now();
     loop {
-        if ready_at.is_empty() && last.elapsed() > secs(idle) {
+        if ready_at.is_empty() && protected_pending.is_empty() && last.elapsed() > secs(idle) {
             return 0;
         }
         if announced.elapsed() >= every {
@@ -2033,17 +2037,52 @@ fn pool_member(mut n: Node) -> i32 {
             };
             match decision {
                 Decision::Settled(ends) => {
+                    let has_protected = ends
+                        .iter()
+                        .any(|e| e.kind == bitaid_core::endings::EndingKind::Protected);
+                    let plans: Vec<case::ProtectedChildPlan> = if has_protected {
+                        let parties = case::terms(a, r).parties;
+                        let exact = if ruled && ballots.len() == 1 {
+                            crate::settle::exact_panel_outputs(
+                                r.seats.len(),
+                                a.template.pots,
+                                &a.template,
+                                &parties,
+                                &ballots[0],
+                            )
+                        } else {
+                            crate::settle::exact_unpaid_dissent_outputs(
+                                r.seats.len(),
+                                a.template.pots,
+                                &a.template,
+                                &parties,
+                                &ballots,
+                            )
+                        };
+                        exact
+                            .and_then(|ex| case::protected_child_plans(a, r, &ends, &ex).ok())
+                            .unwrap_or_default()
+                    } else {
+                        vec![]
+                    };
                     for e in ends {
-                        // Appendix B.1: the parent of a protected distribution is released only once
-                        // its exact child is signed by the archivists and the oracle and replicated.
-                        // The node does not build that child yet, so it never attests a protected
-                        // parent: the pot waits for the cooperative close or the refund (interim,
-                        // review of de7e56f; `protected::verify_child_before_parent_release`).
                         if e.kind == bitaid_core::endings::EndingKind::Protected {
+                            let Some(plan) = plans.iter().find(|p| p.pot == e.pot).cloned() else {
+                                n.log(&format!(
+                                    "case {}: refusing to attest {} \"{}\": could not build protected distribution child plan",
+                                    crate::pre(&c, 8),
+                                    e.pot.name(),
+                                    e.label
+                                ));
+                                continue;
+                            };
+                            let pot_u8 = e.pot.index() as u8;
+                            protected_cosign.insert((c.clone(), plan.child_txid), (plan.digest, pot_u8));
+                            protected_pending.insert((c.clone(), pot_u8), (e.clone(), plan));
                             n.log(&format!(
-                                "not attesting {} \"{}\": no signed, replicated distribution child yet (B.1)",
-                                e.pot.name(),
-                                e.label
+                                "case {}: holding {} protected parent attestation until signed, replicated distribution child passes B.1 gate",
+                                crate::pre(&c, 8),
+                                e.pot.name()
                             ));
                             continue;
                         }
@@ -2091,6 +2130,90 @@ fn pool_member(mut n: Node) -> i32 {
                 Decision::Escalate(why) => {
                     n.log(&format!("case {}: escalation needed: {why}", crate::pre(&c, 8)))
                 }
+            }
+        }
+        let prot_keys: Vec<(String, u8)> = protected_pending.keys().cloned().collect();
+        for (c, pot_u8) in prot_keys {
+            let Some((e, plan)) = protected_pending.get(&(c.clone(), pot_u8)).cloned() else {
+                continue;
+            };
+            let (Some(a), Some(r)) = (alerts.get(&c), rosters.get(&c)) else {
+                continue;
+            };
+            if !cosigned.contains(&c) || !assigned.contains_key(&c) {
+                continue;
+            }
+            let acked: std::collections::HashSet<String> = n
+                .history
+                .iter()
+                .filter_map(|ev| match &ev.msg {
+                    Msg::ProtectedChildAck { case_id, pot, txid }
+                        if *case_id == c
+                            && *pot == pot_u8
+                            && *txid == plan.child_txid.to_string()
+                            && wire::xonly(&ev.sender)
+                                .is_some_and(|pk| plan.tpl.archivists.devices.contains(&pk)) =>
+                    {
+                        Some(ev.sender.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let replicated = acked.len() >= plan.tpl.archivists.threshold;
+            let verified_child = n.history.iter().rev().find_map(|ev| {
+                let Msg::ProtectedChild { case_id, pot, tx } = &ev.msg else {
+                    return None;
+                };
+                if *case_id != c || *pot != pot_u8 {
+                    return None;
+                }
+                let parsed = deserialize_hex::<Transaction>(tx).ok()?;
+                if parsed.compute_txid() != plan.child_txid {
+                    return None;
+                }
+                bitaid_core::protected::verify_child_before_parent_release(
+                    &plan.tpl,
+                    plan.parent_txid,
+                    plan.pot_val,
+                    &parsed,
+                    replicated,
+                    bitaid_core::outputs::PROTECTED_COLD_DELAY,
+                )
+                .ok()?;
+                Some(parsed)
+            });
+            if verified_child.is_some() {
+                let msg = e.message(&case::bound_id(a, r), r.set_version);
+                let index = assigned[&c][e.pot.index()] as usize;
+                match m.attest(index, &msg) {
+                    Ok(share) => {
+                        n.log(&format!(
+                            "case {}: verified signed, replicated distribution child {} ({} archivist acks); attesting {} \"{}\"",
+                            crate::pre(&c, 8),
+                            crate::pre(&plan.child_txid.to_string(), 16),
+                            acked.len(),
+                            e.pot.name(),
+                            e.label
+                        ));
+                        n.send_case(
+                            &c,
+                            &[],
+                            Msg::AttestShare {
+                                case_id: c.clone(),
+                                pot: pot_u8,
+                                share,
+                            },
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        n.log(&format!("refused to attest {}: {err}", e.pot.name()));
+                    }
+                }
+                protected_pending.remove(&(c, pot_u8));
+            } else if last_prot_fetch.get(&c).is_none_or(|t| t.elapsed() > secs(5)) {
+                last_prot_fetch.insert(c.clone(), Instant::now());
+                n.fetch_case(&c, tip, true);
             }
         }
         // deferred messages whose time has come go back in the mailbox
@@ -3074,6 +3197,17 @@ fn pool_member(mut n: Node) -> i32 {
                     n.log(&format!("co-signing {what} for {}", crate::pre(&case_id, 8)));
                     d
                 } else if done.contains(case_id) {
+                    if let Some((d, pot_u8)) = (*input == 0)
+                        .then(|| protected_cosign.get(&(case_id.clone(), t.compute_txid())).copied())
+                        .flatten()
+                    {
+                        n.log(&format!(
+                            "co-signing protected distribution child for {} (pot {})",
+                            crate::pre(case_id, 8),
+                            pot_u8
+                        ));
+                        d
+                    } else {
                     // after the case is final: a forfeiture or the seizure distribution, only if this
                     // member's own replay of the log calls for exactly that transaction
                     let tip = n.tip();
@@ -3153,6 +3287,7 @@ fn pool_member(mut n: Node) -> i32 {
                                 }
                             }
                         }
+                    }
                     }
                 } else {
                     n.log("co-signature refused: not the template's incident transaction");
@@ -3838,6 +3973,354 @@ fn pool_member(mut n: Node) -> i32 {
     }
 }
 
+#[derive(Default)]
+struct ProtectedChildState {
+    done: std::collections::HashSet<String>,
+    signed: std::collections::HashSet<(String, u8, String)>,
+    acked: std::collections::HashSet<(String, u8, String)>,
+    attempts: HashMap<(String, u8), u32>,
+    ready_at: HashMap<(String, u8), Instant>,
+    last_try: HashMap<(String, u8), Instant>,
+}
+
+fn archivist_final_protected_plans(
+    n: &Node,
+    a: &Alerted,
+    r: &Rostered,
+) -> Option<(u32, Vec<case::ProtectedChildPlan>)> {
+    use bitaid_core::endings::EndingKind;
+    let tip = n.rpc.height();
+    let grace = 2 * crate::checkpoint_blocks() + 2;
+    let rp_opt = arb::Replay::build(&n.history, a, r, &n.rpc);
+    if let Some(rp) = rp_opt.as_ref().filter(|rp| !rp.tiers.is_empty()) {
+        let (ft, verdict) = rp.final_ruling()?;
+        let max_k = *rp.tiers.keys().max()?;
+        let fin_h = if ft == max_k {
+            if !rp.tiers[&ft].committed {
+                return None;
+            }
+            let ch = rp.tiers[&ft]
+                .commit_txid
+                .as_ref()
+                .and_then(|x| n.rpc.tx_height(x))?;
+            ch + a.template.dispute_blocks + grace
+        } else {
+            let l = rp.tiers[&max_k].lapsed_at?;
+            l + a.template.dispute_blocks + grace
+        };
+        if tip < fin_h {
+            return None;
+        }
+        let fb_seed = arb::fallback_draw_seed(&n.history, a, r, &n.rpc, Some(rp));
+        let seed_ref = fb_seed.as_ref().map(|(h, id)| (h.as_str(), id.as_str()));
+        let Decision::Settled(ends) = crate::settle::decide_panel_with_seed(
+            r.seats.len(),
+            a.template.pots,
+            &a.template,
+            &verdict,
+            seed_ref,
+        ) else {
+            return None;
+        };
+        if !ends.iter().any(|e| e.kind == EndingKind::Protected) {
+            return Some((fin_h, vec![]));
+        }
+        let parties = case::terms(a, r).parties;
+        let exact = crate::settle::exact_panel_outputs(
+            r.seats.len(),
+            a.template.pots,
+            &a.template,
+            &parties,
+            &verdict,
+        )?;
+        let plans = case::protected_child_plans(a, r, &ends, &exact).ok()?;
+        Some((fin_h, plans))
+    } else {
+        let mine: Vec<&wire::Envelope> = n
+            .history
+            .iter()
+            .filter(|e| e.msg.case_id() == Some(a.case_hex.as_str()))
+            .collect();
+        let v = arb::attending_vote(&mine, a, r, &n.rpc)?;
+        let f = v.close?;
+        let fin_h = f + a.template.dispute_blocks + grace;
+        if tip < fin_h {
+            return None;
+        }
+        let oracle_xonly = wire::xonly(&a.oracle_key)?;
+        let party_strs: Vec<&str> = std::iter::once(a.caller.as_str())
+            .chain(r.seats.iter().map(|s| s.as_str()))
+            .collect();
+        if arb::tier1_posted(&n.rpc, &oracle_xonly, &a.case_hex, &party_strs).is_some() {
+            return None;
+        }
+        let fb_seed = arb::fallback_draw_seed(&n.history, a, r, &n.rpc, rp_opt.as_ref());
+        let seed_ref = fb_seed.as_ref().map(|(h, id)| (h.as_str(), id.as_str()));
+        let ballots: Vec<Ballot> = v.ballots.into_values().collect();
+        let Decision::Settled(ends) = crate::settle::decide_unpaid_dissent_with_seed(
+            r.seats.len(),
+            a.template.pots,
+            &a.template,
+            &ballots,
+            seed_ref,
+        ) else {
+            return None;
+        };
+        if !ends.iter().any(|e| e.kind == EndingKind::Protected) {
+            return Some((fin_h, vec![]));
+        }
+        let parties = case::terms(a, r).parties;
+        let exact = crate::settle::exact_unpaid_dissent_outputs(
+            r.seats.len(),
+            a.template.pots,
+            &a.template,
+            &parties,
+            &ballots,
+        )?;
+        let plans = case::protected_child_plans(a, r, &ends, &exact).ok()?;
+        Some((fin_h, plans))
+    }
+}
+
+fn process_protected_children(
+    n: &mut Node,
+    view: &PoolView,
+    archive_dir: &std::path::Path,
+    alerts: &HashMap<String, Alerted>,
+    rosters: &mut HashMap<String, Rostered>,
+    st: &mut ProtectedChildState,
+    c: &str,
+) {
+    if st.done.contains(c) {
+        return;
+    }
+    let Some(a) = alerts.get(c).cloned() else {
+        return;
+    };
+    if let Some(pinned) = arb::pinned_roster(&n.history, &a, &n.rpc) {
+        rosters.insert(c.to_string(), pinned);
+    }
+    let Some(r) = rosters.get(c).cloned() else {
+        return;
+    };
+    if !r.archivists.contains(&n.me()) {
+        return;
+    }
+    let Some((fin_h, plans)) = archivist_final_protected_plans(n, &a, &r) else {
+        return;
+    };
+    if plans.is_empty() {
+        st.done.insert(c.to_string());
+        return;
+    }
+    let deposit_attested: std::collections::HashSet<&String> = n
+        .history
+        .iter()
+        .filter(|e| matches!(&e.msg, Msg::AttestShare { case_id, pot: 0, .. } if case_id == c))
+        .map(|e| &e.sender)
+        .collect();
+    let deposit_ready = a.template.pots[0] == 0
+        || deposit_attested.len() >= view.t
+        || n.rpc.height() >= fin_h + 1;
+    let place = r.archivists.iter().position(|x| *x == n.me()).unwrap_or(0);
+    let my_pk = n.keys.x_only_public_key().0;
+
+    for plan in &plans {
+        let pot_u8 = plan.pot.index() as u8;
+        let tid = plan.child_txid.to_string();
+        let mut signed_child: Option<Transaction> = n.history.iter().rev().find_map(|ev| {
+            let Msg::ProtectedChild { case_id, pot, tx } = &ev.msg else {
+                return None;
+            };
+            if case_id != c || *pot != pot_u8 {
+                return None;
+            }
+            let parsed = deserialize_hex::<Transaction>(tx).ok()?;
+            if parsed.compute_txid() != plan.child_txid {
+                return None;
+            }
+            bitaid_core::protected::verify_child_before_parent_release(
+                &plan.tpl,
+                plan.parent_txid,
+                plan.pot_val,
+                &parsed,
+                true,
+                bitaid_core::outputs::PROTECTED_COLD_DELAY,
+            )
+            .ok()?;
+            Some(parsed)
+        });
+
+        let my_sig = Secp256k1::new()
+            .sign_schnorr(&bitcoin::secp256k1::Message::from_digest(plan.digest), &n.keys)
+            .serialize();
+        if signed_child.is_none() && st.signed.insert((c.to_string(), pot_u8, tid.clone())) {
+            n.send_case(
+                c,
+                &[],
+                Msg::ProtectedChildSig {
+                    case_id: c.to_string(),
+                    pot: pot_u8,
+                    txid: tid.clone(),
+                    sig: hex::encode(my_sig),
+                },
+                false,
+            );
+            n.log(&format!(
+                "case {}: signed protected distribution child {} for {}",
+                crate::pre(c, 8),
+                crate::pre(&tid, 16),
+                plan.pot.name()
+            ));
+        }
+
+        if signed_child.is_none() {
+            let mut arch_sigs: Vec<Option<[u8; 64]>> = vec![None; plan.tpl.archivists.devices.len()];
+            for ev in &n.history {
+                let Msg::ProtectedChildSig { case_id, pot, txid, sig } = &ev.msg else {
+                    continue;
+                };
+                if case_id != c || *pot != pot_u8 || *txid != tid {
+                    continue;
+                }
+                let Some(pk) = wire::xonly(&ev.sender) else {
+                    continue;
+                };
+                let Some(idx) = plan.tpl.archivists.devices.iter().position(|d| *d == pk) else {
+                    continue;
+                };
+                if arch_sigs[idx].is_some() {
+                    continue;
+                }
+                let Ok(raw) = hex::decode(sig) else {
+                    continue;
+                };
+                let Ok(arr): Result<[u8; 64], _> = raw.try_into() else {
+                    continue;
+                };
+                if bitaid_core::oracle::verify_bip340(&pk.serialize(), &plan.digest, &arr) {
+                    arch_sigs[idx] = Some(arr);
+                }
+            }
+            if let Some(my_idx) = plan.tpl.archivists.devices.iter().position(|d| *d == my_pk) {
+                arch_sigs[my_idx].get_or_insert(my_sig);
+            }
+            let valid_arch = arch_sigs.iter().filter(|s| s.is_some()).count();
+            if valid_arch >= plan.tpl.archivists.threshold && deposit_ready {
+                let ready_t = *st
+                    .ready_at
+                    .entry((c.to_string(), pot_u8))
+                    .or_insert_with(Instant::now);
+                let stagger_ok = place == 0 || ready_t.elapsed() >= secs(place as u64 * 15);
+                let retry_ok = st
+                    .last_try
+                    .get(&(c.to_string(), pot_u8))
+                    .is_none_or(|t| t.elapsed() >= secs(5));
+                if stagger_ok && retry_ok {
+                    let attempt = {
+                        let e = st.attempts.entry((c.to_string(), pot_u8)).or_insert(0);
+                        let cur = *e;
+                        *e += 1;
+                        cur
+                    };
+                    let session =
+                        70_000 + (pot_u8 as u32) * 100 + (place as u32) * 10 + (attempt % 2) * 5;
+                    st.last_try.insert((c.to_string(), pot_u8), Instant::now());
+                    match pool::cosign(
+                        n,
+                        view,
+                        c,
+                        &serialize_hex(&plan.child),
+                        0,
+                        &plan.digest,
+                        session,
+                    ) {
+                        Ok((osig, _, _)) => {
+                            let mut candidate = plan.child.clone();
+                            if bitaid_core::protected::attach_distribute_witness(
+                                &plan.tpl,
+                                &mut candidate,
+                                osig,
+                                &arch_sigs,
+                            )
+                            .is_ok()
+                                && bitaid_core::protected::verify_child_before_parent_release(
+                                    &plan.tpl,
+                                    plan.parent_txid,
+                                    plan.pot_val,
+                                    &candidate,
+                                    true,
+                                    bitaid_core::outputs::PROTECTED_COLD_DELAY,
+                                )
+                                .is_ok()
+                            {
+                                n.send_case(
+                                    c,
+                                    &[],
+                                    Msg::ProtectedChild {
+                                        case_id: c.to_string(),
+                                        pot: pot_u8,
+                                        tx: serialize_hex(&candidate),
+                                    },
+                                    false,
+                                );
+                                n.log(&format!(
+                                    "case {}: assembled oracle + {valid_arch}/{} archivist signatures on protected child {} ({})",
+                                    crate::pre(c, 8),
+                                    plan.tpl.archivists.devices.len(),
+                                    crate::pre(&tid, 16),
+                                    plan.pot.name()
+                                ));
+                                signed_child = Some(candidate);
+                            }
+                        }
+                        Err(e) => {
+                            n.log(&format!(
+                                "case {}: protected child {} pool cosign pending ({e})",
+                                crate::pre(c, 8),
+                                plan.pot.name()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref child_tx) = signed_child {
+            let tmp = archive_dir.join(format!("protected-{c}-{pot_u8}.tx.tmp"));
+            let dst = archive_dir.join(format!("protected-{c}-{pot_u8}.tx"));
+            if std::fs::write(&tmp, bitcoin::consensus::serialize(child_tx)).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+            if st.acked.insert((c.to_string(), pot_u8, tid.clone())) {
+                n.send_case(
+                    c,
+                    &[],
+                    Msg::ProtectedChildAck {
+                        case_id: c.to_string(),
+                        pot: pot_u8,
+                        txid: tid.clone(),
+                    },
+                    false,
+                );
+                n.log(&format!(
+                    "case {}: verified, persisted, and ACKed protected distribution child for {} ({})",
+                    crate::pre(c, 8),
+                    plan.pot.name(),
+                    crate::pre(&tid, 16)
+                ));
+            }
+        }
+    }
+
+    if plans.iter().all(|p| {
+        st.acked
+            .contains(&(c.to_string(), p.pot.index() as u8, p.child_txid.to_string()))
+    }) {
+        st.done.insert(c.to_string());
+    }
+}
+
 fn archivist(mut n: Node) -> i32 {
     let listen = arg("--listen").unwrap_or("0.0.0.0:7480".into());
     let dir = arg("--dir")
@@ -3847,6 +4330,7 @@ fn archivist(mut n: Node) -> i32 {
             std::env::temp_dir().join(format!("bitaid-archive-{}", crate::pre(&n.me(), 8)))
         });
     n.log_dir = Some(dir.clone());
+    let archive_dir = dir.clone();
     n.follow_tiers = true;
     let srv = blossom::spawn(&listen, dir, blossom::Policy::default()).expect("listen");
     // uploaders are admitted as their alert and roster arrive, even while the main loop is busy
@@ -3904,6 +4388,7 @@ fn archivist(mut n: Node) -> i32 {
     let mut settled: std::collections::HashSet<String> = Default::default();
     let mut looked: HashMap<String, Instant> = HashMap::new();
     let mut first_seen: HashMap<String, Instant> = HashMap::new();
+    let mut protected_st = ProtectedChildState::default();
     // announced again every hour, as the pool's setup is: relays forget, and a node joining later
     // must still learn where the logs are
     let every = Duration::from_secs(num("--reannounce", crate::config::var("BITAID_REANNOUNCE").ok().and_then(|v| v.parse().ok()).unwrap_or(3600u64)));
@@ -3922,8 +4407,24 @@ fn archivist(mut n: Node) -> i32 {
             return 0;
         }
         let Some(env) = n.wait(secs(1), |env, _| Some(env.clone())) else {
-            // idle: convene any review stage now due
+            // idle: sign/assemble/replicate protected distribution children (B.1) before review work
             if let Some(v) = view.as_ref() {
+                let prot_cases: Vec<String> = rosters
+                    .keys()
+                    .filter(|c| !protected_st.done.contains(*c))
+                    .cloned()
+                    .collect();
+                for c in prot_cases {
+                    process_protected_children(
+                        &mut n,
+                        v,
+                        &archive_dir,
+                        &alerts,
+                        &mut rosters,
+                        &mut protected_st,
+                        &c,
+                    );
+                }
                 let due: Vec<String> = rosters
                     .iter()
                     .filter(|(c, r)| {
@@ -3962,6 +4463,9 @@ fn archivist(mut n: Node) -> i32 {
                 n.log(&format!("live case {}: caller may upload", crate::pre(&case_id, 8)));
                 if let Ok(a) = Alerted::check(&env.sender, &env.msg, chain_seen(&n.rpc), &opid) {
                     n.keep_under(&a.case_hex, &a.oracle_key);
+                    if let Some(r) = arb::pinned_roster(&n.history, &a, &n.rpc) {
+                        rosters.insert(a.case_hex.clone(), r);
+                    }
                     alerts.insert(a.case_hex.clone(), a);
                 }
             }
@@ -4124,6 +4628,20 @@ fn archivist(mut n: Node) -> i32 {
                     },
                     false,
                 );
+            }
+            Msg::ProtectedChildSig { case_id, .. } | Msg::ProtectedChild { case_id, .. } => {
+                let cid = case_id.clone();
+                if let Some(v) = view.as_ref() {
+                    process_protected_children(
+                        &mut n,
+                        v,
+                        &archive_dir,
+                        &alerts,
+                        &mut rosters,
+                        &mut protected_st,
+                        &cid,
+                    );
+                }
             }
             _ => {}
         }
@@ -4569,9 +5087,72 @@ fn settle_wait(n: &Node, a: &Alerted) -> Duration {
     secs(num("--settle-wait", 7200u64).max(blocks * block_secs * 2))
 }
 
+fn find_verified_protected_child(
+    n: &mut Node,
+    a: &Alerted,
+    r: &Rostered,
+    p: Pot,
+    parent_txid: bitcoin::Txid,
+    wait_secs: u64,
+) -> Option<Transaction> {
+    let tpl = case::protected_template(a, r)?;
+    let pot_val = a.template.pots[p.index()];
+    let pot_u8 = p.index() as u8;
+    let verify_hex = |tx_hex: &str| -> Option<Transaction> {
+        let tx = deserialize_hex::<Transaction>(tx_hex).ok()?;
+        bitaid_core::protected::verify_child_before_parent_release(
+            &tpl,
+            parent_txid,
+            pot_val,
+            &tx,
+            true,
+            bitaid_core::outputs::PROTECTED_COLD_DELAY,
+        )
+        .ok()?;
+        Some(tx)
+    };
+    let check_hist = |n: &Node| -> Option<Transaction> {
+        n.history.iter().rev().find_map(|ev| match &ev.msg {
+            Msg::ProtectedChild { case_id, pot, tx }
+                if *case_id == a.case_hex && *pot == pot_u8 =>
+            {
+                verify_hex(tx)
+            }
+            _ => None,
+        })
+    };
+    if let Some(tx) = check_hist(n) {
+        return Some(tx);
+    }
+    if wait_secs == 0 {
+        return None;
+    }
+    let half = wait_secs / 2;
+    let (c, tip) = (a.case_hex.clone(), n.tip());
+    if let Some(tx) = n.wait(secs(crate::reply(half.max(1))), |env, _| match &env.msg {
+        Msg::ProtectedChild { case_id, pot, tx } if *case_id == c && *pot == pot_u8 => {
+            verify_hex(tx)
+        }
+        _ => None,
+    }) {
+        return Some(tx);
+    }
+    n.fetch_case(&c, tip, true);
+    if let Some(tx) = check_hist(n) {
+        return Some(tx);
+    }
+    n.wait(secs(crate::reply((wait_secs - half).max(1))), |env, _| match &env.msg {
+        Msg::ProtectedChild { case_id, pot, tx } if *case_id == c && *pot == pot_u8 => {
+            verify_hex(tx)
+        }
+        _ => None,
+    })
+}
+
 fn settle(
     n: &mut Node,
     a: &Alerted,
+    r: &Rostered,
     set: &bitaid_core::presign::IncidentSet,
     view: &PoolView,
     broadcast: bool,
@@ -4628,6 +5209,7 @@ fn settle(
         );
     }
     let mut out = Vec::new();
+    let mut protected_parents: Vec<(Pot, bitcoin::Txid)> = Vec::new();
     for (pot, (m, sc)) in got {
         let p = Pot::ALL[pot as usize];
         let Some(payout) = set.payouts.iter().find(|x| {
@@ -4644,6 +5226,7 @@ fn settle(
             continue;
         };
         let label = payout.ending.label.clone();
+        let is_protected = payout.ending.kind == bitaid_core::endings::EndingKind::Protected;
         match set.complete(p, &label, sc) {
             Some(tx) => {
                 if broadcast {
@@ -4716,6 +5299,9 @@ fn settle(
                     if !ok {
                         continue;
                     }
+                    if is_protected {
+                        protected_parents.push((p, txid));
+                    }
                 } else {
                     n.check(
                         &format!("{}: \"{label}\" completes with the attestation", p.name()),
@@ -4730,6 +5316,60 @@ fn settle(
                 false,
                 &label,
             ),
+        }
+    }
+    if broadcast && !protected_parents.is_empty() {
+        if n.light.is_none() {
+            let parent_txids: Vec<bitcoin::Txid> =
+                protected_parents.iter().map(|(_, txid)| *txid).collect();
+            n.rpc.confirm(&parent_txids);
+        }
+        for (p, parent_txid) in protected_parents {
+            let Some(child) = find_verified_protected_child(n, a, r, p, parent_txid, 30) else {
+                n.check(
+                    &format!("{}: protected distribution child broadcast", p.name()),
+                    false,
+                    "signed protected child not received",
+                );
+                continue;
+            };
+            let child_txid = child.compute_txid();
+            let (ok, how) = if n.light.is_some() {
+                (true, "light client deferred".to_string())
+            } else if n.rpc.knows(&child_txid) {
+                (true, "already broadcast by another party".to_string())
+            } else {
+                match n.rpc.package(&child) {
+                    Ok(_) => (true, child_txid.to_string()),
+                    Err(e) => {
+                        let mut k = false;
+                        let end = Instant::now() + secs(crate::slow(120));
+                        while Instant::now() < end {
+                            if n.rpc.knows(&child_txid) {
+                                k = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_secs(5));
+                        }
+                        (
+                            k,
+                            if k {
+                                "broadcast by another party first".to_string()
+                            } else {
+                                e
+                            },
+                        )
+                    }
+                }
+            };
+            n.check(
+                &format!("{}: protected distribution child broadcast", p.name()),
+                ok,
+                &how,
+            );
+        }
+        if flag("--mine") {
+            n.rpc.mine(1).ok();
         }
     }
     Some(out)
@@ -10971,7 +11611,7 @@ fn caller(mut n: Node) -> i32 {
         );
         return n.summary();
     }
-    let Some(paid) = settle(&mut n, &a, &set, &view, true) else {
+    let Some(paid) = settle(&mut n, &a, &final_roster, &set, &view, true) else {
         return n.summary();
     };
     if flag("--ask-alert") {
@@ -11021,6 +11661,27 @@ fn caller(mut n: Node) -> i32 {
     if flag("--mine") {
         n.rpc.mine(1).ok();
     }
+    let mut protected_children: Vec<(Pot, bitcoin::Txid)> = Vec::new();
+    for (p, label) in &paid {
+        if label == "protected distribution" {
+            if let Some(parent) = set
+                .payouts
+                .iter()
+                .find(|x| x.ending.pot == *p && x.ending.label == *label)
+            {
+                if let Some(child) = find_verified_protected_child(
+                    &mut n,
+                    &a,
+                    &final_roster,
+                    *p,
+                    parent.tx.compute_txid(),
+                    0,
+                ) {
+                    protected_children.push((*p, child.compute_txid()));
+                }
+            }
+        }
+    }
     // settled means: the incident confirmed, and a payout of every pot broadcast and confirmed
     let pots = set.pot_outpoints.iter().flatten().count();
     // light: ask the Core about the incident and every paid payout in ONE LightAsk (a few tries, a
@@ -11035,6 +11696,7 @@ fn caller(mut n: Node) -> i32 {
                 .filter(|x| paid.iter().any(|(p, l)| *p == x.ending.pot && *l == x.ending.label))
                 .map(|x| x.tx.compute_txid()),
         );
+        want.extend(protected_children.iter().map(|(_, txid)| *txid));
         // Wait up to three block intervals (at least 60 s) for the payouts to confirm: four 2 s tries
         // ended the check before the next block whenever a payout was broadcast late (2026-12-05 test:
         // the bounty went out 11 s before the check, with 20 s blocks, and was confirmed a block later).
@@ -11064,24 +11726,43 @@ fn caller(mut n: Node) -> i32 {
             let _ = n.wait(secs(crate::slow(2)), |_, _| None::<()>);
         }
     }
-    let is_confirmed = |txid: &bitcoin::Txid| -> bool {
-        if let Some(cl) = light.as_deref() {
-            use crate::light_client::ChainSource;
-            cl.tx_height(txid).is_some()
-        } else {
-            n.rpc.confirmations(txid) > 0
-        }
+    let (confirmed, spent, child_checks) = {
+        let is_confirmed = |txid: &bitcoin::Txid| -> bool {
+            if let Some(cl) = light.as_deref() {
+                use crate::light_client::ChainSource;
+                cl.tx_height(txid).is_some()
+            } else {
+                n.rpc.confirmations(txid) > 0
+            }
+        };
+        let confirmed = set
+            .payouts
+            .iter()
+            .filter(|x| {
+                paid.iter()
+                    .any(|(p, l)| *p == x.ending.pot && *l == x.ending.label)
+            })
+            .filter(|x| is_confirmed(&x.tx.compute_txid()))
+            .count();
+        let spent = is_confirmed(&set.incident_txid) && confirmed == pots;
+        let child_checks: Vec<(Pot, bool, String)> = paid
+            .iter()
+            .filter(|(_, label)| label == "protected distribution")
+            .map(|(p, _)| {
+                let child_txid = protected_children
+                    .iter()
+                    .find(|(cp, _)| cp == p)
+                    .map(|(_, t)| *t);
+                let child_ok = child_txid.is_some_and(|t| is_confirmed(&t));
+                (
+                    *p,
+                    child_ok,
+                    child_txid.map(|t| t.to_string()).unwrap_or_default(),
+                )
+            })
+            .collect();
+        (confirmed, spent, child_checks)
     };
-    let confirmed = set
-        .payouts
-        .iter()
-        .filter(|x| {
-            paid.iter()
-                .any(|(p, l)| *p == x.ending.pot && *l == x.ending.label)
-        })
-        .filter(|x| is_confirmed(&x.tx.compute_txid()))
-        .count();
-    let spent = is_confirmed(&set.incident_txid) && confirmed == pots;
     n.check(
         &format!(
             "all {pots} pots settled on chain by the attested outcome ({confirmed} payouts confirmed)"
@@ -11093,6 +11774,13 @@ fn caller(mut n: Node) -> i32 {
             .collect::<Vec<_>>()
             .join("; "),
     );
+    for (p, child_ok, child_txid) in child_checks {
+        n.check(
+            &format!("{}: protected distribution child confirmed on chain", p.name()),
+            child_ok,
+            &child_txid,
+        );
+    }
     n.summary()
 }
 
@@ -12931,7 +13619,7 @@ fn responder(mut n: Node) -> i32 {
             got_cancel.is_some(),
             &got_cancel.unwrap_or_default(),
         );
-        let paid = settle(&mut n, &a, &set, &view, flag("--broadcast"));
+        let paid = settle(&mut n, &a, &r, &set, &view, flag("--broadcast"));
         let bounty_split = paid.as_ref().is_some_and(|p| {
             // "split (a, b, ...)": every seat a share, all shares equal (no movement exclusion)
             p.iter().any(|(pot, label)| {
@@ -13282,39 +13970,87 @@ fn responder(mut n: Node) -> i32 {
         );
         return n.summary();
     }
-    let Some(paid) = settle(&mut n, &a, &set, &view, flag("--broadcast")) else {
+    let Some(paid) = settle(&mut n, &a, &r, &set, &view, flag("--broadcast")) else {
         return n.summary();
     };
     if flag("--mine") {
         n.rpc.mine(1).ok();
     }
-    // the payouts confirm in the next block after whoever broadcasts them (a phone over Tor may be
-    // the one): up to 5 minutes, stretched with the blocks
-    let mut got = 0;
-    let end = Instant::now() + secs(300);
-    let none_due = !paid.iter().any(|(p, l)| *p != Pot::Deposit && !l.contains("returned") && !l.contains("withheld") && {
-        l.split('(').nth(1).and_then(|x| x.trim_end_matches(')').split(',').nth(my_seat).map(|v| v.trim().parse::<u32>().unwrap_or(1))).is_none_or(|v| v > 0)
-    });
-    while Instant::now() < end && !none_due {
-        got = n.rpc.received(&payout);
-        if got > 0 {
-            break;
+    let mut has_protected = false;
+    let mut expected_protected = 0u64;
+    for (p, label) in &paid {
+        if label == "protected distribution" {
+            has_protected = true;
+            if let Some(parent) = set
+                .payouts
+                .iter()
+                .find(|x| x.ending.pot == *p && x.ending.label == *label)
+            {
+                if let Some(child) = find_verified_protected_child(
+                    &mut n,
+                    &a,
+                    &r,
+                    *p,
+                    parent.tx.compute_txid(),
+                    30,
+                ) {
+                    expected_protected += child
+                        .output
+                        .iter()
+                        .filter(|o| o.script_pubkey == payout)
+                        .map(|o| o.value.to_sat())
+                        .sum::<u64>();
+                }
+            }
         }
-        std::thread::sleep(secs(2));
     }
-    // my seat's part of a split (a seat found at fault has none, §12)
+    // my seat's part of a split (a seat found at fault has none, §12; protected pots use child outputs)
     let mine_of = |l: &str| -> bool {
         l.split('(')
             .nth(1)
             .and_then(|x| x.trim_end_matches(')').split(',').nth(my_seat).map(|v| v.trim().parse::<u32>().unwrap_or(1)))
             .is_none_or(|v| v > 0)
     };
-    let expected_some = paid
+    let expected_non_protected = paid
         .iter()
-        .any(|(p, l)| *p != Pot::Deposit && !l.contains("returned") && !l.contains("withheld") && mine_of(l));
+        .any(|(p, l)| {
+            *p != Pot::Deposit
+                && l != "protected distribution"
+                && !l.contains("returned")
+                && !l.contains("withheld")
+                && mine_of(l)
+        });
+    let expected_some = expected_non_protected || expected_protected > 0;
+    // the payouts confirm in the next block after whoever broadcasts them (a phone over Tor may be
+    // the one): up to 5 minutes, stretched with the blocks
+    let mut got = 0;
+    let end = Instant::now() + secs(300);
+    while Instant::now() < end && expected_some {
+        got = n.rpc.received(&payout);
+        let ready = if expected_protected > 0 && !expected_non_protected {
+            got >= expected_protected
+        } else {
+            got > 0
+        };
+        if ready {
+            break;
+        }
+        std::thread::sleep(secs(2));
+    }
+    let arrived_ok = if !expected_some {
+        if has_protected {
+            n.rpc.received(&payout) == 0
+        } else {
+            true
+        }
+    } else if expected_protected > 0 && !expected_non_protected {
+        got == expected_protected
+    } else {
+        got > 0
+    };
     n.check(
         "my shares arrived at my payout address",
-        !expected_some || got > 0,
+        arrived_ok,
         &format!("{got} sats"),
     );
     if flag("--escalate") || flag("--appeal") {

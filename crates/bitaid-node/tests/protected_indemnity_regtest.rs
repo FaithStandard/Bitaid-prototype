@@ -48,6 +48,7 @@ struct RegtestNode {
     child: Child,
     dir: PathBuf,
     rpc: Rpc,
+    rpc_url: String,
     mine_addr: String,
 }
 
@@ -140,6 +141,7 @@ impl RegtestNode {
             child,
             dir,
             rpc,
+            rpc_url: url,
             mine_addr,
         }
     }
@@ -866,4 +868,424 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
     rt.rpc.package(&life_tx).expect("relay life cover payout");
     rt.mine(1);
     assert_eq!(rt.rpc.paid_to(&life_tx.compute_txid().to_string(), &p2tr_spk(&ben_kp)), 300_000);
+}
+
+#[test]
+fn t04_live_m3_q4_protected_child_end_to_end() {
+    use bitcoin::consensus::deserialize;
+    use bitcoin::Transaction;
+    use std::fs::{self, File};
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct LiveClusterGuard {
+        dir: PathBuf,
+        stop_miner: Arc<AtomicBool>,
+        miner: Option<std::thread::JoinHandle<()>>,
+        children: Vec<Child>,
+    }
+
+    impl Drop for LiveClusterGuard {
+        fn drop(&mut self) {
+            self.stop_miner.store(true, Ordering::Relaxed);
+            if let Some(h) = self.miner.take() {
+                let _ = h.join();
+            }
+            for c in &mut self.children {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let rt = RegtestNode::start("m3q4");
+    rt.mine(10);
+    for wname in ["caller", "r1", "r3"] {
+        let _ = rt.rpc.call("createwallet", json!([wname]));
+        let wrpc = Rpc::new(&rt.rpc_url, wname);
+        for _ in 0..8 {
+            let addr = wrpc.wcall("getnewaddress", json!([])).expect("new wallet addr");
+            rt.rpc
+                .wcall("sendtoaddress", json!([addr.as_str().unwrap(), 1.0]))
+                .expect("fund role wallet");
+        }
+    }
+    rt.mine(1);
+    let index_from = rt.rpc.height().to_string();
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "bitaid-live-m3q4-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let logs_dir = work_dir.join("logs");
+    fs::create_dir_all(&logs_dir).expect("create logs dir");
+    let arch_dirs: Vec<PathBuf> = (1..=3)
+        .map(|i| {
+            let d = work_dir.join(format!("arch{i}"));
+            fs::create_dir_all(&d).expect("create arch dir");
+            d
+        })
+        .collect();
+
+    let stop_miner = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop_miner.clone();
+    let mine_rpc_url = rt.rpc_url.clone();
+    let mine_addr = rt.mine_addr.clone();
+    let miner = std::thread::spawn(move || {
+        let rpc = Rpc::new(&mine_rpc_url, "w");
+        while !stop_clone.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(3));
+            if stop_clone.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = rpc.call("generatetoaddress", json!([1, mine_addr]));
+        }
+    });
+
+    let mut guard = LiveClusterGuard {
+        dir: work_dir.clone(),
+        stop_miner,
+        miner: Some(miner),
+        children: Vec::new(),
+    };
+
+    let bin = env!("CARGO_BIN_EXE_bitaid-node");
+    let gossip_port = free_port();
+    let gossip_addr = format!("127.0.0.1:{gossip_port}");
+
+    let spawn_logged = |name: &str, wallet: &str, q4: &str, args: &[String]| -> Child {
+        let out_file = File::create(logs_dir.join(format!("{name}.out"))).expect("out file");
+        let log_file = File::create(logs_dir.join(format!("{name}.log"))).expect("log file");
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(&work_dir)
+            .args(args)
+            .env("BITAID_RPC", &rt.rpc_url)
+            .env("BITAID_WALLET", wallet)
+            .env("BITAID_INDEX_FROM", &index_from)
+            .env("BITAID_CHECKPOINT_BLOCKS", "1")
+            .env("BITAID_DRAW_BLOCKS", "12")
+            .env("BITAID_TEST_Q4", q4)
+            .env("BITAID_TEST_FAULT", "")
+            .env("HOME", &work_dir)
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(log_file));
+        cmd.spawn()
+            .unwrap_or_else(|e| panic!("failed to spawn {name}: {e}"))
+    };
+
+    let s = |v: &str| v.to_string();
+    guard.children.push(spawn_logged(
+        "core",
+        "w",
+        "",
+        &[s("--role"), s("core"), s("--name"), s("core"), s("--listen-gossip"), gossip_addr.clone()],
+    ));
+    let start_wait = Instant::now();
+    loop {
+        if TcpStream::connect(&gossip_addr).is_ok() {
+            break;
+        }
+        assert!(
+            start_wait.elapsed() < Duration::from_secs(15),
+            "core gossip port did not open"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let pool_args = vec![s("--peer"), gossip_addr.clone(), s("--pool"), s("q4p")];
+    for i in 1..=4 {
+        let mut args = vec![
+            s("--role"),
+            s("pool-member"),
+            s("--name"),
+            format!("pool{i}"),
+            s("--id"),
+            i.to_string(),
+            s("--n"),
+            s("4"),
+            s("--t"),
+            s("3"),
+            s("--exit-after"),
+            s("300"),
+        ];
+        args.extend(pool_args.clone());
+        guard.children.push(spawn_logged(&format!("pool{i}"), "w", "", &args));
+    }
+
+    for (idx, adir) in arch_dirs.iter().enumerate() {
+        let i = idx + 1;
+        let port = free_port();
+        let mut args = vec![
+            s("--role"),
+            s("archivist"),
+            s("--name"),
+            format!("arch{i}"),
+            s("--dir"),
+            adir.to_string_lossy().into_owned(),
+            s("--listen"),
+            format!("127.0.0.1:{port}"),
+            s("--exit-after"),
+            s("300"),
+        ];
+        args.extend(pool_args.clone());
+        guard.children.push(spawn_logged(&format!("arch{i}"), "w", "", &args));
+    }
+
+    let num_arbs = 5usize;
+    for i in 1..=num_arbs {
+        let mut args = vec![
+            s("--role"),
+            s("arbitrator"),
+            s("--name"),
+            format!("arb{i}"),
+            s("--offer-window"),
+            s("8"),
+            s("--exit-after"),
+            s("300"),
+        ];
+        args.extend(pool_args.clone());
+        guard.children.push(spawn_logged(&format!("arb{i}"), "w", "0", &args));
+    }
+
+    let ready_deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let pools_ok = (1..=4).all(|i| {
+            fs::read_to_string(logs_dir.join(format!("pool{i}.log")))
+                .map(|c| c.contains("pool ready:"))
+                .unwrap_or(false)
+        });
+        let archs_ok = (1..=3).all(|i| {
+            fs::read_to_string(logs_dir.join(format!("arch{i}.log")))
+                .map(|c| c.contains("Blossom server at"))
+                .unwrap_or(false)
+        });
+        let arbs_ok = (1..=num_arbs).all(|i| {
+            fs::read_to_string(logs_dir.join(format!("arb{i}.log")))
+                .map(|c| c.contains("arbitrator bond "))
+                .unwrap_or(false)
+        });
+        if pools_ok && archs_ok && arbs_ok {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "network did not become ready within 90s (pools={pools_ok}, archs={archs_ok}, arbs={arbs_ok})"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let mut r3_args = vec![
+        s("--role"),
+        s("responder"),
+        s("--name"),
+        s("r3"),
+        s("--mine"),
+        s("--archivists"),
+        s("3"),
+        s("--settle-wait"),
+        s("240"),
+        s("--act"),
+        s("I"),
+        s("--claim"),
+        s("I"),
+        s("--others"),
+        s("D"),
+        s("--offer-window"),
+        s("8"),
+        s("--broadcast"),
+    ];
+    r3_args.extend(pool_args.clone());
+    let mut r3 = spawn_logged("r3", "r3", "", &r3_args);
+
+    let mut r1_args = vec![
+        s("--role"),
+        s("responder"),
+        s("--name"),
+        s("r1"),
+        s("--mine"),
+        s("--archivists"),
+        s("3"),
+        s("--settle-wait"),
+        s("240"),
+        s("--act"),
+        s("D"),
+        s("--claim"),
+        s("I"),
+        s("--others"),
+        s("D"),
+        s("--escalate"),
+        s("--offer-window"),
+        s("8"),
+        s("--accept-delay-ms"),
+        s("400"),
+    ];
+    r1_args.extend(pool_args.clone());
+    let mut r1 = spawn_logged("r1", "r1", "", &r1_args);
+
+    std::thread::sleep(Duration::from_secs(2));
+
+    let mut caller_args = vec![
+        s("--role"),
+        s("caller"),
+        s("--name"),
+        s("caller"),
+        s("--mine"),
+        s("--archivists"),
+        s("3"),
+        s("--window"),
+        s("4"),
+        s("--dispute-blocks"),
+        s("4"),
+        s("--alert-delay"),
+        s("2"),
+        s("--commit-blocks"),
+        s("15"),
+        s("--reveal-blocks"),
+        s("4"),
+        s("--review-pct"),
+        s("0"),
+        s("--settle-wait"),
+        s("240"),
+    ];
+    caller_args.extend(pool_args.clone());
+    let mut caller = spawn_logged("caller", "caller", "", &caller_args);
+
+    let caller_status = caller.wait().expect("wait caller");
+    let r3_status = r3.wait().expect("wait r3");
+    let r1_status = r1.wait().expect("wait r1");
+    let _ = guard; // Keep cluster guard alive through chain verification, drop at end.
+
+    let read_log = |name: &str| fs::read_to_string(logs_dir.join(name)).unwrap_or_default();
+    let caller_out = read_log("caller.out");
+    let r3_out = read_log("r3.out");
+    let r1_out = read_log("r1.out");
+    let pool_logs: Vec<String> = (1..=4).map(|i| read_log(&format!("pool{i}.log"))).collect();
+
+    let dump_diag = || {
+        eprintln!("=== caller.out ===\n{caller_out}");
+        eprintln!("=== r3.out ===\n{r3_out}");
+        eprintln!("=== r1.out ===\n{r1_out}");
+        for i in 1..=4 {
+            eprintln!("=== pool{i}.log ===\n{}", read_log(&format!("pool{i}.log")));
+        }
+        for i in 1..=3 {
+            eprintln!("=== arch{i}.log ===\n{}", read_log(&format!("arch{i}.log")));
+        }
+        for i in 1..=num_arbs {
+            eprintln!("=== arb{i}.log ===\n{}", read_log(&format!("arb{i}.log")));
+        }
+    };
+
+    if !caller_status.success()
+        || !r3_status.success()
+        || !r1_status.success()
+        || caller_out.contains("FAIL")
+        || r3_out.contains("FAIL")
+        || r1_out.contains("FAIL")
+    {
+        dump_diag();
+        panic!(
+            "live Q4 protected scenario failed: caller={caller_status}, r3={r3_status}, r1={r1_status}"
+        );
+    }
+
+    assert!(
+        caller_out.contains("reward: protected distribution child confirmed on chain")
+            && caller_out.contains("bounty: protected distribution child confirmed on chain"),
+        "caller did not confirm both protected children:\n{caller_out}"
+    );
+    assert!(
+        r3_out.contains("my shares arrived at my payout address") && r3_out.contains("0 sats"),
+        "Q4 seat r3 should receive 0 sats:\n{r3_out}"
+    );
+    assert!(
+        r1_out.contains("my shares arrived at my payout address") && r1_out.contains("270000 sats"),
+        "paid documenter r1 should receive exact 270000 sats:\n{r1_out}"
+    );
+
+    let all_pool = pool_logs.join("\n");
+    assert!(
+        !all_pool.contains("no signed, replicated distribution child yet"),
+        "guard log should not appear in live pipeline:\n{all_pool}"
+    );
+    assert!(
+        pool_logs.iter().filter(|l| {
+            l.contains("verified signed, replicated distribution child")
+                && l.contains("attesting reward")
+                && l.contains("attesting bounty")
+        }).count() >= 3,
+        "at least 3 pool members must attest reward and bounty after B.1 child verification:\n{all_pool}"
+    );
+
+    let mut arch_dirs_with_children = 0usize;
+    let mut rew_child: Option<Transaction> = None;
+    let mut bou_child: Option<Transaction> = None;
+    for adir in &arch_dirs {
+        let mut has_rew = false;
+        let mut has_bou = false;
+        for entry in fs::read_dir(adir).expect("read arch dir") {
+            let entry = entry.expect("dir entry");
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with("protected-") && fname.ends_with("-1.tx") {
+                let bytes = fs::read(entry.path()).expect("read reward child");
+                assert!(!bytes.is_empty());
+                has_rew = true;
+                if rew_child.is_none() {
+                    rew_child = Some(deserialize(&bytes).expect("decode reward child"));
+                }
+            } else if fname.starts_with("protected-") && fname.ends_with("-2.tx") {
+                let bytes = fs::read(entry.path()).expect("read bounty child");
+                assert!(!bytes.is_empty());
+                has_bou = true;
+                if bou_child.is_none() {
+                    bou_child = Some(deserialize(&bytes).expect("decode bounty child"));
+                }
+            }
+        }
+        if has_rew && has_bou {
+            arch_dirs_with_children += 1;
+        }
+    }
+    assert!(
+        arch_dirs_with_children >= 2,
+        "at least 2 of 3 archivist directories must persist both protected children, found {arch_dirs_with_children}"
+    );
+
+    let rew = rew_child.expect("persisted reward child");
+    let bou = bou_child.expect("persisted bounty child");
+    assert!(rt.rpc.confirmations(&rew.compute_txid()) > 0, "reward child confirmed");
+    assert!(rt.rpc.confirmations(&bou.compute_txid()) > 0, "bounty child confirmed");
+
+    let rew_outs: Vec<(u64, ScriptBuf)> = rew
+        .output
+        .iter()
+        .filter(|o| o.value.to_sat() > 0)
+        .map(|o| (o.value.to_sat(), o.script_pubkey.clone()))
+        .collect();
+    let bou_outs: Vec<(u64, ScriptBuf)> = bou
+        .output
+        .iter()
+        .filter(|o| o.value.to_sat() > 0)
+        .map(|o| (o.value.to_sat(), o.script_pubkey.clone()))
+        .collect();
+    assert_eq!(rew_outs.len(), 2, "reward child outputs: {rew_outs:?}");
+    assert_eq!(bou_outs.len(), 2, "bounty child outputs: {bou_outs:?}");
+    assert_eq!(rew_outs[0].0, 180_000);
+    assert_eq!(rew_outs[1].0, 420_000);
+    assert_eq!(bou_outs[0].0, 90_000);
+    assert_eq!(bou_outs[1].0, 210_000);
+
+    let r1_spk = &rew_outs[0].1;
+    let caller_spk = &rew_outs[1].1;
+    assert_eq!(&bou_outs[0].1, r1_spk);
+    assert_eq!(&bou_outs[1].1, caller_spk);
+    assert_eq!(rt.rpc.received(r1_spk), 270_000);
+    assert!(
+        rt.rpc.received(caller_spk) >= 630_000,
+        "caller refund spk received {} sats, expected >= 630000",
+        rt.rpc.received(caller_spk)
+    );
 }

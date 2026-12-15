@@ -803,6 +803,25 @@ pub enum Msg {
         txid: String,
         sigs: Vec<String>,
     },
+    /// Committed archivist's BIP340 signature on the DISTRIBUTE leaf of a protected distribution child (B.1).
+    ProtectedChildSig {
+        case_id: Hex32,
+        pot: u8,
+        txid: String,
+        sig: String,
+    },
+    /// Fully signed zero-fee v3 TRUC protected distribution child (oracle + majority committed archivists).
+    ProtectedChild {
+        case_id: Hex32,
+        pot: u8,
+        tx: String,
+    },
+    /// Committed archivist's signed acknowledgement that it verified and persisted the protected child.
+    ProtectedChildAck {
+        case_id: Hex32,
+        pot: u8,
+        txid: String,
+    },
     /// The tier's commitment (roster and answers) is in this transaction's OP_RETURN (B.2).
     TierCommitted {
         case_id: Hex32,
@@ -1308,6 +1327,9 @@ impl Msg {
             Msg::Checkpoint { .. } => "checkpoint",
             Msg::SeizureRequest { .. } => "seizure-request",
             Msg::SeizureSig { .. } => "seizure-sig",
+            Msg::ProtectedChildSig { .. } => "protected-child-sig",
+            Msg::ProtectedChild { .. } => "protected-child",
+            Msg::ProtectedChildAck { .. } => "protected-child-ack",
             Msg::LightAsk { .. } => "light-ask",
             Msg::LightAnswer { .. } => "light-answer",
             Msg::PairRequest { .. } => "pair-request",
@@ -1387,6 +1409,9 @@ impl Msg {
             | Msg::ReviewSeats { case_id, .. }
             | Msg::SeizureRequest { case_id, .. }
             | Msg::SeizureSig { case_id, .. }
+            | Msg::ProtectedChildSig { case_id, .. }
+            | Msg::ProtectedChild { case_id, .. }
+            | Msg::ProtectedChildAck { case_id, .. }
             | Msg::RelockRequest { case_id, .. }
             | Msg::Relocked { case_id, .. }
             | Msg::WithdrawalRequest { case_id, .. }

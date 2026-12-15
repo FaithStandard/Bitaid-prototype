@@ -403,6 +403,46 @@ pub fn exact_panel_outputs(
     )
 }
 
+/// Computes exact integer-satoshi payouts for an un-escalated deemed-consent/unpaid-dissent
+/// settlement (§9, §11.11, Appendix B.1), matching `decide_unpaid_dissent_with_seed`.
+pub fn exact_unpaid_dissent_outputs(
+    k: usize,
+    pots: [u64; 3],
+    t: &Template,
+    parties: &Parties,
+    ballots: &[Ballot],
+) -> Option<ExactSettlement> {
+    if ballots.is_empty() || misconduct_trigger(k, ballots).is_some() {
+        return None;
+    }
+    let first = decide_with_seed(k, pots, t, ballots, None);
+    if matches!(first, Decision::Settled(_)) {
+        return exact_outputs_for(
+            k,
+            pots,
+            t,
+            parties,
+            ballots,
+            k.max(ballots.len()),
+            &[],
+            &[],
+            false,
+        );
+    }
+    let key = |b: &Ballot| crate::arb::verdict_key(b);
+    let mut best: Vec<Ballot> = vec![];
+    for b in ballots {
+        let g: Vec<Ballot> = ballots.iter().filter(|x| key(x) == key(b)).cloned().collect();
+        if g.len() > best.len() {
+            best = g;
+        }
+    }
+    if 3 * best.len() < 2 * k {
+        return None;
+    }
+    exact_outputs_for(k, pots, t, parties, &best, best.len(), &[], &[], false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn exact_outputs_for(
     k: usize,
