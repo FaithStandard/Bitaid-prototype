@@ -14236,28 +14236,36 @@ fn responder(mut n: Node) -> i32 {
     }
     let mut has_protected = false;
     let mut expected_protected = 0u64;
+    // a protected pot whose child this seat could not find: what it is owed is unknown, so the
+    // arrival check below must fail rather than treat "not found" as "owed nothing"
+    let mut missing_child = false;
     for (p, label) in &paid {
         if label == "protected distribution" {
             has_protected = true;
-            if let Some(parent) = set
+            let child = set
                 .payouts
                 .iter()
                 .find(|x| x.ending.pot == *p && x.ending.label == *label)
-            {
-                if let Some(child) = find_verified_protected_child(
-                    &mut n,
-                    &a,
-                    &r,
-                    *p,
-                    parent.tx.compute_txid(),
-                    30,
-                ) {
+                .and_then(|parent| {
+                    // as long as the payout window below: the child follows the parent's confirmation
+                    find_verified_protected_child(&mut n, &a, &r, *p, parent.tx.compute_txid(), crate::slow(300))
+                });
+            match child {
+                Some(child) => {
                     expected_protected += child
                         .output
                         .iter()
                         .filter(|o| o.script_pubkey == payout)
                         .map(|o| o.value.to_sat())
                         .sum::<u64>();
+                }
+                None => {
+                    missing_child = true;
+                    n.check(
+                        &format!("{}: verified protected distribution child found", p.name()),
+                        false,
+                        "not seen within the payout window",
+                    );
                 }
             }
         }
@@ -14295,7 +14303,9 @@ fn responder(mut n: Node) -> i32 {
         }
         std::thread::sleep(secs(2));
     }
-    let arrived_ok = if !expected_some {
+    let arrived_ok = if missing_child {
+        false
+    } else if !expected_some {
         if has_protected {
             n.rpc.received(&payout) == 0
         } else {
