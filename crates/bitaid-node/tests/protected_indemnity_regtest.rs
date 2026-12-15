@@ -676,7 +676,6 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
         &small_ind,
         0,
         0,
-        0,
     );
     assert_eq!(small_res.indemnity_paid[&1], 500_000);
     assert_eq!(small_res.uncovered_indemnity, 5 * BTC - 500_000);
@@ -709,7 +708,6 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
         &lost_claims,
         &ind_claims,
         100_000,
-        0,
         0,
     );
     assert_eq!(acct.lost_outcome_paid[&0], 80_000);

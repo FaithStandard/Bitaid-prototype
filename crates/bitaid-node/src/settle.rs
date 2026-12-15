@@ -477,6 +477,9 @@ pub fn exact_outputs_for(
     all_dest.push(parties.caller.clone());
 
     let anyone = nums.iter().any(|&w| w > 0) || caller_weight > 0;
+    let scene_had_action = classes
+        .iter()
+        .any(|c| matches!(c, Class::Intervention | Class::Documentation));
     let interveners = classes
         .iter()
         .enumerate()
@@ -570,7 +573,7 @@ pub fn exact_outputs_for(
             }
         } else if anyone && den > 0 {
             bounty = merge_outputs(exact_outputs(b_val, &ext_nums, den, &all_dest));
-        } else if !achieved && empty_present_den > 0 {
+        } else if !achieved && !scene_had_action && empty_present_den > 0 {
             bounty = exact_outputs(b_val, &present_nums, empty_present_den, &parties.responders[..k]);
         } else {
             bounty.push((b_val, parties.caller.clone()));
@@ -749,17 +752,20 @@ fn decide_of(
         buckets(&weights, units)
     };
     let anyone = !all_q4_zeroed && (interveners + documenters > 0.0);
-    // Empty scene ("no threat found", §11.5, PR #50): when no threat existed for anyone to act on
-    // or document (interveners == 0, documenters == 0, !achieved), seated units that arrived
-    // (Class::Present, not faulted) share the arrival bounty (pot[2]) equally; pot[1] (outcome
-    // reward) and pot[0] (deposit) return to the caller.
+    let scene_had_action = classes
+        .iter()
+        .any(|c| matches!(c, Class::Intervention | Class::Documentation));
+    // Empty scene ("no threat found", §11.5, PR #50): only when no seat had Intervention or
+    // Documentation BEFORE fault removal (`!scene_had_action`) and `!achieved` do merely-present
+    // seats split the arrival bounty; removing the sole paid responder for misconduct returns
+    // the bounty to the caller.
     let present_seats: Vec<usize> = classes
         .iter()
         .enumerate()
         .filter(|(i, c)| **c == Class::Present && !zero.contains(i) && !q4_seats.contains(i))
         .map(|(i, _)| i)
         .collect();
-    let empty_scene_split = if !anyone && !achieved && !present_seats.is_empty() {
+    let empty_scene_split = if !anyone && !achieved && !scene_had_action && !present_seats.is_empty() {
         let mut pw = vec![0.0; k];
         let mut pn = vec![0u64; k];
         for &i in &present_seats {
@@ -1365,5 +1371,25 @@ mod tests {
         let a = sliced_assignments(2, &[Class::Intervention, Class::Documentation], &[], &[0], 70, 10, Some(("aa".repeat(32).as_str(), "c")));
         assert!(!a.contains(&Some(0)));
         assert!(a.contains(&None) && a.contains(&Some(1)));
+    }
+
+    #[test]
+    fn misconduct_removal_never_pays_merely_present_seats_on_failed_scene() {
+        let mut v = ballot(&[Class::Intervention, Class::Present], false);
+        v.faults = vec![Fault { seat: 0, severity: crate::wire::Severity::Misconduct, harmed: None }];
+        let d = decide_panel_with_seed(2, [10_000, 100_000, 200_000], &t(), &v, None);
+        let Decision::Settled(ends) = d else { panic!("expected settlement, got {d:?}") };
+        let bounty_end = ends.iter().find(|e| e.pot == Pot::Bounty).expect("bounty ending");
+        assert_eq!(bounty_end.kind, EndingKind::ToCaller);
+        assert!(!pays_seat(&Decision::Settled(ends), 1));
+        let p2 = Parties {
+            caller: spk(0),
+            responders: vec![spk(1), spk(2)],
+            merit: vec![1, 1],
+            good_faith_pct: 50,
+            protected: spk(99),
+        };
+        let exact = exact_panel_outputs(2, [10_000, 100_000, 200_000], &t(), &p2, &v).unwrap();
+        assert_eq!(exact.bounty, vec![(200_000, spk(0))]);
     }
 }
