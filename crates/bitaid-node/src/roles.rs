@@ -5559,8 +5559,14 @@ fn test_package_ballots() -> Vec<bitaid_core::packages::PackageBallot> {
         .unwrap_or_else(|e| panic!("invalid --sp1-ballots / BITAID_TEST_SP1_BALLOTS JSON: {e}"))
 }
 
+/// (tests) Seats a verdict finds Q4: `--q4` or BITAID_TEST_Q4, as "seat,seat". "@path" reads the
+/// list from a file when the verdict is formed, so a test can name a seat once the roster is known.
 fn test_q4_faults() -> Vec<u8> {
-    let spec = arg("--q4").or_else(|| crate::config::var("BITAID_TEST_Q4").ok()).unwrap_or_default();
+    let raw = arg("--q4").or_else(|| crate::config::var("BITAID_TEST_Q4").ok()).unwrap_or_default();
+    let spec = match raw.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+        None => raw,
+    };
     spec.split(',')
         .filter_map(|s| s.trim().parse::<u8>().ok())
         .collect()

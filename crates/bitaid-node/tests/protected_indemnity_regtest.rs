@@ -1037,6 +1037,10 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
     }
 
     let num_arbs = 5usize;
+    // The Q4 seat is r3's, whichever seat it takes: the arbitrators read it from this file when
+    // they rule, and it is written once r3 reports its seat (seat order is not fixed).
+    let q4_file = work_dir.join("q4-seat.txt");
+    let q4_spec = format!("@{}", q4_file.display());
     for i in 1..=num_arbs {
         let mut args = vec![
             s("--role"),
@@ -1049,7 +1053,7 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
             s("300"),
         ];
         args.extend(pool_args.clone());
-        guard.children.push(spawn_logged(&format!("arb{i}"), "w", "0", &args));
+        guard.children.push(spawn_logged(&format!("arb{i}"), "w", &q4_spec, &args));
     }
 
     let ready_deadline = Instant::now() + Duration::from_secs(90);
@@ -1127,6 +1131,7 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
     r1_args.extend(pool_args.clone());
     let mut r1 = spawn_logged("r1", "r1", "", &r1_args);
 
+
     std::thread::sleep(Duration::from_secs(2));
 
     let mut caller_args = vec![
@@ -1155,6 +1160,22 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
     caller_args.extend(pool_args.clone());
     let mut caller = spawn_logged("caller", "caller", "", &caller_args);
 
+    let seat_deadline = Instant::now() + Duration::from_secs(120);
+    let r3_seat = loop {
+        let log = fs::read_to_string(logs_dir.join("r3.log")).unwrap_or_default();
+        if let Some(seat) = log
+            .lines()
+            .find_map(|l| l.split("pre-signed set v0 verified (seat ").nth(1))
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|n| n.trim().parse::<u8>().ok())
+        {
+            break seat;
+        }
+        assert!(Instant::now() < seat_deadline, "r3 never reported its seat");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    fs::write(&q4_file, r3_seat.to_string()).expect("write q4 seat");
+
     let caller_status = caller.wait().expect("wait caller");
     let r3_status = r3.wait().expect("wait r3");
     let r1_status = r1.wait().expect("wait r1");
@@ -1170,6 +1191,7 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
         eprintln!("=== caller.out ===\n{caller_out}");
         eprintln!("=== r3.out ===\n{r3_out}");
         eprintln!("=== r1.out ===\n{r1_out}");
+        eprintln!("=== r1.log ===\n{}", read_log("r1.log")); eprintln!("=== r3.log ===\n{}", read_log("r3.log"));
         for i in 1..=4 {
             eprintln!("=== pool{i}.log ===\n{}", read_log(&format!("pool{i}.log")));
         }
@@ -1203,6 +1225,7 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
         r3_out.contains("my shares arrived at my payout address") && r3_out.contains("0 sats"),
         "Q4 seat r3 should receive 0 sats:\n{r3_out}"
     );
+    if !r1_out.contains("270000 sats") { dump_diag(); }
     assert!(
         r1_out.contains("my shares arrived at my payout address") && r1_out.contains("270000 sats"),
         "paid documenter r1 should receive exact 270000 sats:\n{r1_out}"
