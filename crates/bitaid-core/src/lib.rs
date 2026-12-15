@@ -17,6 +17,7 @@ pub mod oracle;
 pub mod outputs;
 pub mod payouts;
 pub mod presign;
+pub mod registry;
 pub mod scripts;
 pub mod sliced;
 pub mod tree;
