@@ -247,6 +247,12 @@ fn m3_two_package_medical_and_transport_single_source() {
         stepdown_if_unfilled: false,
         service_offer: Some(offer.clone()),
     };
+    std::env::remove_var("BITAID_SP1_EXPERIMENTAL");
+    assert!(
+        tmpl.check().unwrap_err().contains("not live yet"),
+        "an SP1 template must be refused before signing outside the experimental build"
+    );
+    std::env::set_var("BITAID_SP1_EXPERIMENTAL", "1");
     tmpl.check().expect("SP1 Template::check passes");
 
     // Seat reservation: Security-only candidate is excluded despite highest rank; Medical, Transport,
@@ -314,8 +320,8 @@ fn m3_two_package_medical_and_transport_single_source() {
     assert_eq!(sp1.seat_total_sats, vec![260_000, 60_000, 0]);
     assert_eq!(sp1.caller_unearned_total, 200_000);
     let bdraw = disputed_bucket_draw(
-        &sp1.exact_numerators,
-        sp1.exact_denominator,
+        &sp1.bounty_ratio.0,
+        sp1.bounty_ratio.1,
         20,
         &"00".repeat(32),
         "sp1-regtest",

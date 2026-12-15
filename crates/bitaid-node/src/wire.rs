@@ -151,6 +151,12 @@ impl Template {
             return Err("refund delay too short for a dispute to finish before it".into());
         }
         if let Some(ref offer) = self.service_offer {
+            // Version boundary (review of 4407ab8, finding 1): no live path settles SP1 yet, so a
+            // template carrying an offer is refused before anyone signs it, except in the
+            // experimental test build. Never accepted in production.
+            if crate::production() || !crate::config::var("BITAID_SP1_EXPERIMENTAL").is_ok_and(|v| v == "1") {
+                return Err("SP1 service offers are not live yet (experimental builds only)".into());
+            }
             offer.validate()?;
             if offer.caller_bounty != self.pots[2] || offer.caller_reward != self.pots[1] {
                 return Err("SP1 service_offer caller pots do not match Template pots".into());

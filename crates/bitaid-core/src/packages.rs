@@ -300,10 +300,18 @@ pub fn reserve_seats(
         return Err("fewer max_seats than funded packages".into());
     }
 
+    // One seat per bond (review of 4407ab8, finding 4): a bond listed twice is refused rather than
+    // merged, so the caller sees the bad roster input instead of a silently reshaped one.
+    let mut ids = BTreeSet::new();
+    for c in candidates {
+        if !ids.insert(c.bond_id.as_str()) {
+            return Err(format!("bond {} offered more than once", c.bond_id));
+        }
+    }
+
     let mut ranked: Vec<SeatCandidate> = candidates.to_vec();
     ranked.sort_by(|a, b| Reverse(a.rank_score).cmp(&Reverse(b.rank_score)).then(a.bond_id.cmp(&b.bond_id)));
 
-    // Precompute top-F eligible candidates per funded package (F <= 8).
     let f = funded.len();
     let elig_per_pkg: Vec<Vec<usize>> = funded
         .iter()
@@ -317,48 +325,56 @@ pub fn reserve_seats(
         })
         .collect();
 
-    // Exact branch-and-bound for maximum distinct matching with lexicographic rank tie-break.
-    let mut best_count = 0usize;
-    let mut best_match = vec![usize::MAX; f];
-    let mut cur_match = vec![usize::MAX; f];
-    let mut used = vec![false; ranked.len()];
-
-    fn dfs(
-        pos: usize,
-        matched: usize,
-        f: usize,
-        elig: &[Vec<usize>],
-        used: &mut [bool],
-        cur: &mut [usize],
-        best_count: &mut usize,
-        best: &mut [usize],
-    ) {
-        if matched + (f - pos) < *best_count {
-            return;
-        }
-        if pos == f {
-            let better = matched > *best_count || (matched == *best_count && cur < best);
-            if better {
-                *best_count = matched;
-                best.copy_from_slice(cur);
+    // Maximum matching of packages `from..f` onto candidates not in `used` (Kuhn's augmenting
+    // paths; at most 8 packages, so O(8 * edges)).
+    fn max_matching(from: usize, f: usize, elig: &[Vec<usize>], used: &[bool]) -> usize {
+        fn augment(p: usize, elig: &[Vec<usize>], used: &[bool], seen: &mut [bool], owner: &mut [usize]) -> bool {
+            for &c in &elig[p] {
+                if used[c] || seen[c] {
+                    continue;
+                }
+                seen[c] = true;
+                if owner[c] == usize::MAX || augment(owner[c], elig, used, seen, owner) {
+                    owner[c] = p;
+                    return true;
+                }
             }
-            return;
+            false
         }
-        for &c_idx in &elig[pos] {
-            if !used[c_idx] {
-                used[c_idx] = true;
-                cur[pos] = c_idx;
-                dfs(pos + 1, matched + 1, f, elig, used, cur, best_count, best);
-                cur[pos] = usize::MAX;
-                used[c_idx] = false;
+        let mut owner = vec![usize::MAX; used.len()];
+        let mut n = 0;
+        for p in from..f {
+            let mut seen = vec![false; used.len()];
+            if augment(p, elig, used, &mut seen, &mut owner) {
+                n += 1;
             }
         }
-        // Option to leave package `pos` unmatched (`usize::MAX`) tried last.
-        cur[pos] = usize::MAX;
-        dfs(pos + 1, matched, f, elig, used, cur, best_count, best);
+        n
     }
 
-    dfs(0, 0, f, &elig_per_pkg, &mut used, &mut cur_match, &mut best_count, &mut best_match);
+    // Maximum coverage first; among maximum matchings, the lexicographically best by rank in
+    // ascending PackageCode order (unmatched last). Each package takes the best-ranked candidate
+    // that still lets the remaining packages reach the maximum; this is exactly the optimum the
+    // earlier exhaustive search returned, in polynomial time and independent of input order.
+    let mut used = vec![false; ranked.len()];
+    let target = max_matching(0, f, &elig_per_pkg, &used);
+    let mut best_match = vec![usize::MAX; f];
+    let mut matched = 0usize;
+    for pos in 0..f {
+        for &c in &elig_per_pkg[pos] {
+            if used[c] {
+                continue;
+            }
+            used[c] = true;
+            if matched + 1 + max_matching(pos + 1, f, &elig_per_pkg, &used) == target {
+                best_match[pos] = c;
+                matched += 1;
+                break;
+            }
+            used[c] = false;
+        }
+    }
+    debug_assert_eq!(matched, target);
 
     let mut seated_indices: BTreeSet<usize> = BTreeSet::new();
     let mut primary_matches = BTreeMap::new();
@@ -511,17 +527,21 @@ pub struct Sp1Settlement {
     pub caller_unearned_reward: u64,
     pub caller_unearned_total: u64,
     pub per_package_earned: BTreeMap<PackageCode, (u64, u64)>,
-    /// Exact common-denominator share numerators `[seat_0, ..., seat_{k-1}, caller_unearned]`
-    /// summing to `exact_denominator`.
-    pub exact_numerators: Vec<u64>,
-    pub exact_denominator: u64,
+    /// Disputed-path draw ratios per pot, `([seat_0, ..., seat_{k-1}, caller_unearned], pot)`,
+    /// numerators summing exactly to the denominator. Bounty and reward are never combined.
+    pub bounty_ratio: (Vec<u64>, u64),
+    pub reward_ratio: (Vec<u64>, u64),
 }
 
+/// Exact non-negative rational with u128 parts. Every operation is checked: a schedule whose exact
+/// shares do not fit is rejected, never wrapped or silently floored (review of 4407ab8, finding 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Frac {
     num: u128,
     den: u128,
 }
+
+const OVERFLOW: &str = "SP1 settlement arithmetic exceeds exact u128 range; schedule not representable";
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
@@ -532,38 +552,60 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a.max(1)
 }
 
+fn mul(a: u128, b: u128) -> Result<u128, String> {
+    a.checked_mul(b).ok_or_else(|| OVERFLOW.to_string())
+}
+
 impl Frac {
     const ZERO: Frac = Frac { num: 0, den: 1 };
 
-    fn new(num: u128, den: u128) -> Self {
-        assert!(den > 0, "zero denominator");
+    fn new(num: u128, den: u128) -> Result<Self, String> {
+        if den == 0 {
+            return Err("zero denominator".into());
+        }
         if num == 0 {
-            return Frac::ZERO;
+            return Ok(Frac::ZERO);
         }
         let g = gcd_u128(num, den);
-        Frac {
-            num: num / g,
-            den: den / g,
-        }
+        Ok(Frac { num: num / g, den: den / g })
     }
 
-    fn add(self, rhs: Self) -> Self {
+    fn int(v: u64) -> Self {
+        Frac { num: v as u128, den: 1 }
+    }
+
+    /// `self * n / d`, reduced before multiplying to keep intermediates small.
+    fn scale(self, n: u128, d: u128) -> Result<Self, String> {
+        if self.num == 0 || n == 0 {
+            return Ok(Frac::ZERO);
+        }
+        let g1 = gcd_u128(self.num, d);
+        let g2 = gcd_u128(n, self.den);
+        Frac::new(mul(self.num / g1, n / g2)?, mul(self.den / g2, d / g1)?)
+    }
+
+    fn add(self, rhs: Self) -> Result<Self, String> {
         if self.num == 0 {
-            return rhs;
+            return Ok(rhs);
         }
         if rhs.num == 0 {
-            return self;
+            return Ok(self);
         }
         let g = gcd_u128(self.den, rhs.den);
-        let a_scale = rhs.den / g;
-        let b_scale = self.den / g;
-        let num = self.num * a_scale + rhs.num * b_scale;
-        let den = (self.den / g) * rhs.den;
-        Frac::new(num, den)
+        let num = mul(self.num, rhs.den / g)?
+            .checked_add(mul(rhs.num, self.den / g)?)
+            .ok_or_else(|| OVERFLOW.to_string())?;
+        Frac::new(num, mul(self.den / g, rhs.den)?)
     }
 
-    fn add_assign(&mut self, rhs: Self) {
-        *self = self.add(rhs);
+    fn add_assign(&mut self, rhs: Self) -> Result<(), String> {
+        *self = self.add(rhs)?;
+        Ok(())
+    }
+
+    /// `self < rhs` by exact cross-multiplication.
+    fn less(self, rhs: Self) -> Result<bool, String> {
+        Ok(mul(self.num, rhs.den)? < mul(rhs.num, self.den)?)
     }
 }
 
@@ -572,48 +614,53 @@ fn add_pool_fraction(
     unearned: &mut Frac,
     pool_frac: Frac,
     weights: &BTreeMap<usize, u8>,
-    seat_count: usize,
-) {
+) -> Result<(), String> {
     if pool_frac.num == 0 {
-        return;
+        return Ok(());
     }
-    let total_w: u128 = weights
-        .iter()
-        .filter(|(&idx, &w)| idx < seat_count && w > 0)
-        .map(|(_, &w)| w as u128)
-        .sum();
+    let total_w: u128 = weights.values().map(|&w| w as u128).sum();
     if total_w == 0 {
-        unearned.add_assign(pool_frac);
-        return;
+        return unearned.add_assign(pool_frac);
     }
     for (&idx, &w) in weights {
-        if idx < seat_count && w > 0 {
-            let part = Frac::new(pool_frac.num * w as u128, pool_frac.den * total_w);
-            target_seats[idx].add_assign(part);
+        if w > 0 {
+            target_seats[idx].add_assign(pool_frac.scale(w as u128, total_w)?)?;
         }
     }
+    Ok(())
 }
 
-/// Rounds non-negative `fracs` (last slot = `caller_unearned`) to whole satoshis using largest
-/// remainder, breaking ties by canonical slot order (`0..seat_count`, `caller_unearned` last).
-fn round_frac_slice(total_sats: u64, fracs: &[Frac]) -> Vec<u64> {
+/// Rounds non-negative `fracs` (last slot = `caller_unearned`) to whole satoshis summing exactly to
+/// `total_sats`, by largest remainder, ties by canonical slot order (`0..seat_count`, caller last).
+fn round_frac_slice(total_sats: u64, fracs: &[Frac]) -> Result<Vec<u64>, String> {
     let mut floors: Vec<u64> = Vec::with_capacity(fracs.len());
     let mut rems: Vec<Frac> = Vec::with_capacity(fracs.len());
-    let mut sum_floor = 0u64;
+    let mut sum_floor: u128 = 0;
     for &f in fracs {
-        let q = (f.num / f.den) as u64;
-        let r = f.num % f.den;
+        let q = f.num / f.den;
         sum_floor += q;
-        floors.push(q);
-        rems.push(Frac::new(r, f.den));
+        floors.push(u64::try_from(q).map_err(|_| OVERFLOW.to_string())?);
+        rems.push(Frac::new(f.num % f.den, f.den)?);
     }
-    let mut rem_sats = total_sats.saturating_sub(sum_floor);
+    if sum_floor > total_sats as u128 {
+        return Err("SP1 shares exceed the pot".into());
+    }
+    let mut rem_sats = total_sats - sum_floor as u64;
     let mut order: Vec<usize> = (0..fracs.len()).collect();
-    order.sort_by(|&a, &b| {
-        let lhs = rems[b].num * rems[a].den;
-        let rhs = rems[a].num * rems[b].den;
-        lhs.cmp(&rhs).then(a.cmp(&b))
-    });
+    // insertion sort with checked comparisons (at most k + 1 slots)
+    for i in 1..order.len() {
+        let mut j = i;
+        while j > 0 {
+            let (a, b) = (order[j - 1], order[j]);
+            // b goes first if its remainder is larger, or equal with a lower index
+            let b_first = rems[a].less(rems[b])? || (!rems[b].less(rems[a])? && b < a);
+            if !b_first {
+                break;
+            }
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     for idx in order {
         if rem_sats == 0 {
             break;
@@ -623,64 +670,84 @@ fn round_frac_slice(total_sats: u64, fracs: &[Frac]) -> Vec<u64> {
             rem_sats -= 1;
         }
     }
-    floors
+    if rem_sats != 0 {
+        return Err("SP1 shares do not account for the whole pot".into());
+    }
+    Ok(floors)
 }
 
-fn to_common_ratio(fracs: &[Frac]) -> (Vec<u64>, u64) {
-    let total = fracs.iter().copied().fold(Frac::ZERO, Frac::add);
-    if total.num == 0 {
-        let mut z = vec![0u64; fracs.len()];
-        if let Some(last) = z.last_mut() {
-            *last = 1;
+/// Rejects a ballot set that is not a complete, well-formed answer for the accepted offer before any
+/// money is computed (review of 4407ab8, finding 3): every funded package has exactly one ballot (an
+/// explicitly unanswered package is a ballot with no weights, grades or objectives); every seat is
+/// inside the roster; every weight and grade is 0, 1 or 2; property assets have unique, non-empty
+/// IDs; no ballot names a package outside the offer.
+pub fn validate_ballots(
+    offer: &ServiceOffer,
+    seat_count: usize,
+    ballots: &[PackageBallot],
+) -> Result<(), String> {
+    let pots = allocate_caller_pots(offer)?;
+    let mut seen = BTreeSet::new();
+    let check = |what: &str, m: &BTreeMap<usize, u8>| -> Result<(), String> {
+        for (&i, &w) in m {
+            if i >= seat_count {
+                return Err(format!("{what}: seat {i} is outside the {seat_count}-seat roster"));
+            }
+            if w > 2 {
+                return Err(format!("{what}: seat {i} weight {w} is not 0, 1 or 2"));
+            }
         }
-        return (z, 1);
-    }
-    let mut norm = Vec::with_capacity(fracs.len());
-    let mut lcm_den: u128 = 1;
-    for &f in fracs {
-        let r = Frac::new(f.num * total.den, f.den * total.num);
-        let g = gcd_u128(lcm_den, r.den);
-        if let Some(next_den) = (lcm_den / g).checked_mul(r.den) {
-            lcm_den = next_den;
-        } else {
-            // Fallback to integer sat ratio if combined LCM exceeds u128
-            let sat_nums: Vec<u64> = fracs.iter().map(|x| (x.num / x.den) as u64).collect();
-            let s: u64 = sat_nums.iter().sum::<u64>().max(1);
-            return (sat_nums, s);
+        Ok(())
+    };
+    for b in ballots {
+        if !pots.contains_key(&b.code) {
+            return Err(format!("ballot references package {} not present in accepted offer", b.code.as_u8()));
         }
-        norm.push(r);
-    }
-    if u64::try_from(lcm_den).is_ok() {
-        let mut nums = Vec::with_capacity(norm.len());
-        for r in norm {
-            nums.push((r.num * (lcm_den / r.den)) as u64);
+        if !seen.insert(b.code) {
+            return Err(format!("duplicate ballot for package {}", b.code.as_u8()));
         }
-        return (nums, lcm_den as u64);
+        check("intervention", &b.intervention_weights)?;
+        check("documentation", &b.documentation_grades)?;
+        for o in &b.objectives {
+            match o {
+                ObjectiveOutcome::Equal { units } => {
+                    for u in units {
+                        check("unit contributor", &u.contributors)?;
+                    }
+                }
+                ObjectiveOutcome::Property { assets } => {
+                    let mut ids = BTreeSet::new();
+                    for a in assets {
+                        if a.id.is_empty() || !ids.insert(a.id.as_str()) {
+                            return Err(format!("property asset id {:?} empty or repeated", a.id));
+                        }
+                        check("asset contributor", &a.contributors)?;
+                    }
+                }
+            }
+        }
     }
-    let scale = 1_000_000_000u64;
-    let rounded = round_frac_slice(scale, &norm);
-    (rounded, scale)
+    for (code, p) in &pots {
+        if p.funded && !seen.contains(code) {
+            return Err(format!(
+                "no ballot for funded package {} (an unanswered package needs an explicit empty ballot)",
+                code.as_u8()
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Settles a single-source SP1 offer under §3.6 & §11.4.1 exact rational arithmetic.
+/// Settles a single-source SP1 offer under §3.6 & §11.4.1 with exact, checked rational arithmetic.
+/// Bounty and reward are settled and rounded as separate pots.
 pub fn settle_single_source(
     offer: &ServiceOffer,
     seat_count: usize,
     ballots: &[PackageBallot],
 ) -> Result<Sp1Settlement, String> {
+    validate_ballots(offer, seat_count, ballots)?;
     let pots = allocate_caller_pots(offer)?;
-    let mut ballot_map: BTreeMap<PackageCode, &PackageBallot> = BTreeMap::new();
-    for b in ballots {
-        if !pots.contains_key(&b.code) {
-            return Err(format!(
-                "ballot references package {} not present in accepted offer",
-                b.code.as_u8()
-            ));
-        }
-        if ballot_map.insert(b.code, b).is_some() {
-            return Err(format!("duplicate ballot for package {}", b.code.as_u8()));
-        }
-    }
+    let ballot_map: BTreeMap<PackageCode, &PackageBallot> = ballots.iter().map(|b| (b.code, b)).collect();
 
     let mut seat_bounty = vec![Frac::ZERO; seat_count];
     let mut unearned_bounty = Frac::ZERO;
@@ -688,210 +755,138 @@ pub fn settle_single_source(
     let mut unearned_reward = Frac::ZERO;
     let mut per_pkg_bounty_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
     let mut per_pkg_reward_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
+    let gf = offer.good_faith_pct as u128;
 
     for (&code, pkg) in &pots {
+        per_pkg_bounty_earned.insert(code, Frac::ZERO);
+        per_pkg_reward_earned.insert(code, Frac::ZERO);
         if !pkg.funded {
-            per_pkg_bounty_earned.insert(code, Frac::ZERO);
-            per_pkg_reward_earned.insert(code, Frac::ZERO);
             continue;
         }
-        let Some(b) = ballot_map.get(&code) else {
-            unearned_bounty.add_assign(Frac::new(pkg.bounty_total as u128, 1));
-            unearned_reward.add_assign(Frac::new(pkg.reward as u128, 1));
-            per_pkg_bounty_earned.insert(code, Frac::ZERO);
-            per_pkg_reward_earned.insert(code, Frac::ZERO);
-            continue;
-        };
+        let b = ballot_map[&code];
 
-        // --- Bounty: one pool per bond within one package, with empty-pool transfer inside package ---
-        let int_w: BTreeMap<usize, u8> = b
-            .intervention_weights
-            .iter()
-            .filter(|(&i, &w)| i < seat_count && w > 0)
-            .map(|(&i, &w)| (i, w.min(2)))
-            .collect();
-        // A bond receiving intervention bounty cannot also draw documentation bounty in this package.
+        // --- Bounty: one pool per bond within one package, empty-pool transfer inside the package ---
+        let int_w: BTreeMap<usize, u8> =
+            b.intervention_weights.iter().filter(|(_, &w)| w > 0).map(|(&i, &w)| (i, w)).collect();
+        // a bond receiving intervention bounty cannot also draw documentation bounty in this package
         let doc_w: BTreeMap<usize, u8> = b
             .documentation_grades
             .iter()
-            .filter(|(&i, &g)| i < seat_count && g > 0 && !int_w.contains_key(&i))
-            .map(|(&i, &g)| (i, g.min(2)))
+            .filter(|(i, &g)| g > 0 && !int_w.contains_key(i))
+            .map(|(&i, &g)| (i, g))
             .collect();
+        let earned_b = match (!int_w.is_empty(), !doc_w.is_empty()) {
+            (true, true) => {
+                let (ib, db) = (Frac::int(pkg.intervention_bounty), Frac::int(pkg.documentation_bounty));
+                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, ib, &int_w)?;
+                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, db, &doc_w)?;
+                Frac::int(pkg.bounty_total)
+            }
+            (true, false) => {
+                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, Frac::int(pkg.bounty_total), &int_w)?;
+                Frac::int(pkg.bounty_total)
+            }
+            (false, true) => {
+                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, Frac::int(pkg.bounty_total), &doc_w)?;
+                Frac::int(pkg.bounty_total)
+            }
+            (false, false) => {
+                unearned_bounty.add_assign(Frac::int(pkg.bounty_total))?;
+                Frac::ZERO
+            }
+        };
+        per_pkg_bounty_earned.insert(code, earned_b);
 
-        let has_int = !int_w.is_empty();
-        let has_doc = !doc_w.is_empty();
-        let mut pkg_b_earned = Frac::ZERO;
-        if has_int && has_doc {
-            let ib = Frac::new(pkg.intervention_bounty as u128, 1);
-            let db = Frac::new(pkg.documentation_bounty as u128, 1);
-            add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, ib, &int_w, seat_count);
-            add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, db, &doc_w, seat_count);
-            pkg_b_earned = ib.add(db);
-        } else if has_int {
-            let whole = Frac::new(pkg.bounty_total as u128, 1);
-            add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, whole, &int_w, seat_count);
-            pkg_b_earned = whole;
-        } else if has_doc {
-            let whole = Frac::new(pkg.bounty_total as u128, 1);
-            add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, whole, &doc_w, seat_count);
-            pkg_b_earned = whole;
-        } else {
-            unearned_bounty.add_assign(Frac::new(pkg.bounty_total as u128, 1));
-        }
-        per_pkg_bounty_earned.insert(code, pkg_b_earned);
-
-        // --- Reward: divide equally across applicable ordinary objectives ---
-        let applicable_objs: Vec<&ObjectiveOutcome> = b
+        // --- Reward: equal across applicable objectives, then units (property by value) ---
+        let applicable: Vec<&ObjectiveOutcome> = b
             .objectives
             .iter()
             .filter(|o| match o {
                 ObjectiveOutcome::Equal { units } => units.iter().any(|u| u.applicable),
-                ObjectiveOutcome::Property { assets } => {
-                    assets.iter().map(|a| a.value_sats as u128).sum::<u128>() > 0
-                }
+                ObjectiveOutcome::Property { assets } => assets.iter().any(|a| a.value_sats > 0),
             })
             .collect();
-        if applicable_objs.is_empty() || pkg.reward == 0 {
-            unearned_reward.add_assign(Frac::new(pkg.reward as u128, 1));
-            per_pkg_reward_earned.insert(code, Frac::ZERO);
+        if applicable.is_empty() || pkg.reward == 0 {
+            unearned_reward.add_assign(Frac::int(pkg.reward))?;
             continue;
         }
-        let obj_count = applicable_objs.len() as u128;
-        let obj_share = Frac::new(pkg.reward as u128, obj_count);
-        let before_unearned = unearned_reward;
-
-        for obj in applicable_objs {
+        let obj_share = Frac::new(pkg.reward as u128, applicable.len() as u128)?;
+        let mut pkg_r_earned = Frac::ZERO;
+        // one unit or asset share: paid to contributors if achieved, the good-faith part if eligible
+        let settle_unit = |share: Frac, achieved: bool, gf_ok: bool, contrib: &BTreeMap<usize, u8>,
+                               seat_reward: &mut [Frac], unearned: &mut Frac, earned: &mut Frac|
+         -> Result<(), String> {
+            let has = contrib.values().any(|&w| w > 0);
+            let paid = if achieved && has {
+                share
+            } else if gf_ok && has && gf > 0 {
+                share.scale(gf, 100)?
+            } else {
+                Frac::ZERO
+            };
+            add_pool_fraction(seat_reward, unearned, paid, contrib)?;
+            earned.add_assign(paid)?;
+            // the unpaid remainder of the share
+            let rest = Frac::new(
+                mul(share.num, paid.den)? - mul(paid.num, share.den)?,
+                mul(share.den, paid.den)?,
+            )?;
+            unearned.add_assign(rest)
+        };
+        for obj in applicable {
             match obj {
                 ObjectiveOutcome::Equal { units } => {
                     let app: Vec<&UnitOutcome> = units.iter().filter(|u| u.applicable).collect();
-                    let m = app.len() as u128;
-                    let unit_share = Frac::new(obj_share.num, obj_share.den * m);
+                    let unit_share = obj_share.scale(1, app.len() as u128)?;
                     for u in app {
-                        let has_contrib = u.contributors.iter().any(|(&i, &w)| i < seat_count && w > 0);
-                        if u.achieved && has_contrib {
-                            add_pool_fraction(
-                                &mut seat_reward,
-                                &mut unearned_reward,
-                                unit_share,
-                                &u.contributors,
-                                seat_count,
-                            );
-                        } else if u.good_faith_eligible && has_contrib && offer.good_faith_pct > 0 {
-                            let gf = Frac::new(
-                                unit_share.num * offer.good_faith_pct as u128,
-                                unit_share.den * 100,
-                            );
-                            let rem = Frac::new(
-                                unit_share.num * (100 - offer.good_faith_pct as u128),
-                                unit_share.den * 100,
-                            );
-                            add_pool_fraction(
-                                &mut seat_reward,
-                                &mut unearned_reward,
-                                gf,
-                                &u.contributors,
-                                seat_count,
-                            );
-                            unearned_reward.add_assign(rem);
-                        } else {
-                            unearned_reward.add_assign(unit_share);
-                        }
+                        settle_unit(unit_share, u.achieved, u.good_faith_eligible, &u.contributors,
+                                    &mut seat_reward, &mut unearned_reward, &mut pkg_r_earned)?;
                     }
                 }
                 ObjectiveOutcome::Property { assets } => {
                     let total_val: u128 = assets.iter().map(|a| a.value_sats as u128).sum();
-                    for a in assets {
-                        if a.value_sats == 0 {
-                            continue;
-                        }
-                        let asset_share =
-                            Frac::new(obj_share.num * a.value_sats as u128, obj_share.den * total_val);
-                        let has_contrib = a.contributors.iter().any(|(&i, &w)| i < seat_count && w > 0);
-                        if a.recovered && has_contrib {
-                            add_pool_fraction(
-                                &mut seat_reward,
-                                &mut unearned_reward,
-                                asset_share,
-                                &a.contributors,
-                                seat_count,
-                            );
-                        } else if a.good_faith_eligible && has_contrib && offer.good_faith_pct > 0 {
-                            let gf = Frac::new(
-                                asset_share.num * offer.good_faith_pct as u128,
-                                asset_share.den * 100,
-                            );
-                            let rem = Frac::new(
-                                asset_share.num * (100 - offer.good_faith_pct as u128),
-                                asset_share.den * 100,
-                            );
-                            add_pool_fraction(
-                                &mut seat_reward,
-                                &mut unearned_reward,
-                                gf,
-                                &a.contributors,
-                                seat_count,
-                            );
-                            unearned_reward.add_assign(rem);
-                        } else {
-                            unearned_reward.add_assign(asset_share);
-                        }
+                    for a in assets.iter().filter(|a| a.value_sats > 0) {
+                        let share = obj_share.scale(a.value_sats as u128, total_val)?;
+                        settle_unit(share, a.recovered, a.good_faith_eligible, &a.contributors,
+                                    &mut seat_reward, &mut unearned_reward, &mut pkg_r_earned)?;
                     }
                 }
             }
         }
-        let delta_unearned_num =
-            unearned_reward.num * before_unearned.den - before_unearned.num * unearned_reward.den;
-        let delta_unearned = Frac::new(delta_unearned_num, unearned_reward.den * before_unearned.den);
-        let r_whole = Frac::new(pkg.reward as u128, 1);
-        let r_earned_num = r_whole.num * delta_unearned.den - delta_unearned.num * r_whole.den;
-        per_pkg_reward_earned.insert(code, Frac::new(r_earned_num, r_whole.den * delta_unearned.den));
+        per_pkg_reward_earned.insert(code, pkg_r_earned);
     }
 
-    let mut bounty_vec = seat_bounty.clone();
+    let mut bounty_vec = seat_bounty;
     bounty_vec.push(unearned_bounty);
-    let rounded_b = round_frac_slice(offer.caller_bounty, &bounty_vec);
-
-    let mut reward_vec = seat_reward.clone();
+    let rounded_b = round_frac_slice(offer.caller_bounty, &bounty_vec)?;
+    let mut reward_vec = seat_reward;
     reward_vec.push(unearned_reward);
-    let rounded_r = round_frac_slice(offer.caller_reward, &reward_vec);
+    let rounded_r = round_frac_slice(offer.caller_reward, &reward_vec)?;
 
-    let mut per_package_earned = BTreeMap::new();
-    for &code in pots.keys() {
-        let bf = per_pkg_bounty_earned[&code];
-        let rf = per_pkg_reward_earned[&code];
-        let bs = (bf.num / bf.den) as u64;
-        let rs = (rf.num / rf.den) as u64;
-        per_package_earned.insert(code, (bs, rs));
-    }
-
-    let combined_fracs: Vec<Frac> = bounty_vec
-        .iter()
-        .zip(&reward_vec)
-        .map(|(b, r)| b.add(*r))
+    let per_package_earned = pots
+        .keys()
+        .map(|&code| {
+            let (bf, rf) = (per_pkg_bounty_earned[&code], per_pkg_reward_earned[&code]);
+            (code, ((bf.num / bf.den) as u64, (rf.num / rf.den) as u64))
+        })
         .collect();
-    let (exact_numerators, exact_denominator) = to_common_ratio(&combined_fracs);
 
     let seat_bounty_sats = rounded_b[..seat_count].to_vec();
-    let caller_unearned_bounty = rounded_b[seat_count];
     let seat_reward_sats = rounded_r[..seat_count].to_vec();
-    let caller_unearned_reward = rounded_r[seat_count];
-    let seat_total_sats: Vec<u64> = seat_bounty_sats
-        .iter()
-        .zip(&seat_reward_sats)
-        .map(|(b, r)| b + r)
-        .collect();
-    let caller_unearned_total = caller_unearned_bounty + caller_unearned_reward;
-
+    let seat_total_sats = seat_bounty_sats.iter().zip(&seat_reward_sats).map(|(b, r)| b + r).collect();
     Ok(Sp1Settlement {
         seat_bounty_sats,
         seat_reward_sats,
         seat_total_sats,
-        caller_unearned_bounty,
-        caller_unearned_reward,
-        caller_unearned_total,
+        caller_unearned_bounty: rounded_b[seat_count],
+        caller_unearned_reward: rounded_r[seat_count],
+        caller_unearned_total: rounded_b[seat_count] + rounded_r[seat_count],
         per_package_earned,
-        exact_numerators,
-        exact_denominator,
+        // Per-pot draw ratios (finding 2): each recipient's whole-sat amount over the pot value.
+        // Always representable, sums exactly to its denominator, and the systematic draw's
+        // expected value equals the exact amounts.
+        bounty_ratio: (rounded_b.clone(), offer.caller_bounty),
+        reward_ratio: (rounded_r.clone(), offer.caller_reward),
     })
 }
 
@@ -1354,7 +1349,10 @@ mod tests {
         assert_eq!(plan.seated, vec!["b_sec", "b_both", "b_med"]);
         assert!(plan.uncovered_packages.is_empty());
 
-        let buckets = disputed_bucket_draw(&pr.exact_numerators, pr.exact_denominator, 20, &"00".repeat(32), "sp1-test");
-        assert_eq!(buckets.iter().sum::<u32>(), 20);
+        for (nums, den) in [&pr.bounty_ratio, &pr.reward_ratio] {
+            assert_eq!(nums.iter().sum::<u64>(), *den);
+            let buckets = disputed_bucket_draw(nums, *den, 20, &"00".repeat(32), "sp1-test");
+            assert_eq!(buckets.iter().sum::<u32>(), 20);
+        }
     }
 }
