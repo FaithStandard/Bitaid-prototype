@@ -338,6 +338,44 @@ impl IncidentSet {
         Ok(out)
     }
 
+    /// Verifies a single signer's partial signatures against the session's key context and
+    /// aggregated nonces. Returns `Err` if the count is wrong or any partial signature fails.
+    pub fn verify_signer_partials(
+        &self,
+        signer_idx: usize,
+        all_nonces: &[Vec<PubNonce>],
+        partials: &[PartialSignature],
+    ) -> Result<(), String> {
+        let Some(&pk) = self.terms.signers.get(signer_idx) else {
+            return Err(format!("signer index {signer_idx} out of range"));
+        };
+        let aggs = self.agg_nonces(all_nonces)?;
+        let msgs = self.messages();
+        if partials.len() != msgs.len() {
+            return Err(format!(
+                "signer {signer_idx}: expected {} partial signatures, got {}",
+                msgs.len(),
+                partials.len()
+            ));
+        }
+        for (i, (m, t)) in msgs.iter().enumerate() {
+            if !musig::verify(
+                &self.ctx,
+                partials[i],
+                &aggs[i],
+                *t,
+                pk,
+                &all_nonces[signer_idx][i],
+                m,
+            ) {
+                return Err(format!(
+                    "signer {signer_idx}: invalid partial signature on message {i}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Verifies every signer's every partial signature and aggregates the set. Fails, naming the
     /// signer, if any partial is invalid; nothing is filled in then.
     pub fn finish(
@@ -347,29 +385,22 @@ impl IncidentSet {
     ) -> Result<(), String> {
         let aggs = self.agg_nonces(all_nonces)?;
         let msgs = self.messages();
-        if all_partials.len() != self.terms.signers.len()
-            || all_partials.iter().any(|v| v.len() != msgs.len())
-        {
+        if all_partials.len() != self.terms.signers.len() {
             return Err("wrong number of partial signatures".into());
+        }
+        for (j, partials) in all_partials.iter().enumerate() {
+            self.verify_signer_partials(j, all_nonces, partials)
+                .map_err(|e| {
+                    if e.contains("expected") {
+                        "wrong number of partial signatures".to_string()
+                    } else {
+                        e
+                    }
+                })?;
         }
         let mut presigs = Vec::new();
         let mut sigs = Vec::new();
         for (i, (m, t)) in msgs.iter().enumerate() {
-            for (j, pk) in self.terms.signers.iter().enumerate() {
-                if !musig::verify(
-                    &self.ctx,
-                    all_partials[j][i],
-                    &aggs[i],
-                    *t,
-                    *pk,
-                    &all_nonces[j][i],
-                    m,
-                ) {
-                    return Err(format!(
-                        "signer {j}: invalid partial signature on message {i}"
-                    ));
-                }
-            }
             let parts: Vec<PartialSignature> = all_partials.iter().map(|v| v[i]).collect();
             match t {
                 Some(t) => presigs.push(

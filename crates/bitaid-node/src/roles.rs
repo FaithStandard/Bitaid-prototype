@@ -1660,7 +1660,17 @@ fn pool_member(mut n: Node) -> i32 {
     let mut alert_seen_at: HashMap<String, Instant> = HashMap::new();
     let mut loc_req_seen_at: HashMap<String, Instant> = HashMap::new();
     let mut accept_seen_at: HashMap<String, HashMap<String, Instant>> = HashMap::new();
+    let mut accepted_raw: HashMap<String, HashMap<String, Vec<u8>>> = HashMap::new();
     let mut roster_first_seen_at: HashMap<(String, u32), Instant> = HashMap::new();
+    let mut roster_confirmed_at: HashMap<(String, u32), Instant> = HashMap::new();
+    let mut accept_witnesses: HashMap<(String, u32), HashMap<String, std::collections::HashSet<String>>> = HashMap::new();
+    let mut witness_published: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
+    let mut flagged_omissions: HashMap<(String, u32), std::collections::HashSet<String>> = HashMap::new();
+    let mut omission_sent: std::collections::HashSet<(String, u32, u8)> = std::collections::HashSet::new();
+    let mut sig_nonces_seen: HashMap<(String, u32, String), Vec<u8>> = HashMap::new();
+    let mut sig_partials_seen: HashMap<(String, u32, String), Vec<u8>> = HashMap::new();
+    let mut seat_faults: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mut prev_rosters: HashMap<(String, u32), Rostered> = HashMap::new();
     let join_window = secs(num("--window", 20u64));
     let mut accepted_meta: HashMap<String, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
@@ -2448,8 +2458,13 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 }
                 // a responder's first Accept stands, as the replay reads it (review N3)
+                let ck_acc = n.case_keys.get(case_id).copied();
+                let raw_ev = event_raw_bytes(case_id, ck_acc, &ev);
                 if let Some(info) = case::AcceptInfo::from_event(&env.msg, &ev.id) {
                     accepted.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(info);
+                    if !raw_ev.is_empty() {
+                        accepted_raw.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(raw_ev);
+                    }
                 }
                 accepted_meta
                     .entry(case_id.clone())
@@ -2461,6 +2476,44 @@ fn pool_member(mut n: Node) -> i32 {
                     .or_default()
                     .entry(s.clone())
                     .or_insert_with(Instant::now);
+            }
+            Msg::AcceptWitness {
+                case_id,
+                set_version,
+                witnessed,
+            } => {
+                if m.view.identities().contains(&s) {
+                    accept_witnesses
+                        .entry((case_id.clone(), *set_version))
+                        .or_default()
+                        .insert(s.clone(), witnessed.iter().cloned().collect());
+                }
+            }
+            Msg::SigNonces {
+                case_id,
+                set_version,
+                ..
+            } => {
+                let ck_acc = n.case_keys.get(case_id).copied();
+                let raw_ev = event_raw_bytes(case_id, ck_acc, &ev);
+                if !raw_ev.is_empty() {
+                    sig_nonces_seen
+                        .entry((case_id.clone(), *set_version, s.clone()))
+                        .or_insert(raw_ev);
+                }
+            }
+            Msg::SigPartials {
+                case_id,
+                set_version,
+                ..
+            } => {
+                let ck_acc = n.case_keys.get(case_id).copied();
+                let raw_ev = event_raw_bytes(case_id, ck_acc, &ev);
+                if !raw_ev.is_empty() {
+                    sig_partials_seen
+                        .entry((case_id.clone(), *set_version, s.clone()))
+                        .or_insert(raw_ev);
+                }
             }
             Msg::Release { case_id, at_height, .. } => {
                 let rel_h = (*at_height).max(env.height);
@@ -2599,16 +2652,89 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                 }
                 // links reorder messages (over Tor, a roster and its replacement can arrive either
-                // way round): a version older than, or the same as, the one held is not taken
-                if rosters.get(case_id).is_some_and(|h| h.set_version >= r.set_version) {
+                // way round): a version older than held is refused; for the same set_version,
+                // allow only pre-cosign re-issues up to MAX_OMISSION_REISSUES with strictly
+                // higher reissue.
+                if r.reissue > case::MAX_OMISSION_REISSUES {
+                    n.log(&format!(
+                        "roster v{} reissue {} for {} refused: exceeds max {}",
+                        r.set_version,
+                        r.reissue,
+                        crate::pre(&case_id, 8),
+                        case::MAX_OMISSION_REISSUES
+                    ));
                     continue;
+                }
+                if let Some(h) = rosters.get(case_id) {
+                    if h.set_version > r.set_version {
+                        continue;
+                    }
+                    if h.set_version == r.set_version
+                        && (cosigned.contains(case_id) || r.reissue <= h.reissue)
+                    {
+                        continue;
+                    }
+                }
+                if r.set_version > 0 && !r.dropped_faults.is_empty() && rosters.get(case_id).is_none() {
+                    later!();
+                }
+                let mut new_proven_faults: std::collections::HashSet<String> = std::collections::HashSet::new();
+                if r.set_version > 0 && !r.dropped_faults.is_empty() {
+                    let silent_timeout = secs(crate::slow(120));
+                    let known_faults = seat_faults.get(case_id);
+                    let mut fault_err = None;
+                    let mut deferred_prev = false;
+                    for proof in &r.dropped_faults {
+                        if known_faults.is_some_and(|fs| fs.contains(proof.seat())) {
+                            continue;
+                        }
+                        let Some(prev) = prev_rosters
+                            .get(&(case_id.clone(), proof.set_version()))
+                            .or_else(|| rosters.get(case_id).filter(|pr| pr.set_version == proof.set_version()))
+                        else {
+                            deferred_prev = true;
+                            break;
+                        };
+                        let confirmed_at = roster_confirmed_at
+                            .get(&(case_id.clone(), prev.set_version))
+                            .copied();
+                        let silent_ok = |seat_pk: &str| -> bool {
+                            let has_n = sig_nonces_seen.contains_key(&(case_id.clone(), prev.set_version, seat_pk.to_string()));
+                            let has_p = sig_partials_seen.contains_key(&(case_id.clone(), prev.set_version, seat_pk.to_string()));
+                            if has_n && has_p {
+                                return false;
+                            }
+                            confirmed_at.is_some_and(|t| t.elapsed() >= silent_timeout)
+                        };
+                        match case::verify_signing_fault_proof(a, prev, proof, &silent_ok) {
+                            Ok(pk) => {
+                                new_proven_faults.insert(pk);
+                            }
+                            Err(e) => {
+                                fault_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if deferred_prev {
+                        later!();
+                    }
+                    if let Some(e) = fault_err {
+                        n.log(&format!(
+                            "roster v{} reissue {} for {} refused (fault proof): {e}",
+                            r.set_version,
+                            r.reissue,
+                            crate::pre(&case_id, 8)
+                        ));
+                        continue;
+                    }
                 }
                 let roster_seen = *roster_first_seen_at
                     .entry((case_id.clone(), r.set_version))
                     .or_insert_with(Instant::now);
                 // once the incident is co-signed, the set is fixed unless the prior incident tx is
                 // still unconfirmed (confirmations == 0), set_version <= 3, and every removed seat
-                // explicitly signed a timely Msg::Release (§5.2, PR #48)
+                // explicitly signed a timely Msg::Release or has a verified fault proof (§5.2, PR #48)
                 let was_replacement = cosigned.contains(case_id);
                 if was_replacement {
                     let prev = rosters.get(case_id);
@@ -2616,14 +2742,17 @@ fn pool_member(mut n: Node) -> i32 {
                         .map(|pr| n.rpc.confirmations(&pr.incident_txid) == 0)
                         .unwrap_or(false);
                     let rel = seat_releases.get(case_id);
+                    let prior_faults = seat_faults.get(case_id);
                     let all_non_released_kept = prev.is_some_and(|pr| {
                         pr.seats.iter().all(|seat| {
                             r.seats.contains(seat)
                                 || rel.is_some_and(|rs| rs.contains(seat))
+                                || new_proven_faults.contains(seat)
+                                || prior_faults.is_some_and(|fs| fs.contains(seat))
                         })
                     });
                     let changed = prev.is_some_and(|pr| r.seats != pr.seats);
-                    if prev_unconfirmed && r.set_version <= 3 && changed && !all_non_released_kept && dropped_releases.is_empty() {
+                    if prev_unconfirmed && r.set_version <= 3 && changed && !all_non_released_kept && dropped_releases.is_empty() && r.dropped_faults.is_empty() {
                         // Backstop for callers without attached proofs: park briefly in case Release is in flight
                         later!();
                     }
@@ -2631,7 +2760,7 @@ fn pool_member(mut n: Node) -> i32 {
                         prev_unconfirmed && r.set_version <= 3 && all_non_released_kept && changed;
                     if !safe_replacement {
                         n.log(&format!(
-                            "roster v{} for {} refused: the incident is already co-signed (prior unconfirmed {}, version ok {}, seats changed {}, every dropped seat released {}; {} release proof(s) attached, {} release(s) known)",
+                            "roster v{} for {} refused: the incident is already co-signed (prior unconfirmed {}, version ok {}, seats changed {}, every dropped seat released/faulted {}; {} release proof(s), {} fault proof(s), {} release(s) known)",
                             r.set_version,
                             crate::pre(&case_id, 8),
                             prev_unconfirmed,
@@ -2639,6 +2768,7 @@ fn pool_member(mut n: Node) -> i32 {
                             changed,
                             all_non_released_kept,
                             dropped_releases.len(),
+                            r.dropped_faults.len(),
                             rel.map(|x| x.len()).unwrap_or(0)
                         ));
                         continue;
@@ -2725,16 +2855,24 @@ fn pool_member(mut n: Node) -> i32 {
                     let window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first_acc| {
                         (first_acc + stretch).checked_sub(slack).unwrap_or(first_acc)
                     });
-                    let roster_cutoff = roster_seen.checked_sub(slack).unwrap_or(roster_seen);
-                    let in_window_cutoff = match window_cutoff {
-                        Some(wc) => Some(wc.min(roster_cutoff)),
-                        None => Some(roster_cutoff),
-                    };
 
-                    let empty_rel = std::collections::HashSet::new();
-                    let rel_set = seat_releases.get(case_id).unwrap_or(&empty_rel);
+                    let mut effective_rel: std::collections::HashSet<String> = seat_releases
+                        .get(case_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(fs) = seat_faults.get(case_id) {
+                        effective_rel.extend(fs.iter().cloned());
+                    }
+                    effective_rel.extend(new_proven_faults.iter().cloned());
+
                     let tip_h = n.tip();
-                    let is_busy = |bond_s: &str| -> bool {
+                    let min_bond_sats = case::exposure_bond(a, crate::sats(BOND_FLOOR));
+                    let fall_margin = fallback_blocks() / 2;
+                    let me_pk = n.me();
+                    let pool_n = m.view.identities().len();
+                    let empty_seen = HashMap::new();
+                    let seen_map = seen.unwrap_or(&empty_seen);
+                    let check_busy_with = |rpc: &crate::chain::Rpc, bond_s: &str| -> bool {
                         let mine_root = OutPoint::from_str(bond_s).ok().map(|op| rc.root_of(&op));
                         accepted.iter().any(|(other, m)| {
                             other != case_id
@@ -2742,7 +2880,7 @@ fn pool_member(mut n: Node) -> i32 {
                                 && (!done.contains(other)
                                     || (ruled_at.get(other).is_some_and(|h| tip_h <= h + TAKE_BLOCKS)
                                         && due_arb.get(other).is_some_and(|l| {
-                                            l.iter().any(|x| n.rpc.confirmations(&x.0) == 0)
+                                            l.iter().any(|x| rpc.confirmations(&x.0) == 0)
                                         })))
                                 && m.values().any(|x| {
                                     x.bond == bond_s
@@ -2751,39 +2889,145 @@ fn pool_member(mut n: Node) -> i32 {
                                 })
                         })
                     };
-                    let utxo_lookup = |op: &OutPoint| -> Option<bitcoin::TxOut> {
+                    let check_utxo_with = |rpc: &crate::chain::Rpc, op: &OutPoint| -> Option<bitcoin::TxOut> {
                         if rc.is_frozen(op) {
                             return None;
                         }
                         if rc.is_relock_output(op) {
-                            return n.rpc.confirmed_utxo(op).map(|x| x.0);
+                            return rpc.confirmed_utxo(op).map(|x| x.0);
                         }
-                        n.rpc.utxo(op)
+                        rpc.utxo(op)
                     };
+                    let local_witnessed = {
+                        let utxo_w = |op: &OutPoint| check_utxo_with(&n.rpc, op);
+                        let busy_w = |b: &str| check_busy_with(&n.rpc, b);
+                        case::locally_witnessed_accepts(
+                            a,
+                            acc,
+                            seen_map,
+                            roster_seen,
+                            window_cutoff,
+                            slack,
+                            &pool_standings,
+                            &effective_rel,
+                            &twofa_keys,
+                            &utxo_w,
+                            &busy_w,
+                            pool_h,
+                            min_bond_sats,
+                            fall_margin,
+                        )
+                    };
+                    if witness_published.insert((case_id.clone(), r.set_version)) {
+                        let wset: std::collections::HashSet<String> = local_witnessed.iter().cloned().collect();
+                        accept_witnesses
+                            .entry((case_id.clone(), r.set_version))
+                            .or_default()
+                            .insert(me_pk.clone(), wset);
+                        n.send_case(
+                            case_id,
+                            &[],
+                            Msg::AcceptWitness {
+                                case_id: case_id.clone(),
+                                set_version: r.set_version,
+                                witnessed: local_witnessed.clone(),
+                            },
+                            false,
+                        );
+                    }
+                    let majority = pool_n / 2 + 1;
+                    let empty_witnesses: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+                    let wmap = accept_witnesses
+                        .get(&(case_id.clone(), r.set_version))
+                        .unwrap_or(&empty_witnesses);
+                    let any_omitted = local_witnessed.iter().any(|pk| !r.candidates.contains(pk))
+                        || wmap.values().any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)));
+                    if any_omitted && wmap.len() < majority && roster_seen.elapsed() < Duration::from_secs(5) {
+                        later!();
+                    }
+
+                    let empty_flagged: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let prev_flagged = flagged_omissions
+                        .get(&(case_id.clone(), r.set_version))
+                        .unwrap_or(&empty_flagged);
+                    let is_busy = |bond_s: &str| check_busy_with(&n.rpc, bond_s);
+                    let utxo_lookup = |op: &OutPoint| check_utxo_with(&n.rpc, op);
                     let rank_ctx = case::RosterRankingCtx {
                         alerted: a,
                         roster: &r,
                         prev_roster: rosters.get(case_id),
                         accepts: acc,
                         standings: &pool_standings,
-                        released: rel_set,
+                        released: &effective_rel,
                         twofa_keys: &twofa_keys,
                         utxo: &utxo_lookup,
                         is_bond_busy: &is_busy,
                         check_height: pool_h,
-                        min_bond: case::exposure_bond(a, crate::sats(BOND_FLOOR)),
-                        fallback_margin: fallback_blocks() / 2,
+                        min_bond: min_bond_sats,
+                        fallback_margin: fall_margin,
                         test_labor_pk: pool_test_labor_pk.as_deref(),
-                        accept_seen_at: seen,
-                        in_window_cutoff,
+                        omission_witness: Some(case::OmissionWitness {
+                            member_witnesses: wmap,
+                            pool_size: pool_n,
+                            previously_flagged: prev_flagged,
+                        }),
                     };
-                    if let Err(e) = case::verify_roster_ranking(&rank_ctx) {
-                        n.log(&format!(
-                            "roster v{} for {} refused: {e}",
-                            r.set_version,
-                            crate::pre(&case_id, 8)
-                        ));
-                        continue;
+                    match case::verify_roster_ranking(&rank_ctx) {
+                        Err(case::RankingError::Omission { missing, detail }) => {
+                            n.log(&format!(
+                                "roster v{} reissue {} for {} refused: {detail}",
+                                r.set_version,
+                                r.reissue,
+                                crate::pre(&case_id, 8)
+                            ));
+                            flagged_omissions
+                                .entry((case_id.clone(), r.set_version))
+                                .or_default()
+                                .extend(missing.iter().cloned());
+                            if omission_sent.insert((case_id.clone(), r.set_version, r.reissue)) {
+                                let raw_map = accepted_raw.get(case_id);
+                                let mut missing_accepts = Vec::new();
+                                for pk in &missing {
+                                    if let Some(raw) = raw_map.and_then(|rm| rm.get(pk)) {
+                                        missing_accepts.push(wire::b64(raw));
+                                    }
+                                }
+                                n.send_case(
+                                    case_id,
+                                    std::slice::from_ref(&a.caller),
+                                    Msg::RosterOmission {
+                                        case_id: case_id.clone(),
+                                        set_version: r.set_version,
+                                        reissue: r.reissue,
+                                        roster_digest: hex::encode(case::roster_digest(a, &r)),
+                                        missing,
+                                        missing_accepts,
+                                    },
+                                    false,
+                                );
+                            }
+                            continue;
+                        }
+                        Err(case::RankingError::Invalid(e)) => {
+                            n.log(&format!(
+                                "roster v{} reissue {} for {} refused: {e}",
+                                r.set_version,
+                                r.reissue,
+                                crate::pre(&case_id, 8)
+                            ));
+                            continue;
+                        }
+                        Ok(ok) => {
+                            if !ok.waived_omissions.is_empty() {
+                                n.log(&format!(
+                                    "roster v{} reissue {} for {} waived unflagged late omissions {:?} (review signal)",
+                                    r.set_version,
+                                    r.reissue,
+                                    crate::pre(&case_id, 8),
+                                    ok.waived_omissions
+                                ));
+                            }
+                        }
                     }
                 }
                 // the roster must use the nonces this member reserved for the case
@@ -2851,13 +3095,22 @@ fn pool_member(mut n: Node) -> i32 {
                 let ack = Msg::RosterAck {
                     case_id: case_id.clone(),
                     set_version: r.set_version,
+                    reissue: r.reissue,
                     bound: hex::encode(case::bound_id(a, &r)),
                 };
+                if !new_proven_faults.is_empty() {
+                    seat_faults
+                        .entry(case_id.clone())
+                        .or_default()
+                        .extend(new_proven_faults);
+                }
                 if was_replacement {
                     cosigned.remove(case_id);
                 }
                 let seats = r.seats.clone();
                 roster_at.insert(case_id.clone(), n.rpc.height());
+                roster_confirmed_at.insert((case_id.clone(), r.set_version), Instant::now());
+                prev_rosters.insert((case_id.clone(), r.set_version), r.clone());
                 rosters.insert(case_id.clone(), r);
                 n.send_case(case_id, &seats, ack, false);
             }
@@ -4671,33 +4924,170 @@ fn archivist(mut n: Node) -> i32 {
 
 // =================================================================== shared by the signers
 
+fn event_raw_bytes(cid: &str, ck: Option<[u8; 32]>, ev: &crate::nostr::Event) -> Vec<u8> {
+    let Some(raw) = wire::unb64(&ev.content) else {
+        return vec![];
+    };
+    if ev.tag("enc") == Some("1") {
+        ck.and_then(|k| wire::decrypt(&k, cid.as_bytes(), &raw))
+            .unwrap_or_default()
+    } else {
+        raw
+    }
+}
+
+enum WaitRosterResult {
+    Confirmed(usize),
+    Superseded((Rostered, Vec<u8>)),
+    Timeout(String),
+}
+
 /// Runs both signing rounds for this signer over the relays and completes the set.
-/// Returns the set, or Err naming the signer whose partial signature failed.
-/// Waits until a threshold of the pool's members has confirmed this exact roster (RosterAck with its
-/// set-bound case id): they checked every seat's acceptance and bond, the refund height and their own
-/// nonces, and will attest only under it. Nobody signs a set the pool has not confirmed.
-fn wait_roster_acks(n: &mut Node, view: &pool::PoolView, a: &Alerted, r: &Rostered) -> Result<usize, String> {
+/// Returns the set, or a `SignSetError` carrying any provable fault evidence for the caller.
+/// Waits until a threshold of the pool's members has confirmed this exact roster (`RosterAck` with
+/// `set_version`, `reissue`, and `bound`), OR returns early if the caller publishes a superseding roster.
+fn wait_roster_acks(n: &mut Node, view: &pool::PoolView, a: &Alerted, r: &Rostered) -> WaitRosterResult {
     let want = hex::encode(case::bound_id(a, r));
     let ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
-    let (c, v) = (a.case_hex.clone(), r.set_version);
-    let mut from = std::collections::HashSet::new();
+    let (c, v, ri) = (a.case_hex.clone(), r.set_version, r.reissue);
+    let mut acks = std::collections::HashSet::new();
+    let mut superseded: Option<(Rostered, Vec<u8>)> = None;
+    let t = view.t;
     let got = n.collect(
         secs(crate::slow(60)),
-        |env, _| match &env.msg {
-            Msg::RosterAck { case_id, set_version, bound }
-                if *case_id == c && *set_version == v && *bound == want && ids.contains(&env.sender) =>
+        |env, ev| match &env.msg {
+            Msg::RosterAck { case_id, set_version, reissue, bound }
+                if *case_id == c && *set_version == v && *reissue == ri && *bound == want && ids.contains(&env.sender) =>
             {
-                from.insert(env.sender.clone()).then_some(())
+                acks.insert(env.sender.clone()).then_some(true)
+            }
+            Msg::Roster { case_id, set_version, reissue, .. }
+                if env.sender == a.caller
+                    && *case_id == c
+                    && (*set_version > v || (*set_version == v && *reissue > ri)) =>
+            {
+                if superseded.is_none() {
+                    if let Some(nr) = Rostered::from_msg(&env.msg) {
+                        let raw = wire::unb64(&ev.content)
+                            .and_then(|raw| {
+                                if ev.tag("enc") == Some("1") {
+                                    None
+                                } else {
+                                    Some(raw)
+                                }
+                            })
+                            .unwrap_or_default();
+                        superseded = Some((nr, raw));
+                        return Some(false);
+                    }
+                }
+                None
             }
             _ => None,
         },
-        |x| x.len() >= view.t,
+        |items| items.contains(&false) || items.iter().filter(|x| **x).count() >= t,
     );
-    if got.len() >= view.t {
-        Ok(got.len())
-    } else {
-        Err(format!("{} of {} pool members confirmed the roster", got.len(), view.t))
+    if let Some(pair) = superseded {
+        return WaitRosterResult::Superseded(pair);
     }
+    let count = got.into_iter().filter(|x| *x).count();
+    if count >= view.t {
+        WaitRosterResult::Confirmed(count)
+    } else {
+        WaitRosterResult::Timeout(format!("{count} of {} pool members confirmed the roster", view.t))
+    }
+}
+
+enum CallerRosterWait {
+    Confirmed(usize),
+    Omission { missing_accepts: Vec<String> },
+    Timeout(String),
+}
+
+fn wait_caller_roster_acks(
+    n: &mut Node,
+    view: &pool::PoolView,
+    a: &Alerted,
+    r: &Rostered,
+) -> CallerRosterWait {
+    let want = hex::encode(case::bound_id(a, r));
+    let want_digest = hex::encode(case::roster_digest(a, r));
+    let ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
+    let (c, v, ri) = (a.case_hex.clone(), r.set_version, r.reissue);
+    let mut acks = std::collections::HashSet::new();
+    let mut omission_senders = std::collections::HashSet::new();
+    let mut missing_accepts: Vec<String> = Vec::new();
+    let mut first_omission_at: Option<Instant> = None;
+    let quorum_impossible_nacks = ids.len().saturating_sub(view.t) + 1;
+    let deadline = Instant::now() + secs(crate::slow(60));
+    loop {
+        if acks.len() >= view.t {
+            return CallerRosterWait::Confirmed(acks.len());
+        }
+        if omission_senders.len() >= quorum_impossible_nacks && !missing_accepts.is_empty() {
+            return CallerRosterWait::Omission { missing_accepts };
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if let Some(t_om) = first_omission_at {
+            if t_om.elapsed() >= Duration::from_secs(3) && !missing_accepts.is_empty() {
+                return CallerRosterWait::Omission { missing_accepts };
+            }
+        }
+        let step_wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(400));
+        let got = n.wait(step_wait, |env, _| {
+            if !ids.contains(&env.sender) {
+                return None;
+            }
+            match &env.msg {
+                Msg::RosterAck { case_id, set_version, reissue, bound }
+                    if *case_id == c && *set_version == v && *reissue == ri && *bound == want =>
+                {
+                    Some((true, env.sender.clone(), vec![]))
+                }
+                Msg::RosterOmission { case_id, set_version, reissue, roster_digest, missing_accepts, .. }
+                    if *case_id == c && *set_version == v && *reissue == ri && *roster_digest == want_digest =>
+                {
+                    Some((false, env.sender.clone(), missing_accepts.clone()))
+                }
+                _ => None,
+            }
+        });
+        if let Some((is_ack, sender, accs)) = got {
+            if is_ack {
+                acks.insert(sender);
+            } else {
+                omission_senders.insert(sender);
+                if first_omission_at.is_none() {
+                    first_omission_at = Some(Instant::now());
+                }
+                for a_b64 in accs {
+                    if !missing_accepts.contains(&a_b64) {
+                        missing_accepts.push(a_b64);
+                    }
+                }
+            }
+        }
+    }
+    if !missing_accepts.is_empty() {
+        CallerRosterWait::Omission { missing_accepts }
+    } else {
+        CallerRosterWait::Timeout(format!(
+            "{} of {} pool members confirmed the roster",
+            acks.len(),
+            view.t
+        ))
+    }
+}
+
+struct SignSetError {
+    message: String,
+    signer_idx: Option<usize>,
+    fault: Option<wire::SigningFaultProof>,
 }
 
 fn sign_set(
@@ -4707,7 +5097,12 @@ fn sign_set(
     my_index: usize,
     sk: &Scalar,
     corrupt: bool,
-) -> Result<bitaid_core::presign::IncidentSet, String> {
+) -> Result<bitaid_core::presign::IncidentSet, SignSetError> {
+    let err_plain = |msg: String| SignSetError {
+        message: msg,
+        signer_idx: None,
+        fault: None,
+    };
     let mut set = case::build_set(a, r);
     let parties: Vec<String> = std::iter::once(a.caller.clone())
         .chain(r.seats.iter().cloned())
@@ -4734,9 +5129,10 @@ fn sign_set(
         true,
     );
     let p2 = parties.clone();
+    let sign_ck = n.case_keys.get(&c).copied();
     let got = n.collect(
         secs(120),
-        |env, _| match &env.msg {
+        |env, ev| match &env.msg {
             Msg::SigNonces {
                 case_id,
                 set_version,
@@ -4750,28 +5146,49 @@ fn sign_set(
                     .iter()
                     .map(|h| PubNonce::from_bytes(&hex::decode(h).ok()?).ok())
                     .collect();
-                Some((*signer as usize, pn?))
+                let raw = event_raw_bytes(&c, sign_ck, ev);
+                Some((*signer as usize, pn?, raw))
             }
             _ => None,
         },
-        // one message per signer counts: a signer sending several cannot fill the round in
-        // another's place (review finding: a duplicate flood framed an honest signer as silent)
         |v| v.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len() >= nsig,
     );
-    let mut all_nonces: Vec<Option<Vec<PubNonce>>> = vec![None; nsig];
-    for (i, pn) in got {
-        // two different nonce sets from one signer: the signer is at fault, signed by itself
-        if all_nonces[i].as_ref().is_some_and(|x| *x != pn) {
-            return Err(format!("signer {i}: two different nonce sets"));
+    let mut all_nonces: Vec<Option<(Vec<PubNonce>, Vec<u8>)>> = vec![None; nsig];
+    for (i, pn, raw) in got {
+        if let Some((prev_pn, prev_raw)) = &all_nonces[i] {
+            if *prev_pn != pn {
+                return Err(SignSetError {
+                    message: format!("signer {i}: two different nonce sets"),
+                    signer_idx: Some(i),
+                    fault: Some(wire::SigningFaultProof::NonceEquivocation {
+                        seat: parties[i].clone(),
+                        set_version: v,
+                        first: wire::b64(prev_raw),
+                        second: wire::b64(&raw),
+                    }),
+                });
+            }
         }
-        all_nonces[i] = Some(pn);
+        all_nonces[i] = Some((pn, raw));
     }
-    let all_nonces: Vec<Vec<PubNonce>> = all_nonces
-        .into_iter()
-        .enumerate()
-        .map(|(i, x)| x.ok_or(format!("signer {i}: no nonces")))
-        .collect::<Result<_, _>>()?;
-    let mut parts = set.round2(sk, &mut st, &all_nonces)?;
+    let mut nonce_vecs = Vec::with_capacity(nsig);
+    let mut nonce_raws = Vec::with_capacity(nsig);
+    for (i, item) in all_nonces.into_iter().enumerate() {
+        let Some((pn, raw)) = item else {
+            return Err(SignSetError {
+                message: format!("signer {i}: no nonces"),
+                signer_idx: Some(i),
+                fault: Some(wire::SigningFaultProof::SilentTimeout {
+                    seat: parties[i].clone(),
+                    set_version: v,
+                }),
+            });
+        };
+        nonce_vecs.push(pn);
+        nonce_raws.push(wire::b64(&raw));
+    }
+    let all_nonces = nonce_vecs;
+    let mut parts = set.round2(sk, &mut st, &all_nonces).map_err(err_plain)?;
     if corrupt {
         parts.swap(0, 1);
         n.log("sending corrupted partial signatures (test)");
@@ -4800,7 +5217,7 @@ fn sign_set(
     let p2 = parties.clone();
     let got = n.collect(
         secs(120),
-        |env, _| match &env.msg {
+        |env, ev| match &env.msg {
             Msg::SigPartials {
                 case_id,
                 set_version,
@@ -4815,7 +5232,8 @@ fn sign_set(
                     .iter()
                     .map(|h| MaybeScalar::from_slice(&hex::decode(h).ok()?).ok())
                     .collect();
-                Some((*signer as usize, ps?, seen.clone()))
+                let raw = event_raw_bytes(&c, sign_ck, ev);
+                Some((*signer as usize, ps?, seen.clone(), raw))
             }
             _ => None,
         },
@@ -4827,41 +5245,82 @@ fn sign_set(
     if got.iter().any(|x| !x.2.is_empty() && x.2 != my_view) {
         let until = Instant::now() + secs(60);
         loop {
-            let mut sets: HashMap<usize, Vec<String>> = HashMap::new();
+            let mut sets: HashMap<usize, Vec<(String, String)>> = HashMap::new();
             for e in &n.history {
                 if let Msg::SigNonces { case_id, set_version, signer, nonces } = &e.msg {
                     if *case_id == c && *set_version == v && p2.get(*signer as usize) == Some(&e.sender) {
                         let s = sets.entry(*signer as usize).or_default();
                         let k = nonces.concat();
-                        if !s.contains(&k) {
-                            s.push(k);
+                        if !s.iter().any(|(kk, _)| *kk == k) {
+                            let b64 = wire::b64(&wire::sign(&n.keys, e.height, e.msg.clone()));
+                            let _ = b64;
+                            s.push((k, String::new()));
                         }
                     }
                 }
             }
             if let Some((i, _)) = sets.iter().find(|x| x.1.len() > 1) {
-                return Err(format!("signer {i}: two different nonce sets"));
+                return Err(SignSetError {
+                    message: format!("signer {i}: two different nonce sets"),
+                    signer_idx: Some(*i),
+                    fault: None,
+                });
             }
             if Instant::now() >= until {
-                return Err("signers saw different nonces; no one's second set has arrived".into());
+                return Err(err_plain("signers saw different nonces; no one's second set has arrived".into()));
             }
             n.collect(Duration::from_secs(2), |_, _| None::<()>, |_| false);
         }
     }
-    let got: Vec<(usize, Vec<PartialSignature>)> = got.into_iter().map(|x| (x.0, x.1)).collect();
-    let mut all_parts: Vec<Option<Vec<PartialSignature>>> = vec![None; nsig];
-    for (i, p) in got {
-        if all_parts[i].as_ref().is_some_and(|x| *x != p) {
-            return Err(format!("signer {i}: two different partial signature sets"));
+    let mut all_parts: Vec<Option<(Vec<PartialSignature>, Vec<u8>)>> = vec![None; nsig];
+    for (i, p, _, raw) in got {
+        if let Some((prev_p, prev_raw)) = &all_parts[i] {
+            if *prev_p != p {
+                return Err(SignSetError {
+                    message: format!("signer {i}: two different partial signature sets"),
+                    signer_idx: Some(i),
+                    fault: Some(wire::SigningFaultProof::PartialEquivocation {
+                        seat: parties[i].clone(),
+                        set_version: v,
+                        first: wire::b64(prev_raw),
+                        second: wire::b64(&raw),
+                    }),
+                });
+            }
         }
-        all_parts[i] = Some(p);
+        all_parts[i] = Some((p, raw));
     }
-    let all_parts: Vec<Vec<PartialSignature>> = all_parts
-        .into_iter()
-        .enumerate()
-        .map(|(i, x)| x.ok_or(format!("signer {i}: no partial signatures")))
-        .collect::<Result<_, _>>()?;
-    set.finish(&all_nonces, &all_parts)?;
+    let mut part_vecs = Vec::with_capacity(nsig);
+    let mut part_raws = Vec::with_capacity(nsig);
+    for (i, item) in all_parts.into_iter().enumerate() {
+        let Some((ps, raw)) = item else {
+            return Err(SignSetError {
+                message: format!("signer {i}: no partial signatures"),
+                signer_idx: Some(i),
+                fault: Some(wire::SigningFaultProof::SilentTimeout {
+                    seat: parties[i].clone(),
+                    set_version: v,
+                }),
+            });
+        };
+        part_vecs.push(ps);
+        part_raws.push(wire::b64(&raw));
+    }
+    let all_parts = part_vecs;
+    if let Err(e) = set.finish(&all_nonces, &all_parts) {
+        let bad_j = (0..nsig).find(|&j| set.verify_signer_partials(j, &all_nonces, &all_parts[j]).is_err());
+        let fault = bad_j.map(|j| wire::SigningFaultProof::BadPartial {
+            seat: parties[j].clone(),
+            set_version: v,
+            sig_nonces: nonce_raws.clone(),
+            sig_partial: part_raws[j].clone(),
+        });
+        return Err(SignSetError {
+            message: e,
+            signer_idx: bad_j,
+            fault,
+        });
+    }
     n.log(&format!(
         "set v{v} complete: {} payouts + {} refunds, {} signers, {:.2} s",
         set.len(),
@@ -11261,6 +11720,9 @@ fn caller(mut n: Node) -> i32 {
         return n.summary();
     }
     let mut version = 0u32;
+    let mut reissue: u8 = 0;
+    let mut faulted_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fault_proofs: Vec<wire::SigningFaultProof> = Vec::new();
     let mut cosign_session = 1u32;
     // the caller's pot key: fresh for this case, never the scoped key (review finding 16)
     let pot_k = random_scalar();
@@ -11295,6 +11757,8 @@ fn caller(mut n: Node) -> i32 {
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
             candidates: committed_candidates.clone(),
+            reissue,
+            dropped_faults: fault_proofs.clone(),
         };
         r.incident_txid = case::incident_tx(&a, &r).compute_txid();
         let mut sealed: Vec<String> = r
@@ -11335,17 +11799,215 @@ fn caller(mut n: Node) -> i32 {
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
             candidates: committed_candidates.clone(),
+            reissue,
+            dropped_faults: fault_proofs.clone(),
         };
         r.sealed_keys = sealed;
         n.send_case(&c, &r.seats.clone(), msg, false);
         n.log(&format!(
-            "ROSTER v{version}: {} seat(s), incident {}",
+            "ROSTER v{version} (reissue {reissue}): {} seat(s), incident {}",
             r.seats.len(),
             &r.incident_txid.to_string()[..8]
         ));
-        if let Err(e) = wait_roster_acks(&mut n, &view, &a, &r) {
-            n.check("the pool confirmed the roster", false, &e);
-            return n.summary();
+        match wait_caller_roster_acks(&mut n, &view, &a, &r) {
+            CallerRosterWait::Confirmed(k) => {
+                n.log(&format!(
+                    "roster v{version} r{reissue} confirmed by {k} pool members"
+                ));
+            }
+            CallerRosterWait::Omission { missing_accepts } => {
+                if reissue >= case::MAX_OMISSION_REISSUES {
+                    n.check(
+                        "the pool confirmed the roster",
+                        false,
+                        "omission re-issue limit reached",
+                    );
+                    return n.summary();
+                }
+                let mut added_any = false;
+                let tip_h_now = n.tip();
+                for a_b64 in missing_accepts {
+                    let Some(raw) = wire::unb64(&a_b64) else { continue };
+                    let Ok(acc_env) = wire::verify(&raw) else { continue };
+                    let Msg::Accept {
+                        case_id,
+                        musig_key,
+                        bond,
+                        bond_scoped,
+                        bond_cold,
+                        bond_fallback,
+                        bond_scoped_keys,
+                        bond_scoped_threshold,
+                        payout_spk,
+                        claimed_eta_secs,
+                        offered_packages,
+                        ..
+                    } = acc_env.msg.clone()
+                    else {
+                        continue;
+                    };
+                    let who = acc_env.sender.clone();
+                    if case_id != c || accepts.iter().any(|x| x.0 == who) || accept_bonds.values().any(|b| b == &bond) {
+                        continue;
+                    }
+                    if crate::twofa::verify_envelope(&n.history, &acc_env, tip_h_now).is_err() {
+                        continue;
+                    }
+                    if !verify_bond(&n, &bond, &bond_scoped, &bond_scoped_keys, bond_scoped_threshold, &bond_cold, bond_fallback) {
+                        continue;
+                    }
+                    let Some(p) = point_from(&musig_key) else { continue };
+                    if bitcoin::ScriptBuf::from_hex(&payout_spk).is_err() {
+                        continue;
+                    }
+                    let bond_sats = OutPoint::from_str(&bond)
+                        .ok()
+                        .and_then(|op| n.rpc.output(&op))
+                        .map(|(v, _)| v)
+                        .unwrap_or(0);
+                    let accept_hash = {
+                        use bitcoin::hashes::Hash as _;
+                        hex::encode(bitcoin::hashes::sha256::Hash::hash(&raw).to_byte_array())
+                    };
+                    rank_meta.insert(who.clone(), (claimed_eta_secs, accept_hash, bond_sats));
+                    accept_bonds.insert(who.clone(), bond.clone());
+                    accept_packages.insert(who.clone(), offered_packages);
+                    if sealed_bonds.insert(bond.clone()) {
+                        if let Some(to) = wire::xonly(&who) {
+                            let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                            let s_place = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                            n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed: s_place }, false);
+                        }
+                    }
+                    if let Some(to) = wire::xonly(&who) {
+                        let s_ck = hex::encode(wire::seal(&n.keys, &to, format!("{c}/coord").as_bytes(), &coord_key));
+                        n.send_case(&c, std::slice::from_ref(&who), Msg::CoordKey { case_id: c.clone(), sealed: s_ck }, false);
+                    }
+                    for (uk, ub) in &pending_updates {
+                        send_update_to(&mut n, &who, uk, ub);
+                    }
+                    accepts.push((who, p, payout_spk));
+                    added_any = true;
+                }
+                if !added_any {
+                    n.check(
+                        "the pool confirmed the roster",
+                        false,
+                        "pool reported RosterOmission without any valid new Accept",
+                    );
+                    return n.summary();
+                }
+                let st_now = crate::seat_rank::replay_responder_standings(&n.history);
+                let h_now = light
+                    .as_ref()
+                    .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                    .unwrap_or_else(|| n.rpc.height());
+                let funded_sp1 = template
+                    .service_offer
+                    .as_ref()
+                    .and_then(|o| case::funded_sp1_packages(o).ok());
+                let build_cands = |exclude_pks: &[String], exclude_bonds: &std::collections::HashSet<String>| -> Vec<crate::seat_rank::SeatCandidate> {
+                    let raw_list: Vec<_> = accepts
+                        .iter()
+                        .filter(|(who, _, _)| {
+                            !released_pks.contains(who)
+                                && !faulted_pks.contains(who)
+                                && !exclude_pks.contains(who)
+                                && funded_sp1.as_ref().is_none_or(|funded| {
+                                    accept_packages
+                                        .get(who)
+                                        .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
+                                })
+                        })
+                        .filter_map(|(who, _, _)| {
+                            let (ls, clean) = match st_now.get(who) {
+                                Some((ls, st)) => match st.status_at(h_now) {
+                                    crate::seat_rank::StandingStatus::Suspended
+                                    | crate::seat_rank::StandingStatus::CooldownUntil(_) => return None,
+                                    _ => (*ls, st.is_clean_at(h_now)),
+                                },
+                                None => (0, true),
+                            };
+                            let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                            let (eta, ah, bond_sats) = rank_meta
+                                .get(who)
+                                .cloned()
+                                .unwrap_or_else(|| (0, who.clone(), 0));
+                            Some(crate::seat_rank::SeatCandidate {
+                                pubkey: who.clone(),
+                                labor_score: ls,
+                                clean_no_show: clean,
+                                claimed_eta_secs: eta,
+                                bond_sats,
+                                accept_hash: ah,
+                            })
+                        })
+                        .collect();
+                    case::dedup_bond_candidates(raw_list, &accept_bonds, exclude_bonds)
+                };
+                if version == 0 {
+                    let cands = build_cands(&[], &std::collections::HashSet::new());
+                    committed_candidates = cands.iter().map(|rc| rc.pubkey.clone()).collect();
+                    let next_pks = if let Some(ref offer) = template.service_offer {
+                        match case::select_sp1_seats(offer, &cands, &accept_bonds, &accept_packages) {
+                            Ok((pks, _)) => pks,
+                            Err(e) => {
+                                n.check("SP1 seat reservation succeeded", false, &e);
+                                return n.summary();
+                            }
+                        }
+                    } else {
+                        case::select_ordinary_seats(&cands, template.max_signers as usize)
+                    };
+                    seated = next_pks
+                        .iter()
+                        .filter_map(|pk| accepts.iter().find(|x| &x.0 == pk).cloned())
+                        .collect();
+                } else {
+                    let pinned: Vec<_> = seated
+                        .iter()
+                        .filter(|x| !released_pks.contains(&x.0) && !faulted_pks.contains(&x.0))
+                        .cloned()
+                        .collect();
+                    let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+                    let pinned_bonds: std::collections::HashSet<String> = pinned
+                        .iter()
+                        .filter_map(|p| accept_bonds.get(&p.0).cloned())
+                        .collect();
+                    let pool_cands = build_cands(&pinned_pks, &pinned_bonds);
+                    let mut next_cands = pinned_pks.clone();
+                    for rc in &pool_cands {
+                        if !next_cands.contains(&rc.pubkey) {
+                            next_cands.push(rc.pubkey.clone());
+                        }
+                    }
+                    committed_candidates = next_cands;
+                    let next_pks = if let Some(ref offer) = template.service_offer {
+                        case::select_sp1_replacement_seats(
+                            offer,
+                            &pinned_pks,
+                            &pool_cands,
+                            &accept_packages,
+                            template.max_signers as usize,
+                        )
+                        .unwrap_or(pinned_pks)
+                    } else {
+                        case::select_ordinary_replacement_seats(&pinned_pks, &pool_cands, template.max_signers as usize)
+                    };
+                    seated = next_pks
+                        .iter()
+                        .filter_map(|pk| accepts.iter().find(|x| &x.0 == pk).cloned())
+                        .collect();
+                }
+                reissue += 1;
+                cosign_session += 1;
+                n.log(&format!("re-issuing roster v{version} (reissue {reissue}) after pool RosterOmission"));
+                continue;
+            }
+            CallerRosterWait::Timeout(e) => {
+                n.check("the pool confirmed the roster", false, &e);
+                return n.summary();
+            }
         }
         if let Some(cl) = light.as_deref() {
             use crate::light_client::ChainSource;
@@ -11402,23 +12064,103 @@ fn caller(mut n: Node) -> i32 {
         }
         match sign_set(&mut n, &a, &r, 0, &pot_k, false) {
             Ok(s) => break (s, r),
-            Err(e) => {
-                n.log(&format!("set v{version} failed: {e}"));
-                let bad: Option<usize> = e
-                    .strip_prefix("signer ")
-                    .and_then(|x| x.split(':').next())
-                    .and_then(|x| x.parse().ok());
-                match bad {
+            Err(err) => {
+                n.log(&format!("set v{version} failed: {}", err.message));
+                match err.signer_idx {
                     Some(j) if j >= 1 && version < 3 => {
-                        n.check(&format!("signer {j} caught sending an invalid partial signature; its seat is given up and the set re-signed"), true, &e);
-                        seated.remove(j - 1);
+                        if err.message.contains("invalid partial signature") {
+                            n.check(&format!("signer {j} caught sending an invalid partial signature; its seat is given up and the set re-signed"), true, &err.message);
+                        } else {
+                            n.log(&format!("signer {j} dropped for provable fault ({}); re-rolling set", err.message));
+                        }
+                        let dropped = seated.remove(j - 1);
+                        faulted_pks.insert(dropped.0);
+                        if let Some(fp) = err.fault {
+                            fault_proofs.push(fp);
+                        }
+                        let pinned_pks: Vec<String> = seated.iter().map(|x| x.0.clone()).collect();
+                        let pinned_bonds: std::collections::HashSet<String> = seated
+                            .iter()
+                            .filter_map(|p| accept_bonds.get(&p.0).cloned())
+                            .collect();
+                        let st_now = crate::seat_rank::replay_responder_standings(&n.history);
+                        let h_now = light
+                            .as_ref()
+                            .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                            .unwrap_or_else(|| n.rpc.height());
+                        let funded_sp1 = template
+                            .service_offer
+                            .as_ref()
+                            .and_then(|o| case::funded_sp1_packages(o).ok());
+                        let raw_pool: Vec<_> = accepts
+                            .iter()
+                            .filter(|(who, _, _)| {
+                                !released_pks.contains(who)
+                                    && !faulted_pks.contains(who)
+                                    && !pinned_pks.contains(who)
+                                    && funded_sp1.as_ref().is_none_or(|funded| {
+                                        accept_packages
+                                            .get(who)
+                                            .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
+                                    })
+                            })
+                            .filter_map(|(who, _, _)| {
+                                let (ls, clean) = match st_now.get(who) {
+                                    Some((ls, st)) => match st.status_at(h_now) {
+                                        crate::seat_rank::StandingStatus::Suspended
+                                        | crate::seat_rank::StandingStatus::CooldownUntil(_) => return None,
+                                        _ => (*ls, st.is_clean_at(h_now)),
+                                    },
+                                    None => (0, true),
+                                };
+                                let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                                let (eta, ah, bond_sats) = rank_meta
+                                    .get(who)
+                                    .cloned()
+                                    .unwrap_or_else(|| (0, who.clone(), 0));
+                                Some(crate::seat_rank::SeatCandidate {
+                                    pubkey: who.clone(),
+                                    labor_score: ls,
+                                    clean_no_show: clean,
+                                    claimed_eta_secs: eta,
+                                    bond_sats,
+                                    accept_hash: ah,
+                                })
+                            })
+                            .collect();
+                        let pool_cands = case::dedup_bond_candidates(raw_pool, &accept_bonds, &pinned_bonds);
+                        let mut next_cands = pinned_pks.clone();
+                        for rc in &pool_cands {
+                            if !next_cands.contains(&rc.pubkey) {
+                                next_cands.push(rc.pubkey.clone());
+                            }
+                        }
+                        committed_candidates = next_cands;
+                        let next_pks = if let Some(ref offer) = template.service_offer {
+                            case::select_sp1_replacement_seats(
+                                offer,
+                                &pinned_pks,
+                                &pool_cands,
+                                &accept_packages,
+                                template.max_signers as usize,
+                            )
+                            .unwrap_or(pinned_pks)
+                        } else {
+                            case::select_ordinary_replacement_seats(&pinned_pks, &pool_cands, template.max_signers as usize)
+                        };
+                        seated = next_pks
+                            .iter()
+                            .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
+                            .collect();
                         version += 1;
+                        reissue = 0;
+                        cosign_session += 1;
                         if seated.is_empty() {
                             return n.summary();
                         }
                     }
                     _ => {
-                        n.check("pre-signed set completed", false, &e);
+                        n.check("pre-signed set completed", false, &err.message);
                         return n.summary();
                     }
                 }
@@ -11674,7 +12416,7 @@ fn caller(mut n: Node) -> i32 {
     // and fill open/reopened seats from standby/late accepts via rank_seats.
     let mut pinned: Vec<_> = seated
         .iter()
-        .filter(|x| !released_pks.contains(&x.0))
+        .filter(|x| !released_pks.contains(&x.0) && !faulted_pks.contains(&x.0))
         .cloned()
         .collect();
     let open_slots = max.saturating_sub(pinned.len());
@@ -11692,6 +12434,7 @@ fn caller(mut n: Node) -> i32 {
             .iter()
             .filter(|(who, _, _)| {
                 !released_pks.contains(who)
+                    && !faulted_pks.contains(who)
                     && !pinned.iter().any(|p| p.0 == *who)
                     && funded_sp1.as_ref().is_none_or(|funded| {
                         accept_packages
@@ -11763,6 +12506,7 @@ fn caller(mut n: Node) -> i32 {
     }
     seated = pinned;
     version += 1;
+    reissue = 0;
     n.log(&format!(
         "pre-confirmation roster replacement v{version}: {} seat(s) (re-signing & replacing unconfirmed incident tx)",
         seated.len()
@@ -13327,17 +14071,6 @@ fn responder(mut n: Node) -> i32 {
     let mut scene_key: Option<[u8; 32]>;
     let mut saw_standby = false;
     let roster_case_key = n.case_keys.get(&c).copied();
-    let event_raw_bytes = |cid: &str, ck: Option<[u8; 32]>, ev: &crate::nostr::Event| -> Vec<u8> {
-        let Some(raw) = wire::unb64(&ev.content) else {
-            return vec![];
-        };
-        if ev.tag("enc") == Some("1") {
-            ck.and_then(|k| wire::decrypt(&k, cid.as_bytes(), &raw))
-                .unwrap_or_default()
-        } else {
-            raw
-        }
-    };
     let mut pending_roster: Option<(Rostered, Vec<u8>)> = None;
     let (set, r, my_seat, inc) = loop {
         // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
@@ -13451,8 +14184,8 @@ fn responder(mut n: Node) -> i32 {
             return n.summary();
         }
         match wait_roster_acks(&mut n, &view, &a, &r) {
-            Ok(k) => {
-                n.log(&format!("roster v{} confirmed by {k} pool members", r.set_version));
+            WaitRosterResult::Confirmed(k) => {
+                n.log(&format!("roster v{} r{} confirmed by {k} pool members", r.set_version, r.reissue));
                 // Start the live coord + scene channel pump immediately at roster confirmation
                 // (do not wait ~70 s for the incident tx to confirm on chain), so nearby responders
                 // can stream `"pos"`, verify Q5 on-scene, and exchange chat/stills right away.
@@ -13495,8 +14228,16 @@ fn responder(mut n: Node) -> i32 {
                 }
                 n.pump_active_channel();
             }
-            Err(e) => {
-                n.log(&format!("roster v{} not confirmed: {e}; waiting for another", r.set_version));
+            WaitRosterResult::Superseded((new_r, new_raw)) => {
+                n.log(&format!(
+                    "roster v{} r{} superseded by v{} r{}; switching",
+                    r.set_version, r.reissue, new_r.set_version, new_r.reissue
+                ));
+                pending_roster = Some((new_r, new_raw));
+                continue;
+            }
+            WaitRosterResult::Timeout(e) => {
+                n.log(&format!("roster v{} r{} not confirmed: {e}; waiting for another", r.set_version, r.reissue));
                 continue;
             }
         }
@@ -13668,10 +14409,10 @@ fn responder(mut n: Node) -> i32 {
         }
         let s = match sign_set(&mut n, &a, &r, seat + 1, &sk, corrupt) {
             Ok(s) => s,
-            Err(e) => {
+            Err(err) => {
                 n.log(&format!(
-                    "set v{} failed: {e}; waiting for a re-roll",
-                    r.set_version
+                    "set v{} failed: {}; waiting for a re-roll",
+                    r.set_version, err.message
                 ));
                 continue;
             }

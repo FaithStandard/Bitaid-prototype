@@ -908,6 +908,8 @@ mod tests {
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
             candidates: vec![],
+            reissue: 0,
+            dropped_faults: vec![],
         };
         let ballot_case1 = Ballot {
             acts: vec![
@@ -1070,6 +1072,8 @@ mod tests {
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
             candidates: vec![],
+            reissue: 0,
+            dropped_faults: vec![],
         };
         // Case 1: 1 Intervener + 2 Documenters at 70% -> 7/10 and 3/20 (0.15, never 10%-rounded),
         // with genuine failed intervention attempt (outcome_achieved: false, Q4=True).
@@ -1230,6 +1234,8 @@ mod tests {
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
             candidates: vec![],
+            reissue: 0,
+            dropped_faults: vec![],
         };
         let h = vec![
             env(10, "c", mk_alert("win1")),

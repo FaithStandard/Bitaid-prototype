@@ -379,6 +379,8 @@ fn setup_2of2_case(
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
         candidates: vec![],
+        reissue: 0,
+        dropped_faults: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -400,6 +402,8 @@ fn setup_2of2_case(
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
         candidates: vec![],
+        reissue: 0,
+        dropped_faults: vec![],
     };
     let roster_raw = wire::sign(caller_kp, h_funded, roster_msg.clone());
     let roster_env = wire::verify(&roster_raw).unwrap();

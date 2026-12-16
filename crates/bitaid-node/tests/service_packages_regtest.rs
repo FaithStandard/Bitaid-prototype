@@ -412,6 +412,8 @@ fn m3_two_package_medical_and_transport_single_source() {
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
             candidates: vec![],
+            reissue: 0,
+            dropped_faults: vec![],
         };
         let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
         let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -1202,15 +1204,18 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
         candidates: cands_all.clone(),
+        reissue: 0,
+        dropped_faults: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
     rostered.incident_txid = inc_tx.compute_txid();
 
-    let t0 = Instant::now();
-    let seen_at: std::collections::HashMap<String, Instant> =
-        cands_all.iter().map(|pk| (pk.clone(), t0)).collect();
-    let cutoff = t0 + Duration::from_secs(5);
+    let member_witnesses: std::collections::HashMap<String, std::collections::HashSet<String>> = ["m0", "m1", "m2"]
+        .into_iter()
+        .map(|m| (m.to_string(), cands_all.iter().cloned().collect()))
+        .collect();
+    let no_flagged = std::collections::HashSet::new();
     let empty_standings = std::collections::HashMap::new();
     let empty_rel = std::collections::HashSet::new();
     let empty_2fa = std::collections::HashMap::new();
@@ -1231,8 +1236,11 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
     .expect("canonical ranked SP1 roster accepted");
 
@@ -1253,12 +1261,15 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
     .is_err());
 
-    // Omitting pre-cutoff r0 rejected
+    // Omitting majority-witnessed r0 rejected
     let mut rostered_omit = rostered_acc;
     rostered_omit.candidates = vec![h32(&r2), h32(&r1)];
     assert!(case::verify_roster_ranking(&case::RosterRankingCtx {
@@ -1275,8 +1286,11 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
     .is_err());
 

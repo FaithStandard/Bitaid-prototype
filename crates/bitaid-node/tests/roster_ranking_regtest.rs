@@ -314,13 +314,17 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
             candidates: cands,
+            reissue: 0,
+            dropped_faults: vec![],
         };
         Rostered::from_msg(&msg).unwrap()
     };
 
-    let t0 = Instant::now();
-    let seen_at: HashMap<String, Instant> = cands_all.iter().map(|pk| (pk.clone(), t0)).collect();
-    let cutoff = t0 + Duration::from_secs(5);
+    let member_witnesses: HashMap<String, HashSet<String>> = ["m0", "m1", "m2"]
+        .into_iter()
+        .map(|m| (m.to_string(), cands_all.iter().cloned().collect()))
+        .collect();
+    let no_flagged = HashSet::new();
     let empty_standings = HashMap::new();
     let empty_rel = HashSet::new();
     let empty_2fa = HashMap::new();
@@ -343,8 +347,11 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
     .expect("canonical ordinary roster passes");
 
@@ -364,13 +371,17 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(bad_err.contains("ordinary roster seats"), "{bad_err}");
 
-    // 3. Omitting pre-cutoff r0 rejected
+    // 3. Omitting majority-witnessed r0 rejected
     let r_omit = mk_rostered(
         0,
         vec![h32(&r1), h32(&r2)],
@@ -392,10 +403,14 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(omit_err.contains("omitted"), "{omit_err}");
 
     // 4. Busy candidate bond in candidates rejected
@@ -414,10 +429,14 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(busy_err.contains("busy bond"), "{busy_err}");
 
     // 5. After r0 releases, canonical replacement [r1, r2] passes
@@ -444,8 +463,223 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         min_bond: case::exposure_bond(&alerted, 1_000_000),
         fallback_margin: 100,
         test_labor_pk: None,
-        accept_seen_at: Some(&seen_at),
-        in_window_cutoff: Some(cutoff),
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
     })
     .expect("canonical ordinary replacement passes");
+
+    // 6. 15s arrival margin: r0 arrived 16s before roster (witnessed), r1 arrived 6s before roster (ignored)
+    let t_roster = Instant::now();
+    let seen_margin: HashMap<String, Instant> = [
+        (h32(&r0), t_roster - Duration::from_secs(16)),
+        (h32(&r1), t_roster - Duration::from_secs(6)),
+    ]
+    .into();
+    let local_w = case::locally_witnessed_accepts(
+        &alerted,
+        &acc_map,
+        &seen_margin,
+        t_roster,
+        Some(t_roster),
+        Duration::from_secs(5),
+        &empty_standings,
+        &empty_rel,
+        &empty_2fa,
+        &utxo_rpc,
+        &busy_none,
+        rt.rpc.height(),
+        case::exposure_bond(&alerted, 1_000_000),
+        100,
+    );
+    assert_eq!(local_w, vec![h32(&r0)]);
+
+    // 7. Single-member witness never blocks; majority witness blocks reissue 0 and dummy reissues 1..=2
+    let w_single: HashMap<String, HashSet<String>> = [(
+        "m0".to_string(),
+        [h32(&r0), h32(&r1), h32(&r2)].into_iter().collect(),
+    )]
+    .into();
+    case::verify_roster_ranking(&case::RosterRankingCtx {
+        alerted: &alerted,
+        roster: &r_omit,
+        prev_roster: None,
+        accepts: &acc_map,
+        standings: &empty_standings,
+        released: &empty_rel,
+        twofa_keys: &empty_2fa,
+        utxo: &utxo_rpc,
+        is_bond_busy: &busy_none,
+        check_height: rt.rpc.height(),
+        min_bond: case::exposure_bond(&alerted, 1_000_000),
+        fallback_margin: 100,
+        test_labor_pk: None,
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &w_single,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
+    })
+    .expect("single-member witness never refuses roster");
+
+    let flagged_r0: HashSet<String> = [h32(&r0)].into_iter().collect();
+    for dummy_re in [1u8, case::MAX_OMISSION_REISSUES] {
+        let mut r_dummy = r_omit.clone();
+        r_dummy.reissue = dummy_re;
+        let err = case::verify_roster_ranking(&case::RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_dummy,
+            prev_roster: None,
+            accepts: &acc_map,
+            standings: &empty_standings,
+            released: &empty_rel,
+            twofa_keys: &empty_2fa,
+            utxo: &utxo_rpc,
+            is_bond_busy: &busy_none,
+            check_height: rt.rpc.height(),
+            min_bond: case::exposure_bond(&alerted, 1_000_000),
+            fallback_margin: 100,
+            test_labor_pk: None,
+            omission_witness: Some(case::OmissionWitness {
+                member_witnesses: &member_witnesses,
+                pool_size: 4,
+                previously_flagged: &flagged_r0,
+            }),
+        })
+        .unwrap_err();
+        assert!(matches!(err, case::RankingError::Omission { ref missing, .. } if missing == &[h32(&r0)]));
+    }
+    let mut r_re1 = r_ok.clone();
+    r_re1.reissue = 1;
+    case::verify_roster_ranking(&case::RosterRankingCtx {
+        alerted: &alerted,
+        roster: &r_re1,
+        prev_roster: None,
+        accepts: &acc_map,
+        standings: &empty_standings,
+        released: &empty_rel,
+        twofa_keys: &empty_2fa,
+        utxo: &utxo_rpc,
+        is_bond_busy: &busy_none,
+        check_height: rt.rpc.height(),
+        min_bond: case::exposure_bond(&alerted, 1_000_000),
+        fallback_margin: 100,
+        test_labor_pk: None,
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &flagged_r0,
+        }),
+    })
+    .expect("reissue 1 including flagged r0 passes");
+
+    // 8. Provable BadPartial fault proof on live regtest bonds: real bad partial lets v1 drop saboteur,
+    //    while forged proof against honest r0 is refused
+    let sc = |k: &Keypair| musig2::secp::Scalar::from_slice(&k.secret_key().secret_bytes()).unwrap();
+    let set = case::build_set(&alerted, &r_ok);
+    let mut s0 = set.round1(&sc(&caller_m));
+    let mut s1 = set.round1(&sc(&r0_m));
+    let mut s2 = set.round1(&sc(&r1_m));
+    let all_n = vec![s0.pubnonces.clone(), s1.pubnonces.clone(), s2.pubnonces.clone()];
+    let signers_kp = [&caller, &r0, &r1];
+    let sig_nonces_b64: Vec<String> = (0..3)
+        .map(|i| {
+            let raw = wire::sign(
+                signers_kp[i],
+                h0,
+                Msg::SigNonces {
+                    case_id: cid.clone(),
+                    set_version: 0,
+                    signer: i as u8,
+                    nonces: all_n[i].iter().map(|p| hex::encode(p.serialize())).collect(),
+                },
+            );
+            wire::b64(&raw)
+        })
+        .collect();
+    let mut vb = Vec::new();
+    for n in all_n.iter().flatten() {
+        vb.extend(n.serialize());
+    }
+    let view_hex = {
+        use bitcoin::hashes::Hash as _;
+        hex::encode(bitcoin::hashes::sha256::Hash::hash(&vb).to_byte_array())
+    };
+    let _p0 = set.round2(&sc(&caller_m), &mut s0, &all_n).unwrap();
+    let p1 = set.round2(&sc(&r0_m), &mut s1, &all_n).unwrap();
+    let mut p2_bad = set.round2(&sc(&r1_m), &mut s2, &all_n).unwrap();
+    p2_bad.swap(0, 1);
+
+    let p2_bad_b64 = wire::b64(&wire::sign(
+        &r1,
+        h0,
+        Msg::SigPartials {
+            case_id: cid.clone(),
+            set_version: 0,
+            signer: 2,
+            partials: p2_bad.iter().map(|p| hex::encode(p.serialize())).collect(),
+            seen: view_hex.clone(),
+        },
+    ));
+    let p1_honest_b64 = wire::b64(&wire::sign(
+        &r0,
+        h0,
+        Msg::SigPartials {
+            case_id: cid.clone(),
+            set_version: 0,
+            signer: 1,
+            partials: p1.iter().map(|p| hex::encode(p.serialize())).collect(),
+            seen: view_hex,
+        },
+    ));
+    let bad_proof = wire::SigningFaultProof::BadPartial {
+        seat: h32(&r1),
+        set_version: 0,
+        sig_nonces: sig_nonces_b64.clone(),
+        sig_partial: p2_bad_b64,
+    };
+    assert_eq!(
+        case::verify_signing_fault_proof(&alerted, &r_ok, &bad_proof, &|_| false).unwrap(),
+        h32(&r1)
+    );
+    let forged = wire::SigningFaultProof::BadPartial {
+        seat: h32(&r0),
+        set_version: 0,
+        sig_nonces: sig_nonces_b64,
+        sig_partial: p1_honest_b64,
+    };
+    assert!(case::verify_signing_fault_proof(&alerted, &r_ok, &forged, &|_| false).is_err());
+
+    let mut fault_drop = HashSet::new();
+    fault_drop.insert(h32(&r1));
+    let r_fault_v1 = mk_rostered(
+        1,
+        vec![h32(&r0), h32(&r2)],
+        vec![&r0_m, &r2_m],
+        vec![&r0, &r2],
+        vec![h32(&r0), h32(&r2)],
+    );
+    case::verify_roster_ranking(&case::RosterRankingCtx {
+        alerted: &alerted,
+        roster: &r_fault_v1,
+        prev_roster: Some(&r_ok),
+        accepts: &acc_map,
+        standings: &empty_standings,
+        released: &fault_drop,
+        twofa_keys: &empty_2fa,
+        utxo: &utxo_rpc,
+        is_bond_busy: &busy_none,
+        check_height: rt.rpc.height(),
+        min_bond: case::exposure_bond(&alerted, 1_000_000),
+        fallback_margin: 100,
+        test_labor_pk: None,
+        omission_witness: Some(case::OmissionWitness {
+            member_witnesses: &member_witnesses,
+            pool_size: 4,
+            previously_flagged: &no_flagged,
+        }),
+    })
+    .expect("v1 dropping proven-faulty r1 and promoting r2 passes");
 }

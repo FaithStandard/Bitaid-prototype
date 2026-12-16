@@ -201,6 +201,57 @@ impl Template {
     }
 }
 
+/// Unforgeable evidence that a previously seated responder committed a provable pre-signing
+/// fault in `set_version`, allowing a pre-confirmation replacement roster to drop that seat
+/// without a signed `Msg::Release`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SigningFaultProof {
+    BadPartial {
+        seat: Hex32,
+        set_version: u32,
+        /// Base64-encoded signed `Msg::SigNonces` envelopes for all `1 + prev.seats.len()` signers.
+        sig_nonces: Vec<String>,
+        /// Base64-encoded signed `Msg::SigPartials` envelope from `seat`.
+        sig_partial: String,
+    },
+    NonceEquivocation {
+        seat: Hex32,
+        set_version: u32,
+        first: String,
+        second: String,
+    },
+    PartialEquivocation {
+        seat: Hex32,
+        set_version: u32,
+        first: String,
+        second: String,
+    },
+    SilentTimeout {
+        seat: Hex32,
+        set_version: u32,
+    },
+}
+
+impl SigningFaultProof {
+    pub fn seat(&self) -> &str {
+        match self {
+            SigningFaultProof::BadPartial { seat, .. }
+            | SigningFaultProof::NonceEquivocation { seat, .. }
+            | SigningFaultProof::PartialEquivocation { seat, .. }
+            | SigningFaultProof::SilentTimeout { seat, .. } => seat,
+        }
+    }
+    pub fn set_version(&self) -> u32 {
+        match self {
+            SigningFaultProof::BadPartial { set_version, .. }
+            | SigningFaultProof::NonceEquivocation { set_version, .. }
+            | SigningFaultProof::PartialEquivocation { set_version, .. }
+            | SigningFaultProof::SilentTimeout { set_version, .. } => *set_version,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Class {
     Intervention,
@@ -528,6 +579,12 @@ pub enum Msg {
         /// deterministic ranking & `reserve_seats` verification; Commit 2/3).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         candidates: Vec<Hex32>,
+        /// Same-`set_version` re-issue counter (0 = initial, 1..=2 after verified `RosterOmission`).
+        #[serde(default)]
+        reissue: u8,
+        /// Provable pre-signing fault proofs permitting pre-confirmation removal without `Msg::Release`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped_faults: Vec<SigningFaultProof>,
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:
@@ -536,7 +593,27 @@ pub enum Msg {
     RosterAck {
         case_id: Hex32,
         set_version: u32,
+        #[serde(default)]
+        reissue: u8,
         bound: Hex32,
+    },
+    /// A pool member's signed list of eligible `Msg::Accept` senders that reached it before its own
+    /// arrival cutoff for `(case_id, set_version)`. Refusal for omission requires a pool majority.
+    AcceptWitness {
+        case_id: Hex32,
+        set_version: u32,
+        witnessed: Vec<Hex32>,
+    },
+    /// Pool member notice to the caller when a majority-witnessed eligible applicant was omitted
+    /// from `Roster`, carrying the omitted signed `Msg::Accept` envelope(s) so the caller can re-issue.
+    RosterOmission {
+        case_id: Hex32,
+        set_version: u32,
+        reissue: u8,
+        roster_digest: Hex32,
+        missing: Vec<Hex32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missing_accepts: Vec<String>,
     },
     /// Every signer, round 1: nonces for every message of the set (encrypted with the case key).
     SigNonces {
@@ -1315,6 +1392,8 @@ impl Msg {
             Msg::NonceAssignment { .. } => "nonce-assignment",
             Msg::Roster { .. } => "roster",
             Msg::RosterAck { .. } => "roster-ack",
+            Msg::AcceptWitness { .. } => "accept-witness",
+            Msg::RosterOmission { .. } => "roster-omission",
             Msg::SigNonces { .. } => "sig-nonces",
             Msg::SigPartials { .. } => "sig-partials",
             Msg::CoopCloseNonces { .. } => "coop-close-nonces",
@@ -1406,6 +1485,8 @@ impl Msg {
             | Msg::NonceAssignment { case_id, .. }
             | Msg::Roster { case_id, .. }
             | Msg::RosterAck { case_id, .. }
+            | Msg::AcceptWitness { case_id, .. }
+            | Msg::RosterOmission { case_id, .. }
             | Msg::SigNonces { case_id, .. }
             | Msg::SigPartials { case_id, .. }
             | Msg::CoopCloseNonces { case_id, .. }

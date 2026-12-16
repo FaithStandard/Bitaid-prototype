@@ -154,6 +154,13 @@ fn distributed_signing_matches_and_catches_bad_partials() {
     // a signer swaps two of its partials: caught and named
     parts[2].swap(5, 6);
     let mut fresh = IncidentSet::build(terms, Txid::all_zeros());
+    fresh
+        .verify_signer_partials(1, &all_nonces, &parts[1])
+        .expect("honest signer 1 partials verify");
+    let perr = fresh
+        .verify_signer_partials(2, &all_nonces, &parts[2])
+        .unwrap_err();
+    assert!(perr.starts_with("signer 2"), "{perr}");
     let err = fresh.finish(&all_nonces, &parts).unwrap_err();
     assert!(err.starts_with("signer 2"), "{err}");
     assert!(fresh.payouts.iter().all(|p| p.presig.is_none()));
