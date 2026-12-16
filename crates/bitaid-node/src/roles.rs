@@ -1623,6 +1623,203 @@ fn announce(n: &mut Node, role: &str, key: &str, url: &str) {
     n.send(kind::ANNOUNCE, vec![vec!["r".into(), role.into()]], m, None);
 }
 
+fn pool_bond_busy(
+    rpc: &crate::chain::Rpc,
+    rc: &crate::relock::RelockChain,
+    accepted: &HashMap<String, HashMap<String, case::AcceptInfo>>,
+    cosigned: &std::collections::HashSet<String>,
+    done: &std::collections::HashSet<String>,
+    ruled_at: &HashMap<String, u32>,
+    due_arb: &HashMap<String, Vec<(bitcoin::Txid, usize, [u8; 32], String)>>,
+    case_id: &str,
+    tip_h: u32,
+    take_blocks: u32,
+    bond_s: &str,
+) -> bool {
+    let mine_root = OutPoint::from_str(bond_s).ok().map(|op| rc.root_of(&op));
+    accepted.iter().any(|(other, m)| {
+        other != case_id
+            && cosigned.contains(other)
+            && (!done.contains(other)
+                || (ruled_at.get(other).is_some_and(|h| tip_h <= h + take_blocks)
+                    && due_arb
+                        .get(other)
+                        .is_some_and(|l| l.iter().any(|x| rpc.confirmations(&x.0) == 0))))
+            && m.values().any(|x| {
+                x.bond == bond_s
+                    || (mine_root.is_some()
+                        && OutPoint::from_str(&x.bond).ok().map(|op| rc.root_of(&op)) == mine_root)
+            })
+    })
+}
+
+fn pool_utxo_at(
+    rpc: &crate::chain::Rpc,
+    rc: &crate::relock::RelockChain,
+    op: &OutPoint,
+) -> Option<bitcoin::TxOut> {
+    if rc.is_frozen(op) {
+        return None;
+    }
+    if rc.is_relock_output(op) {
+        return rpc.confirmed_utxo(op).map(|x| x.0);
+    }
+    rpc.utxo(op)
+}
+
+fn local_join_window(
+    a: &Alerted,
+    join_window: Duration,
+    alert_seen: Option<Instant>,
+    loc_req_seen: Option<Instant>,
+    seen: Option<&HashMap<String, Instant>>,
+) -> (Duration, Duration, Option<Instant>, Option<Instant>) {
+    let tpl_window = if a.template.joining_window > 0 {
+        Duration::from_secs(a.template.joining_window as u64)
+    } else {
+        join_window
+    };
+    let first_acc = seen.and_then(|m| m.values().min().copied());
+    let waited = first_acc
+        .map(|fa| {
+            let rtt_ref = loc_req_seen
+                .filter(|t| *t <= fa)
+                .unwrap_or(fa);
+            alert_seen
+                .map(|t| rtt_ref.saturating_duration_since(t))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let stretch = tpl_window.max((waited * 3).min(Duration::from_secs(60)));
+    let slack = (stretch / 4).min(Duration::from_secs(5));
+    let window_cutoff = first_acc.map(|fa| (fa + stretch).checked_sub(slack).unwrap_or(fa));
+    (stretch, slack, window_cutoff, first_acc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_local_accept_witness(
+    n: &mut Node,
+    okey: &str,
+    a: &Alerted,
+    case_id: &str,
+    set_version: u32,
+    at_time: Instant,
+    window_cutoff: Option<Instant>,
+    slack: Duration,
+    acc: &HashMap<String, case::AcceptInfo>,
+    seen_map: &HashMap<String, Instant>,
+    effective_rel: &std::collections::HashSet<String>,
+    accepted: &HashMap<String, HashMap<String, case::AcceptInfo>>,
+    cosigned: &std::collections::HashSet<String>,
+    done: &std::collections::HashSet<String>,
+    ruled_at: &HashMap<String, u32>,
+    due_arb: &HashMap<String, Vec<(bitcoin::Txid, usize, [u8; 32], String)>>,
+    take_blocks: u32,
+    witness_published: &mut std::collections::HashSet<(String, u32)>,
+    accept_witnesses: &mut HashMap<(String, u32), HashMap<String, std::collections::HashSet<String>>>,
+    accept_witness_raw: &mut HashMap<(String, u32), HashMap<String, Vec<u8>>>,
+) -> Vec<String> {
+    let pool_h = n.rpc.height();
+    let pool_standings = crate::seat_rank::replay_responder_standings(&n.history);
+    let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, okey);
+    let twofa_keys = crate::twofa::active_keys_at(&n.history, pool_h);
+    let min_bond_sats = case::exposure_bond(a, crate::sats(BOND_FLOOR));
+    let fall_margin = fallback_blocks() / 2;
+    let utxo_w = |op: &OutPoint| pool_utxo_at(&n.rpc, &rc, op);
+    let busy_w = |b: &str| {
+        pool_bond_busy(
+            &n.rpc,
+            &rc,
+            accepted,
+            cosigned,
+            done,
+            ruled_at,
+            due_arb,
+            case_id,
+            pool_h,
+            take_blocks,
+            b,
+        )
+    };
+    let local_w = case::locally_witnessed_accepts(
+        a,
+        acc,
+        seen_map,
+        at_time,
+        window_cutoff,
+        slack,
+        &pool_standings,
+        effective_rel,
+        &twofa_keys,
+        &utxo_w,
+        &busy_w,
+        pool_h,
+        min_bond_sats,
+        fall_margin,
+    );
+    if witness_published.insert((case_id.to_string(), set_version)) {
+        let me_pk = n.me();
+        let wset: std::collections::HashSet<String> = local_w.iter().cloned().collect();
+        let (_eid, raw_w) = n.send_case_raw(
+            case_id,
+            std::slice::from_ref(&a.caller),
+            Msg::AcceptWitness {
+                case_id: case_id.to_string(),
+                set_version,
+                witnessed: local_w.clone(),
+            },
+        );
+        accept_witnesses
+            .entry((case_id.to_string(), set_version))
+            .or_default()
+            .entry(me_pk.clone())
+            .or_insert(wset);
+        if !raw_w.is_empty() {
+            accept_witness_raw
+                .entry((case_id.to_string(), set_version))
+                .or_default()
+                .entry(me_pk)
+                .or_insert(raw_w);
+        }
+    }
+    local_w
+}
+
+fn cache_verified_witness_list(
+    case_id: &str,
+    set_version: u32,
+    pool_members: &[String],
+    b64s: &[String],
+    accept_witnesses: &mut HashMap<(String, u32), HashMap<String, std::collections::HashSet<String>>>,
+    accept_witness_raw: &mut HashMap<(String, u32), HashMap<String, Vec<u8>>>,
+) {
+    for b64 in b64s {
+        let Some(raw) = wire::unb64(b64) else { continue };
+        let Ok(w_env) = wire::verify(&raw) else { continue };
+        let Msg::AcceptWitness {
+            case_id: cid,
+            set_version: sv,
+            witnessed,
+        } = w_env.msg
+        else {
+            continue;
+        };
+        if cid != case_id || sv != set_version || !pool_members.contains(&w_env.sender) {
+            continue;
+        }
+        accept_witnesses
+            .entry((cid.clone(), sv))
+            .or_default()
+            .entry(w_env.sender.clone())
+            .or_insert_with(|| witnessed.into_iter().collect());
+        accept_witness_raw
+            .entry((cid, sv))
+            .or_default()
+            .entry(w_env.sender)
+            .or_insert(raw);
+    }
+}
+
 /// One member of the oracle pool: joins key generation and the nonce batch, then serves cases.
 fn pool_member(mut n: Node) -> i32 {
     n.follow_tiers = true;
@@ -1664,9 +1861,11 @@ fn pool_member(mut n: Node) -> i32 {
     let mut roster_first_seen_at: HashMap<(String, u32), Instant> = HashMap::new();
     let mut roster_confirmed_at: HashMap<(String, u32), Instant> = HashMap::new();
     let mut accept_witnesses: HashMap<(String, u32), HashMap<String, std::collections::HashSet<String>>> = HashMap::new();
+    let mut accept_witness_raw: HashMap<(String, u32), HashMap<String, Vec<u8>>> = HashMap::new();
     let mut witness_published: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
     let mut flagged_omissions: HashMap<(String, u32), std::collections::HashSet<String>> = HashMap::new();
     let mut omission_sent: std::collections::HashSet<(String, u32, u8)> = std::collections::HashSet::new();
+    let mut known_omissions: HashMap<(String, u32, u8), std::collections::HashSet<String>> = HashMap::new();
     let mut sig_nonces_seen: HashMap<(String, u32, String), Vec<u8>> = HashMap::new();
     let mut sig_partials_seen: HashMap<(String, u32, String), Vec<u8>> = HashMap::new();
     let mut seat_faults: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
@@ -1877,6 +2076,66 @@ fn pool_member(mut n: Node) -> i32 {
             }
             released.insert(c.clone());
             n.log(&format!("case {}: no incident co-signed in {RELEASE_BLOCKS} blocks; its nonces go back to the batch", crate::pre(&c, 8)));
+        }
+        // Publish each member's signed AcceptWitness list for set_version 0 at its local
+        // joining-window close (Addendum 2 #2), so callers can embed them before issuing Roster v0.
+        let due_witness: Vec<(String, Instant, Option<Instant>, Duration)> = alerts
+            .iter()
+            .filter(|(cid, _)| {
+                !cosigned.contains(*cid)
+                    && !done.contains(*cid)
+                    && !witness_published.contains(&((*cid).clone(), 0))
+            })
+            .filter_map(|(cid, a)| {
+                let seen = accept_seen_at.get(cid);
+                let (stretch, slack, window_cutoff, first_acc) = local_join_window(
+                    a,
+                    join_window,
+                    alert_seen_at.get(cid).copied(),
+                    loc_req_seen_at.get(cid).copied(),
+                    seen,
+                );
+                let fa = first_acc?;
+                let local_close = fa + stretch;
+                if Instant::now() >= local_close {
+                    Some((cid.clone(), local_close, window_cutoff, slack))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (cid, local_close, window_cutoff, slack) in due_witness {
+            let Some(a) = alerts.get(&cid) else { continue };
+            let empty_acc = HashMap::new();
+            let empty_seen = HashMap::new();
+            let acc = accepted.get(&cid).unwrap_or(&empty_acc);
+            let seen_map = accept_seen_at.get(&cid).unwrap_or(&empty_seen);
+            let mut effective_rel = seat_releases.get(&cid).cloned().unwrap_or_default();
+            if let Some(fs) = seat_faults.get(&cid) {
+                effective_rel.extend(fs.iter().cloned());
+            }
+            publish_local_accept_witness(
+                &mut n,
+                &okey,
+                a,
+                &cid,
+                0,
+                local_close,
+                window_cutoff,
+                slack,
+                acc,
+                seen_map,
+                &effective_rel,
+                &accepted,
+                &cosigned,
+                &done,
+                &ruled_at,
+                &due_arb,
+                TAKE_BLOCKS,
+                &mut witness_published,
+                &mut accept_witnesses,
+                &mut accept_witness_raw,
+            );
         }
         // the attending vote closes when every seat's reveal is anchored, or when the reveal window
         // ends with seats still silent (they count as no agreement: settle::decide takes 80% of the
@@ -2486,7 +2745,43 @@ fn pool_member(mut n: Node) -> i32 {
                     accept_witnesses
                         .entry((case_id.clone(), *set_version))
                         .or_default()
-                        .insert(s.clone(), witnessed.iter().cloned().collect());
+                        .entry(s.clone())
+                        .or_insert_with(|| witnessed.iter().cloned().collect());
+                    let raw_ev = event_raw_bytes(case_id, None, &ev);
+                    if !raw_ev.is_empty() {
+                        accept_witness_raw
+                            .entry((case_id.clone(), *set_version))
+                            .or_default()
+                            .entry(s.clone())
+                            .or_insert(raw_ev);
+                    }
+                }
+            }
+            Msg::RosterOmission {
+                case_id,
+                set_version,
+                reissue,
+                missing_witnesses,
+                ..
+            } => {
+                let pool_ids = m.view.identities();
+                if pool_ids.contains(&s) {
+                    let raw_ev = event_raw_bytes(case_id, None, &ev);
+                    if !raw_ev.is_empty() {
+                        let dig = hex::encode(case::roster_omission_digest(&raw_ev));
+                        known_omissions
+                            .entry((case_id.clone(), *set_version, *reissue))
+                            .or_default()
+                            .insert(dig);
+                    }
+                    cache_verified_witness_list(
+                        case_id,
+                        *set_version,
+                        &pool_ids,
+                        missing_witnesses,
+                        &mut accept_witnesses,
+                        &mut accept_witness_raw,
+                    );
                 }
             }
             Msg::SigNonces {
@@ -2831,30 +3126,13 @@ fn pool_member(mut n: Node) -> i32 {
                         None
                     };
                     let seen = accept_seen_at.get(case_id);
-                    let tpl_window = if a.template.joining_window > 0 {
-                        Duration::from_secs(a.template.joining_window as u64)
-                    } else {
-                        join_window
-                    };
-                    let waited = seen
-                        .and_then(|m| m.values().min().copied())
-                        .map(|first_acc| {
-                            let rtt_ref = loc_req_seen_at
-                                .get(case_id)
-                                .copied()
-                                .filter(|t| *t <= first_acc)
-                                .unwrap_or(first_acc);
-                            alert_seen_at
-                                .get(case_id)
-                                .map(|t| rtt_ref.saturating_duration_since(*t))
-                                .unwrap_or_default()
-                        })
-                        .unwrap_or_default();
-                    let stretch = tpl_window.max((waited * 3).min(Duration::from_secs(60)));
-                    let slack = (stretch / 4).min(Duration::from_secs(5));
-                    let window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first_acc| {
-                        (first_acc + stretch).checked_sub(slack).unwrap_or(first_acc)
-                    });
+                    let (_stretch, slack, window_cutoff, _) = local_join_window(
+                        a,
+                        join_window,
+                        alert_seen_at.get(case_id).copied(),
+                        loc_req_seen_at.get(case_id).copied(),
+                        seen,
+                    );
 
                     let mut effective_rel: std::collections::HashSet<String> = seat_releases
                         .get(case_id)
@@ -2865,84 +3143,77 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                     effective_rel.extend(new_proven_faults.iter().cloned());
 
-                    let tip_h = n.tip();
-                    let min_bond_sats = case::exposure_bond(a, crate::sats(BOND_FLOOR));
-                    let fall_margin = fallback_blocks() / 2;
-                    let me_pk = n.me();
-                    let pool_n = m.view.identities().len();
+                    let pool_ids = m.view.identities();
+                    let pool_n = pool_ids.len();
                     let empty_seen = HashMap::new();
                     let seen_map = seen.unwrap_or(&empty_seen);
-                    let check_busy_with = |rpc: &crate::chain::Rpc, bond_s: &str| -> bool {
-                        let mine_root = OutPoint::from_str(bond_s).ok().map(|op| rc.root_of(&op));
-                        accepted.iter().any(|(other, m)| {
-                            other != case_id
-                                && cosigned.contains(other)
-                                && (!done.contains(other)
-                                    || (ruled_at.get(other).is_some_and(|h| tip_h <= h + TAKE_BLOCKS)
-                                        && due_arb.get(other).is_some_and(|l| {
-                                            l.iter().any(|x| rpc.confirmations(&x.0) == 0)
-                                        })))
-                                && m.values().any(|x| {
-                                    x.bond == bond_s
-                                        || mine_root.is_some()
-                                            && OutPoint::from_str(&x.bond).ok().map(|op| rc.root_of(&op)) == mine_root
-                                })
-                        })
-                    };
-                    let check_utxo_with = |rpc: &crate::chain::Rpc, op: &OutPoint| -> Option<bitcoin::TxOut> {
-                        if rc.is_frozen(op) {
-                            return None;
+                    let local_witnessed = publish_local_accept_witness(
+                        &mut n,
+                        &okey,
+                        a,
+                        case_id,
+                        r.set_version,
+                        roster_seen,
+                        window_cutoff,
+                        slack,
+                        acc,
+                        seen_map,
+                        &effective_rel,
+                        &accepted,
+                        &cosigned,
+                        &done,
+                        &ruled_at,
+                        &due_arb,
+                        TAKE_BLOCKS,
+                        &mut witness_published,
+                        &mut accept_witnesses,
+                        &mut accept_witness_raw,
+                    );
+                    let embedded_witnesses = match case::parse_embedded_witness_lists(
+                        case_id,
+                        r.set_version,
+                        &pool_ids,
+                        &r.witness_lists,
+                    ) {
+                        Ok(em) => {
+                            cache_verified_witness_list(
+                                case_id,
+                                r.set_version,
+                                &pool_ids,
+                                &r.witness_lists,
+                                &mut accept_witnesses,
+                                &mut accept_witness_raw,
+                            );
+                            em
                         }
-                        if rc.is_relock_output(op) {
-                            return rpc.confirmed_utxo(op).map(|x| x.0);
+                        Err(e) => {
+                            n.log(&format!(
+                                "roster v{} reissue {} for {} refused: {e}",
+                                r.set_version,
+                                r.reissue,
+                                crate::pre(&case_id, 8)
+                            ));
+                            continue;
                         }
-                        rpc.utxo(op)
                     };
-                    let local_witnessed = {
-                        let utxo_w = |op: &OutPoint| check_utxo_with(&n.rpc, op);
-                        let busy_w = |b: &str| check_busy_with(&n.rpc, b);
-                        case::locally_witnessed_accepts(
-                            a,
-                            acc,
-                            seen_map,
-                            roster_seen,
-                            window_cutoff,
-                            slack,
-                            &pool_standings,
-                            &effective_rel,
-                            &twofa_keys,
-                            &utxo_w,
-                            &busy_w,
-                            pool_h,
-                            min_bond_sats,
-                            fall_margin,
-                        )
-                    };
-                    if witness_published.insert((case_id.clone(), r.set_version)) {
-                        let wset: std::collections::HashSet<String> = local_witnessed.iter().cloned().collect();
-                        accept_witnesses
-                            .entry((case_id.clone(), r.set_version))
-                            .or_default()
-                            .insert(me_pk.clone(), wset);
-                        n.send_case(
-                            case_id,
-                            &[],
-                            Msg::AcceptWitness {
-                                case_id: case_id.clone(),
-                                set_version: r.set_version,
-                                witnessed: local_witnessed.clone(),
-                            },
-                            false,
-                        );
-                    }
                     let majority = pool_n / 2 + 1;
                     let empty_witnesses: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
                     let wmap = accept_witnesses
                         .get(&(case_id.clone(), r.set_version))
                         .unwrap_or(&empty_witnesses);
+                    let mut union_members: std::collections::HashSet<&str> = embedded_witnesses
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    for mp in wmap.keys() {
+                        if pool_ids.contains(mp) {
+                            union_members.insert(mp.as_str());
+                        }
+                    }
                     let any_omitted = local_witnessed.iter().any(|pk| !r.candidates.contains(pk))
-                        || wmap.values().any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)));
-                    if any_omitted && wmap.len() < majority && roster_seen.elapsed() < Duration::from_secs(5) {
+                        || wmap.values().any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)))
+                        || embedded_witnesses.values().any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)));
+                    if any_omitted && union_members.len() < majority && roster_seen.elapsed() < Duration::from_secs(5) {
                         later!();
                     }
 
@@ -2950,8 +3221,33 @@ fn pool_member(mut n: Node) -> i32 {
                     let prev_flagged = flagged_omissions
                         .get(&(case_id.clone(), r.set_version))
                         .unwrap_or(&empty_flagged);
-                    let is_busy = |bond_s: &str| check_busy_with(&n.rpc, bond_s);
-                    let utxo_lookup = |op: &OutPoint| check_utxo_with(&n.rpc, op);
+                    let empty_omissions: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let prev_om_digs = if r.reissue > 0 {
+                        known_omissions
+                            .get(&(case_id.clone(), r.set_version, r.reissue - 1))
+                            .unwrap_or(&empty_omissions)
+                    } else {
+                        &empty_omissions
+                    };
+                    let tip_h = n.tip();
+                    let min_bond_sats = case::exposure_bond(a, crate::sats(BOND_FLOOR));
+                    let fall_margin = fallback_blocks() / 2;
+                    let is_busy = |bond_s: &str| {
+                        pool_bond_busy(
+                            &n.rpc,
+                            &rc,
+                            &accepted,
+                            &cosigned,
+                            &done,
+                            &ruled_at,
+                            &due_arb,
+                            case_id,
+                            tip_h,
+                            TAKE_BLOCKS,
+                            bond_s,
+                        )
+                    };
+                    let utxo_lookup = |op: &OutPoint| pool_utxo_at(&n.rpc, &rc, op);
                     let rank_ctx = case::RosterRankingCtx {
                         alerted: a,
                         roster: &r,
@@ -2967,9 +3263,10 @@ fn pool_member(mut n: Node) -> i32 {
                         fallback_margin: fall_margin,
                         test_labor_pk: pool_test_labor_pk.as_deref(),
                         omission_witness: Some(case::OmissionWitness {
-                            member_witnesses: wmap,
-                            pool_size: pool_n,
+                            direct_witnesses: wmap,
+                            pool_members: &pool_ids,
                             previously_flagged: prev_flagged,
+                            prev_omission_digests: prev_om_digs,
                         }),
                     };
                     match case::verify_roster_ranking(&rank_ctx) {
@@ -2992,7 +3289,18 @@ fn pool_member(mut n: Node) -> i32 {
                                         missing_accepts.push(wire::b64(raw));
                                     }
                                 }
-                                n.send_case(
+                                let mut missing_witnesses = Vec::new();
+                                if let Some(wraw_map) = accept_witness_raw.get(&(case_id.clone(), r.set_version)) {
+                                    let mut senders: Vec<&String> = wraw_map
+                                        .keys()
+                                        .filter(|k| !embedded_witnesses.contains_key(*k))
+                                        .collect();
+                                    senders.sort();
+                                    for spk in senders {
+                                        missing_witnesses.push(wire::b64(&wraw_map[spk]));
+                                    }
+                                }
+                                let (_eid, raw_om) = n.send_case_raw(
                                     case_id,
                                     std::slice::from_ref(&a.caller),
                                     Msg::RosterOmission {
@@ -3002,9 +3310,14 @@ fn pool_member(mut n: Node) -> i32 {
                                         roster_digest: hex::encode(case::roster_digest(a, &r)),
                                         missing,
                                         missing_accepts,
+                                        missing_witnesses,
                                     },
-                                    false,
                                 );
+                                let dig = hex::encode(case::roster_omission_digest(&raw_om));
+                                known_omissions
+                                    .entry((case_id.clone(), r.set_version, r.reissue))
+                                    .or_default()
+                                    .insert(dig);
                             }
                             continue;
                         }
@@ -4998,9 +5311,60 @@ fn wait_roster_acks(n: &mut Node, view: &pool::PoolView, a: &Alerted, r: &Roster
     }
 }
 
+fn collect_accept_witnesses(
+    n: &mut Node,
+    view: &pool::PoolView,
+    case_id: &str,
+    set_version: u32,
+    max_wait: Duration,
+    out: &mut HashMap<String, String>,
+) {
+    let ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
+    if ids.is_empty() || out.len() >= ids.len() {
+        return;
+    }
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if out.len() >= ids.len() {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let got = n.wait(left.min(Duration::from_millis(250)), |env, ev| {
+            if !ids.contains(&env.sender) {
+                return None;
+            }
+            match &env.msg {
+                Msg::AcceptWitness {
+                    case_id: cid,
+                    set_version: sv,
+                    ..
+                } if *cid == case_id && *sv == set_version => {
+                    let raw = event_raw_bytes(case_id, None, ev);
+                    if raw.is_empty() || wire::verify(&raw).is_err() {
+                        return None;
+                    }
+                    Some((env.sender.clone(), wire::b64(&raw)))
+                }
+                _ => None,
+            }
+        });
+        if let Some((sender, b64_raw)) = got {
+            out.entry(sender).or_insert(b64_raw);
+            continue;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+}
+
 enum CallerRosterWait {
     Confirmed(usize),
-    Omission { missing_accepts: Vec<String> },
+    Omission {
+        missing_accepts: Vec<String>,
+        missing_witnesses: Vec<String>,
+        omission_digests: Vec<String>,
+    },
     Timeout(String),
 }
 
@@ -5017,29 +5381,45 @@ fn wait_caller_roster_acks(
     let mut acks = std::collections::HashSet::new();
     let mut omission_senders = std::collections::HashSet::new();
     let mut missing_accepts: Vec<String> = Vec::new();
+    let mut missing_witnesses: Vec<String> = Vec::new();
+    let mut omission_digests: Vec<String> = Vec::new();
     let mut first_omission_at: Option<Instant> = None;
     let quorum_impossible_nacks = ids.len().saturating_sub(view.t) + 1;
     let deadline = Instant::now() + secs(crate::slow(60));
+    enum CallerAckEv {
+        Ack(String),
+        Omit(String, Vec<String>, Vec<String>, String),
+    }
     loop {
         if acks.len() >= view.t {
             return CallerRosterWait::Confirmed(acks.len());
         }
-        if omission_senders.len() >= quorum_impossible_nacks && !missing_accepts.is_empty() {
-            return CallerRosterWait::Omission { missing_accepts };
+        let have_payload = !omission_digests.is_empty()
+            && (!missing_accepts.is_empty() || !missing_witnesses.is_empty());
+        if omission_senders.len() >= quorum_impossible_nacks && have_payload {
+            return CallerRosterWait::Omission {
+                missing_accepts,
+                missing_witnesses,
+                omission_digests,
+            };
         }
         let now = Instant::now();
         if now >= deadline {
             break;
         }
         if let Some(t_om) = first_omission_at {
-            if t_om.elapsed() >= Duration::from_secs(3) && !missing_accepts.is_empty() {
-                return CallerRosterWait::Omission { missing_accepts };
+            if t_om.elapsed() >= Duration::from_secs(3) && have_payload {
+                return CallerRosterWait::Omission {
+                    missing_accepts,
+                    missing_witnesses,
+                    omission_digests,
+                };
             }
         }
         let step_wait = deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(400));
-        let got = n.wait(step_wait, |env, _| {
+        let got = n.wait(step_wait, |env, ev| {
             if !ids.contains(&env.sender) {
                 return None;
             }
@@ -5047,34 +5427,71 @@ fn wait_caller_roster_acks(
                 Msg::RosterAck { case_id, set_version, reissue, bound }
                     if *case_id == c && *set_version == v && *reissue == ri && *bound == want =>
                 {
-                    Some((true, env.sender.clone(), vec![]))
+                    Some(CallerAckEv::Ack(env.sender.clone()))
                 }
-                Msg::RosterOmission { case_id, set_version, reissue, roster_digest, missing_accepts, .. }
-                    if *case_id == c && *set_version == v && *reissue == ri && *roster_digest == want_digest =>
+                Msg::RosterOmission {
+                    case_id,
+                    set_version,
+                    reissue,
+                    roster_digest,
+                    missing_accepts,
+                    missing_witnesses,
+                    ..
+                } if *case_id == c
+                    && *set_version == v
+                    && *reissue == ri
+                    && *roster_digest == want_digest =>
                 {
-                    Some((false, env.sender.clone(), missing_accepts.clone()))
+                    let raw = event_raw_bytes(&c, None, ev);
+                    if raw.is_empty() {
+                        return None;
+                    }
+                    let dig = hex::encode(case::roster_omission_digest(&raw));
+                    Some(CallerAckEv::Omit(
+                        env.sender.clone(),
+                        missing_accepts.clone(),
+                        missing_witnesses.clone(),
+                        dig,
+                    ))
                 }
                 _ => None,
             }
         });
-        if let Some((is_ack, sender, accs)) = got {
-            if is_ack {
-                acks.insert(sender);
-            } else {
-                omission_senders.insert(sender);
-                if first_omission_at.is_none() {
-                    first_omission_at = Some(Instant::now());
+        if let Some(ev) = got {
+            match ev {
+                CallerAckEv::Ack(sender) => {
+                    acks.insert(sender);
                 }
-                for a_b64 in accs {
-                    if !missing_accepts.contains(&a_b64) {
-                        missing_accepts.push(a_b64);
+                CallerAckEv::Omit(sender, accs, wits, dig) => {
+                    omission_senders.insert(sender);
+                    if first_omission_at.is_none() {
+                        first_omission_at = Some(Instant::now());
+                    }
+                    if !omission_digests.contains(&dig) {
+                        omission_digests.push(dig);
+                    }
+                    for a_b64 in accs {
+                        if !missing_accepts.contains(&a_b64) {
+                            missing_accepts.push(a_b64);
+                        }
+                    }
+                    for w_b64 in wits {
+                        if !missing_witnesses.contains(&w_b64) {
+                            missing_witnesses.push(w_b64);
+                        }
                     }
                 }
             }
         }
     }
-    if !missing_accepts.is_empty() {
-        CallerRosterWait::Omission { missing_accepts }
+    if !omission_digests.is_empty()
+        && (!missing_accepts.is_empty() || !missing_witnesses.is_empty())
+    {
+        CallerRosterWait::Omission {
+            missing_accepts,
+            missing_witnesses,
+            omission_digests,
+        }
     } else {
         CallerRosterWait::Timeout(format!(
             "{} of {} pool members confirmed the roster",
@@ -11723,7 +12140,18 @@ fn caller(mut n: Node) -> i32 {
     let mut reissue: u8 = 0;
     let mut faulted_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fault_proofs: Vec<wire::SigningFaultProof> = Vec::new();
+    let mut witness_envelopes: HashMap<u32, HashMap<String, String>> = HashMap::new();
+    let mut answered_omissions: Vec<String> = Vec::new();
     let mut cosign_session = 1u32;
+    // Wait briefly (all pool_n lists, or 6 s bounded) for initial AcceptWitness envelopes at v0.
+    collect_accept_witnesses(
+        &mut n,
+        &view,
+        &c,
+        0,
+        Duration::from_secs(crate::slow(6).min(10)),
+        witness_envelopes.entry(0).or_default(),
+    );
     // the caller's pot key: fresh for this case, never the scoped key (review finding 16)
     let pot_k = random_scalar();
     keep_case_key(&n, &c, "pot", &pot_k);
@@ -11735,6 +12163,14 @@ fn caller(mut n: Node) -> i32 {
             .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
             .unwrap_or_else(|| n.rpc.height());
         let refund_height = cur_h + template.refund_delay;
+        let witness_lists: Vec<String> = witness_envelopes
+            .get(&version)
+            .map(|m| {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                keys.into_iter().map(|k| m[k].clone()).collect()
+            })
+            .unwrap_or_default();
         let mut r = Rostered {
             set_version: version,
             seats: seated.iter().map(|x| x.0.clone()).collect(),
@@ -11759,6 +12195,8 @@ fn caller(mut n: Node) -> i32 {
             candidates: committed_candidates.clone(),
             reissue,
             dropped_faults: fault_proofs.clone(),
+            witness_lists: witness_lists.clone(),
+            answered_omissions: answered_omissions.clone(),
         };
         r.incident_txid = case::incident_tx(&a, &r).compute_txid();
         let mut sealed: Vec<String> = r
@@ -11801,6 +12239,8 @@ fn caller(mut n: Node) -> i32 {
             candidates: committed_candidates.clone(),
             reissue,
             dropped_faults: fault_proofs.clone(),
+            witness_lists,
+            answered_omissions: answered_omissions.clone(),
         };
         r.sealed_keys = sealed;
         n.send_case(&c, &r.seats.clone(), msg, false);
@@ -11815,7 +12255,11 @@ fn caller(mut n: Node) -> i32 {
                     "roster v{version} r{reissue} confirmed by {k} pool members"
                 ));
             }
-            CallerRosterWait::Omission { missing_accepts } => {
+            CallerRosterWait::Omission {
+                missing_accepts,
+                missing_witnesses,
+                mut omission_digests,
+            } => {
                 if reissue >= case::MAX_OMISSION_REISSUES {
                     n.check(
                         "the pool confirmed the roster",
@@ -11825,6 +12269,28 @@ fn caller(mut n: Node) -> i32 {
                     return n.summary();
                 }
                 let mut added_any = false;
+                let mut added_witness = false;
+                let pool_ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
+                let w_map = witness_envelopes.entry(version).or_default();
+                for w_b64 in missing_witnesses {
+                    let Some(raw) = wire::unb64(&w_b64) else { continue };
+                    let Ok(w_env) = wire::verify(&raw) else { continue };
+                    let Msg::AcceptWitness {
+                        case_id,
+                        set_version,
+                        ..
+                    } = w_env.msg
+                    else {
+                        continue;
+                    };
+                    if case_id != c || set_version != version || !pool_ids.contains(&w_env.sender) {
+                        continue;
+                    }
+                    if !w_map.contains_key(&w_env.sender) {
+                        w_map.insert(w_env.sender, w_b64);
+                        added_witness = true;
+                    }
+                }
                 let tip_h_now = n.tip();
                 for a_b64 in missing_accepts {
                     let Some(raw) = wire::unb64(&a_b64) else { continue };
@@ -11889,14 +12355,17 @@ fn caller(mut n: Node) -> i32 {
                     accepts.push((who, p, payout_spk));
                     added_any = true;
                 }
-                if !added_any {
+                if !added_any && !added_witness {
                     n.check(
                         "the pool confirmed the roster",
                         false,
-                        "pool reported RosterOmission without any valid new Accept",
+                        "pool reported RosterOmission without any valid new Accept or AcceptWitness",
                     );
                     return n.summary();
                 }
+                omission_digests.sort();
+                omission_digests.dedup();
+                answered_omissions = omission_digests;
                 let st_now = crate::seat_rank::replay_responder_standings(&n.history);
                 let h_now = light
                     .as_ref()
@@ -12154,6 +12623,7 @@ fn caller(mut n: Node) -> i32 {
                             .collect();
                         version += 1;
                         reissue = 0;
+                        answered_omissions.clear();
                         cosign_session += 1;
                         if seated.is_empty() {
                             return n.summary();
@@ -12507,6 +12977,7 @@ fn caller(mut n: Node) -> i32 {
     seated = pinned;
     version += 1;
     reissue = 0;
+    answered_omissions.clear();
     n.log(&format!(
         "pre-confirmation roster replacement v{version}: {} seat(s) (re-signing & replacing unconfirmed incident tx)",
         seated.len()

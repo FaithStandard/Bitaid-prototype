@@ -414,6 +414,8 @@ fn m3_two_package_medical_and_transport_single_source() {
             candidates: vec![],
             reissue: 0,
             dropped_faults: vec![],
+            witness_lists: vec![],
+            answered_omissions: vec![],
         };
         let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
         let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -1206,6 +1208,8 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         candidates: cands_all.clone(),
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -1216,6 +1220,8 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         .map(|m| (m.to_string(), cands_all.iter().cloned().collect()))
         .collect();
     let no_flagged = std::collections::HashSet::new();
+    let no_prev_digests = std::collections::HashSet::new();
+    let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"].into_iter().map(String::from).collect();
     let empty_standings = std::collections::HashMap::new();
     let empty_rel = std::collections::HashSet::new();
     let empty_2fa = std::collections::HashMap::new();
@@ -1237,9 +1243,10 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         fallback_margin: 100,
         test_labor_pk: None,
         omission_witness: Some(case::OmissionWitness {
-            member_witnesses: &member_witnesses,
-            pool_size: 4,
+            direct_witnesses: &member_witnesses,
+            pool_members: &pool_members,
             previously_flagged: &no_flagged,
+            prev_omission_digests: &no_prev_digests,
         }),
     })
     .expect("canonical ranked SP1 roster accepted");
@@ -1262,9 +1269,10 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         fallback_margin: 100,
         test_labor_pk: None,
         omission_witness: Some(case::OmissionWitness {
-            member_witnesses: &member_witnesses,
-            pool_size: 4,
+            direct_witnesses: &member_witnesses,
+            pool_members: &pool_members,
             previously_flagged: &no_flagged,
+            prev_omission_digests: &no_prev_digests,
         }),
     })
     .is_err());
@@ -1287,9 +1295,10 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         fallback_margin: 100,
         test_labor_pk: None,
         omission_witness: Some(case::OmissionWitness {
-            member_witnesses: &member_witnesses,
-            pool_size: 4,
+            direct_witnesses: &member_witnesses,
+            pool_members: &pool_members,
             previously_flagged: &no_flagged,
+            prev_omission_digests: &no_prev_digests,
         }),
     })
     .is_err());

@@ -310,6 +310,8 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         candidates: vec![],
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -333,6 +335,8 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         candidates: vec![],
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
     let roster_env = env_at(&caller, h0, roster_msg);
 
@@ -587,6 +591,8 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
             candidates: vec![],
             reissue: 0,
             dropped_faults: vec![],
+            witness_lists: vec![],
+            answered_omissions: vec![],
         }));
         let b_i = Ballot {
             acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
@@ -691,6 +697,8 @@ fn p02_cooperative_close_pays_exact_shares_all_three_pots_one_tx() {
         candidates: vec![],
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
     let mut alert_coop = Alerted {
         case_hex: hex::encode([0x22; 32]),
@@ -872,6 +880,8 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
         candidates: vec![],
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
     let mut rs_rostered = Rostered::from_msg(&rs_prelim).expect("Rostered parses per-slice nonces");
     rs_rostered.incident_txid = case::incident_tx(&rs_alerted, &rs_rostered).compute_txid();
@@ -1016,6 +1026,8 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         candidates: vec![],
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);

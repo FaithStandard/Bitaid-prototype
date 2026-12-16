@@ -188,6 +188,8 @@ pub struct Rostered {
     pub candidates: Vec<String>,
     pub reissue: u8,
     pub dropped_faults: Vec<wire::SigningFaultProof>,
+    pub witness_lists: Vec<String>,
+    pub answered_omissions: Vec<String>,
 }
 
 impl Rostered {
@@ -209,6 +211,8 @@ impl Rostered {
             candidates,
             reissue,
             dropped_faults,
+            witness_lists,
+            answered_omissions,
             ..
         } = m
         else {
@@ -243,6 +247,8 @@ impl Rostered {
             candidates: candidates.clone(),
             reissue: *reissue,
             dropped_faults: dropped_faults.clone(),
+            witness_lists: witness_lists.clone(),
+            answered_omissions: answered_omissions.clone(),
         })
     }
 }
@@ -665,8 +671,8 @@ pub fn select_ordinary_replacement_seats(
 pub const MAX_OMISSION_REISSUES: u8 = 2;
 pub const OMISSION_MIN_MARGIN_SECS: u64 = 15;
 
-/// Digest binding a roster issue `(set_version, reissue, candidates, bound_id)` for
-/// `RosterOmission` matching.
+/// Digest binding a roster issue `(set_version, reissue, candidates, answered_omissions, bound_id)`
+/// for `RosterOmission` matching.
 pub fn roster_digest(a: &Alerted, r: &Rostered) -> [u8; 32] {
     let mut b = bound_id(a, r).to_vec();
     b.extend_from_slice(&r.set_version.to_le_bytes());
@@ -676,7 +682,52 @@ pub fn roster_digest(a: &Alerted, r: &Rostered) -> [u8; 32] {
         b.extend_from_slice(c.as_bytes());
         b.push(0);
     }
+    b.extend_from_slice(&(r.answered_omissions.len() as u32).to_le_bytes());
+    for om in &r.answered_omissions {
+        b.extend_from_slice(om.as_bytes());
+        b.push(0);
+    }
     tagged("Bitaid/roster-digest/v1", &b)
+}
+
+/// Canonical 32-byte digest of a signed `Msg::RosterOmission` envelope's raw signed bytes.
+pub fn roster_omission_digest(raw_envelope: &[u8]) -> [u8; 32] {
+    tagged("Bitaid/roster-omission-digest/v1", raw_envelope)
+}
+
+/// Parses and verifies base64-encoded BIP340-signed `Msg::AcceptWitness` envelopes from
+/// designated pool members for `(case_id, set_version)`. Rejects bad signatures, non-pool senders,
+/// wrong case/version, and duplicate members.
+pub fn parse_embedded_witness_lists(
+    case_id: &str,
+    set_version: u32,
+    pool_members: &[String],
+    raw_b64s: &[String],
+) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, String> {
+    let mut out = std::collections::HashMap::new();
+    for b64 in raw_b64s {
+        let raw = wire::unb64(b64).ok_or_else(|| "embedded witness list: invalid base64".to_string())?;
+        let env = wire::verify(&raw).map_err(|_| "embedded witness list: bad signature".to_string())?;
+        let Msg::AcceptWitness {
+            case_id: cid,
+            set_version: sv,
+            witnessed,
+        } = env.msg
+        else {
+            return Err("embedded witness list: expected AcceptWitness".into());
+        };
+        if cid != case_id || sv != set_version {
+            return Err("embedded witness list: case or set_version mismatch".into());
+        }
+        if !pool_members.contains(&env.sender) {
+            return Err("embedded witness list: signer is not a designated pool member".into());
+        }
+        if out.contains_key(&env.sender) {
+            return Err("embedded witness list: duplicate pool member witness list".into());
+        }
+        out.insert(env.sender, witnessed.into_iter().collect());
+    }
+    Ok(out)
 }
 
 fn is_omitted_candidate_eligible(
@@ -940,9 +991,10 @@ pub fn verify_signing_fault_proof(
 }
 
 pub struct OmissionWitness<'a> {
-    pub member_witnesses: &'a std::collections::HashMap<String, std::collections::HashSet<String>>,
-    pub pool_size: usize,
+    pub direct_witnesses: &'a std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pub pool_members: &'a [String],
     pub previously_flagged: &'a std::collections::HashSet<String>,
+    pub prev_omission_digests: &'a std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -998,6 +1050,44 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
             "roster reissue {} exceeds maximum {MAX_OMISSION_REISSUES}",
             ctx.roster.reissue
         )));
+    }
+    if ctx.roster.reissue == 0 && !ctx.roster.answered_omissions.is_empty() {
+        return Err(RankingError::Invalid(
+            "initial roster (reissue 0) must not carry answered_omissions".into(),
+        ));
+    }
+    if ctx.roster.reissue > 0 {
+        if ctx.roster.answered_omissions.is_empty() {
+            return Err(RankingError::Invalid(
+                "re-issued roster must carry answered_omissions digests".into(),
+            ));
+        }
+        let mut seen_digs: HashSet<&str> = HashSet::new();
+        for d in &ctx.roster.answered_omissions {
+            if wire::h32(d).is_none() {
+                return Err(RankingError::Invalid(
+                    "re-issued roster answered_omissions contains invalid 32-byte hex digest".into(),
+                ));
+            }
+            if !seen_digs.insert(d.as_str()) {
+                return Err(RankingError::Invalid(
+                    "re-issued roster answered_omissions contains duplicate digest".into(),
+                ));
+            }
+        }
+        if let Some(ow) = &ctx.omission_witness {
+            if !ow.prev_omission_digests.is_empty()
+                && !ctx
+                    .roster
+                    .answered_omissions
+                    .iter()
+                    .any(|d| ow.prev_omission_digests.contains(d))
+            {
+                return Err(RankingError::Invalid(
+                    "re-issued roster answered_omissions does not reference any observed RosterOmission for prior reissue".into(),
+                ));
+            }
+        }
     }
     if ctx.roster.candidates.is_empty() {
         return Err(RankingError::Invalid("roster missing committed candidate list".into()));
@@ -1089,8 +1179,25 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
 
     let mut waived_omissions = Vec::new();
     if let Some(ow) = &ctx.omission_witness {
-        if ow.pool_size > 0 {
-            let majority = ow.pool_size / 2 + 1;
+        let embedded = parse_embedded_witness_lists(
+            &ctx.alerted.case_hex,
+            ctx.roster.set_version,
+            ow.pool_members,
+            &ctx.roster.witness_lists,
+        )
+        .map_err(RankingError::Invalid)?;
+        let mut merged_witnesses: HashMap<String, HashSet<String>> = embedded;
+        for (member, ws) in ow.direct_witnesses {
+            if ow.pool_members.contains(member) {
+                merged_witnesses
+                    .entry(member.clone())
+                    .or_default()
+                    .extend(ws.iter().cloned());
+            }
+        }
+        let pool_size = ow.pool_members.len();
+        if pool_size > 0 {
+            let majority = pool_size / 2 + 1;
             let mut must_refuse = Vec::new();
             let mut omitted_pks: Vec<&str> = ctx
                 .accepts
@@ -1100,8 +1207,7 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
                 .collect();
             omitted_pks.sort();
             for cand_pk in omitted_pks {
-                let witnesses = ow
-                    .member_witnesses
+                let witnesses = merged_witnesses
                     .values()
                     .filter(|s| s.contains(cand_pk))
                     .count();
@@ -1736,6 +1842,8 @@ mod tests {
                 candidates: vec![],
                 reissue: 0,
                 dropped_faults: vec![],
+                witness_lists: vec![],
+                answered_omissions: vec![],
             };
             r.incident_txid = incident_tx(&alerted, &r).compute_txid();
             r
@@ -1878,11 +1986,13 @@ mod tests {
         .into();
 
         let all_cands = vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)];
+        let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"].into_iter().map(String::from).collect();
         let member_witnesses: HashMap<String, HashSet<String>> = ["m0", "m1", "m2"]
             .into_iter()
             .map(|m| (m.to_string(), all_cands.iter().cloned().collect()))
             .collect();
         let no_flagged: HashSet<String> = HashSet::new();
+        let no_digests: HashSet<String> = HashSet::new();
         let standings = HashMap::new();
         let rel = HashSet::new();
         let twofa = HashMap::new();
@@ -1910,6 +2020,8 @@ mod tests {
             candidates: cands,
             reissue: 0,
             dropped_faults: vec![],
+            witness_lists: vec![],
+            answered_omissions: vec![],
         };
 
         // 1. Valid SP1 roster picking [r0, r1] over [r0, r1, r2] passes
@@ -1929,9 +2041,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .expect("canonical SP1 roster passes");
@@ -1953,9 +2066,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .is_err());
@@ -1977,9 +2091,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .unwrap_err()
@@ -2005,9 +2120,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .expect("SP1 replacement preserving pinned r1 and promoting r2 passes");
@@ -2100,11 +2216,13 @@ mod tests {
         ]
         .into();
         let all_cands = vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)];
+        let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"].into_iter().map(String::from).collect();
         let member_witnesses: HashMap<String, HashSet<String>> = ["m0", "m1", "m2"]
             .into_iter()
             .map(|m| (m.to_string(), all_cands.iter().cloned().collect()))
             .collect();
         let no_flagged: HashSet<String> = HashSet::new();
+        let no_digests: HashSet<String> = HashSet::new();
         let standings = HashMap::new();
         let rel = HashSet::new();
         let twofa = HashMap::new();
@@ -2132,6 +2250,8 @@ mod tests {
             candidates: cands,
             reissue: 0,
             dropped_faults: vec![],
+            witness_lists: vec![],
+            answered_omissions: vec![],
         };
 
         // 1. Canonical ordinary roster picks [r0, r1] over [r0, r1, r2]
@@ -2151,9 +2271,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .expect("canonical ordinary roster passes");
@@ -2175,9 +2296,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .is_err());
@@ -2199,9 +2321,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .unwrap_err()
@@ -2225,9 +2348,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .is_err());
@@ -2251,9 +2375,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &member_witnesses,
-                pool_size: 4,
+                direct_witnesses: &member_witnesses,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .expect("ordinary replacement preserving pinned r1 and promoting r2 passes");
@@ -2409,14 +2534,32 @@ mod tests {
                 candidates: cands,
                 reissue,
                 dropped_faults: vec![],
+                witness_lists: vec![],
+                answered_omissions: vec![],
             };
             r.incident_txid = incident_tx(&alerted, &r).compute_txid();
             r
         };
 
+        let m_kps = [kp(70), kp(71), kp(72), kp(73)];
+        let pool_members: Vec<String> = m_kps.iter().map(xo_hex).collect();
+        let no_digests: HashSet<String> = HashSet::new();
+        let empty_direct: HashMap<String, HashSet<String>> = HashMap::new();
+        let sign_w = |k: &Keypair, w: Vec<String>| -> String {
+            wire::b64(&wire::sign(
+                k,
+                tip,
+                Msg::AcceptWitness {
+                    case_id: alerted.case_hex.clone(),
+                    set_version: 0,
+                    witnessed: w,
+                },
+            ))
+        };
+
         // 2. Single-member witness (1 of 4) never refuses a roster omitting r0
         let w_single: HashMap<String, HashSet<String>> = [(
-            "m0".to_string(),
+            pool_members[0].clone(),
             [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)].into_iter().collect(),
         )]
         .into();
@@ -2437,19 +2580,133 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &w_single,
-                pool_size: 4,
+                direct_witnesses: &w_single,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .expect("single-member witness never blocks roster");
 
-        // 3. Majority witness (3 of 4) refuses omission; dummy reissues (1, 2) STILL omit flagged r0 and are refused;
-        //    reissue 1 including r0 passes; unflagged late omit r3 at reissue 2 is waived and logged in waived_omissions
-        let w_maj: HashMap<String, HashSet<String>> = ["m0", "m1", "m2"]
+        // 2b. Embedded signed witness lists alone (3 of 4, empty direct_witnesses) refuse omission of r0
+        let mut r_omit_embedded = r_omit_v0.clone();
+        r_omit_embedded.witness_lists = vec![
+            sign_w(&m_kps[0], vec![xo_hex(&r0_id), xo_hex(&r1_id)]),
+            sign_w(&m_kps[1], vec![xo_hex(&r0_id), xo_hex(&r1_id)]),
+            sign_w(&m_kps[2], vec![xo_hex(&r0_id), xo_hex(&r1_id)]),
+        ];
+        let err_emb = verify_roster_ranking(&RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_omit_embedded,
+            prev_roster: None,
+            accepts: &accs,
+            standings: &standings,
+            released: &rel,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_none,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            omission_witness: Some(OmissionWitness {
+                direct_witnesses: &empty_direct,
+                pool_members: &pool_members,
+                previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
+            }),
+        })
+        .unwrap_err();
+        assert!(matches!(err_emb, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
+
+        // 2c. Union rule anti-withholding: caller embeds only m0 & m1 WITHOUT r0, while direct_witnesses
+        //     holds m1, m2, m3 WITH r0 -> union gives 3 of 4 -> STILL refused for omission
+        let mut r_withhold = r_omit_v0.clone();
+        r_withhold.witness_lists = vec![
+            sign_w(&m_kps[0], vec![xo_hex(&r1_id)]),
+            sign_w(&m_kps[1], vec![xo_hex(&r1_id)]),
+        ];
+        let w_maj_m123: HashMap<String, HashSet<String>> = [1usize, 2, 3]
             .into_iter()
-            .map(|m| (m.to_string(), [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)].into_iter().collect()))
+            .map(|i| (pool_members[i].clone(), [xo_hex(&r0_id), xo_hex(&r1_id)].into_iter().collect()))
             .collect();
+        let err_union = verify_roster_ranking(&RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_withhold,
+            prev_roster: None,
+            accepts: &accs,
+            standings: &standings,
+            released: &rel,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_none,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            omission_witness: Some(OmissionWitness {
+                direct_witnesses: &w_maj_m123,
+                pool_members: &pool_members,
+                previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
+            }),
+        })
+        .unwrap_err();
+        assert!(matches!(err_union, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
+
+        // 2d. Invalid embedded witness lists (non-pool signer, duplicate member, bad set_version) -> Invalid
+        let non_pool_w = sign_w(&kp(88), vec![xo_hex(&r1_id)]);
+        assert!(parse_embedded_witness_lists(&alerted.case_hex, 0, &pool_members, &[non_pool_w]).is_err());
+        let dup_w = vec![sign_w(&m_kps[0], vec![]), sign_w(&m_kps[0], vec![xo_hex(&r1_id)])];
+        assert!(parse_embedded_witness_lists(&alerted.case_hex, 0, &pool_members, &dup_w).is_err());
+        assert!(parse_embedded_witness_lists(&alerted.case_hex, 1, &pool_members, &[sign_w(&m_kps[0], vec![])]).is_err());
+
+        // 3. Majority witness (3 of 4) refuses omission; reissue digest binding enforced;
+        //    dummy reissues (1, 2) with valid RosterOmission digest STILL refuse flagged r0;
+        //    reissue 1 including r0 passes; unflagged late omit r3 at reissue 2 is waived
+        let w_maj: HashMap<String, HashSet<String>> = [0usize, 1, 2]
+            .into_iter()
+            .map(|i| (pool_members[i].clone(), [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)].into_iter().collect()))
+            .collect();
+        let raw_om_v0 = wire::sign(
+            &m_kps[0],
+            tip,
+            Msg::RosterOmission {
+                case_id: alerted.case_hex.clone(),
+                set_version: 0,
+                reissue: 0,
+                roster_digest: hex::encode(roster_digest(&alerted, &r_omit_v0)),
+                missing: vec![xo_hex(&r0_id)],
+                missing_accepts: vec![],
+                missing_witnesses: vec![],
+            },
+        );
+        let om_v0_dig = hex::encode(roster_omission_digest(&raw_om_v0));
+        let prev_digs_v0: HashSet<String> = [om_v0_dig.clone()].into_iter().collect();
+
+        // reissue 0 with non-empty answered_omissions rejected
+        let mut r_bad_re0 = r_omit_v0.clone();
+        r_bad_re0.answered_omissions = vec![om_v0_dig.clone()];
+        assert!(matches!(
+            verify_roster_ranking(&RosterRankingCtx {
+                alerted: &alerted,
+                roster: &r_bad_re0,
+                prev_roster: None,
+                accepts: &accs,
+                standings: &standings,
+                released: &rel,
+                twofa_keys: &twofa,
+                utxo: &utxo_fn,
+                is_bond_busy: &busy_none,
+                check_height: tip,
+                min_bond: 1_000_000,
+                fallback_margin: 100,
+                test_labor_pk: None,
+                omission_witness: None,
+            }),
+            Err(RankingError::Invalid(_))
+        ));
+
         let err0 = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_omit_v0,
@@ -2465,16 +2722,71 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &w_maj,
-                pool_size: 4,
+                direct_witnesses: &w_maj,
+                pool_members: &pool_members,
                 previously_flagged: &no_flagged,
+                prev_omission_digests: &no_digests,
             }),
         })
         .unwrap_err();
         assert!(matches!(err0, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
 
         let flagged_r0: HashSet<String> = [xo_hex(&r0_id)].into_iter().collect();
-        let r_dummy_re2 = mk_roster(0, MAX_OMISSION_REISSUES, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk]);
+        // reissue 1 with missing answered_omissions or wrong digest -> Invalid
+        let r_no_dig = mk_roster(0, 1, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        assert!(matches!(
+            verify_roster_ranking(&RosterRankingCtx {
+                alerted: &alerted,
+                roster: &r_no_dig,
+                prev_roster: None,
+                accepts: &accs,
+                standings: &standings,
+                released: &rel,
+                twofa_keys: &twofa,
+                utxo: &utxo_fn,
+                is_bond_busy: &busy_none,
+                check_height: tip,
+                min_bond: 1_000_000,
+                fallback_margin: 100,
+                test_labor_pk: None,
+                omission_witness: Some(OmissionWitness {
+                    direct_witnesses: &w_maj,
+                    pool_members: &pool_members,
+                    previously_flagged: &flagged_r0,
+                    prev_omission_digests: &prev_digs_v0,
+                }),
+            }),
+            Err(RankingError::Invalid(_))
+        ));
+        let mut r_wrong_dig = r_no_dig.clone();
+        r_wrong_dig.answered_omissions = vec!["11".repeat(32)];
+        assert!(matches!(
+            verify_roster_ranking(&RosterRankingCtx {
+                alerted: &alerted,
+                roster: &r_wrong_dig,
+                prev_roster: None,
+                accepts: &accs,
+                standings: &standings,
+                released: &rel,
+                twofa_keys: &twofa,
+                utxo: &utxo_fn,
+                is_bond_busy: &busy_none,
+                check_height: tip,
+                min_bond: 1_000_000,
+                fallback_margin: 100,
+                test_labor_pk: None,
+                omission_witness: Some(OmissionWitness {
+                    direct_witnesses: &w_maj,
+                    pool_members: &pool_members,
+                    previously_flagged: &flagged_r0,
+                    prev_omission_digests: &prev_digs_v0,
+                }),
+            }),
+            Err(RankingError::Invalid(_))
+        ));
+
+        let mut r_dummy_re2 = mk_roster(0, MAX_OMISSION_REISSUES, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk]);
+        r_dummy_re2.answered_omissions = vec![om_v0_dig.clone()];
         let err2 = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_dummy_re2,
@@ -2490,15 +2802,17 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &w_maj,
-                pool_size: 4,
+                direct_witnesses: &w_maj,
+                pool_members: &pool_members,
                 previously_flagged: &flagged_r0,
+                prev_omission_digests: &prev_digs_v0,
             }),
         })
         .unwrap_err();
         assert!(matches!(err2, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
 
-        let r_re1_ok = mk_roster(0, 1, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        let mut r_re1_ok = mk_roster(0, 1, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        r_re1_ok.answered_omissions = vec![om_v0_dig.clone()];
         verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_re1_ok,
@@ -2514,19 +2828,21 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &w_maj,
-                pool_size: 4,
+                direct_witnesses: &w_maj,
+                pool_members: &pool_members,
                 previously_flagged: &flagged_r0,
+                prev_omission_digests: &prev_digs_v0,
             }),
         })
-        .expect("reissue 1 including flagged r0 passes");
+        .expect("reissue 1 including flagged r0 with valid RosterOmission digest passes");
 
         // Unflagged r3 added to majority witnesses at reissue 2 is waived without blocking
-        let w_maj_r3: HashMap<String, HashSet<String>> = ["m0", "m1", "m2"]
+        let w_maj_r3: HashMap<String, HashSet<String>> = [0usize, 1, 2]
             .into_iter()
-            .map(|m| (m.to_string(), [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id), xo_hex(&r3_id)].into_iter().collect()))
+            .map(|i| (pool_members[i].clone(), [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id), xo_hex(&r3_id)].into_iter().collect()))
             .collect();
-        let r_re2_ok = mk_roster(0, MAX_OMISSION_REISSUES, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        let mut r_re2_ok = mk_roster(0, MAX_OMISSION_REISSUES, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        r_re2_ok.answered_omissions = vec![om_v0_dig];
         let ok2 = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_re2_ok,
@@ -2542,9 +2858,10 @@ mod tests {
             fallback_margin: 100,
             test_labor_pk: None,
             omission_witness: Some(OmissionWitness {
-                member_witnesses: &w_maj_r3,
-                pool_size: 4,
+                direct_witnesses: &w_maj_r3,
+                pool_members: &pool_members,
                 previously_flagged: &flagged_r0,
+                prev_omission_digests: &prev_digs_v0,
             }),
         })
         .expect("unflagged omission at reissue cap waives without blocking");

@@ -585,6 +585,14 @@ pub enum Msg {
         /// Provable pre-signing fault proofs permitting pre-confirmation removal without `Msg::Release`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dropped_faults: Vec<SigningFaultProof>,
+        /// Base64-encoded BIP340-signed `Msg::AcceptWitness` envelopes from designated pool members
+        /// that this roster was built from (Addendum 1 & 2; unioned with direct pool views).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        witness_lists: Vec<String>,
+        /// Hex-encoded 32-byte `roster_omission_digest` values of the signed `Msg::RosterOmission`
+        /// envelopes answered by this re-issue. Required non-empty for `reissue >= 1`, empty for `reissue == 0`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answered_omissions: Vec<Hex32>,
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:
@@ -614,6 +622,8 @@ pub enum Msg {
         missing: Vec<Hex32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         missing_accepts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missing_witnesses: Vec<String>,
     },
     /// Every signer, round 1: nonces for every message of the set (encrypted with the case key).
     SigNonces {

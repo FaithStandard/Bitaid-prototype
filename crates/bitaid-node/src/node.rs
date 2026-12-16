@@ -709,10 +709,20 @@ impl Node {
     pub fn send(
         &mut self,
         k: u16,
-        mut tags: Vec<Vec<String>>,
+        tags: Vec<Vec<String>>,
         msg: Msg,
         enc: Option<&str>,
     ) -> String {
+        self.send_with_raw(k, tags, msg, enc).0
+    }
+
+    fn send_with_raw(
+        &mut self,
+        k: u16,
+        mut tags: Vec<Vec<String>>,
+        msg: Msg,
+        enc: Option<&str>,
+    ) -> (String, Vec<u8>) {
         let name = msg.name();
         let timed = msg.timed();
         if let Msg::TierCommitted { txid, case_id, tier, .. } = &msg {
@@ -748,7 +758,7 @@ impl Node {
             let h = self.height();
             self.own_timed.insert(e.id.clone(), (h, wait));
         }
-        e.id
+        (e.id, bytes)
     }
 
     /// The first block that anchors message `id` on chain: alone, or in a checkpoint this node has
@@ -948,6 +958,16 @@ impl Node {
             msg,
             if encrypted { Some(case) } else { None },
         )
+    }
+
+    /// Sends a cleartext case message and returns `(event_id, raw_signed_bytes)`.
+    pub fn send_case_raw(&mut self, case: &str, to: &[String], msg: Msg) -> (String, Vec<u8>) {
+        self.keep(case);
+        let mut tags = vec![vec!["c".into(), case.into()]];
+        for p in to {
+            tags.push(vec!["p".into(), p.clone()]);
+        }
+        self.send_with_raw(kind::CASE, tags, msg, None)
     }
 
     pub fn subscribe(&mut self, id: &str, filters: Vec<Filter>) {

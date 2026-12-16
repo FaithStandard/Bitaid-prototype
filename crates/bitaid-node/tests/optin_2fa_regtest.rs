@@ -352,6 +352,8 @@ fn setup_case_with_accepts(
         candidates: vec![],
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     rostered.incident_txid = case::incident_tx(&alerted, &rostered).compute_txid();
@@ -377,6 +379,8 @@ fn setup_case_with_accepts(
         candidates: vec![],
         reissue: 0,
         dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
     };
 
     let h_acc = rt.mine(1);
