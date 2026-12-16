@@ -1660,6 +1660,7 @@ fn pool_member(mut n: Node) -> i32 {
     let mut alert_seen_at: HashMap<String, Instant> = HashMap::new();
     let mut loc_req_seen_at: HashMap<String, Instant> = HashMap::new();
     let mut accept_seen_at: HashMap<String, HashMap<String, Instant>> = HashMap::new();
+    let mut roster_first_seen_at: HashMap<(String, u32), Instant> = HashMap::new();
     let join_window = secs(num("--window", 20u64));
     let mut accepted_meta: HashMap<String, HashMap<String, (u32, u32)>> = HashMap::new();
     let mut seat_releases: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
@@ -2447,7 +2448,7 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 }
                 // a responder's first Accept stands, as the replay reads it (review N3)
-                if let Some(info) = case::AcceptInfo::from_msg(&env.msg) {
+                if let Some(info) = case::AcceptInfo::from_event(&env.msg, &ev.id) {
                     accepted.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(info);
                 }
                 accepted_meta
@@ -2602,10 +2603,14 @@ fn pool_member(mut n: Node) -> i32 {
                 if rosters.get(case_id).is_some_and(|h| h.set_version >= r.set_version) {
                     continue;
                 }
+                let roster_seen = *roster_first_seen_at
+                    .entry((case_id.clone(), r.set_version))
+                    .or_insert_with(Instant::now);
                 // once the incident is co-signed, the set is fixed unless the prior incident tx is
                 // still unconfirmed (confirmations == 0), set_version <= 3, and every removed seat
                 // explicitly signed a timely Msg::Release (§5.2, PR #48)
-                if cosigned.contains(case_id) {
+                let was_replacement = cosigned.contains(case_id);
+                if was_replacement {
                     let prev = rosters.get(case_id);
                     let prev_unconfirmed = prev
                         .map(|pr| n.rpc.confirmations(&pr.incident_txid) == 0)
@@ -2643,7 +2648,6 @@ fn pool_member(mut n: Node) -> i32 {
                         r.set_version,
                         crate::pre(&case_id, 8)
                     ));
-                    cosigned.remove(case_id);
                 }
                 // the case's archivists convene its review and hold its seizure output: each must be
                 // an archivist the log knows, never a key the caller made up (review finding 12)
@@ -2657,7 +2661,7 @@ fn pool_member(mut n: Node) -> i32 {
                 }
                 let empty = HashMap::new();
                 let acc = accepted.get(case_id).unwrap_or(&empty);
-                if r.seats.iter().any(|x| !acc.contains_key(x)) {
+                if r.seats.iter().chain(&r.candidates).any(|x| !acc.contains_key(x)) {
                     // an acceptance not yet seen here: look again shortly
                     later!();
                 }
@@ -2723,28 +2727,96 @@ fn pool_member(mut n: Node) -> i32 {
                         ));
                         continue;
                     }
-                    if r.set_version == 0 {
-                        let rel = seat_releases.get(case_id);
-                        let has_unestablished_seat = r.seats.iter().any(|seat| labor_of(seat) == 0);
-                        // The joining window as this member saw it: from the first accept, the window or
-                        // three times the link round trip to the first LocationRequest (falling back to
-                        // first accept if none), capped at a minute (§5.2). Only an accept that reached
-                        // it 5 s before that window closed was surely in the caller's window too; anything
-                        // later is standby by right and must not block the roster.
-                        let seen = accept_seen_at.get(case_id);
-                        let in_window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first_acc| {
+                    let seen = accept_seen_at.get(case_id);
+                    let tpl_window = if a.template.joining_window > 0 {
+                        Duration::from_secs(a.template.joining_window as u64)
+                    } else {
+                        join_window
+                    };
+                    let waited = seen
+                        .and_then(|m| m.values().min().copied())
+                        .map(|first_acc| {
                             let rtt_ref = loc_req_seen_at
                                 .get(case_id)
                                 .copied()
                                 .filter(|t| *t <= first_acc)
                                 .unwrap_or(first_acc);
-                            let waited = alert_seen_at
+                            alert_seen_at
                                 .get(case_id)
                                 .map(|t| rtt_ref.saturating_duration_since(*t))
-                                .unwrap_or_default();
-                            let stretch = join_window.max((waited * 3).min(Duration::from_secs(60)));
-                            (first_acc + stretch).checked_sub(Duration::from_secs(5)).unwrap_or(first_acc)
-                        });
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    let stretch = tpl_window.max((waited * 3).min(Duration::from_secs(60)));
+                    let slack = (stretch / 4).min(Duration::from_secs(5));
+                    let window_cutoff = seen.and_then(|m| m.values().min().copied()).map(|first_acc| {
+                        (first_acc + stretch).checked_sub(slack).unwrap_or(first_acc)
+                    });
+                    let roster_cutoff = roster_seen.checked_sub(slack).unwrap_or(roster_seen);
+                    let in_window_cutoff = match window_cutoff {
+                        Some(wc) => Some(wc.min(roster_cutoff)),
+                        None => Some(roster_cutoff),
+                    };
+
+                    if a.template.service_offer.is_some() {
+                        let empty_rel = std::collections::HashSet::new();
+                        let rel_set = seat_releases.get(case_id).unwrap_or(&empty_rel);
+                        let tip_h = n.tip();
+                        let is_busy = |bond_s: &str| -> bool {
+                            let mine_root = OutPoint::from_str(bond_s).ok().map(|op| rc.root_of(&op));
+                            accepted.iter().any(|(other, m)| {
+                                other != case_id
+                                    && cosigned.contains(other)
+                                    && (!done.contains(other)
+                                        || (ruled_at.get(other).is_some_and(|h| tip_h <= h + TAKE_BLOCKS)
+                                            && due_arb.get(other).is_some_and(|l| {
+                                                l.iter().any(|x| n.rpc.confirmations(&x.0) == 0)
+                                            })))
+                                    && m.values().any(|x| {
+                                        x.bond == bond_s
+                                            || mine_root.is_some()
+                                                && OutPoint::from_str(&x.bond).ok().map(|op| rc.root_of(&op)) == mine_root
+                                    })
+                            })
+                        };
+                        let utxo_lookup = |op: &OutPoint| -> Option<bitcoin::TxOut> {
+                            if rc.is_frozen(op) {
+                                return None;
+                            }
+                            if rc.is_relock_output(op) {
+                                return n.rpc.confirmed_utxo(op).map(|x| x.0);
+                            }
+                            n.rpc.utxo(op)
+                        };
+                        let rank_ctx = case::RosterRankingCtx {
+                            alerted: a,
+                            roster: &r,
+                            prev_roster: rosters.get(case_id),
+                            accepts: acc,
+                            standings: &pool_standings,
+                            released: rel_set,
+                            twofa_keys: &twofa_keys,
+                            utxo: &utxo_lookup,
+                            is_bond_busy: &is_busy,
+                            check_height: pool_h,
+                            min_bond: case::exposure_bond(a, crate::sats(BOND_FLOOR)),
+                            fallback_margin: fallback_blocks() / 2,
+                            test_labor_pk: pool_test_labor_pk.as_deref(),
+                            accept_seen_at: seen,
+                            in_window_cutoff,
+                            enforce_ordinary: false,
+                        };
+                        if let Err(e) = case::verify_roster_ranking(&rank_ctx) {
+                            n.log(&format!(
+                                "roster v{} for {} refused: {e}",
+                                r.set_version,
+                                crate::pre(&case_id, 8)
+                            ));
+                            continue;
+                        }
+                    } else if r.set_version == 0 {
+                        let rel = seat_releases.get(case_id);
+                        let has_unestablished_seat = r.seats.iter().any(|seat| labor_of(seat) == 0);
                         if has_unestablished_seat && in_window_cutoff.is_some() {
                             let cutoff = in_window_cutoff.unwrap();
                             let skipped_established = acc.keys().find(|cand| {
@@ -2835,6 +2907,9 @@ fn pool_member(mut n: Node) -> i32 {
                     set_version: r.set_version,
                     bound: hex::encode(case::bound_id(a, &r)),
                 };
+                if was_replacement {
+                    cosigned.remove(case_id);
+                }
                 let seats = r.seats.clone();
                 roster_at.insert(case_id.clone(), n.rpc.height());
                 rosters.insert(case_id.clone(), r);
@@ -5537,6 +5612,7 @@ fn parse_sp1_offer(
         good_faith_pct,
         max_seats,
         frozen: false,
+        insurer_layers: vec![],
     };
     offer.validate()?;
     Ok(offer)
@@ -11174,41 +11250,45 @@ fn caller(mut n: Node) -> i32 {
             })
         })
         .collect();
-    let mut seated: Vec<_> = if let Some(ref offer) = template.service_offer {
-        let (ranked_all, _) = crate::seat_rank::rank_seats(
-            &rank_cands,
-            rank_cands.len().max(1),
-            template.min_labor_score,
-            template.stepdown_if_unfilled,
-        );
-        let sp1_cands: Vec<bitaid_core::packages::SeatCandidate> = ranked_all
+    let rank_cands = case::dedup_bond_candidates(
+        rank_cands,
+        &accept_bonds,
+        &std::collections::HashSet::new(),
+    );
+    let (mut seated, mut committed_candidates): (Vec<_>, Vec<String>) = if let Some(ref offer) =
+        template.service_offer
+    {
+        let funded = match case::funded_sp1_packages(offer) {
+            Ok(f) => f,
+            Err(e) => {
+                n.check("SP1 offer validation succeeded", false, &e);
+                return n.summary();
+            }
+        };
+        let sp1_rank_cands: Vec<_> = rank_cands
             .iter()
-            .enumerate()
-            .map(|(idx, rc)| bitaid_core::packages::SeatCandidate {
-                bond_id: accept_bonds
+            .filter(|rc| {
+                accept_packages
                     .get(&rc.pubkey)
-                    .cloned()
-                    .unwrap_or_else(|| rc.pubkey.clone()),
-                rank_score: (ranked_all.len() - idx) as u64,
-                offered_packages: accept_packages.get(&rc.pubkey).cloned().unwrap_or_default(),
+                    .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
             })
+            .cloned()
             .collect();
-        match bitaid_core::packages::reserve_seats(offer, &sp1_cands) {
-            Ok(plan) => {
-                if !plan.uncovered_packages.is_empty() {
+        let cand_list: Vec<String> = sp1_rank_cands.iter().map(|rc| rc.pubkey.clone()).collect();
+        match case::select_sp1_seats(offer, &sp1_rank_cands, &accept_bonds, &accept_packages) {
+            Ok((seated_pks, uncovered)) => {
+                if !uncovered.is_empty() {
                     n.log(&format!(
                         "SP1 roster left {:?} uncovered among {} candidate(s)",
-                        plan.uncovered_packages,
-                        sp1_cands.len()
+                        uncovered,
+                        sp1_rank_cands.len()
                     ));
                 }
-                plan.seated
+                let picked = seated_pks
                     .iter()
-                    .filter_map(|bid| {
-                        let pk = accept_bonds.iter().find(|(_, b)| *b == bid).map(|(k, _)| k)?;
-                        accepts.iter().find(|a| &a.0 == pk).cloned()
-                    })
-                    .collect()
+                    .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
+                    .collect();
+                (picked, cand_list)
             }
             Err(e) => {
                 n.check("SP1 seat reservation succeeded", false, &e);
@@ -11230,10 +11310,11 @@ fn caller(mut n: Node) -> i32 {
                 ranked_standby.len()
             ));
         }
-        ranked_seated
+        let picked = ranked_seated
             .iter()
             .filter_map(|rc| accepts.iter().find(|a| a.0 == rc.pubkey).cloned())
-            .collect()
+            .collect();
+        (picked, vec![])
     };
     if seated.is_empty() {
         n.check("at least one eligible responder seated", false, "all responders released or ineligible");
@@ -11273,6 +11354,7 @@ fn caller(mut n: Node) -> i32 {
             pot_slices: None,
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
+            candidates: committed_candidates.clone(),
         };
         r.incident_txid = case::incident_tx(&a, &r).compute_txid();
         let mut sealed: Vec<String> = r
@@ -11312,6 +11394,7 @@ fn caller(mut n: Node) -> i32 {
             pot_slices: None,
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
+            candidates: committed_candidates.clone(),
         };
         r.sealed_keys = sealed;
         n.send_case(&c, &r.seats.clone(), msg, false);
@@ -11664,7 +11747,7 @@ fn caller(mut n: Node) -> i32 {
         let funded_sp1: Option<Vec<bitaid_core::packages::PackageCode>> = template
             .service_offer
             .as_ref()
-            .map(|o| o.packages.iter().filter(|p| p.split_bps > 0).map(|p| p.code).collect());
+            .and_then(|o| case::funded_sp1_packages(o).ok());
         let pool_cands: Vec<crate::seat_rank::SeatCandidate> = accepts
             .iter()
             .filter(|(who, _, _)| {
@@ -11685,6 +11768,7 @@ fn caller(mut n: Node) -> i32 {
                     },
                     None => (0, true),
                 };
+                let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
                 let (eta, ah, bond_sats) = rank_meta
                     .get(who)
                     .cloned()
@@ -11699,46 +11783,31 @@ fn caller(mut n: Node) -> i32 {
                 })
             })
             .collect();
-        if let Some(funded) = funded_sp1 {
-            let (ranked, _) = crate::seat_rank::rank_seats(
+        let pinned_bonds: std::collections::HashSet<String> = pinned
+            .iter()
+            .filter_map(|p| accept_bonds.get(&p.0).cloned())
+            .collect();
+        let pool_cands = case::dedup_bond_candidates(pool_cands, &accept_bonds, &pinned_bonds);
+        if let Some(ref offer) = template.service_offer {
+            let mut next_cands: Vec<String> = pinned.iter().map(|p| p.0.clone()).collect();
+            for rc in &pool_cands {
+                if !next_cands.contains(&rc.pubkey) {
+                    next_cands.push(rc.pubkey.clone());
+                }
+            }
+            committed_candidates = next_cands;
+            let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+            if let Ok(next_pks) = case::select_sp1_replacement_seats(
+                offer,
+                &pinned_pks,
                 &pool_cands,
-                pool_cands.len().max(1),
-                template.min_labor_score,
-                template.stepdown_if_unfilled,
-            );
-            let mut covered: std::collections::HashSet<bitaid_core::packages::PackageCode> = pinned
-                .iter()
-                .flat_map(|p| accept_packages.get(&p.0).into_iter().flatten().copied())
-                .collect();
-            let mut picked: Vec<String> = Vec::new();
-            for &pkg in &funded {
-                if covered.contains(&pkg) || picked.len() >= open_slots {
-                    continue;
-                }
-                if let Some(rc) = ranked.iter().find(|rc| {
-                    !picked.contains(&rc.pubkey)
-                        && accept_packages
-                            .get(&rc.pubkey)
-                            .is_some_and(|pkgs| pkgs.contains(&pkg))
-                }) {
-                    picked.push(rc.pubkey.clone());
-                    if let Some(pkgs) = accept_packages.get(&rc.pubkey) {
-                        covered.extend(pkgs.iter().copied());
-                    }
-                }
-            }
-            for rc in &ranked {
-                if picked.len() >= open_slots {
-                    break;
-                }
-                if !picked.contains(&rc.pubkey) {
-                    picked.push(rc.pubkey.clone());
-                }
-            }
-            for pk in picked {
-                if let Some(entry) = accepts.iter().find(|a| a.0 == pk).cloned() {
-                    pinned.push(entry);
-                }
+                &accept_packages,
+                max,
+            ) {
+                pinned = next_pks
+                    .iter()
+                    .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
+                    .collect();
             }
         } else {
             let (promoted, _) = crate::seat_rank::rank_seats(

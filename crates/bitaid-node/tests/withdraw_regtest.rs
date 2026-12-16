@@ -438,6 +438,7 @@ fn setup_responder_case(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -458,6 +459,7 @@ fn setup_responder_case(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
 
     let mut inc_signed = inc_tx;

@@ -907,6 +907,7 @@ mod tests {
             pot_slices: None,
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
+            candidates: vec![],
         };
         let ballot_case1 = Ballot {
             acts: vec![
@@ -1068,6 +1069,7 @@ mod tests {
             pot_slices: None,
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
+            candidates: vec![],
         };
         // Case 1: 1 Intervener + 2 Documenters at 70% -> 7/10 and 3/20 (0.15, never 10%-rounded),
         // with genuine failed intervention attempt (outcome_achieved: false, Q4=True).
@@ -1227,6 +1229,7 @@ mod tests {
             pot_slices: None,
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
+            candidates: vec![],
         };
         let h = vec![
             env(10, "c", mk_alert("win1")),

@@ -369,6 +369,7 @@ fn setup_closed_responder_case(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -389,6 +390,7 @@ fn setup_closed_responder_case(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
 
     // Spend funding into incident tx on regtest!
@@ -1015,6 +1017,8 @@ fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond()
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
             offered_packages: vec![],
+            claimed_eta_secs: 0,
+            accept_hash: String::new(),
             twofa_sig: None,
             twofa_digest: None,
         },
@@ -1104,6 +1108,8 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
             offered_packages: vec![],
+            claimed_eta_secs: 0,
+            accept_hash: String::new(),
             twofa_sig: None,
             twofa_digest: None,
         },

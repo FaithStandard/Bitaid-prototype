@@ -297,7 +297,11 @@ pub fn decide_panel_with_seed(
             fallback_seed,
         );
     }
-    if t.service_offer.is_some() && verdict.package_ballots.is_empty() {
+    if t.service_offer
+        .as_ref()
+        .is_some_and(|o| o.insurer_layers.is_empty())
+        && verdict.package_ballots.is_empty()
+    {
         let units = 100 / step_for(k);
         let non_fault: Vec<u64> = (0..k)
             .map(|i| if zero.contains(&i) || q6.contains(&i) { 0 } else { 1 })
@@ -507,7 +511,7 @@ pub fn exact_outputs_for(
                 q4_seats.push(i);
             }
         }
-        if misuse && ballots.iter().all(|b| b.package_ballots.is_empty()) {
+        if misuse && offer.insurer_layers.is_empty() && ballots.iter().all(|b| b.package_ballots.is_empty()) {
             let deposit = if pots[Pot::Deposit.index()] > 0 {
                 let merit_u64: Vec<u64> = parties.merit[..k].iter().map(|&m| m as u64).collect();
                 let merit_den: u64 = merit_u64.iter().sum();
@@ -841,6 +845,44 @@ fn agreed_sp1_package_ballots(
     Ok(canon[best_idx].clone())
 }
 
+fn strip_zero_seats(
+    pkg_ballots: &[bitaid_core::packages::PackageBallot],
+    zero: &[usize],
+) -> Vec<bitaid_core::packages::PackageBallot> {
+    if zero.is_empty() {
+        return pkg_ballots.to_vec();
+    }
+    pkg_ballots
+        .iter()
+        .map(|pb| {
+            let mut out = pb.clone();
+            for &s in zero {
+                out.intervention_weights.remove(&s);
+                out.documentation_grades.remove(&s);
+            }
+            for obj in &mut out.objectives {
+                match obj {
+                    bitaid_core::packages::ObjectiveOutcome::Equal { units } => {
+                        for u in units {
+                            for &s in zero {
+                                u.contributors.remove(&s);
+                            }
+                        }
+                    }
+                    bitaid_core::packages::ObjectiveOutcome::Property { assets } => {
+                        for a in assets {
+                            for &s in zero {
+                                a.contributors.remove(&s);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 /// Settles SP1 single-source packages with #68 fault routing:
 /// - `zero` (`Lapse` / `Misconduct` / `Bannable`): stripped before SP1 settlement so their
 ///   credits redistribute within the same funded package (§11.11 step 3);
@@ -854,39 +896,7 @@ pub fn settle_sp1_with_faults(
     q4_and_q6: &[usize],
 ) -> Result<bitaid_core::packages::Sp1Settlement, String> {
     bitaid_core::packages::validate_ballots(offer, k, pkg_ballots)?;
-    let filtered: Vec<bitaid_core::packages::PackageBallot> = if zero.is_empty() {
-        pkg_ballots.to_vec()
-    } else {
-        pkg_ballots
-            .iter()
-            .map(|pb| {
-                let mut out = pb.clone();
-                for &s in zero {
-                    out.intervention_weights.remove(&s);
-                    out.documentation_grades.remove(&s);
-                }
-                for obj in &mut out.objectives {
-                    match obj {
-                        bitaid_core::packages::ObjectiveOutcome::Equal { units } => {
-                            for u in units {
-                                for &s in zero {
-                                    u.contributors.remove(&s);
-                                }
-                            }
-                        }
-                        bitaid_core::packages::ObjectiveOutcome::Property { assets } => {
-                            for a in assets {
-                                for &s in zero {
-                                    a.contributors.remove(&s);
-                                }
-                            }
-                        }
-                    }
-                }
-                out
-            })
-            .collect()
-    };
+    let filtered = strip_zero_seats(pkg_ballots, zero);
     let mut sp1 = bitaid_core::packages::settle_single_source(offer, k, &filtered)?;
     for &s in q4_and_q6 {
         if s < k {
@@ -914,6 +924,121 @@ pub fn settle_sp1_with_faults(
     debug_assert_eq!(sp1.bounty_ratio.0[k], sp1.caller_unearned_bounty);
     sp1.caller_unearned_total = sp1.caller_unearned_bounty + sp1.caller_unearned_reward;
     Ok(sp1)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSettlementOutputs {
+    pub source: bitaid_core::packages::SourceId,
+    pub layer_id: Option<String>,
+    pub refund_spk: ScriptBuf,
+    pub reward_total: u64,
+    pub bounty_total: u64,
+    pub reward: Vec<(u64, ScriptBuf)>,
+    pub bounty: Vec<(u64, ScriptBuf)>,
+    pub bounty_ratio: (Vec<u64>, u64),
+    pub reward_ratio: (Vec<u64>, u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiSourceExactSettlement {
+    pub deposit: Vec<(u64, ScriptBuf)>,
+    pub sources: Vec<SourceSettlementOutputs>,
+    pub cooperative_merged: Vec<(u64, ScriptBuf)>,
+}
+
+/// Settles a multi-source SP1 offer with #68 fault routing, enforcing distinct insurer refund
+/// scripts and caller-first priority draws per `(package, pot)` (§3.6).
+pub fn settle_sp1_multi_source_with_faults(
+    offer: &bitaid_core::packages::ServiceOffer,
+    k: usize,
+    pkg_ballots: &[bitaid_core::packages::PackageBallot],
+    zero: &[usize],
+    q4_and_q6: &[usize],
+) -> Result<bitaid_core::packages::MultiSourceSp1Settlement, String> {
+    bitaid_core::packages::validate_ballots(offer, k, pkg_ballots)?;
+    for layer in &offer.insurer_layers {
+        ScriptBuf::from_hex(&layer.refund_spk_hex).map_err(|_| {
+            format!(
+                "insurer layer {} has invalid refund script hex",
+                layer.layer_id
+            )
+        })?;
+    }
+    let filtered = strip_zero_seats(pkg_ballots, zero);
+    bitaid_core::packages::settle_multi_source(offer, k, &filtered, q4_and_q6)
+}
+
+/// Computes exact per-source outputs (for protected distribution paths) and aggregated cooperative-close
+/// outputs for a multi-source SP1 offer (§3.6): never sends an insurer balance to the caller.
+pub fn exact_sp1_multi_source_outputs(
+    deposit_pot: u64,
+    offer: &bitaid_core::packages::ServiceOffer,
+    parties: &Parties,
+    ballots: &[bitaid_core::packages::PackageBallot],
+    zero: &[usize],
+    q4_and_q6: &[usize],
+) -> Result<MultiSourceExactSettlement, String> {
+    let k = parties.responders.len();
+    let ms = settle_sp1_multi_source_with_faults(offer, k, ballots, zero, q4_and_q6)?;
+    let deposit = if deposit_pot > 0 {
+        vec![(deposit_pot, parties.caller.clone())]
+    } else {
+        vec![]
+    };
+    let mut all_coop = deposit.clone();
+    let mut sources = Vec::with_capacity(ms.sources.len());
+    for s in ms.sources {
+        let refund_spk = match s.source {
+            bitaid_core::packages::SourceId::Caller => parties.caller.clone(),
+            bitaid_core::packages::SourceId::InsurerLayer(_) => {
+                let hex = s
+                    .refund_spk_hex
+                    .as_deref()
+                    .ok_or("insurer source missing refund_spk_hex")?;
+                ScriptBuf::from_hex(hex).map_err(|_| "invalid insurer refund_spk_hex")?
+            }
+        };
+        let mut raw_rew = Vec::new();
+        for (i, &amt) in s.seat_reward_sats.iter().enumerate() {
+            if amt > 0 {
+                raw_rew.push((amt, parties.responders[i].clone()));
+            }
+        }
+        if s.unearned_reward > 0 {
+            raw_rew.push((s.unearned_reward, refund_spk.clone()));
+        }
+        let reward = merge_outputs(raw_rew);
+
+        let mut raw_bou = Vec::new();
+        for (i, &amt) in s.seat_bounty_sats.iter().enumerate() {
+            if amt > 0 {
+                raw_bou.push((amt, parties.responders[i].clone()));
+            }
+        }
+        if s.unearned_bounty > 0 {
+            raw_bou.push((s.unearned_bounty, refund_spk.clone()));
+        }
+        let bounty = merge_outputs(raw_bou);
+
+        all_coop.extend(reward.iter().cloned());
+        all_coop.extend(bounty.iter().cloned());
+        sources.push(SourceSettlementOutputs {
+            source: s.source,
+            layer_id: s.layer_id,
+            refund_spk,
+            reward_total: s.reward_total,
+            bounty_total: s.bounty_total,
+            reward,
+            bounty,
+            bounty_ratio: s.bounty_ratio,
+            reward_ratio: s.reward_ratio,
+        });
+    }
+    Ok(MultiSourceExactSettlement {
+        deposit,
+        sources,
+        cooperative_merged: merge_outputs(all_coop),
+    })
 }
 
 fn decide_of(
@@ -948,6 +1073,50 @@ fn decide_of(
             if i < k && !q4_seats.contains(&i) {
                 q4_seats.push(i);
             }
+        }
+        if !offer.insurer_layers.is_empty() {
+            let ms = match settle_sp1_multi_source_with_faults(
+                offer,
+                k,
+                &pkg_ballots,
+                zero,
+                &q4_seats,
+            ) {
+                Ok(s) => s,
+                Err(e) => return Decision::Escalate(e),
+            };
+            let has_insurer_reward = ms.sources.iter().any(|s| {
+                !matches!(s.source, bitaid_core::packages::SourceId::Caller) && s.reward_total > 0
+            });
+            let has_insurer_bounty = ms.sources.iter().any(|s| {
+                !matches!(s.source, bitaid_core::packages::SourceId::Caller) && s.bounty_total > 0
+            });
+            let mut out = Vec::new();
+            for p in Pot::ALL {
+                if pots[p.index()] == 0 {
+                    continue;
+                }
+                // Multi-source offers NEVER use single-source vector splits or ToCaller on insurer-backed pots.
+                let kind = match p {
+                    Pot::Deposit => EndingKind::ToCaller,
+                    Pot::Reward => {
+                        if has_insurer_reward || ms.seat_reward_sats.iter().any(|&s| s > 0) {
+                            EndingKind::Protected
+                        } else {
+                            EndingKind::ToCaller
+                        }
+                    }
+                    Pot::Bounty => {
+                        if has_insurer_bounty || ms.seat_bounty_sats.iter().any(|&s| s > 0) {
+                            EndingKind::Protected
+                        } else {
+                            EndingKind::ToCaller
+                        }
+                    }
+                };
+                out.push(find(k, p, &kind));
+            }
+            return Decision::Settled(out);
         }
         let sp1 = match settle_sp1_with_faults(offer, k, &pkg_ballots, zero, &q4_seats) {
             Ok(s) => s,
@@ -1733,6 +1902,7 @@ mod tests {
             good_faith_pct: 0,
             max_seats: 3,
             frozen: false,
+            insurer_layers: vec![],
         };
         let mut tmpl = t();
         tmpl.pots = [50_000, 400_000, 100_000];
@@ -1855,5 +2025,156 @@ mod tests {
         b_empty.package_ballots.clear();
         assert!(matches!(decide_with_seed(3, tmpl.pots, &tmpl, &[b_empty.clone(), b_empty.clone(), b_empty.clone()], None), Decision::Escalate(_)));
         assert!(exact_cooperative_outputs(3, tmpl.pots, &tmpl, &parties, &[b_empty], &[]).is_none());
+    }
+
+    #[test]
+    fn sp1_multi_source_exact_outputs_and_protected_routing() {
+        use bitaid_core::packages::{
+            FundingPot, FundingRole, InsurerLayerSpec, LayerReservation, ObjectiveOutcome,
+            PackageBallot, PackageCode, PackageSpec, ServiceOffer, SourceId, UnitOutcome,
+            SP1_CATALOGUE_VERSION,
+        };
+        use std::collections::BTreeMap;
+
+        let spk_fire = spk(10);
+        let spk_live = spk(11);
+        let parties = Parties {
+            caller: spk(0),
+            responders: vec![spk(1), spk(2)],
+            merit: vec![1, 1],
+            good_faith_pct: 0,
+            protected: spk(99),
+        };
+        let offer = ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![
+                PackageSpec { code: PackageCode::FireAndHazards, endpoint: "fire".into(), split_bps: 5_000 },
+                PackageSpec { code: PackageCode::AnimalRescue, endpoint: "barn".into(), split_bps: 5_000 },
+            ],
+            caller_bounty: 0,
+            caller_reward: 100_000,
+            intervener_pct: 70,
+            good_faith_pct: 0,
+            max_seats: 2,
+            frozen: true,
+            insurer_layers: vec![
+                InsurerLayerSpec {
+                    layer_id: "fire-layer".into(),
+                    catalogue_version: SP1_CATALOGUE_VERSION,
+                    role: FundingRole::Offer,
+                    covered_packages: vec![PackageCode::FireAndHazards],
+                    refund_spk_hex: spk_fire.to_hex_string(),
+                    policy_cap_sats: 450_000,
+                    reservations: vec![LayerReservation {
+                        outpoint: "aa".repeat(32) + ":0",
+                        package: PackageCode::FireAndHazards,
+                        pot: FundingPot::Reward,
+                        amount_sats: 450_000,
+                    }],
+                },
+                InsurerLayerSpec {
+                    layer_id: "livestock-layer".into(),
+                    catalogue_version: SP1_CATALOGUE_VERSION,
+                    role: FundingRole::Offer,
+                    covered_packages: vec![PackageCode::AnimalRescue],
+                    refund_spk_hex: spk_live.to_hex_string(),
+                    policy_cap_sats: 150_000,
+                    reservations: vec![LayerReservation {
+                        outpoint: "bb".repeat(32) + ":0",
+                        package: PackageCode::AnimalRescue,
+                        pot: FundingPot::Reward,
+                        amount_sats: 150_000,
+                    }],
+                },
+            ],
+        };
+        let b_fire = PackageBallot {
+            code: PackageCode::FireAndHazards,
+            intervention_weights: BTreeMap::new(),
+            documentation_grades: BTreeMap::new(),
+            objectives: vec![ObjectiveOutcome::Equal {
+                units: vec![UnitOutcome {
+                    applicable: true,
+                    achieved: true,
+                    good_faith_eligible: false,
+                    contributors: [(0, 2)].into(),
+                }],
+            }],
+        };
+        let b_live = PackageBallot {
+            code: PackageCode::AnimalRescue,
+            intervention_weights: BTreeMap::new(),
+            documentation_grades: BTreeMap::new(),
+            objectives: vec![ObjectiveOutcome::Equal {
+                units: vec![
+                    UnitOutcome { applicable: true, achieved: true, good_faith_eligible: false, contributors: [(1, 2)].into() },
+                    UnitOutcome { applicable: true, achieved: false, good_faith_eligible: false, contributors: BTreeMap::new() },
+                ],
+            }],
+        };
+
+        let ms = exact_sp1_multi_source_outputs(
+            50_000,
+            &offer,
+            &parties,
+            &[b_fire.clone(), b_live.clone()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ms.sources[0].source, SourceId::Caller);
+        assert_eq!(ms.sources[0].reward, vec![(50_000, spk(1)), (50_000, spk(2))]);
+        assert_eq!(ms.sources[1].reward, vec![(450_000, spk(1))]);
+        assert_eq!(ms.sources[2].reward, vec![(50_000, spk(2)), (100_000, spk_live.clone())]);
+        assert_eq!(
+            ms.cooperative_merged,
+            vec![(50_000, spk(0)), (500_000, spk(1)), (100_000, spk(2)), (100_000, spk_live.clone())]
+        );
+
+        // Even when ZERO responders earn anything, multi-source Reward MUST stay Protected (never ToCaller)
+        // so Livestock & Fire insurer balances return to insurer scripts rather than caller.
+        let mut tmpl = t();
+        tmpl.pots = [50_000, 100_000, 0];
+        tmpl.max_signers = 2;
+        tmpl.service_offer = Some(offer.clone());
+        let b_fail = PackageBallot {
+            objectives: vec![],
+            ..b_fire
+        };
+        let b_fail_live = PackageBallot {
+            objectives: vec![],
+            ..b_live
+        };
+        let zero_bal = Ballot {
+            acts: vec![],
+            outcome_achieved: false,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+            package_ballots: vec![b_fail, b_fail_live],
+            disputed_items: vec![],
+        };
+        let Decision::Settled(ends) = decide_with_seed(2, tmpl.pots, &tmpl, &[zero_bal.clone(), zero_bal], None) else {
+            panic!("expected settlement");
+        };
+        let rew_end = ends.iter().find(|e| e.pot == Pot::Reward).unwrap();
+        assert_eq!(rew_end.kind, EndingKind::Protected, "insurer-backed pot must never use ToCaller");
+
+        // Invalid insurer refund script fails closed
+        let mut bad_tmpl = tmpl;
+        bad_tmpl.service_offer.as_mut().unwrap().insurer_layers[0].refund_spk_hex = "not-hex".into();
+        let bad_bal = Ballot {
+            acts: vec![],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+            package_ballots: vec![
+                PackageBallot { code: PackageCode::FireAndHazards, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![] },
+                PackageBallot { code: PackageCode::AnimalRescue, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![] },
+            ],
+            disputed_items: vec![],
+        };
+        assert!(matches!(decide_with_seed(2, bad_tmpl.pots, &bad_tmpl, &[bad_bal.clone(), bad_bal], None), Decision::Escalate(_)));
     }
 }

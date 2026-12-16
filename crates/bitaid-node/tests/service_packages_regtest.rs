@@ -10,21 +10,22 @@
 
 use bitaid_core::endings::Pot;
 use bitaid_core::oracle::Oracle;
-use bitaid_core::outputs::{funding, funding_leaf, PROTECTED_COLD_DELAY};
+use bitaid_core::outputs::{buffer, buffer_leaf, funding, funding_leaf, PROTECTED_COLD_DELAY};
 use bitaid_core::packages::{
-    disputed_bucket_draw, reserve_seats, settle_single_source, ObjectiveOutcome, PackageBallot,
-    PackageCode, PackageSpec, SeatCandidate, ServiceOffer, UnitOutcome, SP1_CATALOGUE_VERSION,
+    disputed_bucket_draw, reserve_seats, settle_single_source, FundingPot, FundingRole,
+    InsurerLayerSpec, LayerReservation, ObjectiveOutcome, PackageBallot, PackageCode, PackageSpec,
+    SeatCandidate, ServiceOffer, UnitOutcome, SP1_CATALOGUE_VERSION,
 };
 use bitaid_core::payouts::caller_refund_spk;
 use bitaid_core::presign::event_id;
 use bitaid_core::protected::{
-    attach_distribute_witness, build_distribution_child, child_sighash,
+    attach_distribute_witness, build_distribution_child, build_parent_tx, child_sighash,
     verify_child_before_parent_release, ProtectedTemplate,
 };
 use bitaid_core::txbuild;
 use bitaid_node::case::{self, Alerted, Rostered};
 use bitaid_node::chain::Rpc;
-use bitaid_node::settle::exact_sp1_single_source_outputs;
+use bitaid_node::settle::{exact_sp1_multi_source_outputs, exact_sp1_single_source_outputs};
 use bitaid_node::wire::{self, Msg, Template};
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 use bitcoin::{ScriptBuf, Transaction, Witness};
@@ -217,6 +218,7 @@ fn m3_two_package_medical_and_transport_single_source() {
         good_faith_pct: 0,
         max_seats: 3,
         frozen: false,
+        insurer_layers: vec![],
     };
     let cid_a = [0x71u8; 32];
     offer.freeze(&cid_a).unwrap();
@@ -409,6 +411,7 @@ fn m3_two_package_medical_and_transport_single_source() {
             pot_slices: None,
             slice_nonces_reward: vec![],
             slice_nonces_bounty: vec![],
+            candidates: vec![],
         };
         let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
         let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -916,4 +919,517 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
         rt.rpc.received(&rew_outs[1].1) >= 210_000,
         "caller unearned Transport reward (160k) + deposit (50k) must reach caller >= 210k"
     );
+}
+
+#[test]
+fn m3_sp1_multi_source_and_enforced_ranking() {
+    let rt = RegtestNode::start("sp1ms");
+    let secp = Secp256k1::new();
+
+    let (caller, caller_w, caller_sc, caller_m) = (kp(11), kp(12), kp(13), kp(14));
+    let (r0, r1, r2) = (kp(21), kp(22), kp(23));
+    let (r0_m, r1_m, r2_m) = (kp(31), kp(32), kp(33));
+    let (fire_cold, live_cold) = (kp(36), kp(37));
+    let (fire_sc, live_sc) = (kp(38), kp(39));
+    let archs = [kp(41), kp(42), kp(43)];
+    let oracle_kp = kp(48);
+    let mut oracle_obj = Oracle::new();
+    let attest_sec = oracle_obj.secret_for_tests();
+    let attest_kp = Keypair::from_secret_key(
+        &secp,
+        &SecretKey::from_slice(&attest_sec.serialize()).unwrap(),
+    );
+
+    let fire_refund_spk = p2tr_spk(&kp(51));
+    let live_refund_spk = p2tr_spk(&kp(52));
+    let mut arch_pks: Vec<XOnlyPublicKey> = archs.iter().map(xo).collect();
+    arch_pks.sort();
+    arch_pks.dedup();
+    let arch_policy = bitaid_core::scripts::KeyPolicy::of(arch_pks.len() / 2 + 1, arch_pks);
+
+    let tip = rt.rpc.height();
+    let bf = tip + 15_000;
+    // Distinct on-chain insurer buffer UTXOs + ProtectedTemplate targets for Fire (450,000) and Livestock (150,000)
+    let fire_buf = buffer(&secp, &xo(&fire_sc), &xo(&fire_cold), &xo(&oracle_kp), bf);
+    let live_buf = buffer(&secp, &xo(&live_sc), &xo(&live_cold), &xo(&oracle_kp), bf);
+    let tpl_fire = ProtectedTemplate::new(arch_policy.clone(), xo(&oracle_kp), xo(&fire_cold)).unwrap();
+    let tpl_live = ProtectedTemplate::new(arch_policy.clone(), xo(&oracle_kp), xo(&live_cold)).unwrap();
+    let fire_op = rt.rpc.fund(&fire_buf.script_pubkey(), 450_000).unwrap();
+    let live_op = rt.rpc.fund(&live_buf.script_pubkey(), 150_000).unwrap();
+
+    // Fund responder bonds on regtest so pool ranking verification exercises live UTXOs
+    let b0_tree = bitaid_core::outputs::bond_with(
+        &secp,
+        &bitaid_core::scripts::KeyPolicy::single(xo(&r0)),
+        &xo(&r0),
+        &xo(&oracle_kp),
+        bf,
+    );
+    let b1_tree = bitaid_core::outputs::bond_with(
+        &secp,
+        &bitaid_core::scripts::KeyPolicy::single(xo(&r1)),
+        &xo(&r1),
+        &xo(&oracle_kp),
+        bf,
+    );
+    let b2_tree = bitaid_core::outputs::bond_with(
+        &secp,
+        &bitaid_core::scripts::KeyPolicy::single(xo(&r2)),
+        &xo(&r2),
+        &xo(&oracle_kp),
+        bf,
+    );
+    let b0_op = rt.rpc.fund(&b0_tree.script_pubkey(), 3_000_000).unwrap();
+    let b1_op = rt.rpc.fund(&b1_tree.script_pubkey(), 2_000_000).unwrap();
+    let b2_op = rt.rpc.fund(&b2_tree.script_pubkey(), 1_500_000).unwrap();
+
+    let pots = [50_000u64, 100_000, 0];
+    let caller_funding_sats: u64 = pots.iter().sum();
+    let caller_ftree = funding(&secp, &xo(&caller_w), &xo(&caller_sc), &xo(&oracle_kp), bf);
+    let caller_fop = rt
+        .rpc
+        .fund(&caller_ftree.script_pubkey(), caller_funding_sats)
+        .unwrap();
+    let h0 = rt.mine(1);
+
+    let mut offer = ServiceOffer {
+        catalogue_version: SP1_CATALOGUE_VERSION,
+        packages: vec![
+            PackageSpec {
+                code: PackageCode::FireAndHazards,
+                endpoint: "fire-containment".into(),
+                split_bps: 5_000,
+            },
+            PackageSpec {
+                code: PackageCode::AnimalRescue,
+                endpoint: "barn-safe".into(),
+                split_bps: 5_000,
+            },
+        ],
+        caller_bounty: pots[2],
+        caller_reward: pots[1],
+        intervener_pct: 70,
+        good_faith_pct: 0,
+        max_seats: 2,
+        frozen: false,
+        insurer_layers: vec![
+            InsurerLayerSpec {
+                layer_id: "fire-specialist".into(),
+                catalogue_version: SP1_CATALOGUE_VERSION,
+                role: FundingRole::Offer,
+                covered_packages: vec![PackageCode::FireAndHazards],
+                refund_spk_hex: fire_refund_spk.to_hex_string(),
+                policy_cap_sats: 450_000,
+                reservations: vec![LayerReservation {
+                    outpoint: fire_op.to_string(),
+                    package: PackageCode::FireAndHazards,
+                    pot: FundingPot::Reward,
+                    amount_sats: 450_000,
+                }],
+            },
+            InsurerLayerSpec {
+                layer_id: "livestock-insurer".into(),
+                catalogue_version: SP1_CATALOGUE_VERSION,
+                role: FundingRole::Offer,
+                covered_packages: vec![PackageCode::AnimalRescue],
+                refund_spk_hex: live_refund_spk.to_hex_string(),
+                policy_cap_sats: 150_000,
+                reservations: vec![LayerReservation {
+                    outpoint: live_op.to_string(),
+                    package: PackageCode::AnimalRescue,
+                    pot: FundingPot::Reward,
+                    amount_sats: 150_000,
+                }],
+            },
+        ],
+    };
+    let cid_bytes = [0x81u8; 32];
+    offer.freeze(&cid_bytes).unwrap();
+
+    let tmpl = Template {
+        pots,
+        arb_fee: 10_000,
+        intervener_pct: 70,
+        good_faith_pct: 0,
+        max_signers: 4,
+        joining_window: 10,
+        dispute_blocks: 6,
+        commit_blocks: 6,
+        reveal_blocks: 6,
+        endpoint_blocks: 0,
+        refund_delay: 200,
+        review_delay: 2,
+        review_pct: Some(0),
+        min_labor_score: 0,
+        refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string(),
+        stepdown_if_unfilled: true,
+        service_offer: Some(offer.clone()),
+    };
+    tmpl.check().expect("valid multi-source SP1 template");
+
+    // No caller min_labor_score customization allowed on SP1 offers
+    let mut bad_tmpl = tmpl.clone();
+    bad_tmpl.min_labor_score = 3;
+    assert!(bad_tmpl.check().is_err());
+
+    let cid = hex::encode(cid_bytes);
+    let cell = LatLng::new(13.6929, -89.2182)
+        .unwrap()
+        .to_cell(Resolution::Eight)
+        .to_string();
+    let reg_sig = schnorr_sign(
+        &caller_w,
+        &case::registration_digest(&h32(&caller_sc), &tmpl, &caller_fop.to_string()),
+    );
+    let reg_bytes = wire::sign(
+        &caller,
+        h0,
+        Msg::Registration {
+            funding: caller_fop.to_string(),
+            funding_value: caller_funding_sats,
+            wallet_key: h32(&caller_w),
+            scoped_key: h32(&caller_sc),
+            oracle_key: h32(&oracle_kp),
+            attest_key: h32(&attest_kp),
+            fallback_height: bf,
+            template: tmpl.clone(),
+            wallet_sig: hex::encode(reg_sig),
+        },
+    );
+    let oracle_id = case::pool_id(&h32(&oracle_kp), &h32(&attest_kp));
+    let alert_raw = wire::sign(
+        &caller,
+        h0,
+        Msg::Alert {
+            case_id: cid.clone(),
+            cell,
+            registration: wire::b64(&reg_bytes),
+            template: tmpl.clone(),
+            pre_trigger: "dd".repeat(32),
+            place: "Farm Road".into(),
+            sent_ms: 1,
+        },
+    );
+    let alert_env = wire::verify(&alert_raw).unwrap();
+    let alerted = Alerted::check(
+        &alert_env.sender,
+        &alert_env.msg,
+        |op| rt.rpc.output(op),
+        &oracle_id,
+    )
+    .unwrap();
+
+    // Enforce deterministic SP1 ranking against live regtest UTXOs:
+    // r0 offers Fire (3M bond), r1 offers Animal (2M bond), r2 offers Fire (1.5M bond).
+    let acc_map: std::collections::HashMap<String, case::AcceptInfo> = [
+        (
+            h32(&r0),
+            case::AcceptInfo {
+                musig_key: hex::encode(r0_m.public_key().serialize()),
+                payout_spk: p2tr_spk(&r0).to_hex_string(),
+                bond: b0_op.to_string(),
+                bond_scoped: h32(&r0),
+                bond_cold: h32(&r0),
+                bond_fallback: bf,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
+                offered_packages: vec![PackageCode::FireAndHazards],
+                claimed_eta_secs: 100,
+                accept_hash: "h0".into(),
+                twofa_sig: None,
+                twofa_digest: None,
+            },
+        ),
+        (
+            h32(&r1),
+            case::AcceptInfo {
+                musig_key: hex::encode(r1_m.public_key().serialize()),
+                payout_spk: p2tr_spk(&r1).to_hex_string(),
+                bond: b1_op.to_string(),
+                bond_scoped: h32(&r1),
+                bond_cold: h32(&r1),
+                bond_fallback: bf,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
+                offered_packages: vec![PackageCode::AnimalRescue],
+                claimed_eta_secs: 100,
+                accept_hash: "h1".into(),
+                twofa_sig: None,
+                twofa_digest: None,
+            },
+        ),
+        (
+            h32(&r2),
+            case::AcceptInfo {
+                musig_key: hex::encode(r2_m.public_key().serialize()),
+                payout_spk: p2tr_spk(&r2).to_hex_string(),
+                bond: b2_op.to_string(),
+                bond_scoped: h32(&r2),
+                bond_cold: h32(&r2),
+                bond_fallback: bf,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
+                offered_packages: vec![PackageCode::FireAndHazards],
+                claimed_eta_secs: 100,
+                accept_hash: "h2".into(),
+                twofa_sig: None,
+                twofa_digest: None,
+            },
+        ),
+    ]
+    .into();
+
+    let nonces = Pot::ALL.map(|p| oracle_obj.announce(&event_id(&cid_bytes, p)));
+    let nonce_hex: Vec<String> = nonces.iter().map(|p| hex::encode(p.serialize())).collect();
+    let cands_all = vec![h32(&r0), h32(&r1), h32(&r2)];
+    let roster_msg = Msg::Roster {
+        case_id: cid.clone(),
+        set_version: 0,
+        seats: vec![h32(&r0), h32(&r1)],
+        musig_keys: vec![
+            hex::encode(r0_m.public_key().serialize()),
+            hex::encode(r1_m.public_key().serialize()),
+        ],
+        payout_spks: vec![p2tr_spk(&r0).to_hex_string(), p2tr_spk(&r1).to_hex_string()],
+        oracle_nonces: nonce_hex,
+        refund_height: h0 + tmpl.refund_delay,
+        incident_txid: format!("{:064x}", 0),
+        sealed_keys: vec![],
+        archivists: archs.iter().map(h32).collect(),
+        caller_musig: hex::encode(caller_m.public_key().serialize()),
+        dropped_releases: vec![],
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
+        candidates: cands_all.clone(),
+    };
+    let mut rostered = Rostered::from_msg(&roster_msg).unwrap();
+    let inc_tx = case::incident_tx(&alerted, &rostered);
+    rostered.incident_txid = inc_tx.compute_txid();
+
+    let t0 = Instant::now();
+    let seen_at: std::collections::HashMap<String, Instant> =
+        cands_all.iter().map(|pk| (pk.clone(), t0)).collect();
+    let cutoff = t0 + Duration::from_secs(5);
+    let empty_standings = std::collections::HashMap::new();
+    let empty_rel = std::collections::HashSet::new();
+    let empty_2fa = std::collections::HashMap::new();
+    let utxo_rpc = |op: &bitcoin::OutPoint| rt.rpc.utxo(op);
+    let busy_none = |_: &str| false;
+
+    case::verify_roster_ranking(&case::RosterRankingCtx {
+        alerted: &alerted,
+        roster: &rostered,
+        prev_roster: None,
+        accepts: &acc_map,
+        standings: &empty_standings,
+        released: &empty_rel,
+        twofa_keys: &empty_2fa,
+        utxo: &utxo_rpc,
+        is_bond_busy: &busy_none,
+        check_height: rt.rpc.height(),
+        min_bond: case::exposure_bond(&alerted, 1_000_000),
+        fallback_margin: 100,
+        test_labor_pk: None,
+        accept_seen_at: Some(&seen_at),
+        in_window_cutoff: Some(cutoff),
+        enforce_ordinary: false,
+    })
+    .expect("canonical ranked SP1 roster accepted");
+
+    // Accomplice hand-pick [r2, r1] rejected
+    let mut rostered_acc = rostered.clone();
+    rostered_acc.seats = vec![h32(&r2), h32(&r1)];
+    assert!(case::verify_roster_ranking(&case::RosterRankingCtx {
+        alerted: &alerted,
+        roster: &rostered_acc,
+        prev_roster: None,
+        accepts: &acc_map,
+        standings: &empty_standings,
+        released: &empty_rel,
+        twofa_keys: &empty_2fa,
+        utxo: &utxo_rpc,
+        is_bond_busy: &busy_none,
+        check_height: rt.rpc.height(),
+        min_bond: case::exposure_bond(&alerted, 1_000_000),
+        fallback_margin: 100,
+        test_labor_pk: None,
+        accept_seen_at: Some(&seen_at),
+        in_window_cutoff: Some(cutoff),
+        enforce_ordinary: false,
+    })
+    .is_err());
+
+    // Omitting pre-cutoff r0 rejected
+    let mut rostered_omit = rostered_acc;
+    rostered_omit.candidates = vec![h32(&r2), h32(&r1)];
+    assert!(case::verify_roster_ranking(&case::RosterRankingCtx {
+        alerted: &alerted,
+        roster: &rostered_omit,
+        prev_roster: None,
+        accepts: &acc_map,
+        standings: &empty_standings,
+        released: &empty_rel,
+        twofa_keys: &empty_2fa,
+        utxo: &utxo_rpc,
+        is_bond_busy: &busy_none,
+        check_height: rt.rpc.height(),
+        min_bond: case::exposure_bond(&alerted, 1_000_000),
+        fallback_margin: 100,
+        test_labor_pk: None,
+        accept_seen_at: Some(&seen_at),
+        in_window_cutoff: Some(cutoff),
+        enforce_ordinary: false,
+    })
+    .is_err());
+
+    // Settle multi-source Burning Farm on regtest:
+    // Full Fire (500k -> r0), half Animal (100k -> r1); Livestock retains 100k -> live_refund_spk (never caller!).
+    let mut set = case::build_set(&alerted, &rostered);
+    let secrets = vec![musig_scalar(&caller_m), musig_scalar(&r0_m), musig_scalar(&r1_m)];
+    set.sign_locally(&secrets);
+    let mut inc_signed = inc_tx;
+    let inc_d = txbuild::scriptspend_digest(
+        &inc_signed,
+        0,
+        &[txbuild::txout(caller_funding_sats, caller_ftree.script_pubkey())],
+        &caller_ftree.scripts[funding_leaf::ACCEPT],
+    );
+    inc_signed.input[0].witness = Witness::from_slice(&[
+        schnorr_sign(&oracle_kp, &inc_d).to_vec(),
+        schnorr_sign(&caller_sc, &inc_d).to_vec(),
+        caller_ftree.scripts[funding_leaf::ACCEPT].to_bytes(),
+        caller_ftree.control(funding_leaf::ACCEPT).serialize(),
+    ]);
+    rt.rpc.package(&inc_signed).expect("confirm multi-source caller incident tx");
+    rt.mine(1);
+
+    let b_fire = PackageBallot {
+        code: PackageCode::FireAndHazards,
+        intervention_weights: BTreeMap::new(),
+        documentation_grades: BTreeMap::new(),
+        objectives: vec![ObjectiveOutcome::Equal {
+            units: vec![UnitOutcome {
+                applicable: true,
+                achieved: true,
+                good_faith_eligible: false,
+                contributors: [(0, 2)].into(),
+            }],
+        }],
+    };
+    let b_live = PackageBallot {
+        code: PackageCode::AnimalRescue,
+        intervention_weights: BTreeMap::new(),
+        documentation_grades: BTreeMap::new(),
+        objectives: vec![ObjectiveOutcome::Equal {
+            units: vec![
+                UnitOutcome { applicable: true, achieved: true, good_faith_eligible: false, contributors: [(1, 2)].into() },
+                UnitOutcome { applicable: true, achieved: false, good_faith_eligible: false, contributors: BTreeMap::new() },
+            ],
+        }],
+    };
+    let parties = case::terms(&alerted, &rostered).parties;
+    let ms = exact_sp1_multi_source_outputs(
+        pots[0],
+        &offer,
+        &parties,
+        &[b_fire, b_live],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    // Spend caller's incident pot via protected distribution (50k r0, 50k r1) + deposit return
+    let caller_rew_parent_id = set.find(Pot::Reward, "protected distribution").unwrap().tx.compute_txid();
+    let (_, caller_arch_pol) = case::protected_tree(&alerted, &rostered).unwrap();
+    let tpl_caller = ProtectedTemplate::new(caller_arch_pol, xo(&oracle_kp), xo(&caller_w)).unwrap();
+    let mut sorted_archs: Vec<&Keypair> = archs.iter().collect();
+    sorted_archs.sort_by_key(|k| xo(k));
+
+    let sign_child = |tpl: &ProtectedTemplate, pot_val: u64, parent_txid: bitcoin::Txid, outs: &[(u64, ScriptBuf)]| {
+        let mut child = build_distribution_child(parent_txid, pot_val, outs).unwrap();
+        let dig = child_sighash(tpl, &child, pot_val);
+        attach_distribute_witness(
+            tpl,
+            &mut child,
+            schnorr_sign(&oracle_kp, &dig),
+            &[
+                Some(schnorr_sign(sorted_archs[0], &dig)),
+                Some(schnorr_sign(sorted_archs[1], &dig)),
+                None,
+            ],
+        )
+        .unwrap();
+        verify_child_before_parent_release(tpl, parent_txid, pot_val, &child, true, PROTECTED_COLD_DELAY).unwrap();
+        child
+    };
+
+    let (mut fire_parent, fire_prot) = build_parent_tx(
+        fire_op,
+        450_000,
+        &fire_buf.script_pubkey(),
+        450_000,
+        &tpl_fire.script_pubkey(),
+    )
+    .unwrap();
+    let fire_p_dig = txbuild::scriptspend_digest(
+        &fire_parent,
+        0,
+        &[txbuild::txout(450_000, fire_buf.script_pubkey())],
+        &fire_buf.scripts[buffer_leaf::DRAW],
+    );
+    fire_parent.input[0].witness = Witness::from_slice(&[
+        schnorr_sign(&oracle_kp, &fire_p_dig).to_vec(),
+        schnorr_sign(&fire_sc, &fire_p_dig).to_vec(),
+        fire_buf.scripts[buffer_leaf::DRAW].to_bytes(),
+        fire_buf.control(buffer_leaf::DRAW).serialize(),
+    ]);
+
+    let (mut live_parent, live_prot) = build_parent_tx(
+        live_op,
+        150_000,
+        &live_buf.script_pubkey(),
+        150_000,
+        &tpl_live.script_pubkey(),
+    )
+    .unwrap();
+    let live_p_dig = txbuild::scriptspend_digest(
+        &live_parent,
+        0,
+        &[txbuild::txout(150_000, live_buf.script_pubkey())],
+        &live_buf.scripts[buffer_leaf::DRAW],
+    );
+    live_parent.input[0].witness = Witness::from_slice(&[
+        schnorr_sign(&oracle_kp, &live_p_dig).to_vec(),
+        schnorr_sign(&live_sc, &live_p_dig).to_vec(),
+        live_buf.scripts[buffer_leaf::DRAW].to_bytes(),
+        live_buf.control(buffer_leaf::DRAW).serialize(),
+    ]);
+
+    let caller_child = sign_child(&tpl_caller, pots[1], caller_rew_parent_id, &ms.sources[0].reward);
+    let fire_child = sign_child(&tpl_fire, fire_prot, fire_parent.compute_txid(), &ms.sources[1].reward);
+    let live_child = sign_child(&tpl_live, live_prot, live_parent.compute_txid(), &ms.sources[2].reward);
+
+    let d_att = oracle_obj.attest(&event_id(&cid_bytes, Pot::Deposit), &set.message(Pot::Deposit, "returned").unwrap()).unwrap();
+    let r_att = oracle_obj.attest(&event_id(&cid_bytes, Pot::Reward), &set.message(Pot::Reward, "protected distribution").unwrap()).unwrap();
+    rt.rpc.package(&set.complete(Pot::Deposit, "returned", d_att).unwrap()).expect("deposit return");
+    rt.rpc.package(&set.complete(Pot::Reward, "protected distribution", r_att).unwrap()).expect("caller reward parent");
+    rt.rpc.package(&fire_parent).expect("fire insurer parent");
+    rt.rpc.package(&live_parent).expect("livestock insurer parent");
+    rt.mine(1);
+
+    rt.rpc.package(&caller_child).expect("caller child");
+    rt.rpc.package(&fire_child).expect("fire insurer child");
+    rt.rpc.package(&live_child).expect("livestock insurer child");
+    rt.mine(1);
+
+    let caller_ref = caller_refund_spk(&bitcoin::bip32::Xpub::from_str(&tmpl.refund_xpub).unwrap(), &cid_bytes);
+    let fire_cid = fire_child.compute_txid().to_string();
+    let live_cid = live_child.compute_txid().to_string();
+    let cal_cid = caller_child.compute_txid().to_string();
+
+    assert_eq!(rt.rpc.paid_to(&cal_cid, &p2tr_spk(&r0)) + rt.rpc.paid_to(&fire_cid, &p2tr_spk(&r0)), 500_000);
+    assert_eq!(rt.rpc.paid_to(&cal_cid, &p2tr_spk(&r1)) + rt.rpc.paid_to(&live_cid, &p2tr_spk(&r1)), 100_000);
+    assert_eq!(rt.rpc.paid_to(&live_cid, &live_refund_spk), 100_000, "unearned Livestock balance returns to Livestock insurer");
+    assert_eq!(rt.rpc.paid_to(&live_cid, &caller_ref), 0, "insurer balance must NEVER go to caller");
 }

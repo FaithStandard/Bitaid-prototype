@@ -351,6 +351,8 @@ fn setup_2of2_case(
         bond_scoped_keys: bond_desc.scoped_keys.clone(),
         bond_scoped_threshold: Some(2),
         offered_packages: vec![],
+        claimed_eta_secs: 0,
+        accept_hash: String::new(),
         twofa_sig: None,
         twofa_digest: None,
     };
@@ -376,6 +378,7 @@ fn setup_2of2_case(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -396,6 +399,7 @@ fn setup_2of2_case(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
     let roster_raw = wire::sign(caller_kp, h_funded, roster_msg.clone());
     let roster_env = wire::verify(&roster_raw).unwrap();

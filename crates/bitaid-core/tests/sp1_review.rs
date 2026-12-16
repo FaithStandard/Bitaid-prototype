@@ -18,6 +18,7 @@ fn offer(codes: &[(u8, u16)], bounty: u64, reward: u64, intervener_pct: u8, max_
         good_faith_pct: 50,
         max_seats,
         frozen: false,
+        insurer_layers: vec![],
     }
 }
 

@@ -314,6 +314,7 @@ fn t01_protected_payout_end_to_end() {
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -494,6 +495,7 @@ fn t01_protected_payout_end_to_end() {
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
     let hist = vec![alert_env, env_at(&caller, h_inc, roster_final)];
     let rp = Replay::build(&hist, &alerted, &rostered, &rt.rpc).unwrap();

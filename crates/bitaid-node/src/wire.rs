@@ -152,6 +152,9 @@ impl Template {
         }
         if let Some(ref offer) = self.service_offer {
             offer.validate()?;
+            if self.min_labor_score != 0 {
+                return Err("SP1 offer forbids caller min_labor_score customization".into());
+            }
             if offer.caller_bounty != self.pots[2] || offer.caller_reward != self.pots[1] {
                 return Err("SP1 service_offer caller pots do not match Template pots".into());
             }
@@ -162,6 +165,22 @@ impl Template {
             }
             if offer.max_seats > self.max_signers as usize {
                 return Err("SP1 service_offer max_seats exceeds Template max_signers".into());
+            }
+            for layer in &offer.insurer_layers {
+                if bitcoin::ScriptBuf::from_hex(&layer.refund_spk_hex).is_err() {
+                    return Err(format!(
+                        "SP1 insurer layer {} has invalid refund_spk_hex",
+                        layer.layer_id
+                    ));
+                }
+                for res in &layer.reservations {
+                    if res.outpoint.parse::<bitcoin::OutPoint>().is_err() {
+                        return Err(format!(
+                            "SP1 insurer layer {} has invalid reservation outpoint {:?}",
+                            layer.layer_id, res.outpoint
+                        ));
+                    }
+                }
             }
         }
         if crate::production() {
@@ -505,6 +524,10 @@ pub enum Msg {
         slice_nonces_reward: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         slice_nonces_bounty: Vec<String>,
+        /// Full eligible responder candidate list considered at the joining cutoff (for pool-side
+        /// deterministic ranking & `reserve_seats` verification; Commit 2/3).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<Hex32>,
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:

@@ -52,7 +52,49 @@ pub struct PackageSpec {
     pub split_bps: u16,
 }
 
-/// Frozen or draft SP1 offer committing package codes, endpoints, caller splits, and seat cap (§3.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FundingRole {
+    Offer,
+    Liability,
+    Misconduct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FundingPot {
+    Bounty,
+    Reward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SourceId {
+    Caller,
+    InsurerLayer(usize),
+}
+
+/// Distinct reserved output from an insurer layer for one `(package, pot)` under `Offer` role (§3.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerReservation {
+    pub outpoint: String,
+    pub package: PackageCode,
+    pub pot: FundingPot,
+    pub amount_sats: u64,
+}
+
+/// Committed SP1 insurer backing layer (§3.6): opts into catalogue version, role, explicit packages,
+/// insurer-only refund script, cap, and non-overlapping per-package/per-pot reservations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsurerLayerSpec {
+    pub layer_id: String,
+    pub catalogue_version: u16,
+    pub role: FundingRole,
+    pub covered_packages: Vec<PackageCode>,
+    pub refund_spk_hex: String,
+    pub policy_cap_sats: u64,
+    pub reservations: Vec<LayerReservation>,
+}
+
+/// Frozen or draft SP1 offer committing package codes, endpoints, caller splits, seat cap, and
+/// optional multi-source insurer layers (§3.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceOffer {
     pub catalogue_version: u16,
@@ -64,6 +106,8 @@ pub struct ServiceOffer {
     pub max_seats: usize,
     #[serde(default)]
     pub frozen: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insurer_layers: Vec<InsurerLayerSpec>,
 }
 
 impl ServiceOffer {
@@ -95,12 +139,13 @@ impl ServiceOffer {
             good_faith_pct,
             max_seats,
             frozen: false,
+            insurer_layers: vec![],
         }
     }
 
     /// Validates SP1 offer invariants (§3.6): known version, strictly increasing unique codes,
-    /// non-empty endpoints, basis-point splits summing to 10,000, valid percentages, and enough
-    /// seat capacity to cover funded packages.
+    /// non-empty endpoints, basis-point splits summing to 10,000, valid percentages, unique
+    /// in-scope insurer layer reservations within cap, and enough seat capacity to cover funded packages.
     pub fn validate(&self) -> Result<(), String> {
         if self.catalogue_version != SP1_CATALOGUE_VERSION {
             return Err(format!(
@@ -116,19 +161,21 @@ impl ServiceOffer {
         }
         let mut prev: Option<u8> = None;
         let mut total_bps = 0u32;
-        let mut funded_count = 0usize;
+        let mut offer_pkg_codes = BTreeSet::new();
+        let mut funded_codes = BTreeSet::new();
         for p in &self.packages {
             let code_num = p.code.as_u8();
             if prev.is_some_and(|pv| code_num <= pv) {
                 return Err("package codes must be strictly increasing with no duplicates".into());
             }
             prev = Some(code_num);
+            offer_pkg_codes.insert(p.code);
             if p.endpoint.trim().is_empty() {
                 return Err(format!("package {} has empty endpoint", code_num));
             }
             total_bps += p.split_bps as u32;
             if p.split_bps > 0 && (self.caller_bounty > 0 || self.caller_reward > 0) {
-                funded_count += 1;
+                funded_codes.insert(p.code);
             }
         }
         if total_bps != BPS_TOTAL as u32 {
@@ -136,10 +183,89 @@ impl ServiceOffer {
                 "package split_bps sum to {total_bps}, expected {BPS_TOTAL}"
             ));
         }
-        if self.max_seats < funded_count {
+
+        let mut seen_layer_ids = BTreeSet::new();
+        let mut seen_outpoints = BTreeSet::new();
+        for (idx, layer) in self.insurer_layers.iter().enumerate() {
+            if layer.layer_id.trim().is_empty() || !seen_layer_ids.insert(layer.layer_id.as_str()) {
+                return Err(format!("insurer layer {idx} has empty or duplicate layer_id"));
+            }
+            if layer.refund_spk_hex.trim().is_empty() {
+                return Err(format!("insurer layer {} missing refund script", layer.layer_id));
+            }
+            let mut prev_cov: Option<u8> = None;
+            let mut cov_set = BTreeSet::new();
+            for &c in &layer.covered_packages {
+                let cn = c.as_u8();
+                if prev_cov.is_some_and(|pv| cn <= pv) {
+                    return Err(format!(
+                        "insurer layer {} covered_packages must be strictly increasing",
+                        layer.layer_id
+                    ));
+                }
+                prev_cov = Some(cn);
+                cov_set.insert(c);
+            }
+            if !layer.reservations.is_empty() {
+                if layer.catalogue_version != SP1_CATALOGUE_VERSION {
+                    return Err(format!(
+                        "insurer layer {} catalogue_version {} != SP1 {SP1_CATALOGUE_VERSION}",
+                        layer.layer_id, layer.catalogue_version
+                    ));
+                }
+                if layer.role != FundingRole::Offer {
+                    return Err(format!(
+                        "insurer layer {} role {:?} cannot fund offer bounty/reward",
+                        layer.layer_id, layer.role
+                    ));
+                }
+                let mut layer_sum = 0u64;
+                for res in &layer.reservations {
+                    if res.outpoint.trim().is_empty()
+                        || !seen_outpoints.insert(res.outpoint.as_str())
+                    {
+                        return Err(format!(
+                            "insurer layer {} outpoint {:?} empty or promised twice",
+                            layer.layer_id, res.outpoint
+                        ));
+                    }
+                    if res.amount_sats == 0 {
+                        return Err(format!(
+                            "insurer layer {} reservation on {:?} has zero amount",
+                            layer.layer_id, res.package
+                        ));
+                    }
+                    if !cov_set.contains(&res.package) {
+                        return Err(format!(
+                            "insurer layer {} reservation {:?} outside covered_packages",
+                            layer.layer_id, res.package
+                        ));
+                    }
+                    if !offer_pkg_codes.contains(&res.package) {
+                        return Err(format!(
+                            "insurer layer {} reservation {:?} absent from offer packages",
+                            layer.layer_id, res.package
+                        ));
+                    }
+                    layer_sum = layer_sum
+                        .checked_add(res.amount_sats)
+                        .ok_or_else(|| format!("insurer layer {} total overflows u64", layer.layer_id))?;
+                    funded_codes.insert(res.package);
+                }
+                if layer_sum > layer.policy_cap_sats {
+                    return Err(format!(
+                        "insurer layer {} reservations ({layer_sum}) exceed policy_cap_sats ({})",
+                        layer.layer_id, layer.policy_cap_sats
+                    ));
+                }
+            }
+        }
+
+        if self.max_seats < funded_codes.len() {
             return Err(format!(
-                "max_seats {} below funded package count {funded_count}",
-                self.max_seats
+                "max_seats {} below funded package count {}",
+                self.max_seats,
+                funded_codes.len()
             ));
         }
         Ok(())
@@ -160,6 +286,37 @@ impl ServiceOffer {
             buf.extend_from_slice(&p.split_bps.to_le_bytes());
             buf.extend_from_slice(&(p.endpoint.len() as u32).to_le_bytes());
             buf.extend_from_slice(p.endpoint.as_bytes());
+        }
+        if !self.insurer_layers.is_empty() {
+            buf.extend_from_slice(&(self.insurer_layers.len() as u32).to_le_bytes());
+            for layer in &self.insurer_layers {
+                buf.extend_from_slice(&(layer.layer_id.len() as u32).to_le_bytes());
+                buf.extend_from_slice(layer.layer_id.as_bytes());
+                buf.extend_from_slice(&layer.catalogue_version.to_le_bytes());
+                buf.push(match layer.role {
+                    FundingRole::Offer => 1,
+                    FundingRole::Liability => 2,
+                    FundingRole::Misconduct => 3,
+                });
+                buf.extend_from_slice(&(layer.covered_packages.len() as u32).to_le_bytes());
+                for &c in &layer.covered_packages {
+                    buf.push(c.as_u8());
+                }
+                buf.extend_from_slice(&(layer.refund_spk_hex.len() as u32).to_le_bytes());
+                buf.extend_from_slice(layer.refund_spk_hex.as_bytes());
+                buf.extend_from_slice(&layer.policy_cap_sats.to_le_bytes());
+                buf.extend_from_slice(&(layer.reservations.len() as u32).to_le_bytes());
+                for res in &layer.reservations {
+                    buf.extend_from_slice(&(res.outpoint.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(res.outpoint.as_bytes());
+                    buf.push(res.package.as_u8());
+                    buf.push(match res.pot {
+                        FundingPot::Bounty => 1,
+                        FundingPot::Reward => 2,
+                    });
+                    buf.extend_from_slice(&res.amount_sats.to_le_bytes());
+                }
+            }
         }
         tagged("Bitaid/sp1-offer", &buf)
     }
@@ -262,6 +419,97 @@ pub fn allocate_caller_pots(offer: &ServiceOffer) -> Result<BTreeMap<PackageCode
     Ok(out)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiSourcePackagePots {
+    pub code: PackageCode,
+    pub caller_bounty: u64,
+    pub caller_reward: u64,
+    pub bounty_total: u64,
+    pub intervention_bounty: u64,
+    pub documentation_bounty: u64,
+    pub reward_total: u64,
+    pub bounty_sources: Vec<(SourceId, u64)>,
+    pub reward_sources: Vec<(SourceId, u64)>,
+    pub funded: bool,
+}
+
+/// Allocates caller split PLUS eligible insurer layer reservations per package & pot (§3.6).
+/// Insurer additions never pass through the caller's basis-point split.
+pub fn allocate_all_source_pots(
+    offer: &ServiceOffer,
+) -> Result<BTreeMap<PackageCode, MultiSourcePackagePots>, String> {
+    let caller_pots = allocate_caller_pots(offer)?;
+    let mut out = BTreeMap::new();
+    for (&code, cp) in &caller_pots {
+        let mut bounty_sources = Vec::new();
+        let mut reward_sources = Vec::new();
+        if cp.bounty_total > 0 {
+            bounty_sources.push((SourceId::Caller, cp.bounty_total));
+        }
+        if cp.reward > 0 {
+            reward_sources.push((SourceId::Caller, cp.reward));
+        }
+        let mut ins_b = 0u64;
+        let mut ins_r = 0u64;
+        for (li, layer) in offer.insurer_layers.iter().enumerate() {
+            if layer.catalogue_version != SP1_CATALOGUE_VERSION
+                || layer.role != FundingRole::Offer
+                || !layer.covered_packages.contains(&code)
+            {
+                continue;
+            }
+            let lb: u64 = layer
+                .reservations
+                .iter()
+                .filter(|r| r.package == code && r.pot == FundingPot::Bounty)
+                .map(|r| r.amount_sats)
+                .sum();
+            let lr: u64 = layer
+                .reservations
+                .iter()
+                .filter(|r| r.package == code && r.pot == FundingPot::Reward)
+                .map(|r| r.amount_sats)
+                .sum();
+            if lb > 0 {
+                ins_b = ins_b.checked_add(lb).ok_or("bounty sum overflows u64")?;
+                bounty_sources.push((SourceId::InsurerLayer(li), lb));
+            }
+            if lr > 0 {
+                ins_r = ins_r.checked_add(lr).ok_or("reward sum overflows u64")?;
+                reward_sources.push((SourceId::InsurerLayer(li), lr));
+            }
+        }
+        let bounty_total = cp
+            .bounty_total
+            .checked_add(ins_b)
+            .ok_or("bounty total overflows u64")?;
+        let reward_total = cp
+            .reward
+            .checked_add(ins_r)
+            .ok_or("reward total overflows u64")?;
+        let mut pool_weights = BTreeMap::new();
+        pool_weights.insert(0u8, offer.intervener_pct as u64);
+        pool_weights.insert(1u8, (100 - offer.intervener_pct) as u64);
+        let sub = split_by_weights(bounty_total, &pool_weights).map_err(str::to_string)?;
+        out.insert(
+            code,
+            MultiSourcePackagePots {
+                code,
+                caller_bounty: cp.bounty_total,
+                caller_reward: cp.reward,
+                bounty_total,
+                intervention_bounty: sub[&0],
+                documentation_bounty: sub[&1],
+                reward_total,
+                bounty_sources,
+                reward_sources,
+                funded: bounty_total > 0 || reward_total > 0,
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// Candidate responder bond for SP1 seat reservation (§3.6 Seats).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatCandidate {
@@ -290,11 +538,11 @@ pub fn reserve_seats(
     offer: &ServiceOffer,
     candidates: &[SeatCandidate],
 ) -> Result<SeatReservationPlan, String> {
-    let pots = allocate_caller_pots(offer)?;
+    let pots = allocate_all_source_pots(offer)?;
     let funded: Vec<(PackageCode, u64)> = pots
         .values()
         .filter(|p| p.funded)
-        .map(|p| (p.code, p.bounty_total + p.reward))
+        .map(|p| (p.code, p.bounty_total + p.reward_total))
         .collect();
     if offer.max_seats < funded.len() {
         return Err("fewer max_seats than funded packages".into());
@@ -603,10 +851,54 @@ impl Frac {
         Ok(())
     }
 
+    /// `self / rhs` by exact reduced fraction multiplication.
+    fn div(self, rhs: Self) -> Result<Self, String> {
+        if rhs.num == 0 {
+            return Err("division by zero fraction".into());
+        }
+        self.scale(rhs.den, rhs.num)
+    }
+
+    fn sub(self, rhs: Self) -> Result<Self, String> {
+        let diff = mul(self.num, rhs.den)?
+            .checked_sub(mul(rhs.num, self.den)?)
+            .ok_or_else(|| "negative fraction difference".to_string())?;
+        Frac::new(diff, mul(self.den, rhs.den)?)
+    }
+
     /// `self < rhs` by exact cross-multiplication.
     fn less(self, rhs: Self) -> Result<bool, String> {
         Ok(mul(self.num, rhs.den)? < mul(rhs.num, self.den)?)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSettlement {
+    pub source: SourceId,
+    pub layer_id: Option<String>,
+    pub refund_spk_hex: Option<String>,
+    pub bounty_total: u64,
+    pub reward_total: u64,
+    pub seat_bounty_sats: Vec<u64>,
+    pub seat_reward_sats: Vec<u64>,
+    pub unearned_bounty: u64,
+    pub unearned_reward: u64,
+    /// Per-source disputed draw ratio for bounty: `([seat_0..seat_{k-1}, source_refund], bounty_total)`.
+    pub bounty_ratio: (Vec<u64>, u64),
+    /// Per-source disputed draw ratio for reward: `([seat_0..seat_{k-1}, source_refund], reward_total)`.
+    pub reward_ratio: (Vec<u64>, u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiSourceSp1Settlement {
+    pub sources: Vec<SourceSettlement>,
+    pub seat_bounty_sats: Vec<u64>,
+    pub seat_reward_sats: Vec<u64>,
+    pub seat_total_sats: Vec<u64>,
+    pub caller_unearned_bounty: u64,
+    pub caller_unearned_reward: u64,
+    pub caller_unearned_total: u64,
+    pub per_package_earned: BTreeMap<PackageCode, (u64, u64)>,
 }
 
 fn add_pool_fraction(
@@ -686,7 +978,7 @@ pub fn validate_ballots(
     seat_count: usize,
     ballots: &[PackageBallot],
 ) -> Result<(), String> {
-    let pots = allocate_caller_pots(offer)?;
+    let pots = allocate_all_source_pots(offer)?;
     let mut seen = BTreeSet::new();
     let check = |what: &str, m: &BTreeMap<usize, u8>| -> Result<(), String> {
         for (&i, &w) in m {
@@ -738,83 +1030,84 @@ pub fn validate_ballots(
     Ok(())
 }
 
-/// Settles a single-source SP1 offer under §3.6 & §11.4.1 with exact, checked rational arithmetic.
-/// Bounty and reward are settled and rounded as separate pots.
-pub fn settle_single_source(
-    offer: &ServiceOffer,
+fn compute_package_shares(
+    pkg: &MultiSourcePackagePots,
+    b: &PackageBallot,
     seat_count: usize,
-    ballots: &[PackageBallot],
-) -> Result<Sp1Settlement, String> {
-    validate_ballots(offer, seat_count, ballots)?;
-    let pots = allocate_caller_pots(offer)?;
-    let ballot_map: BTreeMap<PackageCode, &PackageBallot> = ballots.iter().map(|b| (b.code, b)).collect();
-
+    good_faith_pct: u8,
+) -> Result<(Vec<Frac>, Frac, Vec<Frac>, Frac, Frac, Frac), String> {
     let mut seat_bounty = vec![Frac::ZERO; seat_count];
     let mut unearned_bounty = Frac::ZERO;
     let mut seat_reward = vec![Frac::ZERO; seat_count];
     let mut unearned_reward = Frac::ZERO;
-    let mut per_pkg_bounty_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
-    let mut per_pkg_reward_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
-    let gf = offer.good_faith_pct as u128;
 
-    for (&code, pkg) in &pots {
-        per_pkg_bounty_earned.insert(code, Frac::ZERO);
-        per_pkg_reward_earned.insert(code, Frac::ZERO);
-        if !pkg.funded {
-            continue;
+    let int_w: BTreeMap<usize, u8> = b
+        .intervention_weights
+        .iter()
+        .filter(|(_, &w)| w > 0)
+        .map(|(&i, &w)| (i, w))
+        .collect();
+    let doc_w: BTreeMap<usize, u8> = b
+        .documentation_grades
+        .iter()
+        .filter(|(i, &g)| g > 0 && !int_w.contains_key(i))
+        .map(|(&i, &g)| (i, g))
+        .collect();
+    let earned_b = match (!int_w.is_empty(), !doc_w.is_empty()) {
+        (true, true) => {
+            let (ib, db) = (
+                Frac::int(pkg.intervention_bounty),
+                Frac::int(pkg.documentation_bounty),
+            );
+            add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, ib, &int_w)?;
+            add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, db, &doc_w)?;
+            Frac::int(pkg.bounty_total)
         }
-        let b = ballot_map[&code];
-
-        // --- Bounty: one pool per bond within one package, empty-pool transfer inside the package ---
-        let int_w: BTreeMap<usize, u8> =
-            b.intervention_weights.iter().filter(|(_, &w)| w > 0).map(|(&i, &w)| (i, w)).collect();
-        // a bond receiving intervention bounty cannot also draw documentation bounty in this package
-        let doc_w: BTreeMap<usize, u8> = b
-            .documentation_grades
-            .iter()
-            .filter(|(i, &g)| g > 0 && !int_w.contains_key(i))
-            .map(|(&i, &g)| (i, g))
-            .collect();
-        let earned_b = match (!int_w.is_empty(), !doc_w.is_empty()) {
-            (true, true) => {
-                let (ib, db) = (Frac::int(pkg.intervention_bounty), Frac::int(pkg.documentation_bounty));
-                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, ib, &int_w)?;
-                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, db, &doc_w)?;
-                Frac::int(pkg.bounty_total)
-            }
-            (true, false) => {
-                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, Frac::int(pkg.bounty_total), &int_w)?;
-                Frac::int(pkg.bounty_total)
-            }
-            (false, true) => {
-                add_pool_fraction(&mut seat_bounty, &mut unearned_bounty, Frac::int(pkg.bounty_total), &doc_w)?;
-                Frac::int(pkg.bounty_total)
-            }
-            (false, false) => {
-                unearned_bounty.add_assign(Frac::int(pkg.bounty_total))?;
-                Frac::ZERO
-            }
-        };
-        per_pkg_bounty_earned.insert(code, earned_b);
-
-        // --- Reward: equal across applicable objectives, then units (property by value) ---
-        let applicable: Vec<&ObjectiveOutcome> = b
-            .objectives
-            .iter()
-            .filter(|o| match o {
-                ObjectiveOutcome::Equal { units } => units.iter().any(|u| u.applicable),
-                ObjectiveOutcome::Property { assets } => assets.iter().any(|a| a.value_sats > 0),
-            })
-            .collect();
-        if applicable.is_empty() || pkg.reward == 0 {
-            unearned_reward.add_assign(Frac::int(pkg.reward))?;
-            continue;
+        (true, false) => {
+            add_pool_fraction(
+                &mut seat_bounty,
+                &mut unearned_bounty,
+                Frac::int(pkg.bounty_total),
+                &int_w,
+            )?;
+            Frac::int(pkg.bounty_total)
         }
-        let obj_share = Frac::new(pkg.reward as u128, applicable.len() as u128)?;
-        let mut pkg_r_earned = Frac::ZERO;
-        // one unit or asset share: paid to contributors if achieved, the good-faith part if eligible
-        let settle_unit = |share: Frac, achieved: bool, gf_ok: bool, contrib: &BTreeMap<usize, u8>,
-                               seat_reward: &mut [Frac], unearned: &mut Frac, earned: &mut Frac|
+        (false, true) => {
+            add_pool_fraction(
+                &mut seat_bounty,
+                &mut unearned_bounty,
+                Frac::int(pkg.bounty_total),
+                &doc_w,
+            )?;
+            Frac::int(pkg.bounty_total)
+        }
+        (false, false) => {
+            unearned_bounty.add_assign(Frac::int(pkg.bounty_total))?;
+            Frac::ZERO
+        }
+    };
+
+    let gf = good_faith_pct as u128;
+    let applicable: Vec<&ObjectiveOutcome> = b
+        .objectives
+        .iter()
+        .filter(|o| match o {
+            ObjectiveOutcome::Equal { units } => units.iter().any(|u| u.applicable),
+            ObjectiveOutcome::Property { assets } => assets.iter().any(|a| a.value_sats > 0),
+        })
+        .collect();
+    let mut pkg_r_earned = Frac::ZERO;
+    if applicable.is_empty() || pkg.reward_total == 0 {
+        unearned_reward.add_assign(Frac::int(pkg.reward_total))?;
+    } else {
+        let obj_share = Frac::new(pkg.reward_total as u128, applicable.len() as u128)?;
+        let settle_unit = |share: Frac,
+                           achieved: bool,
+                           gf_ok: bool,
+                           contrib: &BTreeMap<usize, u8>,
+                           seat_reward: &mut [Frac],
+                           unearned: &mut Frac,
+                           earned: &mut Frac|
          -> Result<(), String> {
             let has = contrib.values().any(|&w| w > 0);
             let paid = if achieved && has {
@@ -826,11 +1119,7 @@ pub fn settle_single_source(
             };
             add_pool_fraction(seat_reward, unearned, paid, contrib)?;
             earned.add_assign(paid)?;
-            // the unpaid remainder of the share
-            let rest = Frac::new(
-                mul(share.num, paid.den)? - mul(paid.num, share.den)?,
-                mul(share.den, paid.den)?,
-            )?;
+            let rest = share.sub(paid)?;
             unearned.add_assign(rest)
         };
         for obj in applicable {
@@ -839,21 +1128,124 @@ pub fn settle_single_source(
                     let app: Vec<&UnitOutcome> = units.iter().filter(|u| u.applicable).collect();
                     let unit_share = obj_share.scale(1, app.len() as u128)?;
                     for u in app {
-                        settle_unit(unit_share, u.achieved, u.good_faith_eligible, &u.contributors,
-                                    &mut seat_reward, &mut unearned_reward, &mut pkg_r_earned)?;
+                        settle_unit(
+                            unit_share,
+                            u.achieved,
+                            u.good_faith_eligible,
+                            &u.contributors,
+                            &mut seat_reward,
+                            &mut unearned_reward,
+                            &mut pkg_r_earned,
+                        )?;
                     }
                 }
                 ObjectiveOutcome::Property { assets } => {
                     let total_val: u128 = assets.iter().map(|a| a.value_sats as u128).sum();
                     for a in assets.iter().filter(|a| a.value_sats > 0) {
                         let share = obj_share.scale(a.value_sats as u128, total_val)?;
-                        settle_unit(share, a.recovered, a.good_faith_eligible, &a.contributors,
-                                    &mut seat_reward, &mut unearned_reward, &mut pkg_r_earned)?;
+                        settle_unit(
+                            share,
+                            a.recovered,
+                            a.good_faith_eligible,
+                            &a.contributors,
+                            &mut seat_reward,
+                            &mut unearned_reward,
+                            &mut pkg_r_earned,
+                        )?;
                     }
                 }
             }
         }
-        per_pkg_reward_earned.insert(code, pkg_r_earned);
+    }
+
+    Ok((
+        seat_bounty,
+        unearned_bounty,
+        seat_reward,
+        unearned_reward,
+        earned_b,
+        pkg_r_earned,
+    ))
+}
+
+fn allocate_pot_to_sources(
+    ordered_sources: &[(SourceId, u64)],
+    seat_shares: &[Frac],
+    src_seats: &mut BTreeMap<SourceId, Vec<Frac>>,
+    src_refund: &mut BTreeMap<SourceId, Frac>,
+) -> Result<Frac, String> {
+    let mut net_earned = Frac::ZERO;
+    for &s in seat_shares {
+        net_earned.add_assign(s)?;
+    }
+    let mut rem = net_earned;
+    for &(src, cap_u64) in ordered_sources {
+        let cap = Frac::int(cap_u64);
+        let drawn = if rem.less(cap)? { rem } else { cap };
+        rem = rem.sub(drawn)?;
+        let left = cap.sub(drawn)?;
+        if left.num > 0 {
+            src_refund
+                .entry(src)
+                .or_insert(Frac::ZERO)
+                .add_assign(left)?;
+        }
+        if drawn.num > 0 && net_earned.num > 0 {
+            let entry = src_seats
+                .entry(src)
+                .or_insert_with(|| vec![Frac::ZERO; seat_shares.len()]);
+            for (i, &sh) in seat_shares.iter().enumerate() {
+                if sh.num > 0 {
+                    let w = sh.div(net_earned)?;
+                    entry[i].add_assign(drawn.scale(w.num, w.den)?)?;
+                }
+            }
+        }
+    }
+    if rem.num != 0 {
+        return Err("SP1 net earned amount exceeds committed sources".into());
+    }
+    Ok(net_earned)
+}
+
+/// Settles a single-source SP1 offer under §3.6 & §11.4.1 with exact, checked rational arithmetic.
+/// Bounty and reward are settled and rounded as separate pots.
+pub fn settle_single_source(
+    offer: &ServiceOffer,
+    seat_count: usize,
+    ballots: &[PackageBallot],
+) -> Result<Sp1Settlement, String> {
+    if !offer.insurer_layers.is_empty() {
+        return Err("multi-source offer with insurer_layers requires settle_multi_source".into());
+    }
+    validate_ballots(offer, seat_count, ballots)?;
+    let pots = allocate_all_source_pots(offer)?;
+    let ballot_map: BTreeMap<PackageCode, &PackageBallot> =
+        ballots.iter().map(|b| (b.code, b)).collect();
+
+    let mut seat_bounty = vec![Frac::ZERO; seat_count];
+    let mut unearned_bounty = Frac::ZERO;
+    let mut seat_reward = vec![Frac::ZERO; seat_count];
+    let mut unearned_reward = Frac::ZERO;
+    let mut per_pkg_bounty_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
+    let mut per_pkg_reward_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
+
+    for (&code, pkg) in &pots {
+        per_pkg_bounty_earned.insert(code, Frac::ZERO);
+        per_pkg_reward_earned.insert(code, Frac::ZERO);
+        if !pkg.funded {
+            continue;
+        }
+        let (sb, ub, sr, ur, eb, er) =
+            compute_package_shares(pkg, ballot_map[&code], seat_count, offer.good_faith_pct)?;
+        for i in 0..seat_count {
+            seat_bounty[i].add_assign(sb[i])?;
+            seat_reward[i].add_assign(sr[i])?;
+        }
+        unearned_bounty.add_assign(ub)?;
+        unearned_reward.add_assign(ur)?;
+        per_pkg_bounty_earned.insert(code, eb);
+        per_pkg_reward_earned.insert(code, er);
     }
 
     let mut bounty_vec = seat_bounty;
@@ -873,7 +1265,11 @@ pub fn settle_single_source(
 
     let seat_bounty_sats = rounded_b[..seat_count].to_vec();
     let seat_reward_sats = rounded_r[..seat_count].to_vec();
-    let seat_total_sats = seat_bounty_sats.iter().zip(&seat_reward_sats).map(|(b, r)| b + r).collect();
+    let seat_total_sats = seat_bounty_sats
+        .iter()
+        .zip(&seat_reward_sats)
+        .map(|(b, r)| b + r)
+        .collect();
     Ok(Sp1Settlement {
         seat_bounty_sats,
         seat_reward_sats,
@@ -882,11 +1278,155 @@ pub fn settle_single_source(
         caller_unearned_reward: rounded_r[seat_count],
         caller_unearned_total: rounded_b[seat_count] + rounded_r[seat_count],
         per_package_earned,
-        // Per-pot draw ratios (finding 2): each recipient's whole-sat amount over the pot value.
-        // Always representable, sums exactly to its denominator, and the systematic draw's
-        // expected value equals the exact amounts.
-        bounty_ratio: (rounded_b.clone(), offer.caller_bounty),
-        reward_ratio: (rounded_r.clone(), offer.caller_reward),
+        bounty_ratio: (rounded_b, offer.caller_bounty),
+        reward_ratio: (rounded_r, offer.caller_reward),
+    })
+}
+
+/// Settles an SP1 single- or multi-source offer (§3.6) with caller-first priority draw per
+/// `(package, pot)`, Q4/Q6 fault shares refunded without boosting teammates, and independent
+/// per-source rounding & ratios (never sending insurer funds to the caller).
+pub fn settle_multi_source(
+    offer: &ServiceOffer,
+    seat_count: usize,
+    ballots: &[PackageBallot],
+    q4_and_q6: &[usize],
+) -> Result<MultiSourceSp1Settlement, String> {
+    validate_ballots(offer, seat_count, ballots)?;
+    let pots = allocate_all_source_pots(offer)?;
+    let ballot_map: BTreeMap<PackageCode, &PackageBallot> =
+        ballots.iter().map(|b| (b.code, b)).collect();
+
+    let mut ordered_sources: Vec<(SourceId, Option<String>, Option<String>, u64, u64)> = vec![(
+        SourceId::Caller,
+        None,
+        None,
+        offer.caller_bounty,
+        offer.caller_reward,
+    )];
+    for (li, layer) in offer.insurer_layers.iter().enumerate() {
+        let lb: u64 = layer
+            .reservations
+            .iter()
+            .filter(|r| r.pot == FundingPot::Bounty)
+            .map(|r| r.amount_sats)
+            .sum();
+        let lr: u64 = layer
+            .reservations
+            .iter()
+            .filter(|r| r.pot == FundingPot::Reward)
+            .map(|r| r.amount_sats)
+            .sum();
+        if lb > 0 || lr > 0 {
+            ordered_sources.push((
+                SourceId::InsurerLayer(li),
+                Some(layer.layer_id.clone()),
+                Some(layer.refund_spk_hex.clone()),
+                lb,
+                lr,
+            ));
+        }
+    }
+
+    let mut src_b_seats: BTreeMap<SourceId, Vec<Frac>> = BTreeMap::new();
+    let mut src_b_refund: BTreeMap<SourceId, Frac> = BTreeMap::new();
+    let mut src_r_seats: BTreeMap<SourceId, Vec<Frac>> = BTreeMap::new();
+    let mut src_r_refund: BTreeMap<SourceId, Frac> = BTreeMap::new();
+    let mut per_pkg_bounty_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
+    let mut per_pkg_reward_earned: BTreeMap<PackageCode, Frac> = BTreeMap::new();
+
+    for (&code, pkg) in &pots {
+        per_pkg_bounty_earned.insert(code, Frac::ZERO);
+        per_pkg_reward_earned.insert(code, Frac::ZERO);
+        if !pkg.funded {
+            continue;
+        }
+        let (mut sb, _ub, mut sr, _ur, _eb, _er) =
+            compute_package_shares(pkg, ballot_map[&code], seat_count, offer.good_faith_pct)?;
+        for &s in q4_and_q6 {
+            if s < seat_count {
+                sb[s] = Frac::ZERO;
+                sr[s] = Frac::ZERO;
+            }
+        }
+        let net_b = allocate_pot_to_sources(
+            &pkg.bounty_sources,
+            &sb,
+            &mut src_b_seats,
+            &mut src_b_refund,
+        )?;
+        let net_r = allocate_pot_to_sources(
+            &pkg.reward_sources,
+            &sr,
+            &mut src_r_seats,
+            &mut src_r_refund,
+        )?;
+        per_pkg_bounty_earned.insert(code, net_b);
+        per_pkg_reward_earned.insert(code, net_r);
+    }
+
+    let mut sources = Vec::with_capacity(ordered_sources.len());
+    let mut agg_bounty = vec![0u64; seat_count];
+    let mut agg_reward = vec![0u64; seat_count];
+
+    for (src, layer_id, refund_spk_hex, b_tot, r_tot) in ordered_sources {
+        let mut b_vec = src_b_seats
+            .get(&src)
+            .cloned()
+            .unwrap_or_else(|| vec![Frac::ZERO; seat_count]);
+        b_vec.push(*src_b_refund.get(&src).unwrap_or(&Frac::ZERO));
+        let rb = round_frac_slice(b_tot, &b_vec)?;
+
+        let mut r_vec = src_r_seats
+            .get(&src)
+            .cloned()
+            .unwrap_or_else(|| vec![Frac::ZERO; seat_count]);
+        r_vec.push(*src_r_refund.get(&src).unwrap_or(&Frac::ZERO));
+        let rr = round_frac_slice(r_tot, &r_vec)?;
+
+        for i in 0..seat_count {
+            agg_bounty[i] += rb[i];
+            agg_reward[i] += rr[i];
+        }
+        debug_assert_eq!(rb.iter().sum::<u64>(), b_tot);
+        debug_assert_eq!(rr.iter().sum::<u64>(), r_tot);
+        sources.push(SourceSettlement {
+            source: src,
+            layer_id,
+            refund_spk_hex,
+            bounty_total: b_tot,
+            reward_total: r_tot,
+            seat_bounty_sats: rb[..seat_count].to_vec(),
+            seat_reward_sats: rr[..seat_count].to_vec(),
+            unearned_bounty: rb[seat_count],
+            unearned_reward: rr[seat_count],
+            bounty_ratio: (rb, b_tot),
+            reward_ratio: (rr, r_tot),
+        });
+    }
+
+    let seat_total_sats = agg_bounty
+        .iter()
+        .zip(&agg_reward)
+        .map(|(b, r)| b + r)
+        .collect();
+    let per_package_earned = pots
+        .keys()
+        .map(|&code| {
+            let (bf, rf) = (per_pkg_bounty_earned[&code], per_pkg_reward_earned[&code]);
+            (code, ((bf.num / bf.den) as u64, (rf.num / rf.den) as u64))
+        })
+        .collect();
+    let caller = &sources[0];
+    Ok(MultiSourceSp1Settlement {
+        caller_unearned_bounty: caller.unearned_bounty,
+        caller_unearned_reward: caller.unearned_reward,
+        caller_unearned_total: caller.unearned_bounty + caller.unearned_reward,
+        sources,
+        seat_bounty_sats: agg_bounty,
+        seat_reward_sats: agg_reward,
+        seat_total_sats,
+        per_package_earned,
     })
 }
 
@@ -1016,6 +1556,7 @@ mod tests {
             good_faith_pct: 0,
             max_seats: 4,
             frozen: true,
+            insurer_layers: vec![],
         };
         let b = PackageBallot {
             code: PackageCode::Medical,
@@ -1082,6 +1623,7 @@ mod tests {
             good_faith_pct: 0,
             max_seats: 2,
             frozen: true,
+            insurer_layers: vec![],
         };
         let pots = allocate_caller_pots(&offer).unwrap();
         assert_eq!(pots[&PackageCode::FireAndHazards].reward, 50_000);
@@ -1159,6 +1701,7 @@ mod tests {
             good_faith_pct: 0,
             max_seats: 2,
             frozen: true,
+            insurer_layers: vec![],
         };
         // Both services attempted; Care (Medical, seat 0) succeeds, Transport (seat 1) fails.
         let med_ballot = PackageBallot {
@@ -1233,6 +1776,7 @@ mod tests {
             good_faith_pct: 0,
             max_seats: 2,
             frozen: false,
+            insurer_layers: vec![],
         };
         sec_only.freeze(&cid).unwrap();
         // Adding Fire after acceptance MUST fail.
@@ -1288,6 +1832,7 @@ mod tests {
             good_faith_pct: 0,
             max_seats: 2,
             frozen: true,
+            insurer_layers: vec![],
         };
         let prop_ballot = PackageBallot {
             code: PackageCode::Property,
@@ -1354,5 +1899,150 @@ mod tests {
             let buckets = disputed_bucket_draw(nums, *den, 20, &"00".repeat(32), "sp1-test");
             assert_eq!(buckets.iter().sum::<u32>(), 20);
         }
+    }
+
+    #[test]
+    fn multi_source_burning_farm_caps_scopes_q4_and_per_source_ratios() {
+        let spk_fire = "51201111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let spk_live = "51202222222222222222222222222222222222222222222222222222222222222222".to_string();
+        let spk_sec = "51203333333333333333333333333333333333333333333333333333333333333333".to_string();
+
+        let offer = ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![
+                PackageSpec { code: PackageCode::FireAndHazards, endpoint: "fire-ep".into(), split_bps: 5_000 },
+                PackageSpec { code: PackageCode::AnimalRescue, endpoint: "barn-ep".into(), split_bps: 5_000 },
+            ],
+            caller_bounty: 0,
+            caller_reward: 100_000,
+            intervener_pct: 70,
+            good_faith_pct: 0,
+            max_seats: 2,
+            frozen: true,
+            insurer_layers: vec![
+                InsurerLayerSpec {
+                    layer_id: "fire-specialist".into(),
+                    catalogue_version: SP1_CATALOGUE_VERSION,
+                    role: FundingRole::Offer,
+                    covered_packages: vec![PackageCode::FireAndHazards],
+                    refund_spk_hex: spk_fire,
+                    policy_cap_sats: 450_000,
+                    reservations: vec![LayerReservation {
+                        outpoint: "aa".repeat(32) + ":0",
+                        package: PackageCode::FireAndHazards,
+                        pot: FundingPot::Reward,
+                        amount_sats: 450_000,
+                    }],
+                },
+                InsurerLayerSpec {
+                    layer_id: "livestock-insurer".into(),
+                    catalogue_version: SP1_CATALOGUE_VERSION,
+                    role: FundingRole::Offer,
+                    covered_packages: vec![PackageCode::AnimalRescue],
+                    refund_spk_hex: spk_live.clone(),
+                    policy_cap_sats: 150_000,
+                    reservations: vec![LayerReservation {
+                        outpoint: "bb".repeat(32) + ":0",
+                        package: PackageCode::AnimalRescue,
+                        pot: FundingPot::Reward,
+                        amount_sats: 150_000,
+                    }],
+                },
+                // Security-only policy with 0 reservations on Fire/Animal contributes 0
+                InsurerLayerSpec {
+                    layer_id: "security-only".into(),
+                    catalogue_version: SP1_CATALOGUE_VERSION,
+                    role: FundingRole::Offer,
+                    covered_packages: vec![PackageCode::PersonalSecurity],
+                    refund_spk_hex: spk_sec,
+                    policy_cap_sats: 500_000,
+                    reservations: vec![],
+                },
+            ],
+        };
+        offer.validate().expect("valid multi-source Burning Farm offer");
+        assert!(settle_single_source(&offer, 2, &[]).is_err(), "single-source must refuse multi-source offer");
+
+        let ballots = vec![
+            PackageBallot {
+                code: PackageCode::FireAndHazards,
+                intervention_weights: BTreeMap::new(),
+                documentation_grades: BTreeMap::new(),
+                objectives: vec![ObjectiveOutcome::Equal {
+                    units: vec![UnitOutcome {
+                        applicable: true,
+                        achieved: true,
+                        good_faith_eligible: false,
+                        contributors: [(0, 2)].into(),
+                    }],
+                }],
+            },
+            PackageBallot {
+                code: PackageCode::AnimalRescue,
+                intervention_weights: BTreeMap::new(),
+                documentation_grades: BTreeMap::new(),
+                objectives: vec![ObjectiveOutcome::Equal {
+                    units: vec![
+                        UnitOutcome {
+                            applicable: true,
+                            achieved: true,
+                            good_faith_eligible: false,
+                            contributors: [(1, 2)].into(),
+                        },
+                        UnitOutcome {
+                            applicable: true,
+                            achieved: false,
+                            good_faith_eligible: false,
+                            contributors: BTreeMap::new(),
+                        },
+                    ],
+                }],
+            },
+        ];
+
+        // Full Fire (500,000 -> seat 0) + half Animal (100,000 -> seat 1); Livestock retains 100,000; caller pays all 100,000.
+        let ms = settle_multi_source(&offer, 2, &ballots, &[]).unwrap();
+        assert_eq!(ms.seat_total_sats, vec![500_000, 100_000]);
+        assert_eq!(ms.caller_unearned_total, 0);
+        assert_eq!(ms.sources.len(), 3);
+        // Caller: 50k Fire -> seat 0, 50k Animal -> seat 1
+        assert_eq!(ms.sources[0].seat_reward_sats, vec![50_000, 50_000]);
+        assert_eq!(ms.sources[0].unearned_reward, 0);
+        // Fire specialist: 450k -> seat 0
+        assert_eq!(ms.sources[1].seat_reward_sats, vec![450_000, 0]);
+        assert_eq!(ms.sources[1].unearned_reward, 0);
+        // Livestock insurer: 50k -> seat 1, 100k -> Livestock refund (never caller!)
+        assert_eq!(ms.sources[2].seat_reward_sats, vec![0, 50_000]);
+        assert_eq!(ms.sources[2].unearned_reward, 100_000);
+        assert_eq!(ms.sources[2].refund_spk_hex.as_deref(), Some(spk_live.as_str()));
+        for src in &ms.sources {
+            assert_eq!(src.bounty_ratio.0.iter().sum::<u64>(), src.bounty_ratio.1);
+            assert_eq!(src.reward_ratio.0.iter().sum::<u64>(), src.reward_ratio.1);
+            let draw = disputed_bucket_draw(&src.reward_ratio.0, src.reward_ratio.1, 20, &"11".repeat(32), "bf");
+            assert_eq!(draw.iter().sum::<u32>(), if src.reward_total > 0 { 20 } else { 0 });
+        }
+
+        // Q4 on seat 1 (Livestock): caller 50k + Livestock 150k untouched because priority draw only draws net_earned = 0!
+        let ms_q4 = settle_multi_source(&offer, 2, &ballots, &[1]).unwrap();
+        assert_eq!(ms_q4.seat_total_sats, vec![500_000, 0]);
+        assert_eq!(ms_q4.caller_unearned_reward, 50_000);
+        assert_eq!(ms_q4.sources[2].unearned_reward, 150_000);
+
+        // Pre-partitioned 300k layer: 150k/150k ok, duplicate outpoint refused, wrong role / out-of-scope refused
+        let mut bad_dup = offer.clone();
+        bad_dup.insurer_layers[1].reservations[0].outpoint = bad_dup.insurer_layers[0].reservations[0].outpoint.clone();
+        assert!(bad_dup.validate().is_err());
+
+        let mut bad_role = offer.clone();
+        bad_role.insurer_layers[0].role = FundingRole::Liability;
+        assert!(bad_role.validate().is_err());
+
+        let mut bad_scope = offer.clone();
+        bad_scope.insurer_layers[0].covered_packages = vec![PackageCode::Medical];
+        assert!(bad_scope.validate().is_err());
+
+        let mut bad_cap = offer.clone();
+        bad_cap.insurer_layers[0].policy_cap_sats = 449_999;
+        assert!(bad_cap.validate().is_err());
     }
 }

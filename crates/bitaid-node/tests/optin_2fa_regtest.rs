@@ -349,6 +349,7 @@ fn setup_case_with_accepts(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     rostered.incident_txid = case::incident_tx(&alerted, &rostered).compute_txid();
@@ -371,6 +372,7 @@ fn setup_case_with_accepts(
         pot_slices: None,
         slice_nonces_reward: vec![],
         slice_nonces_bounty: vec![],
+        candidates: vec![],
     };
 
     let h_acc = rt.mine(1);
