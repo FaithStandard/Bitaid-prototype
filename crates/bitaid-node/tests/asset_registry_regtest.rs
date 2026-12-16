@@ -1368,3 +1368,55 @@ fn a05_ots_hostname_sent_unresolved_and_redirects_not_followed() {
     let t = socks.targets.lock().unwrap().clone();
     assert_eq!(t, vec![(3u8, "localhost".to_string())], "hostname must reach SOCKS5 unresolved (ATYP 3)");
 }
+
+#[test]
+fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
+    use bitaid_node::anchor::{AnchorPhase, AnchorPolicy, PendingAnchor};
+    let rt = RegtestNode::start("a06");
+    let mut headers = init_header_chain(&rt.rpc);
+    let (_root, _paths, payload) = form_local_batch(&[[9u8; 32], [8u8; 32], [7u8; 32]]).expect("batch");
+
+    // A real Tor-only client whose SOCKS port is closed: every calendar fails, nothing leaks.
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead.local_addr().unwrap().to_string();
+    drop(dead);
+    let cal = OtsTorClient::new(
+        dead_addr,
+        vec!["https://alice.btc.calendar.opentimestamps.org".into(), "https://bob.btc.calendar.opentimestamps.org".into()],
+    )
+    .unwrap();
+
+    let mut a = PendingAnchor::submit(&payload, 1_000, AnchorPolicy::default(), &cal);
+    assert_eq!(a.calendars_accepted, 0);
+    let hdr = |hc: &HeaderChain| {
+        let hc = hc.clone();
+        move |h: u32| hc.raw_header_at(h)
+    };
+    let f = hdr(&headers);
+    let phase = a.step(1_001, &cal, &rt.rpc, &f).expect("step").clone();
+    let AnchorPhase::Direct { txid, reason } = phase else { panic!("expected a direct anchor, got {phase:?}") };
+    assert!(reason.contains("0 of 2"), "{reason}");
+
+    // unconfirmed: still waiting, and a second step does not broadcast again
+    assert!(matches!(a.step(1_002, &cal, &rt.rpc, &f).unwrap(), AnchorPhase::Direct { .. }));
+    let inc_h = rt.mine(1);
+    sync_header_chain(&rt.rpc, &mut headers);
+    let f = hdr(&headers);
+    assert_eq!(a.step(1_003, &cal, &rt.rpc, &f).unwrap(), &AnchorPhase::Done);
+    let dp = a.direct.clone().expect("direct proof");
+    assert_eq!(dp.height, inc_h);
+    let tx: bitcoin::Transaction = deserialize(&dp.raw_tx).unwrap();
+    assert_eq!(tx.compute_txid().to_string(), txid);
+    assert_eq!(
+        rt.rpc.call("getblock", json!([rt.rpc.block_hash_at(inc_h).unwrap(), 1])).unwrap()["tx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t.as_str() == Some(txid.as_str()))
+            .count(),
+        1,
+        "exactly one direct anchor broadcast"
+    );
+    // the same proof verifies through the registry's own check against the synced headers
+    assert!(bitaid_core::registry::verify_direct(&payload, &dp, &|h| headers.raw_header_at(h)).is_ok());
+}
