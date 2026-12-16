@@ -2688,10 +2688,7 @@ fn pool_member(mut n: Node) -> i32 {
                     n.log(&format!("roster v{} for {} refused: {e}", r.set_version, crate::pre(&case_id, 8)));
                     continue;
                 }
-                // §5.2 pool-side standing & ranking check over the accepted set:
-                // 1) Never co-sign a roster containing a suspended responder.
-                // 2) On initial seating (v0), refuse if an already-known non-released established
-                //    (labor_score > 0, clean) responder was skipped in favor of an unestablished seat.
+                // §5.2 pool-side standing & deterministic ranking check over committed candidates (SP1 + ordinary).
                 {
                     let pool_h = n.rpc.height();
                     let pool_standings = crate::seat_rank::replay_responder_standings(&n.history);
@@ -2703,30 +2700,6 @@ fn pool_member(mut n: Node) -> i32 {
                     } else {
                         None
                     };
-                    let labor_of = |who: &str| -> u32 {
-                        pool_standings
-                            .get(who)
-                            .map(|(l, _)| *l)
-                            .unwrap_or(0)
-                            .max(if pool_test_labor_pk.as_deref() == Some(who) { 5 } else { 0 })
-                    };
-                    if let Some(bad) = r.seats.iter().find(|seat| {
-                        pool_standings.get(seat.as_str()).is_some_and(|(_, st)| {
-                            matches!(
-                                st.status_at(pool_h),
-                                crate::seat_rank::StandingStatus::Suspended
-                                    | crate::seat_rank::StandingStatus::CooldownUntil(_)
-                            )
-                        })
-                    }) {
-                        n.log(&format!(
-                            "roster v{} for {} refused: seated responder {} is suspended",
-                            r.set_version,
-                            crate::pre(&case_id, 8),
-                            crate::pre(bad, 8)
-                        ));
-                        continue;
-                    }
                     let seen = accept_seen_at.get(case_id);
                     let tpl_window = if a.template.joining_window > 0 {
                         Duration::from_secs(a.template.joining_window as u64)
@@ -2758,86 +2731,59 @@ fn pool_member(mut n: Node) -> i32 {
                         None => Some(roster_cutoff),
                     };
 
-                    if a.template.service_offer.is_some() {
-                        let empty_rel = std::collections::HashSet::new();
-                        let rel_set = seat_releases.get(case_id).unwrap_or(&empty_rel);
-                        let tip_h = n.tip();
-                        let is_busy = |bond_s: &str| -> bool {
-                            let mine_root = OutPoint::from_str(bond_s).ok().map(|op| rc.root_of(&op));
-                            accepted.iter().any(|(other, m)| {
-                                other != case_id
-                                    && cosigned.contains(other)
-                                    && (!done.contains(other)
-                                        || (ruled_at.get(other).is_some_and(|h| tip_h <= h + TAKE_BLOCKS)
-                                            && due_arb.get(other).is_some_and(|l| {
-                                                l.iter().any(|x| n.rpc.confirmations(&x.0) == 0)
-                                            })))
-                                    && m.values().any(|x| {
-                                        x.bond == bond_s
-                                            || mine_root.is_some()
-                                                && OutPoint::from_str(&x.bond).ok().map(|op| rc.root_of(&op)) == mine_root
-                                    })
-                            })
-                        };
-                        let utxo_lookup = |op: &OutPoint| -> Option<bitcoin::TxOut> {
-                            if rc.is_frozen(op) {
-                                return None;
-                            }
-                            if rc.is_relock_output(op) {
-                                return n.rpc.confirmed_utxo(op).map(|x| x.0);
-                            }
-                            n.rpc.utxo(op)
-                        };
-                        let rank_ctx = case::RosterRankingCtx {
-                            alerted: a,
-                            roster: &r,
-                            prev_roster: rosters.get(case_id),
-                            accepts: acc,
-                            standings: &pool_standings,
-                            released: rel_set,
-                            twofa_keys: &twofa_keys,
-                            utxo: &utxo_lookup,
-                            is_bond_busy: &is_busy,
-                            check_height: pool_h,
-                            min_bond: case::exposure_bond(a, crate::sats(BOND_FLOOR)),
-                            fallback_margin: fallback_blocks() / 2,
-                            test_labor_pk: pool_test_labor_pk.as_deref(),
-                            accept_seen_at: seen,
-                            in_window_cutoff,
-                            enforce_ordinary: false,
-                        };
-                        if let Err(e) = case::verify_roster_ranking(&rank_ctx) {
-                            n.log(&format!(
-                                "roster v{} for {} refused: {e}",
-                                r.set_version,
-                                crate::pre(&case_id, 8)
-                            ));
-                            continue;
+                    let empty_rel = std::collections::HashSet::new();
+                    let rel_set = seat_releases.get(case_id).unwrap_or(&empty_rel);
+                    let tip_h = n.tip();
+                    let is_busy = |bond_s: &str| -> bool {
+                        let mine_root = OutPoint::from_str(bond_s).ok().map(|op| rc.root_of(&op));
+                        accepted.iter().any(|(other, m)| {
+                            other != case_id
+                                && cosigned.contains(other)
+                                && (!done.contains(other)
+                                    || (ruled_at.get(other).is_some_and(|h| tip_h <= h + TAKE_BLOCKS)
+                                        && due_arb.get(other).is_some_and(|l| {
+                                            l.iter().any(|x| n.rpc.confirmations(&x.0) == 0)
+                                        })))
+                                && m.values().any(|x| {
+                                    x.bond == bond_s
+                                        || mine_root.is_some()
+                                            && OutPoint::from_str(&x.bond).ok().map(|op| rc.root_of(&op)) == mine_root
+                                })
+                        })
+                    };
+                    let utxo_lookup = |op: &OutPoint| -> Option<bitcoin::TxOut> {
+                        if rc.is_frozen(op) {
+                            return None;
                         }
-                    } else if r.set_version == 0 {
-                        let rel = seat_releases.get(case_id);
-                        let has_unestablished_seat = r.seats.iter().any(|seat| labor_of(seat) == 0);
-                        if has_unestablished_seat && in_window_cutoff.is_some() {
-                            let cutoff = in_window_cutoff.unwrap();
-                            let skipped_established = acc.keys().find(|cand| {
-                                seen.and_then(|m| m.get(cand.as_str())).is_some_and(|t| *t <= cutoff)
-                                    && !r.seats.contains(*cand)
-                                    && !rel.is_some_and(|rs| rs.contains(*cand))
-                                    && labor_of(cand) > 0
-                                    && pool_standings
-                                        .get(cand.as_str())
-                                        .map(|(_, st)| st.is_clean_at(pool_h))
-                                        .unwrap_or(true)
-                            });
-                            if let Some(vet) = skipped_established {
-                                n.log(&format!(
-                                    "roster v0 for {} refused: established responder {} skipped in favor of unestablished seat (§5.2)",
-                                    crate::pre(&case_id, 8),
-                                    crate::pre(vet, 8)
-                                ));
-                                continue;
-                            }
+                        if rc.is_relock_output(op) {
+                            return n.rpc.confirmed_utxo(op).map(|x| x.0);
                         }
+                        n.rpc.utxo(op)
+                    };
+                    let rank_ctx = case::RosterRankingCtx {
+                        alerted: a,
+                        roster: &r,
+                        prev_roster: rosters.get(case_id),
+                        accepts: acc,
+                        standings: &pool_standings,
+                        released: rel_set,
+                        twofa_keys: &twofa_keys,
+                        utxo: &utxo_lookup,
+                        is_bond_busy: &is_busy,
+                        check_height: pool_h,
+                        min_bond: case::exposure_bond(a, crate::sats(BOND_FLOOR)),
+                        fallback_margin: fallback_blocks() / 2,
+                        test_labor_pk: pool_test_labor_pk.as_deref(),
+                        accept_seen_at: seen,
+                        in_window_cutoff,
+                    };
+                    if let Err(e) = case::verify_roster_ranking(&rank_ctx) {
+                        n.log(&format!(
+                            "roster v{} for {} refused: {e}",
+                            r.set_version,
+                            crate::pre(&case_id, 8)
+                        ));
+                        continue;
                     }
                 }
                 // the roster must use the nonces this member reserved for the case
@@ -10491,8 +10437,8 @@ fn caller(mut n: Node) -> i32 {
         reveal_blocks,
         review_delay: num("--review-delay", 2u32),
         review_pct: arg("--review-pct").and_then(|x| x.parse().ok()),
-        min_labor_score: num("--min-labor-score", 0u32),
-        stepdown_if_unfilled: !flag("--no-stepdown"),
+        min_labor_score: 0,
+        stepdown_if_unfilled: true,
         endpoint_blocks,
         service_offer,
     };
@@ -11296,25 +11242,19 @@ fn caller(mut n: Node) -> i32 {
             }
         }
     } else {
-        let (ranked_seated, ranked_standby) = crate::seat_rank::rank_seats(
-            &rank_cands,
-            template.max_signers as usize,
-            template.min_labor_score,
-            template.stepdown_if_unfilled,
-        );
-        if !ranked_standby.is_empty() {
-            n.log(&format!(
-                "ranked {} accept(s): {} seated, {} on standby",
-                accepts.len(),
-                ranked_seated.len(),
-                ranked_standby.len()
-            ));
-        }
-        let picked = ranked_seated
+        let cand_list: Vec<String> = rank_cands.iter().map(|rc| rc.pubkey.clone()).collect();
+        let seated_pks = case::select_ordinary_seats(&rank_cands, template.max_signers as usize);
+        n.log(&format!(
+            "ranked {} accept(s): {} seated, {} candidate(s)",
+            accepts.len(),
+            seated_pks.len(),
+            cand_list.len()
+        ));
+        let picked = seated_pks
             .iter()
-            .filter_map(|rc| accepts.iter().find(|a| a.0 == rc.pubkey).cloned())
+            .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
             .collect();
-        (picked, vec![])
+        (picked, cand_list)
     };
     if seated.is_empty() {
         n.check("at least one eligible responder seated", false, "all responders released or ineligible");
@@ -11788,15 +11728,15 @@ fn caller(mut n: Node) -> i32 {
             .filter_map(|p| accept_bonds.get(&p.0).cloned())
             .collect();
         let pool_cands = case::dedup_bond_candidates(pool_cands, &accept_bonds, &pinned_bonds);
-        if let Some(ref offer) = template.service_offer {
-            let mut next_cands: Vec<String> = pinned.iter().map(|p| p.0.clone()).collect();
-            for rc in &pool_cands {
-                if !next_cands.contains(&rc.pubkey) {
-                    next_cands.push(rc.pubkey.clone());
-                }
+        let mut next_cands: Vec<String> = pinned.iter().map(|p| p.0.clone()).collect();
+        for rc in &pool_cands {
+            if !next_cands.contains(&rc.pubkey) {
+                next_cands.push(rc.pubkey.clone());
             }
-            committed_candidates = next_cands;
-            let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+        }
+        committed_candidates = next_cands;
+        let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+        if let Some(ref offer) = template.service_offer {
             if let Ok(next_pks) = case::select_sp1_replacement_seats(
                 offer,
                 &pinned_pks,
@@ -11810,17 +11750,11 @@ fn caller(mut n: Node) -> i32 {
                     .collect();
             }
         } else {
-            let (promoted, _) = crate::seat_rank::rank_seats(
-                &pool_cands,
-                open_slots,
-                template.min_labor_score,
-                template.stepdown_if_unfilled,
-            );
-            for rc in promoted {
-                if let Some(entry) = accepts.iter().find(|a| a.0 == rc.pubkey).cloned() {
-                    pinned.push(entry);
-                }
-            }
+            let next_pks = case::select_ordinary_replacement_seats(&pinned_pks, &pool_cands, max);
+            pinned = next_pks
+                .iter()
+                .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
+                .collect();
         }
     }
     let new_seats: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();

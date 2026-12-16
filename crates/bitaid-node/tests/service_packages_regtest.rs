@@ -1233,7 +1233,6 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         test_labor_pk: None,
         accept_seen_at: Some(&seen_at),
         in_window_cutoff: Some(cutoff),
-        enforce_ordinary: false,
     })
     .expect("canonical ranked SP1 roster accepted");
 
@@ -1256,7 +1255,6 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         test_labor_pk: None,
         accept_seen_at: Some(&seen_at),
         in_window_cutoff: Some(cutoff),
-        enforce_ordinary: false,
     })
     .is_err());
 
@@ -1279,7 +1277,6 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         test_labor_pk: None,
         accept_seen_at: Some(&seen_at),
         in_window_cutoff: Some(cutoff),
-        enforce_ordinary: false,
     })
     .is_err());
 

@@ -150,11 +150,11 @@ impl Template {
         {
             return Err("refund delay too short for a dispute to finish before it".into());
         }
+        if self.min_labor_score != 0 {
+            return Err("min_labor_score customization is forbidden; pool enforces canonical ranking".into());
+        }
         if let Some(ref offer) = self.service_offer {
             offer.validate()?;
-            if self.min_labor_score != 0 {
-                return Err("SP1 offer forbids caller min_labor_score customization".into());
-            }
             if offer.caller_bounty != self.pots[2] || offer.caller_reward != self.pots[1] {
                 return Err("SP1 service_offer caller pots do not match Template pots".into());
             }

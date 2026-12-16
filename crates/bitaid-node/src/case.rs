@@ -622,6 +622,40 @@ pub fn select_sp1_replacement_seats(
     Ok(out)
 }
 
+/// Deterministic ordinary (non-SP1) initial seating under canonical §5.2 ranking
+/// (no caller min_labor_score or stepdown customization).
+pub fn select_ordinary_seats(
+    rank_cands: &[crate::seat_rank::SeatCandidate],
+    max_signers: usize,
+) -> Vec<String> {
+    let (seated, _) = crate::seat_rank::rank_seats(rank_cands, max_signers, 0, true);
+    seated.into_iter().map(|rc| rc.pubkey).collect()
+}
+
+/// Deterministic ordinary (non-SP1) replacement seating preserving non-released `pinned`
+/// seats and filling open slots from `unpinned_cands` by canonical §5.2 rank.
+pub fn select_ordinary_replacement_seats(
+    pinned: &[String],
+    unpinned_cands: &[crate::seat_rank::SeatCandidate],
+    max_signers: usize,
+) -> Vec<String> {
+    let mut out = pinned.to_vec();
+    let open_slots = max_signers.saturating_sub(out.len());
+    if open_slots == 0 {
+        return out;
+    }
+    let eligible: Vec<_> = unpinned_cands
+        .iter()
+        .filter(|rc| !pinned.contains(&rc.pubkey))
+        .cloned()
+        .collect();
+    let (promoted, _) = crate::seat_rank::rank_seats(&eligible, open_slots, 0, true);
+    for rc in promoted {
+        out.push(rc.pubkey);
+    }
+    out
+}
+
 pub struct RosterRankingCtx<'a> {
     pub alerted: &'a Alerted,
     pub roster: &'a Rostered,
@@ -638,7 +672,6 @@ pub struct RosterRankingCtx<'a> {
     pub test_labor_pk: Option<&'a str>,
     pub accept_seen_at: Option<&'a std::collections::HashMap<String, std::time::Instant>>,
     pub in_window_cutoff: Option<std::time::Instant>,
-    pub enforce_ordinary: bool,
 }
 
 /// Verifies committed `roster.candidates` completeness against pre-cutoff accepters and re-runs
@@ -646,9 +679,6 @@ pub struct RosterRankingCtx<'a> {
 pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<(), String> {
     use std::collections::{HashMap, HashSet};
     let offer_opt = ctx.alerted.template.service_offer.as_ref();
-    if offer_opt.is_none() && !ctx.enforce_ordinary {
-        return Ok(());
-    }
     if ctx.roster.candidates.is_empty() {
         return Err("roster missing committed candidate list".into());
     }
@@ -809,6 +839,32 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<(), String> {
         if expected_seats != ctx.roster.seats {
             return Err(format!(
                 "SP1 roster seats {:?} do not match deterministic reserve_seats ranking {:?}",
+                ctx.roster.seats, expected_seats
+            ));
+        }
+    } else {
+        let max_signers = ctx.alerted.template.max_signers as usize;
+        let expected_seats = if ctx.roster.set_version == 0 {
+            select_ordinary_seats(&rank_cands, max_signers)
+        } else {
+            let prev = ctx
+                .prev_roster
+                .ok_or("missing previous roster for replacement ranking verification")?;
+            let pinned: Vec<String> = prev
+                .seats
+                .iter()
+                .filter(|s| !ctx.released.contains(*s))
+                .cloned()
+                .collect();
+            let unpinned: Vec<_> = rank_cands
+                .into_iter()
+                .filter(|c| !pinned.contains(&c.pubkey))
+                .collect();
+            select_ordinary_replacement_seats(&pinned, &unpinned, max_signers)
+        };
+        if expected_seats != ctx.roster.seats {
+            return Err(format!(
+                "ordinary roster seats {:?} do not match deterministic §5.2 ranking {:?}",
                 ctx.roster.seats, expected_seats
             ));
         }
@@ -1532,7 +1588,6 @@ mod tests {
             test_labor_pk: None,
             accept_seen_at: Some(&seen_at),
             in_window_cutoff: Some(cutoff),
-            enforce_ordinary: false,
         })
         .expect("canonical SP1 roster passes");
 
@@ -1554,7 +1609,6 @@ mod tests {
             test_labor_pk: None,
             accept_seen_at: Some(&seen_at),
             in_window_cutoff: Some(cutoff),
-            enforce_ordinary: false,
         })
         .is_err());
 
@@ -1576,7 +1630,6 @@ mod tests {
             test_labor_pk: None,
             accept_seen_at: Some(&seen_at),
             in_window_cutoff: Some(cutoff),
-            enforce_ordinary: false,
         })
         .unwrap_err();
         assert!(omit_err.contains("omitted"), "{omit_err}");
@@ -1601,8 +1654,234 @@ mod tests {
             test_labor_pk: None,
             accept_seen_at: Some(&seen_at),
             in_window_cutoff: Some(cutoff),
-            enforce_ordinary: false,
         })
         .expect("SP1 replacement preserving pinned r1 and promoting r2 passes");
+    }
+
+    #[test]
+    fn ordinary_verify_roster_ranking_rejects_accomplice_omission_busy_and_accepts_release() {
+        use std::collections::{HashMap, HashSet};
+        use std::time::{Duration, Instant};
+
+        let secp = Secp256k1::new();
+        let (caller, caller_w, oracle_kp, attest_kp) = (kp(1), kp(2), kp(3), kp(4));
+        let (r0_id, r1_id, r2_id) = (kp(10), kp(11), kp(12));
+        let (r0_mk, r1_mk, r2_mk) = (kp(20), kp(21), kp(22));
+        let (r0_sc, r1_sc, r2_sc) = (kp(30), kp(31), kp(32));
+        let (r0_c, r1_c, r2_c) = (kp(40), kp(41), kp(42));
+        let tip = 1_000u32;
+        let bf = tip + 1_000;
+
+        let mk_bond = |sc: &Keypair, c: &Keypair, sats: u64, vout: u32| {
+            let pol = bitaid_core::scripts::KeyPolicy::single(sc.x_only_public_key().0);
+            let spk = bitaid_core::outputs::bond_with(
+                &secp,
+                &pol,
+                &c.x_only_public_key().0,
+                &oracle_kp.x_only_public_key().0,
+                bf,
+            )
+            .script_pubkey();
+            let op = OutPoint { txid: Txid::from_str(&"44".repeat(32)).unwrap(), vout };
+            (op, bitcoin::TxOut { value: bitcoin::Amount::from_sat(sats), script_pubkey: spk })
+        };
+        let (b0_op, b0_out) = mk_bond(&r0_sc, &r0_c, 3_000_000, 0);
+        let (b1_op, b1_out) = mk_bond(&r1_sc, &r1_c, 2_000_000, 1);
+        let (b2_op, b2_out) = mk_bond(&r2_sc, &r2_c, 1_500_000, 2);
+        let utxos: HashMap<OutPoint, bitcoin::TxOut> = [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
+
+        let tmpl = wire::Template {
+            pots: [50_000, 200_000, 100_000],
+            intervener_pct: 70,
+            good_faith_pct: 10,
+            max_signers: 2,
+            joining_window: 20,
+            dispute_blocks: 6,
+            arb_fee: 20_000,
+            refund_delay: 200,
+            refund_xpub: "tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp".into(),
+            commit_blocks: 6,
+            reveal_blocks: 6,
+            review_delay: 2,
+            review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
+            endpoint_blocks: 6,
+            service_offer: None,
+        };
+        let alerted = Alerted {
+            case_hex: "de".repeat(32),
+            case_id: [0xde; 32],
+            caller: xo_hex(&caller),
+            cell: "881f1d4887fffff".into(),
+            place: "Town".into(),
+            template: tmpl,
+            funding: OutPoint { txid: Txid::from_str(&"45".repeat(32)).unwrap(), vout: 0 },
+            funding_value: 350_000,
+            wallet_key: xo_hex(&caller_w),
+            scoped_key: xo_hex(&caller),
+            oracle_key: xo_hex(&oracle_kp),
+            attest_key: xo_hex(&attest_kp),
+            fallback_height: bf + 500,
+        };
+        let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, ah: &str| AcceptInfo {
+            musig_key: hex::encode(mk.public_key().serialize()),
+            payout_spk: hex::encode([0x51, 0x20]),
+            bond: op.to_string(),
+            bond_scoped: xo_hex(sc),
+            bond_cold: xo_hex(c),
+            bond_fallback: bf,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
+            twofa_sig: None,
+            twofa_digest: None,
+            offered_packages: vec![],
+            claimed_eta_secs: 100,
+            accept_hash: ah.into(),
+        };
+        let accs: HashMap<String, AcceptInfo> = [
+            (xo_hex(&r0_id), mk_acc(&r0_mk, &r0_sc, &r0_c, b0_op, "h0")),
+            (xo_hex(&r1_id), mk_acc(&r1_mk, &r1_sc, &r1_c, b1_op, "h1")),
+            (xo_hex(&r2_id), mk_acc(&r2_mk, &r2_sc, &r2_c, b2_op, "h2")),
+        ]
+        .into();
+        let all_cands = vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)];
+        let t0 = Instant::now();
+        let seen_at: HashMap<String, Instant> = all_cands.iter().map(|c| (c.clone(), t0)).collect();
+        let cutoff = t0 + Duration::from_secs(5);
+        let standings = HashMap::new();
+        let rel = HashSet::new();
+        let twofa = HashMap::new();
+        let utxo_fn = |op: &OutPoint| utxos.get(op).cloned();
+        let busy_none = |_: &str| false;
+
+        let mk_roster = |ver: u32, seats: Vec<String>, cands: Vec<String>| Rostered {
+            set_version: ver,
+            seats,
+            musig_keys: vec![],
+            payout_spks: vec![],
+            oracle_nonces: [
+                point_from(&hex::encode(kp(60).public_key().serialize())).unwrap(),
+                point_from(&hex::encode(kp(61).public_key().serialize())).unwrap(),
+                point_from(&hex::encode(kp(62).public_key().serialize())).unwrap(),
+            ],
+            refund_height: tip + alerted.template.refund_delay,
+            incident_txid: Txid::from_str(&"00".repeat(32)).unwrap(),
+            sealed_keys: vec![],
+            archivists: vec![],
+            caller_musig: None,
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
+            candidates: cands,
+        };
+
+        // 1. Canonical ordinary roster picks [r0, r1] over [r0, r1, r2]
+        let r_ok = mk_roster(0, vec![xo_hex(&r0_id), xo_hex(&r1_id)], all_cands.clone());
+        verify_roster_ranking(&RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_ok,
+            prev_roster: None,
+            accepts: &accs,
+            standings: &standings,
+            released: &rel,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_none,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            accept_seen_at: Some(&seen_at),
+            in_window_cutoff: Some(cutoff),
+        })
+        .expect("canonical ordinary roster passes");
+
+        // 2. Hand-picking accomplice [r0, r2] instead of [r0, r1] is rejected
+        let r_bad = mk_roster(0, vec![xo_hex(&r0_id), xo_hex(&r2_id)], all_cands.clone());
+        assert!(verify_roster_ranking(&RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_bad,
+            prev_roster: None,
+            accepts: &accs,
+            standings: &standings,
+            released: &rel,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_none,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            accept_seen_at: Some(&seen_at),
+            in_window_cutoff: Some(cutoff),
+        })
+        .is_err());
+
+        // 3. Omitting pre-cutoff r0 from candidates is rejected
+        let r_omit = mk_roster(0, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)]);
+        let omit_err = verify_roster_ranking(&RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_omit,
+            prev_roster: None,
+            accepts: &accs,
+            standings: &standings,
+            released: &rel,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_none,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            accept_seen_at: Some(&seen_at),
+            in_window_cutoff: Some(cutoff),
+        })
+        .unwrap_err();
+        assert!(omit_err.contains("omitted"), "{omit_err}");
+
+        // 4. Busy candidate in committed candidates is rejected
+        let busy_r0 = |bond_s: &str| bond_s == b0_op.to_string();
+        assert!(verify_roster_ranking(&RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_ok,
+            prev_roster: None,
+            accepts: &accs,
+            standings: &standings,
+            released: &rel,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_r0,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            accept_seen_at: Some(&seen_at),
+            in_window_cutoff: Some(cutoff),
+        })
+        .is_err());
+
+        // 5. Replacement after r0 releases preserves pinned r1 and promotes r2
+        let mut rel_after = HashSet::new();
+        rel_after.insert(xo_hex(&r0_id));
+        let r_repl = mk_roster(1, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)]);
+        verify_roster_ranking(&RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_repl,
+            prev_roster: Some(&r_ok),
+            accepts: &accs,
+            standings: &standings,
+            released: &rel_after,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_none,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            accept_seen_at: Some(&seen_at),
+            in_window_cutoff: Some(cutoff),
+        })
+        .expect("ordinary replacement preserving pinned r1 and promoting r2 passes");
     }
 }
