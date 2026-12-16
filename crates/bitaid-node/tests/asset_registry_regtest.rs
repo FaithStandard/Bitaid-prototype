@@ -21,8 +21,8 @@ use bitaid_node::asset_registry::{
     create_item, export_recovery_bundle, form_local_batch, hpke_open, import_recovery_bundle,
     issue_and_open_live_grant_roundtrip_aad, issue_history_grant, issue_item_grant,
     reencrypt_item, sign_release, sign_transfer, validate_non_draft, verify_and_open_item_grant,
-    verify_record_proofs, AssetAttachmentInput, CiphertextStore, GrantRole, ItemGrant,
-    OtsTorClient, PriorEvidenceStatus, ProofRoute, StandingDelegation,
+    verify_record_proofs, verify_record_proofs_with_report, AssetAttachmentInput, CiphertextStore,
+    GrantRole, ItemGrant, OtsTorClient, PriorEvidenceStatus, ProofRoute, StandingDelegation,
 };
 use bitaid_node::chain::Rpc;
 use bitaid_node::light_client::HeaderStore;
@@ -1399,12 +1399,19 @@ fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
 
     // unconfirmed: still waiting, and a second step does not broadcast again
     assert!(matches!(a.step(1_002, &cal, &rt.rpc, &f).unwrap(), AnchorPhase::Direct { .. }));
+    // 1 confirmation: proof recorded, but phase stays Direct until 6 confirmations settle
     let inc_h = rt.mine(1);
     sync_header_chain(&rt.rpc, &mut headers);
     let f = hdr(&headers);
-    assert_eq!(a.step(1_003, &cal, &rt.rpc, &f).unwrap(), &AnchorPhase::Done);
+    assert!(matches!(a.step(1_003, &cal, &rt.rpc, &f).unwrap(), AnchorPhase::Direct { .. }));
     let dp = a.direct.clone().expect("direct proof");
     assert_eq!(dp.height, inc_h);
+
+    // 6 confirmations: moves to Done
+    rt.mine(5);
+    sync_header_chain(&rt.rpc, &mut headers);
+    let f = hdr(&headers);
+    assert_eq!(a.step(1_004, &cal, &rt.rpc, &f).unwrap(), &AnchorPhase::Done);
     let tx: bitcoin::Transaction = deserialize(&dp.raw_tx).unwrap();
     assert_eq!(tx.compute_txid().to_string(), txid);
     assert_eq!(
@@ -1419,4 +1426,184 @@ fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
     );
     // the same proof verifies through the registry's own check against the synced headers
     assert!(bitaid_core::registry::verify_direct(&payload, &dp, &|h| headers.raw_header_at(h)).is_ok());
+}
+
+#[test]
+fn a07_multi_route_skips_malformed_sibling_and_keeps_earliest_valid() {
+    let rt = RegtestNode::start("a07");
+    let mut headers = init_header_chain(&rt.rpc);
+
+    let mut store = CiphertextStore::default();
+    let asset = create_item(
+        &mut store,
+        Acquisition::PurchaseReceipt,
+        MarkType::Serial,
+        &sample_attachments(),
+    )
+    .expect("create item");
+    let (_root, paths, payload) = form_local_batch(&[asset.leaf_hash]).expect("batch");
+
+    // Anchor an earlier valid OTS proof at `h_early`, and a later valid direct OP_RETURN at `h_late`.
+    let socks = AuthRecordingSocks5::start();
+    let cal_srv = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let cal_url = format!("http://{}", cal_srv.server_addr());
+    let cal_upgrade: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
+    let cal_up_cl = Arc::clone(&cal_upgrade);
+    let cal_url_cl = cal_url.clone();
+    let stop = Arc::new(Mutex::new(false));
+    let stop_cl = Arc::clone(&stop);
+    let h_srv = thread::spawn(move || {
+        while !*stop_cl.lock().unwrap() {
+            if let Ok(Some(req)) = cal_srv.recv_timeout(Duration::from_millis(50)) {
+                let url = req.url().to_string();
+                if req.method().as_str() == "POST" && url == "/digest" {
+                    let _ = req.respond(tiny_http::Response::from_data(encode_pending_fragment(&cal_url_cl)));
+                } else if req.method().as_str() == "GET" && url.starts_with("/timestamp/") {
+                    let guard = cal_up_cl.lock().unwrap();
+                    if let Some((want_hex, frag)) = guard.as_ref() {
+                        if url == format!("/timestamp/{want_hex}") {
+                            let _ = req.respond(tiny_http::Response::from_data(frag.clone()));
+                            continue;
+                        }
+                    }
+                    let _ = req.respond(tiny_http::Response::empty(404));
+                }
+            }
+        }
+    });
+
+    let client = OtsTorClient::new(socks.addr.clone(), vec![cal_url.clone()]).unwrap();
+    let pending_ots = client.submit_baar(&payload).unwrap();
+    let tree = ots::parse_tree(&pending_ots).unwrap();
+    let (_, commit) = ots::pending_commitments(&tree).into_iter().next().unwrap();
+
+    let early_txid = rt.rpc.op_return(&commit).unwrap();
+    let h_early = rt.mine(1);
+    sync_header_chain(&rt.rpc, &mut headers);
+
+    let bhash = rt.rpc.block_hash_at(h_early).unwrap();
+    let blk = rt.rpc.call("getblock", json!([bhash, 1])).unwrap();
+    let txids: Vec<[u8; 32]> = blk["tx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| Txid::from_str(v.as_str().unwrap()).unwrap().to_byte_array())
+        .collect();
+    let raw_hex = rt
+        .rpc
+        .call("getrawtransaction", json!([early_txid.to_string(), false, bhash]))
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut tx_obj: bitcoin::Transaction = deserialize(&hex::decode(&raw_hex).unwrap()).unwrap();
+    tx_obj.input.iter_mut().for_each(|i| i.witness.clear());
+    let mut legacy = Vec::new();
+    bitcoin::consensus::Encodable::consensus_encode(&tx_obj, &mut legacy).unwrap();
+    let pos = legacy.windows(32).position(|w| w == commit.as_slice()).unwrap();
+    let idx = txids.iter().position(|t| *t == early_txid.to_byte_array()).unwrap();
+    let branch = tx_merkle_branch(&txids, idx);
+    let mut cur_idx = idx;
+    let mut branch_dir = Vec::new();
+    for sib in branch {
+        branch_dir.push((sib, cur_idx % 2 == 1));
+        cur_idx /= 2;
+    }
+    let mut upgrade_frag = Vec::new();
+    upgrade_frag.push(0xf1);
+    push_varbytes(&mut upgrade_frag, &legacy[..pos]);
+    upgrade_frag.push(0xf0);
+    push_varbytes(&mut upgrade_frag, &legacy[pos + 32..]);
+    upgrade_frag.push(0x08);
+    upgrade_frag.push(0x08);
+    upgrade_frag.extend_from_slice(&encode_bitcoin_upgrade_fragment(h_early, &branch_dir));
+    *cal_upgrade.lock().unwrap() = Some((hex::encode(&commit), upgrade_frag));
+
+    let (valid_ots, up_n) = client.upgrade_ots(&payload, &pending_ots).unwrap();
+    assert_eq!(up_n, 1);
+
+    // Later direct OP_RETURN proof at h_late = h_early + 1
+    let late_txid = rt.rpc.op_return(&payload).unwrap();
+    let h_late = rt.mine(1);
+    sync_header_chain(&rt.rpc, &mut headers);
+    let valid_direct = build_direct_proof(&rt.rpc, &late_txid, h_late);
+
+    // Corrupted sibling routes
+    let mut bad_direct = valid_direct.clone();
+    bad_direct.branch[0][0] ^= 0xff;
+    let mut bad_ripemd_ots = pending_ots[..65].to_vec();
+    bad_ripemd_ots.extend_from_slice(&encode_ripemd160_fragment());
+
+    // 1. [bad_direct, valid_ots] at 2 confs -> returns IncludedPendingConfirmations + rejected report
+    let (st1, rej1) = verify_record_proofs_with_report(
+        &asset.signed_manifest,
+        LeafKind::Item,
+        &paths[0],
+        &[ProofRoute::Direct(bad_direct.clone()), ProofRoute::Ots(valid_ots.clone())],
+        &headers,
+        Some(h_late + 10),
+        h_late + 12,
+    )
+    .expect("bad direct must not hide valid OTS");
+    assert!(matches!(
+        st1,
+        PriorEvidenceStatus::IncludedPendingConfirmations { inclusion_height, .. }
+            if inclusion_height == h_early
+    ));
+    assert_eq!(rej1.len(), 1);
+
+    // Mine 5 more blocks -> both h_early (7 confs) and h_late (6 confs) are PriorCredited
+    rt.mine(5);
+    sync_header_chain(&rt.rpc, &mut headers);
+
+    // 2. [ripemd160_ots, valid_direct] -> PriorCredited from direct + 1 rejected OTS
+    let (st2, rej2) = verify_record_proofs_with_report(
+        &asset.signed_manifest,
+        LeafKind::Item,
+        &paths[0],
+        &[ProofRoute::Ots(bad_ripemd_ots), ProofRoute::Direct(valid_direct.clone())],
+        &headers,
+        Some(h_late + 10),
+        h_late + 12,
+    )
+    .expect("bad OTS must not hide valid direct");
+    assert!(matches!(
+        st2,
+        PriorEvidenceStatus::PriorCredited { inclusion_height, .. }
+            if inclusion_height == h_late
+    ));
+    assert_eq!(rej2.len(), 1);
+
+    // 3. [later_direct, earlier_ots] -> earliest inclusion height wins (h_early)
+    let (st3, rej3) = verify_record_proofs_with_report(
+        &asset.signed_manifest,
+        LeafKind::Item,
+        &paths[0],
+        &[ProofRoute::Direct(valid_direct), ProofRoute::Ots(valid_ots)],
+        &headers,
+        Some(h_late + 10),
+        h_late + 12,
+    )
+    .expect("both valid routes succeed");
+    assert!(matches!(
+        st3,
+        PriorEvidenceStatus::PriorCredited { inclusion_height, .. }
+            if inclusion_height == h_early
+    ));
+    assert!(rej3.is_empty());
+
+    // 4. [only_bad_direct] -> still returns Err
+    assert!(verify_record_proofs(
+        &asset.signed_manifest,
+        LeafKind::Item,
+        &paths[0],
+        &[ProofRoute::Direct(bad_direct)],
+        &headers,
+        Some(h_late + 10),
+        h_late + 12,
+    )
+    .is_err());
+
+    *stop.lock().unwrap() = true;
+    let _ = h_srv.join();
 }

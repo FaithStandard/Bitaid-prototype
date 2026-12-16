@@ -1071,6 +1071,10 @@ impl OtsTorClient {
         })
     }
 
+    pub fn calendars(&self) -> &[String] {
+        &self.calendars
+    }
+
     /// Builds a one-shot `ureq::Agent` over SOCKS5 with fresh random circuit-isolation credentials.
     fn isolated_agent(&self) -> Result<ureq::Agent, String> {
         let user: u128 = rand::random();
@@ -1198,7 +1202,7 @@ pub enum ProofRoute {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PriorEvidenceStatus {
-    /// Verified inclusion strictly before incident start AND at least 6 confirmations.
+    /// Inclusion strictly before incident start; six confirmations by the evidence deadline.
     PriorCredited {
         inclusion_height: u32,
         block_hash: [u8; 32],
@@ -1229,8 +1233,12 @@ pub enum PriorEvidenceStatus {
 }
 
 /// Evaluates `signed_record` + `batch_path` + outer `proofs` purely locally against `headers` (§5.1.1).
-/// Selects the earliest surviving active-chain inclusion; checks 6-confirmation credit & incident chronology.
-pub fn verify_record_proofs(
+/// Skips individual malformed/tampered proof routes (returning their error notes) so a bad sibling
+/// route cannot mask an independently valid proof; returns `Err` only if the batch path itself is
+/// invalid or every supplied route failed without yielding any valid inclusion, unverifiable height,
+/// or pending OTS attestation.
+/// Chronology: inclusion strictly before incident start; six confirmations by the evidence deadline.
+pub fn verify_record_proofs_with_report(
     signed_record: &[u8],
     leaf_kind: LeafKind,
     batch_path: &BatchPath,
@@ -1238,7 +1246,7 @@ pub fn verify_record_proofs(
     headers: &dyn HeaderStore,
     incident_start_height: Option<u32>,
     alert_height: u32,
-) -> Result<PriorEvidenceStatus, String> {
+) -> Result<(PriorEvidenceStatus, Vec<String>), String> {
     let lh = leaf(leaf_kind, signed_record);
     let root = root_from_path(&lh, batch_path)
         .ok_or_else(|| "invalid BAAR batch path for record".to_string())?;
@@ -1246,8 +1254,10 @@ pub fn verify_record_proofs(
 
     let mut matches: Vec<(u32, [u8; 32])> = Vec::new();
     let mut unverifiable: Vec<u32> = Vec::new();
+    let mut rejected_routes: Vec<String> = Vec::new();
+    let mut saw_valid_pending_ots = false;
 
-    for route in proofs {
+    for (idx, route) in proofs.iter().enumerate() {
         match route {
             ProofRoute::Direct(dp) => {
                 match verify_direct(&payload, dp, &|h| headers.raw_header_at(h)) {
@@ -1255,16 +1265,22 @@ pub fn verify_record_proofs(
                     Err(bitaid_core::registry::RegistryError::HeaderUnavailable(h)) => {
                         unverifiable.push(h);
                     }
-                    Err(e) => return Err(format!("direct proof rejected: {e:?}")),
+                    Err(e) => rejected_routes.push(format!("route {idx} direct proof rejected: {e:?}")),
                 }
             }
             ProofRoute::Ots(bytes) => {
-                let (ok, unv) = ots::verify(&payload, bytes, &|h| headers.raw_header_at(h))
-                    .map_err(|e| format!("OTS proof rejected: {e:?}"))?;
-                for v in ok {
-                    matches.push((v.height, v.block_hash));
+                match ots::verify(&payload, bytes, &|h| headers.raw_header_at(h)) {
+                    Ok((ok, unv)) => {
+                        if ok.is_empty() && unv.is_empty() {
+                            saw_valid_pending_ots = true;
+                        }
+                        for v in ok {
+                            matches.push((v.height, v.block_hash));
+                        }
+                        unverifiable.extend(unv);
+                    }
+                    Err(e) => rejected_routes.push(format!("route {idx} OTS proof rejected: {e:?}")),
                 }
-                unverifiable.extend(unv);
             }
         }
     }
@@ -1274,46 +1290,76 @@ pub fn verify_record_proofs(
     if let Some((inc_h, bh)) = matches.first().copied() {
         let tip = headers.tip_height();
         let confs = tip.saturating_sub(inc_h).saturating_add(1);
-        if tip < inc_h {
-            return Ok(PriorEvidenceStatus::Unverifiable { heights: vec![inc_h] });
-        }
-        if let Some(start_h) = incident_start_height {
+        let status = if tip < inc_h {
+            PriorEvidenceStatus::Unverifiable { heights: vec![inc_h] }
+        } else if let Some(start_h) = incident_start_height {
             if inc_h >= start_h {
-                return Ok(PriorEvidenceStatus::PostIncidentNoCredit {
+                PriorEvidenceStatus::PostIncidentNoCredit {
                     inclusion_height: inc_h,
                     block_hash: bh,
                     incident_start_height: start_h,
-                });
+                }
+            } else if prior_credit(inc_h, tip) {
+                PriorEvidenceStatus::PriorCredited {
+                    inclusion_height: inc_h,
+                    block_hash: bh,
+                    confirmations: confs,
+                }
+            } else {
+                PriorEvidenceStatus::IncludedPendingConfirmations {
+                    inclusion_height: inc_h,
+                    block_hash: bh,
+                    confirmations: confs,
+                }
             }
         } else {
-            return Ok(PriorEvidenceStatus::TimingUncertain {
+            PriorEvidenceStatus::TimingUncertain {
                 inclusion_height: inc_h,
                 block_hash: bh,
                 alert_height,
-            });
-        }
-        if prior_credit(inc_h, tip) {
-            return Ok(PriorEvidenceStatus::PriorCredited {
-                inclusion_height: inc_h,
-                block_hash: bh,
-                confirmations: confs,
-            });
-        }
-        return Ok(PriorEvidenceStatus::IncludedPendingConfirmations {
-            inclusion_height: inc_h,
-            block_hash: bh,
-            confirmations: confs,
-        });
+            }
+        };
+        return Ok((status, rejected_routes));
     }
 
     if !unverifiable.is_empty() {
         unverifiable.sort_unstable();
         unverifiable.dedup();
-        return Ok(PriorEvidenceStatus::Unverifiable {
-            heights: unverifiable,
-        });
+        return Ok((
+            PriorEvidenceStatus::Unverifiable {
+                heights: unverifiable,
+            },
+            rejected_routes,
+        ));
     }
-    Ok(PriorEvidenceStatus::Pending)
+    if saw_valid_pending_ots || rejected_routes.is_empty() {
+        return Ok((PriorEvidenceStatus::Pending, rejected_routes));
+    }
+    Err(rejected_routes.join("; "))
+}
+
+/// Evaluates `signed_record` + `batch_path` + outer `proofs` purely locally against `headers` (§5.1.1).
+/// Selects the earliest valid active-chain inclusion (skipping individual malformed sibling routes);
+/// inclusion must be strictly before incident start, with six confirmations by the evidence deadline.
+pub fn verify_record_proofs(
+    signed_record: &[u8],
+    leaf_kind: LeafKind,
+    batch_path: &BatchPath,
+    proofs: &[ProofRoute],
+    headers: &dyn HeaderStore,
+    incident_start_height: Option<u32>,
+    alert_height: u32,
+) -> Result<PriorEvidenceStatus, String> {
+    verify_record_proofs_with_report(
+        signed_record,
+        leaf_kind,
+        batch_path,
+        proofs,
+        headers,
+        incident_start_height,
+        alert_height,
+    )
+    .map(|(status, _)| status)
 }
 
 /// Forms a local single-leaf or multi-leaf BAAR v1 batch (`root`, per-leaf `BatchPath`, and `baar_payload`).
