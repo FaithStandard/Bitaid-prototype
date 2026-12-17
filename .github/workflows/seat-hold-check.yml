@@ -6,6 +6,10 @@ permissions:
   contents: read
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        delay: [0, 7500]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -28,14 +32,22 @@ jobs:
           mkdir -p target/release
           ln -s ../debug/bitaid-node target/release/bitaid-node
           mkdir "$RUNNER_TEMP/bitcoin"
-          bitcoind -regtest -datadir="$RUNNER_TEMP/bitcoin" -rpcuser=u -rpcpassword=p -rpcport=18543 -listen=0 -daemonwait
+          bitcoind -regtest -datadir="$RUNNER_TEMP/bitcoin" -rpcuser=u -rpcpassword=p -rpcport=18543 -listen=0 -fallbackfee=0.0001 -txindex=1 -daemonwait
           export BITAID_CLI="bitcoin-cli -regtest -rpcuser=u -rpcpassword=p -rpcport=18543"
           export BITAID_RPC=http://u:p@127.0.0.1:18543
           trap '$BITAID_CLI stop || true' EXIT
           $BITAID_CLI createwallet w
-          WINDOW=12 R1_EXTRA="--accept-delay-ms 7000" RANKED_SEAT=1 SEAT_CLASS=1:3000000:0 timeout 300 sh scripts/m3_local.sh || { tail -n 25 m3logs/{caller,pool1,r1}.log; exit 1; }
+          export WINDOW=12 R1_EXTRA="--accept-delay-ms ${{ matrix.delay }}"
+          RANKED_SEAT=1 SEAT_CLASS=1:3000000:0 timeout 300 sh scripts/m3_local.sh || { tail -n 25 m3logs/{caller,pool1,r1}.log; exit 1; }
           grep -E 'ROSTER|ranked|confirmed by|FAIL|Seat class' m3logs/caller.log
           grep -E 'seat|Seat|HEAD|Head out' m3logs/r{1,2,3}.log | tail -25
           grep -q 'confirmed by' m3logs/caller.log
-          grep -q "verified (seat 0)" m3logs/r3.log
-          grep -q "verified (seat 1)" m3logs/r1.log
+          if [ "${{ matrix.delay }}" = "0" ]; then
+            grep 'verified (seat 0)' m3logs/r1.log
+            grep 'verified (seat 1)' m3logs/r3.log
+          else
+            grep 'verified (seat 0)' m3logs/r3.log
+            grep 'verified (seat 1)' m3logs/r1.log
+          fi
+      - run: cargo test --locked -p bitaid-node --lib -- --test-threads=1
+        if: always() && matrix.delay == 0
