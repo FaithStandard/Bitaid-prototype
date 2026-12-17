@@ -1400,6 +1400,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
             service_offer: None,
+            seat_classes: vec![],
         }
     }
     fn ballot(classes: &[Class], ok: bool) -> Ballot {
@@ -1479,6 +1480,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
             service_offer: None,
+            seat_classes: vec![],
         };
         let v = Ballot { acts: vec![], outcome_achieved: false, misuse: true, faults: vec![], q4_faults: vec![], package_ballots: vec![], disputed_items: vec![] };
         let Decision::Settled(ends) = decide_panel(3, t.pots, &t, &v) else {
@@ -1557,6 +1559,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
             service_offer: None,
+            seat_classes: vec![],
         };
         t.max_signers = 3;
         let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };
@@ -1600,6 +1603,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
             service_offer: None,
+            seat_classes: vec![],
         };
         let act = |s: u8, c: Class| Act { seat: s, class: c, footage: None };
         let with = |c: Class| Ballot {
@@ -1644,6 +1648,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
             service_offer: None,
+            seat_classes: vec![],
         };
         // 1. Cancellation: seat 0 en route, seat 1 stationary -> bounty to seat 0, reward & deposit to caller
         let Decision::Settled(cancel_ends) = decide_cancel(2, t.pots, &[0]) else {

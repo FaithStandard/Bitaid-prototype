@@ -214,6 +214,7 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         stepdown_if_unfilled: true,
         endpoint_blocks: 6,
         service_offer: None,
+        seat_classes: vec![],
     };
     tmpl.check().expect("canonical ordinary template valid");
 

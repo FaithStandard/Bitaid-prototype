@@ -215,6 +215,7 @@ fn test_template(refund_xpub: String) -> Template {
         refund_xpub,
         stepdown_if_unfilled: false,
         service_offer: None,
+        seat_classes: vec![],
     }
 }
 

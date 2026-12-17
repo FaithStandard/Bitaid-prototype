@@ -11298,6 +11298,25 @@ fn caller(mut n: Node) -> i32 {
         }
         None => None,
     };
+    // --seat-class COUNT:MIN_BOND_SATS:MIN_LABOR, repeatable (§5.2): restricted seats with extra bars
+    let mut seat_classes = Vec::new();
+    for spec in args_all("--seat-class") {
+        let f: Vec<&str> = spec.split(':').collect();
+        let parsed = (f.len() == 3)
+            .then(|| Some(wire::SeatClass {
+                count: f[0].parse().ok()?,
+                min_bond_sats: f[1].parse().ok()?,
+                min_labor: f[2].parse().ok()?,
+            }))
+            .flatten();
+        match parsed {
+            Some(c) => seat_classes.push(c),
+            None => {
+                n.check("valid --seat-class COUNT:MIN_BOND_SATS:MIN_LABOR", false, &spec);
+                return n.summary();
+            }
+        }
+    }
     let template = Template {
         pots,
         // interveners' share of the bounty (the rest to documenters), as the caller chose: 50..=90
@@ -11317,7 +11336,12 @@ fn caller(mut n: Node) -> i32 {
         stepdown_if_unfilled: true,
         endpoint_blocks,
         service_offer,
+        seat_classes,
     };
+    if let Err(e) = template.check() {
+        n.check("template within protocol bounds", false, &e);
+        return n.summary();
+    }
     if flag("--mine") {
         n.rpc.mine(1).ok();
     }
@@ -12119,7 +12143,7 @@ fn caller(mut n: Node) -> i32 {
         }
     } else {
         let cand_list: Vec<String> = rank_cands.iter().map(|rc| rc.pubkey.clone()).collect();
-        let seated_pks = case::select_ordinary_seats(&rank_cands, template.max_signers as usize);
+        let seated_pks = case::select_ordinary_seats(&rank_cands, template.max_signers as usize, &template.seat_classes);
         n.log(&format!(
             "ranked {} accept(s): {} seated, {} candidate(s)",
             accepts.len(),
@@ -12426,7 +12450,7 @@ fn caller(mut n: Node) -> i32 {
                             }
                         }
                     } else {
-                        case::select_ordinary_seats(&cands, template.max_signers as usize)
+                        case::select_ordinary_seats(&cands, template.max_signers as usize, &template.seat_classes)
                     };
                     seated = next_pks
                         .iter()

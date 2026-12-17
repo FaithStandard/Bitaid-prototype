@@ -180,6 +180,7 @@ fn test_template() -> Template {
         refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string(),
         stepdown_if_unfilled: false,
         service_offer: None,
+        seat_classes: vec![],
     }
 }
 

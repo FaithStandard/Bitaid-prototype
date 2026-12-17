@@ -165,6 +165,63 @@ pub fn rank_seats(
     (seated, remaining)
 }
 
+/// One restricted seat class as the ranking sees it (§5.2): `count` seats for units with at least
+/// `min_bond_sats` personal bond and `min_labor` Labor Score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassBar {
+    pub count: usize,
+    pub min_bond_sats: u64,
+    pub min_labor: u32,
+}
+
+/// Initial seating with restricted seat classes (§5.2 / §3.6, PR #74).
+///
+/// Restricted seats are filled first, class by class in committed order, each by the best-ranked
+/// unit meeting that class's bars. A restricted seat no candidate qualifies for relaxes at window
+/// close and joins the open seats. The open and relaxed seats then go to the best-ranked remaining
+/// units, which may include units that meet a bar. Returns `(seated, relaxed)`, where `relaxed`
+/// lists `(class index, seats relaxed)`. Deterministic, so every node and auditor recomputes it.
+pub fn rank_seats_with_classes(
+    candidates: &[SeatCandidate],
+    max_seats: usize,
+    classes: &[ClassBar],
+) -> (Vec<SeatCandidate>, Vec<(usize, usize)>) {
+    let mut sorted = candidates.to_vec();
+    sorted.sort_by(|a, b| rank_key(a).cmp(&rank_key(b)));
+    let mut taken = vec![false; sorted.len()];
+    let mut seated = Vec::with_capacity(max_seats);
+    let mut relaxed = Vec::new();
+    let mut open = max_seats.saturating_sub(classes.iter().map(|c| c.count).sum::<usize>());
+    for (ci, class) in classes.iter().enumerate() {
+        let mut filled = 0usize;
+        for (i, c) in sorted.iter().enumerate() {
+            if filled == class.count || seated.len() == max_seats {
+                break;
+            }
+            if !taken[i] && c.bond_sats >= class.min_bond_sats && c.labor_score >= class.min_labor {
+                taken[i] = true;
+                seated.push(c.clone());
+                filled += 1;
+            }
+        }
+        if filled < class.count {
+            relaxed.push((ci, class.count - filled));
+            open += class.count - filled;
+        }
+    }
+    for (i, c) in sorted.iter().enumerate() {
+        if open == 0 || seated.len() == max_seats {
+            break;
+        }
+        if !taken[i] {
+            taken[i] = true;
+            seated.push(c.clone());
+            open -= 1;
+        }
+    }
+    (seated, relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettledSeatOutcome {
     /// Responder arrived and had Q1 attendance attested (or arbitration excused force majeure).
@@ -799,6 +856,45 @@ pub fn replay_exact_labor(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn classes_fill_restricted_first_then_open_by_rank_and_relax_unmet() {
+        let c = |pk: &str, labor: u32, eta: u32, bond: u64| SeatCandidate {
+            pubkey: pk.into(),
+            labor_score: labor,
+            clean_no_show: true,
+            claimed_eta_secs: eta,
+            bond_sats: bond,
+            accept_hash: pk.into(),
+        };
+        // a, b, c are near veterans; w is a far veteran with a big bond; n is a newcomer
+        let cands = vec![c("a", 9, 60, 1_000), c("b", 8, 60, 1_000), c("c", 7, 60, 1_000), c("w", 6, 1_000, 50_000), c("n", 0, 60, 90_000)];
+        let names = |v: &[SeatCandidate]| v.iter().map(|x| x.pubkey.clone()).collect::<Vec<_>>();
+        // no classes: plain rank
+        let (s, r) = rank_seats_with_classes(&cands, 3, &[]);
+        assert_eq!(names(&s), ["a", "b", "c"]);
+        assert!(r.is_empty());
+        // one seat needing a 40k bond: best qualifying by rank is w (veteran) ahead of n (newcomer)
+        let bar = ClassBar { count: 1, min_bond_sats: 40_000, min_labor: 0 };
+        let (s, r) = rank_seats_with_classes(&cands, 3, &[bar]);
+        assert_eq!(names(&s), ["w", "a", "b"]);
+        assert!(r.is_empty());
+        // two such seats: w and n, one open seat to a
+        let bar2 = ClassBar { count: 2, ..bar };
+        assert_eq!(names(&rank_seats_with_classes(&cands, 3, &[bar2]).0), ["w", "n", "a"]);
+        // a bar nobody meets relaxes: the seat joins the open ones
+        let none = ClassBar { count: 1, min_bond_sats: 1_000_000, min_labor: 0 };
+        let (s, r) = rank_seats_with_classes(&cands, 3, &[none]);
+        assert_eq!(names(&s), ["a", "b", "c"]);
+        assert_eq!(r, vec![(0, 1)]);
+        // independent of input order
+        let mut rev = cands.clone();
+        rev.reverse();
+        assert_eq!(rank_seats_with_classes(&rev, 3, &[bar2]).0, rank_seats_with_classes(&cands, 3, &[bar2]).0);
+        // fewer candidates than seats: restricted first, nobody invented
+        let (s, _) = rank_seats_with_classes(&cands[..2], 3, &[bar]);
+        assert_eq!(names(&s), ["a", "b"]);
+    }
+
     use super::*;
 
     fn cand(pk: &str, labor: u32, clean: bool, eta: u32, bond: u64, h: &str) -> SeatCandidate {
@@ -1047,6 +1143,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 60,
             service_offer: None,
+            seat_classes: vec![],
         };
         let mk_alert = |cid: &str| Msg::Alert {
             case_id: cid.into(),
@@ -1211,6 +1308,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 10,
             service_offer: None,
+            seat_classes: vec![],
         };
         let mk_alert = |cid: &str| Msg::Alert {
             case_id: cid.into(),

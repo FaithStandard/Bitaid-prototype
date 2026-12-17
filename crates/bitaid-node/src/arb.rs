@@ -5123,6 +5123,7 @@ mod record_tests {
                 stepdown_if_unfilled: true,
                 endpoint_blocks: 60,
                 service_offer: None,
+                seat_classes: vec![],
             },
             funding: op(1),
             funding_value: 1_000_000,

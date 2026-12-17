@@ -639,9 +639,40 @@ pub fn select_sp1_replacement_seats(
 pub fn select_ordinary_seats(
     rank_cands: &[crate::seat_rank::SeatCandidate],
     max_signers: usize,
+    classes: &[crate::wire::SeatClass],
 ) -> Vec<String> {
-    let (seated, _) = crate::seat_rank::rank_seats(rank_cands, max_signers, 0, true);
+    if classes.is_empty() {
+        let (seated, _) = crate::seat_rank::rank_seats(rank_cands, max_signers, 0, true);
+        return seated.into_iter().map(|rc| rc.pubkey).collect();
+    }
+    let (seated, _) = crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes));
     seated.into_iter().map(|rc| rc.pubkey).collect()
+}
+
+/// The template's seat classes as ranking bars.
+pub fn class_bars(classes: &[crate::wire::SeatClass]) -> Vec<crate::seat_rank::ClassBar> {
+    classes
+        .iter()
+        .map(|c| crate::seat_rank::ClassBar {
+            count: c.count as usize,
+            min_bond_sats: c.min_bond_sats,
+            min_labor: c.min_labor,
+        })
+        .collect()
+}
+
+/// Restricted seats that relaxed at window close for want of a qualifying unit, as
+/// `(class index, seats)`: public audit data every node derives from the template and candidates
+/// (§3.6 audit fields, PR #74).
+pub fn relaxed_seat_classes(
+    rank_cands: &[crate::seat_rank::SeatCandidate],
+    max_signers: usize,
+    classes: &[crate::wire::SeatClass],
+) -> Vec<(usize, usize)> {
+    if classes.is_empty() {
+        return Vec::new();
+    }
+    crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes)).1
 }
 
 /// Deterministic ordinary (non-SP1) replacement seating preserving non-released `pinned`
@@ -1293,7 +1324,7 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
     } else {
         let max_signers = ctx.alerted.template.max_signers as usize;
         let expected_seats = if ctx.roster.set_version == 0 {
-            select_ordinary_seats(&rank_cands, max_signers)
+            select_ordinary_seats(&rank_cands, max_signers, &ctx.alerted.template.seat_classes)
         } else {
             let prev = ctx
                 .prev_roster
@@ -1780,6 +1811,7 @@ mod tests {
             stepdown_if_unfilled: false,
             endpoint_blocks: 0,
             service_offer: Some(offer),
+            seat_classes: vec![],
         };
         let alerted = Alerted {
             case_hex: "aa".repeat(32),
@@ -1946,6 +1978,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 0,
             service_offer: Some(offer),
+            seat_classes: vec![],
         };
         let alerted = Alerted {
             case_hex: "aa".repeat(32),
@@ -2178,6 +2211,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 6,
             service_offer: None,
+            seat_classes: vec![],
         };
         let alerted = Alerted {
             case_hex: "de".repeat(32),
@@ -2382,6 +2416,68 @@ mod tests {
             }),
         })
         .expect("ordinary replacement preserving pinned r1 and promoting r2 passes");
+
+        // 5. Seat classes (§5.2, PR #74). All three are veterans (labor 5); r0 carries the largest bond
+        //    but is farther away (ETA band 3), so plain ranking seats [r1, r2]. A one-seat class
+        //    requiring a 2.5M bond seats r0 in the restricted seat and the best of the rest (r1) in
+        //    the open seat; a roster ignoring the class is refused; a bar nobody meets relaxes.
+        let vet: HashMap<String, (u32, crate::seat_rank::ResponderStanding)> = all_cands
+            .iter()
+            .map(|pk| (pk.clone(), (5u32, crate::seat_rank::ResponderStanding::default())))
+            .collect();
+        let mut accs_far = accs.clone();
+        accs_far.get_mut(&xo_hex(&r0_id)).unwrap().claimed_eta_secs = 1_000;
+        let with_classes = |classes: Vec<wire::SeatClass>| {
+            let mut a = alerted.clone();
+            a.template.seat_classes = classes;
+            a
+        };
+        let check = |a: &Alerted, seats: Vec<String>| {
+            let r = mk_roster(0, seats, all_cands.clone());
+            verify_roster_ranking(&RosterRankingCtx {
+                alerted: a,
+                roster: &r,
+                prev_roster: None,
+                accepts: &accs_far,
+                standings: &vet,
+                released: &rel,
+                twofa_keys: &twofa,
+                utxo: &utxo_fn,
+                is_bond_busy: &busy_none,
+                check_height: tip,
+                min_bond: 1_000_000,
+                fallback_margin: 100,
+                test_labor_pk: None,
+                omission_witness: Some(OmissionWitness {
+                    direct_witnesses: &member_witnesses,
+                    pool_members: &pool_members,
+                    previously_flagged: &no_flagged,
+                    prev_omission_digests: &no_digests,
+                }),
+            })
+        };
+        let (r0, r1, r2) = (xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id));
+        let plain = with_classes(vec![]);
+        check(&plain, vec![r1.clone(), r2.clone()]).expect("plain ranking seats the two nearest");
+        let classed = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 2_500_000, min_labor: 0 }]);
+        assert!(classed.template.check().is_ok(), "one restricted seat of two is within the cap");
+        check(&classed, vec![r0.clone(), r1.clone()]).expect("restricted seat to the qualifying unit, open seat by rank");
+        assert!(check(&classed, vec![r1.clone(), r2.clone()]).is_err(), "a roster ignoring the class is refused");
+        let unmet = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 9_000_000, min_labor: 0 }]);
+        check(&unmet, vec![r1.clone(), r2.clone()]).expect("an unmet bar relaxes to ordinary ranking");
+        let cands_rc: Vec<crate::seat_rank::SeatCandidate> = [(&r0, 3_000_000u64, 1_000u32), (&r1, 2_000_000, 100), (&r2, 1_500_000, 100)]
+            .iter()
+            .map(|(pk, b, eta)| crate::seat_rank::SeatCandidate {
+                pubkey: (*pk).clone(),
+                labor_score: 5,
+                clean_no_show: true,
+                claimed_eta_secs: *eta,
+                bond_sats: *b,
+                accept_hash: (*pk).clone(),
+            })
+            .collect();
+        assert_eq!(relaxed_seat_classes(&cands_rc, 2, &unmet.template.seat_classes), vec![(0, 1)]);
+        assert!(relaxed_seat_classes(&cands_rc, 2, &classed.template.seat_classes).is_empty());
     }
 
     #[test]
@@ -2436,6 +2532,7 @@ mod tests {
             stepdown_if_unfilled: true,
             endpoint_blocks: 6,
             service_offer: None,
+            seat_classes: vec![],
         };
         let alerted = Alerted {
             case_hex: "ef".repeat(32),

@@ -251,6 +251,7 @@ fn m3_two_package_medical_and_transport_single_source() {
         refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string(),
         stepdown_if_unfilled: false,
         service_offer: Some(offer.clone()),
+        seat_classes: vec![],
     };
     std::env::remove_var("BITAID_SP1_EXPERIMENTAL");
     tmpl.check().expect("SP1 Template::check passes without experimental flag");
@@ -1068,6 +1069,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string(),
         stepdown_if_unfilled: true,
         service_offer: Some(offer.clone()),
+        seat_classes: vec![],
     };
     tmpl.check().expect("valid multi-source SP1 template");
 
