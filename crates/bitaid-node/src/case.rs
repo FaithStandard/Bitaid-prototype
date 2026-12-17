@@ -841,7 +841,7 @@ pub fn parse_embedded_witness_lists(
     Ok(out)
 }
 
-fn is_omitted_candidate_eligible(
+pub(crate) fn is_omitted_candidate_eligible(
     cand_pk: &str,
     acc: &AcceptInfo,
     alerted: &Alerted,
