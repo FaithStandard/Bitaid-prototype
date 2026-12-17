@@ -23,6 +23,7 @@ pub mod protected;
 pub mod registry;
 pub mod scripts;
 pub mod sliced;
+pub mod stall;
 pub mod tree;
 pub mod txbuild;
 

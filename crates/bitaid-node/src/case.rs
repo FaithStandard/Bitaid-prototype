@@ -1170,6 +1170,111 @@ impl From<String> for RankingError {
     }
 }
 
+/// One pool member's signed `Msg::RosterOmission`, already checked as a signed envelope from
+/// `sender`; `digest` is `roster_omission_digest` of its raw signed bytes.
+#[derive(Clone, Debug)]
+pub struct StallNotice {
+    pub sender: String,
+    pub set_version: u32,
+    pub reissue: u8,
+    pub roster_digest: String,
+    pub missing: Vec<String>,
+    pub digest: String,
+}
+
+/// Proof of an active stall (§3.6 "Active stall"): a caller-signed reissue numbered one or higher
+/// that still omits an eligible, majority-witnessed accept after a majority of the pool delivered
+/// that correction. Returns the omitted keys the proof covers; one is enough to authorize the row.
+///
+/// - `prev` is the preceding caller-signed roster and `successor` the offending reissue
+///   (same set version, `successor.reissue == prev.reissue + 1 >= 1`).
+/// - Delivery records: distinct pool members' notices against `prev` (its reissue and digest), a
+///   majority of the pool naming the same omitted key. Extra notices, or a caller replaying only a
+///   subset of them, change nothing: the count is over the notices presented, from distinct senders.
+/// - Ordering: `successor.answered_omissions` names the digest of at least one notice for that key,
+///   so the caller had the correction before it signed the successor.
+/// - Eligibility and the majority witness are re-established by the ordinary ranking replay on the
+///   successor (`ctx`, whose roster must be `successor`) with the proven keys flagged: it must refuse
+///   the successor for omitting them.
+pub fn verify_active_stall(
+    a: &Alerted,
+    prev: &Rostered,
+    successor: &Rostered,
+    notices: &[StallNotice],
+    ctx: &RosterRankingCtx<'_>,
+) -> Result<Vec<String>, String> {
+    use std::collections::{HashMap, HashSet};
+    if !std::ptr::eq(ctx.roster, successor) {
+        return Err("ranking context must replay the successor roster".into());
+    }
+    if successor.set_version != prev.set_version || successor.reissue == 0 || successor.reissue != prev.reissue + 1 {
+        return Err("successor is not the next reissue of the preceding roster".into());
+    }
+    let ow = ctx.omission_witness.as_ref().ok_or("stall proof needs pool identities")?;
+    let pool: HashSet<&str> = ow.pool_members.iter().map(String::as_str).collect();
+    if pool.is_empty() {
+        return Err("empty pool".into());
+    }
+    let majority = pool.len() / 2 + 1;
+    let prev_dig = hex::encode(roster_digest(a, prev));
+    let mut by_sender: HashMap<&str, &StallNotice> = HashMap::new();
+    for nt in notices {
+        if !pool.contains(nt.sender.as_str()) {
+            continue;
+        }
+        if nt.set_version != prev.set_version || nt.reissue != prev.reissue || nt.roster_digest != prev_dig {
+            continue; // not a delivery record against the preceding roster
+        }
+        if by_sender.insert(nt.sender.as_str(), nt).is_some() {
+            return Err("two notices from one pool member in a round".into());
+        }
+    }
+    let answered: HashSet<&str> = successor.answered_omissions.iter().map(String::as_str).collect();
+    let in_successor: HashSet<&str> = successor.candidates.iter().map(String::as_str).collect();
+    let mut keys: Vec<&str> = by_sender.values().flat_map(|n| n.missing.iter().map(String::as_str)).collect();
+    keys.sort();
+    keys.dedup();
+    let mut proven: Vec<String> = Vec::new();
+    for k in keys {
+        if in_successor.contains(k) {
+            continue; // corrected
+        }
+        let naming: Vec<&&StallNotice> = by_sender.values().filter(|n| n.missing.iter().any(|m| m == k)).collect();
+        if naming.len() < majority {
+            continue;
+        }
+        if !naming.iter().any(|n| answered.contains(n.digest.as_str())) {
+            continue; // nothing shows the caller had this correction before signing
+        }
+        proven.push(k.to_string());
+    }
+    if proven.is_empty() {
+        return Err("no omission is proven against this reissue".into());
+    }
+    let flagged: HashSet<String> = proven.iter().cloned().collect();
+    let replay = RosterRankingCtx {
+        omission_witness: Some(OmissionWitness {
+            direct_witnesses: ow.direct_witnesses,
+            pool_members: ow.pool_members,
+            previously_flagged: &flagged,
+            prev_omission_digests: ow.prev_omission_digests,
+        }),
+        ..*ctx
+    };
+    match verify_roster_ranking(&replay) {
+        Err(RankingError::Omission { missing, .. }) => {
+            let still: Vec<String> = proven.into_iter().filter(|k| missing.contains(k)).collect();
+            if still.is_empty() {
+                Err("the replay does not find the noticed keys eligible and majority-witnessed".into())
+            } else {
+                Ok(still)
+            }
+        }
+        Err(RankingError::Invalid(e)) => Err(format!("successor fails replay for another reason: {e}")),
+        Ok(_) => Err("the replay accepts the successor".into()),
+    }
+}
+
 pub struct RosterRankingCtx<'a> {
     pub alerted: &'a Alerted,
     pub roster: &'a Rostered,
@@ -3220,6 +3325,126 @@ mod tests {
         })
         .expect("unflagged omission at reissue cap waives without blocking");
         assert_eq!(ok2.waived_omissions, vec![xo_hex(&r3_id)]);
+
+        // 3b. Stall exit (§3.6 Active stall): a majority of pool members noticed r0 missing from v0
+        //     reissue 0; the caller answered one notice in reissue 1 and still omitted r0.
+        let notice = |k: &Keypair, against: &Rostered, missing: Vec<String>| -> StallNotice {
+            let raw = wire::sign(
+                k,
+                tip,
+                Msg::RosterOmission {
+                    case_id: alerted.case_hex.clone(),
+                    set_version: against.set_version,
+                    reissue: against.reissue,
+                    roster_digest: hex::encode(roster_digest(&alerted, against)),
+                    missing: missing.clone(),
+                    missing_accepts: vec![],
+                    missing_witnesses: vec![],
+                },
+            );
+            StallNotice {
+                sender: xo_hex(k),
+                set_version: against.set_version,
+                reissue: against.reissue,
+                roster_digest: hex::encode(roster_digest(&alerted, against)),
+                missing,
+                digest: hex::encode(roster_omission_digest(&raw)),
+            }
+        };
+        let n3: Vec<StallNotice> = (0..3).map(|i| notice(&m_kps[i], &r_omit_v0, vec![xo_hex(&r0_id)])).collect();
+        let stall_digs: HashSet<String> = n3.iter().map(|n| n.digest.clone()).collect();
+        let mut r_stall = mk_roster(0, 1, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk]);
+        r_stall.answered_omissions = vec![n3[1].digest.clone()];
+        let stall_ctx = |succ: &Rostered, f: &dyn Fn(&RosterRankingCtx<'_>)| {
+            let ctx = RosterRankingCtx {
+                alerted: &alerted,
+                roster: succ,
+                prev_roster: Some(&r_omit_v0),
+                accepts: &accs,
+                standings: &standings,
+                released: &rel,
+                twofa_keys: &twofa,
+                utxo: &utxo_fn,
+                is_bond_busy: &busy_none,
+                check_height: tip,
+                min_bond: 1_000_000,
+                fallback_margin: 100,
+                test_labor_pk: None,
+                omission_witness: Some(OmissionWitness {
+                    direct_witnesses: &w_maj,
+                    pool_members: &pool_members,
+                    previously_flagged: &no_flagged,
+                    prev_omission_digests: &stall_digs,
+                }),
+            };
+            f(&ctx)
+        };
+        stall_ctx(&r_stall, &|ctx| {
+            assert_eq!(
+                verify_active_stall(&alerted, &r_omit_v0, &r_stall, &n3, ctx).unwrap(),
+                vec![xo_hex(&r0_id)],
+                "3 of 4 notices, one answered, r0 still omitted: active stall proven"
+            );
+            // a caller replaying a subset (it answered only one) erases nothing; extra pool members' notices add nothing
+            let mut more = n3.clone();
+            more.push(notice(&m_kps[3], &r_omit_v0, vec![xo_hex(&r0_id)]));
+            assert_eq!(verify_active_stall(&alerted, &r_omit_v0, &r_stall, &more, ctx).unwrap(), vec![xo_hex(&r0_id)]);
+            // only 2 of 4 delivered: no majority, no proof
+            assert!(verify_active_stall(&alerted, &r_omit_v0, &r_stall, &n3[..2], ctx).is_err());
+            // a non-pool notice does not count toward the majority
+            let mut outsider = n3[..2].to_vec();
+            outsider.push(notice(&kp(88), &r_omit_v0, vec![xo_hex(&r0_id)]));
+            assert!(verify_active_stall(&alerted, &r_omit_v0, &r_stall, &outsider, ctx).is_err());
+            // a notice against another roster is not a delivery record for this round
+            let mut stale = n3[..2].to_vec();
+            stale.push(notice(&m_kps[2], &r_re1_ok, vec![xo_hex(&r0_id)]));
+            assert!(verify_active_stall(&alerted, &r_omit_v0, &r_stall, &stale, ctx).is_err());
+            // two notices from one member in a round are refused
+            let mut dup = n3.clone();
+            dup.push(notice(&m_kps[0], &r_omit_v0, vec![xo_hex(&r0_id), xo_hex(&r3_id)]));
+            assert!(verify_active_stall(&alerted, &r_omit_v0, &r_stall, &dup, ctx).unwrap_err().contains("two notices"));
+            // the successor must be the next reissue of the preceding roster
+            assert!(verify_active_stall(&alerted, &r_re1_ok, &r_stall, &n3, ctx).is_err());
+        });
+        // nothing shows the caller had the correction: the successor answers none of the notices for r0
+        let mut r_unanswered = r_stall.clone();
+        r_unanswered.answered_omissions = vec!["11".repeat(32)];
+        stall_ctx(&r_unanswered, &|ctx| {
+            assert!(verify_active_stall(&alerted, &r_omit_v0, &r_unanswered, &n3, ctx).unwrap_err().contains("no omission"));
+        });
+        // an honest correction (r0 back in the successor) proves nothing
+        let mut r_fixed = r_re1_ok.clone();
+        r_fixed.answered_omissions = vec![n3[0].digest.clone()];
+        stall_ctx(&r_fixed, &|ctx| {
+            assert!(verify_active_stall(&alerted, &r_omit_v0, &r_fixed, &n3, ctx).is_err());
+        });
+        // a noticed key the replay does not find majority-witnessed (r3 here) is not a stall
+        let n_r3: Vec<StallNotice> = (0..3).map(|i| notice(&m_kps[i], &r_omit_v0, vec![xo_hex(&r3_id)])).collect();
+        let mut r_r3 = mk_roster(0, 1, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        r_r3.answered_omissions = vec![n_r3[0].digest.clone()];
+        let r3_digs: HashSet<String> = n_r3.iter().map(|n| n.digest.clone()).collect();
+        let ctx_r3 = RosterRankingCtx {
+            alerted: &alerted,
+            roster: &r_r3,
+            prev_roster: Some(&r_omit_v0),
+            accepts: &accs,
+            standings: &standings,
+            released: &rel,
+            twofa_keys: &twofa,
+            utxo: &utxo_fn,
+            is_bond_busy: &busy_none,
+            check_height: tip,
+            min_bond: 1_000_000,
+            fallback_margin: 100,
+            test_labor_pk: None,
+            omission_witness: Some(OmissionWitness {
+                direct_witnesses: &w_maj,
+                pool_members: &pool_members,
+                previously_flagged: &no_flagged,
+                prev_omission_digests: &r3_digs,
+            }),
+        };
+        assert!(verify_active_stall(&alerted, &r_omit_v0, &r_r3, &n_r3, &ctx_r3).is_err(), "pool members cannot fabricate a stall");
 
         // 4. Provable signing fault proof: real bad partial passes, forged or mismatched view fails, SilentTimeout obeys silent_ok
         let sc = |k: &Keypair| musig2::secp::Scalar::from_slice(&k.secret_key().secret_bytes()).unwrap();

@@ -13,6 +13,8 @@ pub mod funding_leaf {
     pub const ACCEPT: usize = 1;
     /// Wallet key alone after the fallback height.
     pub const FALLBACK: usize = 2;
+    /// Output A only: the oracle with a majority of the stall committee (§3.6, [`crate::stall`]).
+    pub const STALL: usize = 3;
 }
 
 /// Caller's funding output: deposit, bounty and reward before any incident.
