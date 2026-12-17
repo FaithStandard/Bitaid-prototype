@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo test --locked -p bitaid-node --lib -- --test-threads=1
+      - run: cargo test --locked -p bitaid-node --lib -- seat_rank case::tests::ordinary --test-threads=1
       - run: cargo check --locked -p bitaid-node --tests
       - name: Ranked roster on local Bitcoin regtest
         run: |
@@ -37,3 +37,4 @@ jobs:
           grep -E 'ROSTER|ranked|confirmed by|FAIL|Seat class' m3logs/caller.log
           grep -E 'seat|Seat|HEAD|Head out' m3logs/r{1,2,3}.log | tail -25
           grep -q 'confirmed by' m3logs/caller.log
+      - run: cargo test --locked -p bitaid-node --lib -- --test-threads=1

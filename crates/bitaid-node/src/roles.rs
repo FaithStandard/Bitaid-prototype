@@ -1741,7 +1741,7 @@ fn publish_local_accept_witness(
             b,
         )
     };
-    let local_w = case::locally_witnessed_accepts(
+    let mut local_w = case::locally_witnessed_accepts(
         a,
         acc,
         seen_map,
@@ -1757,6 +1757,28 @@ fn publish_local_accept_witness(
         min_bond_sats,
         fall_margin,
     );
+    let bar_hashes = if set_version == 0 && !a.template.seat_classes.is_empty() {
+        let Some(oracle) = wire::xonly(&a.oracle_key) else { return local_w };
+        let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+        // An invalid bond must not start another responder's five-second clock.
+        let eligible: HashMap<_, _> = seen_map.iter().filter_map(|(pk, at)| {
+            case::is_omitted_candidate_eligible(
+                pk, acc.get(pk)?, a, &oracle, &secp, None, &pool_standings, effective_rel,
+                &twofa_keys, &utxo_w, &busy_w, pool_h, min_bond_sats, fall_margin,
+            )?;
+            Some((pk.clone(), *at))
+        }).collect();
+        let hashes = case::bar_cut(&eligible, acc, at_time);
+        // An early winner also needs omission protection on a short window.
+        local_w.extend(eligible.keys().filter(|pk| {
+            hashes.binary_search(&acc[*pk].accept_hash).is_ok()
+        }).cloned());
+        local_w.sort_unstable();
+        local_w.dedup();
+        Some(hashes)
+    } else {
+        None
+    };
     if witness_published.insert((case_id.to_string(), set_version)) {
         let me_pk = n.me();
         let wset: std::collections::HashSet<String> = local_w.iter().cloned().collect();
@@ -1767,8 +1789,7 @@ fn publish_local_accept_witness(
                 case_id: case_id.to_string(),
                 set_version,
                 witnessed: local_w.clone(),
-                bar_hashes: (set_version == 0 && !a.template.seat_classes.is_empty())
-                    .then(|| case::bar_cut(seen_map, acc, at_time)),
+                bar_hashes,
             },
         );
         accept_witnesses
@@ -11393,19 +11414,27 @@ fn caller(mut n: Node) -> i32 {
     if !template.seat_classes.is_empty() {
         let home = cell_of(num("--lat", 13.6929f64), num("--lon", -89.2182f64)).to_string();
         let recent = |h: u32| h <= tip_now && tip_now - h < 4_320;
-        let cases: std::collections::HashSet<_> = n.history.iter().filter_map(|env| {
+        let cases: HashMap<_, _> = n.history.iter().filter_map(|env| {
             match &env.msg {
                 Msg::Alert { case_id, cell, .. } if cell == &home && recent(env.height) =>
-                    Some(case_id.clone()),
+                    Some((case_id.clone(), env.sender.clone())),
                 _ => None,
             }
         }).collect();
+        let mut seated = std::collections::HashSet::new();
+        for env in &n.history {
+            if let Msg::Roster { case_id, seats, .. } = &env.msg {
+                if cases.get(case_id) == Some(&env.sender) {
+                    seated.extend(seats.iter().map(|pk| (case_id.as_str(), pk.as_str())));
+                }
+            }
+        }
         let scores = crate::seat_rank::replay_responder_standings(&n.history);
         let mut sample = HashMap::<String, u64>::new();
         let mut values = HashMap::new();
         for env in &n.history {
             if let Msg::Accept { case_id, bond, .. } = &env.msg {
-                if !cases.contains(case_id) || !recent(env.height) { continue; }
+                if !seated.contains(&(case_id.as_str(), env.sender.as_str())) || !recent(env.height) { continue; }
                 let Ok(op) = OutPoint::from_str(bond) else { continue };
                 let value = values.entry(op).or_insert_with(|| n.rpc.output(&op).map(|(v, _)| v));
                 if let Some(sats) = *value {
@@ -11425,7 +11454,7 @@ fn caller(mut n: Node) -> i32 {
                 "Few matches. This bar may rarely fill and can delay seating by up to 5 s."
             } else { "Recent activity does not guarantee availability." };
             n.log(&format!(
-                "Seat class {} in {home}: {count} of {} local responder keys match (last 4320 blocks, observed bonds and current labor). {advice}",
+                "Seat class {} in {home}: {count} of {} observed roster keys match (last 4320 blocks, observed bonds and current labor). {advice}",
                 i + 1, sample.len()
             ));
         }
