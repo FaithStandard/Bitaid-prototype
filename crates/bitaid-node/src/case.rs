@@ -764,11 +764,12 @@ pub fn bar_cut(
     seen: &std::collections::HashMap<String, std::time::Instant>,
     accepts: &std::collections::HashMap<String, AcceptInfo>,
     close: std::time::Instant,
+    released: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     let Some(first) = seen.values().min() else { return vec![] };
     let cutoff = (*first + BAR_HOLD).min(close);
     let mut ids: Vec<_> = seen.iter().filter_map(|(pk, at)| {
-        if *at > cutoff { return None; }
+        if *at > cutoff || released.contains(pk) { return None; }
         Some(accepts.get(pk)?.accept_hash.clone())
     }).collect();
     ids.sort_unstable();
@@ -2590,8 +2591,10 @@ mod tests {
         let now = std::time::Instant::now();
         let arrivals = [(r0.clone(), now), (r1.clone(), now + BAR_HOLD),
             (r2.clone(), now + BAR_HOLD + std::time::Duration::from_millis(1))].into();
-        assert_eq!(bar_cut(&arrivals, &accs, now + BAR_HOLD * 2), vec!["h0", "h1"]);
-        assert_eq!(bar_cut(&arrivals, &accs, now), vec!["h0"]);
+        assert_eq!(bar_cut(&arrivals, &accs, now + BAR_HOLD * 2, &rel), vec!["h0", "h1"]);
+        assert_eq!(bar_cut(&arrivals, &accs, now, &rel), vec!["h0"]);
+        let withdrew = [r0.clone()].into_iter().collect();
+        assert_eq!(bar_cut(&arrivals, &accs, now + BAR_HOLD * 2, &withdrew), vec!["h1"]);
         let early = [r0.clone()].into_iter().collect();
         assert_eq!(relaxed_seat_classes(&cands_rc, 2, &unmet.template.seat_classes, &early), vec![(0, 1)]);
         assert!(relaxed_seat_classes(&cands_rc, 2, &classed.template.seat_classes, &early).is_empty());

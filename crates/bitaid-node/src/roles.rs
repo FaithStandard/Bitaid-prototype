@@ -1761,14 +1761,16 @@ fn publish_local_accept_witness(
         let Some(oracle) = wire::xonly(&a.oracle_key) else { return local_w };
         let secp = bitcoin::secp256k1::Secp256k1::verification_only();
         // An invalid bond must not start another responder's five-second clock.
+        // A release withdraws the candidate, never the first-receipt clock origin.
+        let before_releases = std::collections::HashSet::new();
         let eligible: HashMap<_, _> = seen_map.iter().filter_map(|(pk, at)| {
             case::is_omitted_candidate_eligible(
-                pk, acc.get(pk)?, a, &oracle, &secp, None, &pool_standings, effective_rel,
+                pk, acc.get(pk)?, a, &oracle, &secp, None, &pool_standings, &before_releases,
                 &twofa_keys, &utxo_w, &busy_w, pool_h, min_bond_sats, fall_margin,
             )?;
             Some((pk.clone(), *at))
         }).collect();
-        let hashes = case::bar_cut(&eligible, acc, at_time);
+        let hashes = case::bar_cut(&eligible, acc, at_time, effective_rel);
         // An early winner also needs omission protection on a short window.
         local_w.extend(eligible.keys().filter(|pk| {
             hashes.binary_search(&acc[*pk].accept_hash).is_ok()
