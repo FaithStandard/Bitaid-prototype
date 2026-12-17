@@ -14,3 +14,26 @@ jobs:
           persist-credentials: false
       - run: cargo test --locked -p bitaid-node --lib -- --test-threads=1
       - run: cargo check --locked -p bitaid-node --tests
+      - name: Ranked roster on local Bitcoin regtest
+        run: |
+          set -eu
+          F=bitcoin-31.1-x86_64-linux-gnu.tar.gz
+          curl --retry 3 -fsSLo "$RUNNER_TEMP/$F" "https://bitcoincore.org/bin/bitcoin-core-31.1/$F"
+          echo "b80d9c3e04da78fb6f0569685673418cf686fadba9042d926d13fb87ff503f9e  $RUNNER_TEMP/$F" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$F" -C "$RUNNER_TEMP"
+          export BITCOIN_BIN="$RUNNER_TEMP/bitcoin-31.1/bin"
+          export PATH="$BITCOIN_BIN:$PATH"
+          cargo test --locked -p bitaid-node --test roster_ranking_regtest -- --test-threads=1
+          cargo build --locked -p bitaid-node --bins
+          mkdir -p target/release
+          ln -s ../debug/bitaid-node target/release/bitaid-node
+          mkdir "$RUNNER_TEMP/bitcoin"
+          bitcoind -regtest -datadir="$RUNNER_TEMP/bitcoin" -rpcuser=u -rpcpassword=p -rpcport=18543 -listen=0 -daemonwait
+          export BITAID_CLI="bitcoin-cli -regtest -rpcuser=u -rpcpassword=p -rpcport=18543"
+          export BITAID_RPC=http://u:p@127.0.0.1:18543
+          trap '$BITAID_CLI stop || true' EXIT
+          $BITAID_CLI createwallet w
+          RANKED_SEAT=1 SEAT_CLASS=1:3000000:0 timeout 300 sh scripts/m3_local.sh || { tail -n 25 m3logs/{caller,pool1,r1}.log; exit 1; }
+          grep -E 'ROSTER|ranked|confirmed by|FAIL|Seat class' m3logs/caller.log
+          grep -E 'seat|Seat|HEAD|Head out' m3logs/r{1,2,3}.log | tail -25
+          grep -q 'confirmed by' m3logs/caller.log
