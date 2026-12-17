@@ -75,6 +75,7 @@ class BitaidBootReceiver : BroadcastReceiver() {
             putExtra(BitaidService.EXTRA_CALLER_BOUNTY, obj.optLong("caller_bounty", 300_000L))
             putExtra(BitaidService.EXTRA_CALLER_INTERVENER_PCT, obj.optInt("caller_intervener_pct", 70))
             putExtra(BitaidService.EXTRA_CALLER_REWARD, obj.optLong("caller_reward", 600_000L))
+            putExtra(BitaidService.EXTRA_CALLER_SEAT_CLASS, obj.optString("caller_seat_class", ""))
         }
         runCatching { ContextCompat.startForegroundService(context, svc) }
     }

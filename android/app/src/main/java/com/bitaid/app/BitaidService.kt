@@ -143,6 +143,7 @@ class BitaidService : Service() {
         val callerBounty: Long = 300_000L,
         val callerIntervenerPct: Int = 70,
         val callerReward: Long = 600_000L,
+        val callerSeatClass: String = "",
     )
 
     override fun onCreate() {
@@ -216,6 +217,7 @@ class BitaidService : Service() {
                     callerBounty = intent.getLongExtra(EXTRA_CALLER_BOUNTY, 300_000L),
                     callerIntervenerPct = intent.getIntExtra(EXTRA_CALLER_INTERVENER_PCT, 70).coerceIn(50, 90),
                     callerReward = intent.getLongExtra(EXTRA_CALLER_REWARD, 600_000L),
+                    callerSeatClass = intent.getStringExtra(EXTRA_CALLER_SEAT_CLASS) ?: "",
                 )
                 consecutiveQuickFails = 0
                 wantOnDuty.set(true)
@@ -466,6 +468,11 @@ class BitaidService : Service() {
                 // (labor -> ETA band -> bond -> hash), seats top N, and puts the rest on standby.
                 put("--window"); put("20")
                 put("--reward"); put(cfg.callerReward.toString())
+                // Advanced, off by default: one restricted seat class (§5.2). The node refuses a
+                // malformed or over-cap class before registering.
+                if (SEAT_CLASS_RE.matches(cfg.callerSeatClass)) {
+                    put("--seat-class"); put(cfg.callerSeatClass)
+                }
             }
         }
 
@@ -892,6 +899,7 @@ class BitaidService : Service() {
             put("caller_bounty", cfg.callerBounty)
             put("caller_intervener_pct", cfg.callerIntervenerPct)
             put("caller_reward", cfg.callerReward)
+            put("caller_seat_class", cfg.callerSeatClass)
         }
         getSharedPreferences("bitaid_ui_prefs", Context.MODE_PRIVATE)
             .edit()
@@ -1611,6 +1619,9 @@ class BitaidService : Service() {
         const val EXTRA_CALLER_BOUNTY = "caller_bounty"
         const val EXTRA_CALLER_INTERVENER_PCT = "caller_intervener_pct"
         const val EXTRA_CALLER_REWARD = "caller_reward"
+        const val EXTRA_CALLER_SEAT_CLASS = "caller_seat_class"
+        /** COUNT:MIN_BOND_SATS:MIN_LABOR, e.g. 1:3000000:0 */
+        val SEAT_CLASS_RE = Regex("^[1-9]\\d{0,1}:\\d{1,15}:\\d{1,9}$")
 
         private const val CHANNEL_DUTY = "bitaid_duty"
         const val CHANNEL_ALERT = "bitaid_alert"

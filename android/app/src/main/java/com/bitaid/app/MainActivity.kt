@@ -1123,6 +1123,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(BitaidService.EXTRA_CALLER_BOUNTY, f.callerBounty)
             putExtra(BitaidService.EXTRA_CALLER_INTERVENER_PCT, f.callerIntervenerPct)
             putExtra(BitaidService.EXTRA_CALLER_REWARD, f.callerReward)
+            putExtra(BitaidService.EXTRA_CALLER_SEAT_CLASS, f.callerSeatClass)
             if (pos != null) {
                 putExtra(BitaidService.EXTRA_HAS_LOC, true)
                 putExtra(BitaidService.EXTRA_LAT, pos.first)
@@ -1450,6 +1451,7 @@ class MainActivity : AppCompatActivity() {
             callerDeposit = p.getLong("caller_deposit", 100_000L),
             callerBounty = p.getLong("caller_bounty", 300_000L),
             callerReward = p.getLong("caller_reward", 600_000L),
+            callerSeatClass = p.getString("caller_seat_class", "") ?: "",
             callerIntervenerPct = p.getInt("caller_intervener_pct", 70).coerceIn(50, 90),
             sosFallback = p.getString("sos_fallback", "hold").orEmpty(),
             normalPin = p.getString("normal_pin", "").orEmpty(),
@@ -1530,6 +1532,7 @@ class MainActivity : AppCompatActivity() {
             .putLong("caller_deposit", f.callerDeposit)
             .putLong("caller_bounty", f.callerBounty)
             .putLong("caller_reward", f.callerReward)
+            .putString("caller_seat_class", f.callerSeatClass)
             .putInt("caller_intervener_pct", f.callerIntervenerPct)
             .putString("sos_fallback", f.sosFallback)
             .putString("normal_pin", f.normalPin)

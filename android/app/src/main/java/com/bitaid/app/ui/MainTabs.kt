@@ -127,6 +127,8 @@ data class AppFormState(
     val callerBounty: Long = 300_000L,
     val callerReward: Long = 600_000L,
     val callerIntervenerPct: Int = 70,
+    /** Restricted seat class "COUNT:MIN_BOND_SATS:MIN_LABOR", empty = all seats open (default). */
+    val callerSeatClass: String = "",
     val sosFallback: String = "hold",
     val normalPin: String = "",
     val duressPin: String = "",
@@ -1009,7 +1011,10 @@ private fun CallerTabBody(
                 }
             }
         }
-        else -> {
+        else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (form.callerSeatClass.isNotBlank()) {
+                SeatBarDelayBanner(form.callerSeatClass)
+            }
             CallerSetupCard(
                 deposit = form.callerDeposit,
                 bounty = form.callerBounty,
@@ -2932,6 +2937,13 @@ private fun SettingsTabBody(
         PlainField("Time scale (BITAID_TIME_SCALE)", "1 for 20 s signet, 30 for 10 min blocks.", form.timeScale, KeyboardType.Number) {
             onFormChange(form.copy(timeScale = it))
         }
+        HorizontalDivider(color = BitaidBorder)
+        RestrictedSeatsEditor(
+            spec = form.callerSeatClass,
+            logs = snap.logs,
+            onChange = { onFormChange(form.copy(callerSeatClass = it)) },
+        )
+        HorizontalDivider(color = BitaidBorder)
         PlainField("Manual latitude", "Optional override", form.lat) { onFormChange(form.copy(lat = it)) }
         PlainField("Manual longitude", "Optional override", form.lon) { onFormChange(form.copy(lon = it)) }
         Text(
@@ -2989,6 +3001,115 @@ private fun SettingsTabBody(
         }
         TextButton(onClick = onRunOnboardingAgain) {
             Text("Run setup again", color = BitaidMuted, fontSize = 13.sp)
+        }
+    }
+}
+
+/** Shown on the caller tab whenever a restricted seat bar is on, so the delay is never a surprise. */
+@Composable
+private fun SeatBarDelayBanner(spec: String) {
+    val parts = spec.split(":")
+    val what = if (parts.size >= 3) {
+        val bond = parts[1].toLongOrNull() ?: 0L
+        val labor = parts[2].toLongOrNull() ?: 0L
+        listOfNotNull(
+            if (bond > 0) "bond of at least ${"%,d".format(bond)} sats" else null,
+            if (labor > 0) "labor score of at least $labor" else null,
+        ).joinToString(" and ")
+    } else ""
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = BitaidOrange.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, BitaidOrange),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Restricted seats are on", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BitaidDark)
+            Text(
+                text = "${parts.firstOrNull() ?: "1"} seat(s) wait for a responder with a $what. " +
+                    "Seating can wait up to 5 seconds longer while that happens, and in most areas " +
+                    "the bar is never met. Responders still set off as soon as they accept. " +
+                    "Turn it off in Settings › Advanced if you don't need it.",
+                fontSize = 12.sp,
+                color = BitaidDark,
+            )
+        }
+    }
+}
+
+/**
+ * Advanced, off by default and folded away: one restricted seat class (§5.2). The warning comes
+ * first and the fields stay disabled until the caller acknowledges the delay, so the setting never
+ * reads as a recommendation. The node enforces the open-seat cap and refuses a bad class.
+ */
+@Composable
+private fun RestrictedSeatsEditor(spec: String, logs: List<String>, onChange: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val parts = spec.split(":")
+    val on = spec.isNotBlank()
+    var ack by remember { mutableStateOf(on) }
+    var seats by remember { mutableStateOf(if (on) parts.getOrElse(0) { "1" } else "1") }
+    var bond by remember { mutableStateOf(if (on) parts.getOrElse(1) { "" } else "") }
+    var labor by remember { mutableStateOf(if (on) parts.getOrElse(2) { "0" } else "0") }
+    val estimate = logs.lastOrNull { it.contains("observed roster keys match") || it.contains("estimate availability") }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { open = !open },
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Restricted seats (not recommended)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            Text(if (on) "On: $spec" else "Off: every seat open to all qualified responders", fontSize = 11.sp, color = BitaidMuted)
+        }
+        Text(if (open) "▴" else "▾", color = BitaidMuted)
+    }
+    if (!open) return
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "Reserves some seats for responders with a larger bond or a higher labor score. " +
+                "While the network is young these bars almost never fill. Each unmet bar holds " +
+                "seating for up to 5 seconds before the seat opens to everyone. At least one seat " +
+                "always stays open. Only use this if your insurer asks for it.",
+            fontSize = 12.sp,
+            color = BitaidDark,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = ack, onCheckedChange = { ack = it; if (!it) onChange("") })
+            Text("I understand this can delay seating and may rarely fill", fontSize = 12.sp, color = BitaidDark)
+        }
+        if (ack) {
+            PlainField("Restricted seats", "How many seats carry the bar. The node keeps at least one open.", seats, KeyboardType.Number) { seats = it.filter(Char::isDigit).take(2) }
+            PlainField("Minimum personal bond (sats)", "Above the ordinary minimum, or 0 for no bond bar.", bond, KeyboardType.Number) { bond = it.filter(Char::isDigit).take(15) }
+            PlainField("Minimum labor score", "0 for no labor bar.", labor, KeyboardType.Number) { labor = it.filter(Char::isDigit).take(9) }
+            val b = bond.toLongOrNull() ?: 0L
+            val l = labor.toLongOrNull() ?: 0L
+            val n = seats.toIntOrNull() ?: 0
+            val valid = n in 1..99 && (b > 0 || l > 0)
+            if (!valid) {
+                Text("Set at least one seat and at least one bar.", fontSize = 11.sp, color = BitaidRed)
+            }
+            Text(
+                text = estimate ?: "A local estimate of how many responders nearby meet this bar appears here after you arm the caller.",
+                fontSize = 11.sp,
+                color = BitaidMuted,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onChange("$n:$b:$l") },
+                    enabled = valid,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BitaidDark, contentColor = BitaidBg),
+                ) { Text("Save bar") }
+                if (on) {
+                    OutlinedButton(onClick = { onChange(""); ack = false }, shape = RoundedCornerShape(12.dp)) {
+                        Text("Turn off", color = BitaidDark)
+                    }
+                }
+            }
         }
     }
 }
