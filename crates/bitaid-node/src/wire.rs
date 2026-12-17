@@ -648,7 +648,7 @@ pub enum Msg {
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:
-    /// `bound` is the set-bound case id the outcome messages are built on. A responder signs only once
+    /// `bound` binds the set, plus witness evidence for initial classed rosters. A responder signs only once
     /// a threshold of members has confirmed the exact set it is asked to sign.
     RosterAck {
         case_id: Hex32,
@@ -663,6 +663,10 @@ pub enum Msg {
         case_id: Hex32,
         set_version: u32,
         witnessed: Vec<Hex32>,
+        /// Separate §5.2 receipt cut. Some([]) attests no timely class candidates.
+        /// Omitted for plain offers and replacements to preserve their wire encoding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bar_hashes: Option<Vec<Hex32>>,
     },
     /// Pool member notice to the caller when a majority-witnessed eligible applicant was omitted
     /// from `Roster`, carrying the omitted signed `Msg::Accept` envelope(s) so the caller can re-issue.

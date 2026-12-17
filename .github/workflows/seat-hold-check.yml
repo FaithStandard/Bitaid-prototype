@@ -1,0 +1,16 @@
+name: Seat hold checks
+on:
+  push:
+    branches: [astra/seat-hold-ci]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p bitaid-node --lib -- --test-threads=1
+      - run: cargo check --locked -p bitaid-node --tests

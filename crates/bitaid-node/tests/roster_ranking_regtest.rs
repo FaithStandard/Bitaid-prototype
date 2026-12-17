@@ -546,6 +546,7 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
                 case_id: cid.clone(),
                 set_version: 0,
                 witnessed: w,
+                bar_hashes: None,
             },
         ))
     };
