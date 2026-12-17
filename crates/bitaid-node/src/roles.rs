@@ -11372,17 +11372,18 @@ fn caller(mut n: Node) -> i32 {
     let mut seat_classes = Vec::new();
     for spec in args_all("--seat-class") {
         let f: Vec<&str> = spec.split(':').collect();
-        let parsed = (f.len() == 3)
+        let parsed = (f.len() == 3 || f.len() == 4)
             .then(|| Some(wire::SeatClass {
                 count: f[0].parse().ok()?,
                 min_bond_sats: f[1].parse().ok()?,
                 min_labor: f[2].parse().ok()?,
+                package: match f.get(3) { Some(x) => Some(x.parse().ok()?), None => None },
             }))
             .flatten();
         match parsed {
             Some(c) => seat_classes.push(c),
             None => {
-                n.check("valid --seat-class COUNT:MIN_BOND_SATS:MIN_LABOR", false, &spec);
+                n.check("valid --seat-class COUNT:MIN_BOND_SATS:MIN_LABOR[:PACKAGE]", false, &spec);
                 return n.summary();
             }
         }
@@ -12280,7 +12281,14 @@ fn caller(mut n: Node) -> i32 {
             .cloned()
             .collect();
         let cand_list: Vec<String> = sp1_rank_cands.iter().map(|rc| rc.pubkey.clone()).collect();
-        match case::select_sp1_seats(offer, &sp1_rank_cands, &accept_bonds, &accept_packages) {
+        let timely = match bar_votes(&witness_envelopes[&0]) {
+            Ok(ids) => ids,
+            Err(e) => {
+                n.check("pool witnessed the bar cutoff", false, &e);
+                return n.summary();
+            }
+        };
+        match case::select_sp1_seats(offer, &sp1_rank_cands, &accept_bonds, &accept_packages, &template.seat_classes, &timely) {
             Ok((seated_pks, uncovered)) => {
                 if !uncovered.is_empty() {
                     n.log(&format!(
@@ -12599,7 +12607,14 @@ fn caller(mut n: Node) -> i32 {
                     let cands = build_cands(&[], &std::collections::HashSet::new());
                     committed_candidates = cands.iter().map(|rc| rc.pubkey.clone()).collect();
                     let next_pks = if let Some(ref offer) = template.service_offer {
-                        match case::select_sp1_seats(offer, &cands, &accept_bonds, &accept_packages) {
+                        let timely = match bar_votes(&witness_envelopes[&version]) {
+                            Ok(ids) => ids,
+                            Err(e) => {
+                                n.check("pool witnessed the corrected bar cutoff", false, &e);
+                                return n.summary();
+                            }
+                        };
+                        match case::select_sp1_seats(offer, &cands, &accept_bonds, &accept_packages, &template.seat_classes, &timely) {
                             Ok((pks, _)) => pks,
                             Err(e) => {
                                 n.check("SP1 seat reservation succeeded", false, &e);

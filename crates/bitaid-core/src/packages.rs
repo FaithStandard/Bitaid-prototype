@@ -691,6 +691,255 @@ pub fn reserve_seats(
     })
 }
 
+/// A restricted seat class within one service (§3.6 Seats, §5.2): the first `count` of `package`'s
+/// seats, in seat-index order (primary first), go to units meeting the class's bars where possible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageClass {
+    pub package: PackageCode,
+    pub count: usize,
+}
+
+/// Seats each funded package is reserved before any candidate is known: one primary plus its
+/// largest-remainder share of the remaining `max_seats` (the split `reserve_seats` uses).
+pub fn nominal_package_seats(offer: &ServiceOffer) -> Result<BTreeMap<PackageCode, usize>, String> {
+    let pots = allocate_all_source_pots(offer)?;
+    let funded: BTreeMap<PackageCode, u64> = pots
+        .values()
+        .filter(|p| p.funded)
+        .map(|p| (p.code, p.bounty_total + p.reward_total))
+        .collect();
+    if offer.max_seats < funded.len() {
+        return Err("fewer max_seats than funded packages".into());
+    }
+    let extra = (offer.max_seats - funded.len()) as u64;
+    let extras = if extra > 0 && !funded.is_empty() {
+        split_by_weights(extra, &funded).map_err(str::to_string)?
+    } else {
+        funded.keys().map(|&c| (c, 0)).collect()
+    };
+    Ok(funded.keys().map(|&c| (c, 1 + extras[&c] as usize)).collect())
+}
+
+/// Checks classes against an offer: each names a funded package; per package they fit its nominal
+/// seats; in total they leave at least max(1, ⌊n/4⌋) of the offer's `max_seats` open (§5.2).
+pub fn check_package_classes(offer: &ServiceOffer, classes: &[PackageClass]) -> Result<(), String> {
+    let nominal = nominal_package_seats(offer)?;
+    let mut per: BTreeMap<PackageCode, usize> = BTreeMap::new();
+    for c in classes {
+        if c.count == 0 {
+            return Err("seat class reserves no seats".into());
+        }
+        if !nominal.contains_key(&c.package) {
+            return Err(format!("seat class names package {} that the offer does not fund", c.package.as_u8()));
+        }
+        *per.entry(c.package).or_default() += c.count;
+    }
+    for (code, k) in &per {
+        if *k > nominal[code] {
+            return Err(format!(
+                "package {} has {} seats but {k} are restricted",
+                code.as_u8(),
+                nominal[code]
+            ));
+        }
+    }
+    let n = offer.max_seats;
+    let cap = n.saturating_sub((n / 4).max(1));
+    let total: usize = per.values().sum();
+    if total > cap {
+        return Err(format!("{total} restricted seats exceed the cap of {cap} for {n} seats (§5.2)"));
+    }
+    Ok(())
+}
+
+/// `reserve_seats` with restricted seat classes per service (§3.6 Seats, PR #74/#75):
+/// 1. maximize coverage of funded packages with distinct primaries;
+/// 2. among maximum matches, maximize the restricted primaries whose unit meets their class
+///    (`meets(bond_id, class index)`, which the node decides from bond, labor and the witnessed
+///    five-second cut), relaxing a bar rather than leaving a service uncovered;
+/// 3. break remaining ties lexicographically by rank in package order;
+/// 4. within each package, its remaining restricted seats go first to the best-ranked qualifying
+///    unit offering that package, then relax to the best-ranked unit offering it; open seats
+///    follow by rank; vacancies are reassigned by global rank as in `reserve_seats`.
+/// Returns the plan and the relaxed restricted seats as `(class index, seats)`.
+pub fn reserve_seats_with_classes(
+    offer: &ServiceOffer,
+    candidates: &[SeatCandidate],
+    classes: &[PackageClass],
+    meets: &dyn Fn(&str, usize) -> bool,
+) -> Result<(SeatReservationPlan, Vec<(usize, usize)>), String> {
+    if classes.is_empty() {
+        return Ok((reserve_seats(offer, candidates)?, Vec::new()));
+    }
+    check_package_classes(offer, classes)?;
+    let pots = allocate_all_source_pots(offer)?;
+    let funded: Vec<(PackageCode, u64)> = pots
+        .values()
+        .filter(|p| p.funded)
+        .map(|p| (p.code, p.bounty_total + p.reward_total))
+        .collect();
+    let mut ids = BTreeSet::new();
+    for c in candidates {
+        if !ids.insert(c.bond_id.as_str()) {
+            return Err(format!("bond {} offered more than once", c.bond_id));
+        }
+    }
+    let mut ranked: Vec<SeatCandidate> = candidates.to_vec();
+    ranked.sort_by(|a, b| Reverse(a.rank_score).cmp(&Reverse(b.rank_score)).then(a.bond_id.cmp(&b.bond_id)));
+    let f = funded.len();
+    let elig: Vec<Vec<usize>> = funded
+        .iter()
+        .map(|&(code, _)| {
+            (0..ranked.len()).filter(|&i| ranked[i].offered_packages.contains(&code)).collect()
+        })
+        .collect();
+    // restricted seats of each package in seat-index order, as class indices
+    let seq: Vec<Vec<usize>> = funded
+        .iter()
+        .map(|&(code, _)| {
+            classes
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.package == code)
+                .flat_map(|(k, c)| std::iter::repeat(k).take(c.count))
+                .collect()
+        })
+        .collect();
+    let ok = |c: usize, k: usize| meets(&ranked[c].bond_id, k);
+    // weight of seating candidate c as package p's primary: coverage dominates (16 > 8 packages),
+    // then a restricted primary that meets its class
+    let w = |p: usize, c: usize| -> u32 { 16 + seq[p].first().map_or(0, |&k| ok(c, k) as u32) };
+
+    // Exact best total weight for packages `from..f` over unused candidates (subset DP; f <= 8).
+    let best = |from: usize, used: &[bool]| -> u32 {
+        let m = f - from;
+        let mut dp: Vec<Option<u32>> = vec![None; 1 << m];
+        dp[0] = Some(0);
+        for c in 0..ranked.len() {
+            if used[c] {
+                continue;
+            }
+            let ps: Vec<usize> = (from..f).filter(|&p| elig[p].binary_search(&c).is_ok()).collect();
+            if ps.is_empty() {
+                continue;
+            }
+            let prev = dp.clone();
+            for (mask, v) in prev.iter().enumerate() {
+                let Some(v) = v else { continue };
+                for &p in &ps {
+                    let bit = 1 << (p - from);
+                    if mask & bit == 0 {
+                        let nv = v + w(p, c);
+                        let slot = &mut dp[mask | bit];
+                        if slot.map_or(true, |o| nv > o) {
+                            *slot = Some(nv);
+                        }
+                    }
+                }
+            }
+        }
+        dp.into_iter().flatten().max().unwrap_or(0)
+    };
+
+    let mut used = vec![false; ranked.len()];
+    let target = best(0, &used);
+    let mut primary = vec![usize::MAX; f];
+    let mut acc = 0u32;
+    for pos in 0..f {
+        for &c in &elig[pos] {
+            if used[c] {
+                continue;
+            }
+            used[c] = true;
+            if acc + w(pos, c) + best(pos + 1, &used) == target {
+                primary[pos] = c;
+                acc += w(pos, c);
+                break;
+            }
+            used[c] = false;
+        }
+    }
+
+    let mut relaxed: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut seated: BTreeSet<usize> = BTreeSet::new();
+    let mut primary_matches = BTreeMap::new();
+    let mut uncovered_packages = Vec::new();
+    let mut reserved_counts: BTreeMap<PackageCode, usize> = BTreeMap::new();
+    for (p, &(code, _)) in funded.iter().enumerate() {
+        let m = primary[p];
+        if m == usize::MAX {
+            primary_matches.insert(code, None);
+            uncovered_packages.push(code);
+            reserved_counts.insert(code, 0);
+            for &k in &seq[p] {
+                *relaxed.entry(k).or_default() += 1;
+            }
+            continue;
+        }
+        seated.insert(m);
+        primary_matches.insert(code, Some(ranked[m].bond_id.clone()));
+        reserved_counts.insert(code, 1);
+        if let Some(&k) = seq[p].first() {
+            if !ok(m, k) {
+                *relaxed.entry(k).or_default() += 1;
+            }
+        }
+    }
+
+    let extra_slots = offer.max_seats.saturating_sub(seated.len());
+    if extra_slots > 0 && f > 0 {
+        let weights: BTreeMap<PackageCode, u64> = funded.iter().copied().collect();
+        let extras = split_by_weights(extra_slots as u64, &weights).map_err(str::to_string)?;
+        let mut vacant = 0usize;
+        for (p, &(code, _)) in funded.iter().enumerate() {
+            let want = extras[&code] as usize;
+            let mut filled = 0usize;
+            // remaining restricted seats of this package (an uncovered package has none to fill)
+            let restricted_left: &[usize] = if primary[p] == usize::MAX { &[] } else { seq[p].get(1..).unwrap_or(&[]) };
+            for &k in restricted_left.iter().take(want) {
+                let pick = elig[p].iter().copied().find(|&c| !seated.contains(&c) && ok(c, k));
+                let pick = pick.or_else(|| {
+                    *relaxed.entry(k).or_default() += 1;
+                    elig[p].iter().copied().find(|&c| !seated.contains(&c))
+                });
+                if let Some(c) = pick {
+                    seated.insert(c);
+                    filled += 1;
+                    *reserved_counts.entry(code).or_insert(0) += 1;
+                }
+            }
+            for &c in &elig[p] {
+                if filled == want {
+                    break;
+                }
+                if seated.insert(c) {
+                    filled += 1;
+                    *reserved_counts.entry(code).or_insert(0) += 1;
+                }
+            }
+            vacant += want - filled;
+        }
+        if vacant > 0 {
+            let codes: BTreeSet<PackageCode> = funded.iter().map(|&(c, _)| c).collect();
+            for (c, cand) in ranked.iter().enumerate() {
+                if vacant == 0 {
+                    break;
+                }
+                if cand.offered_packages.iter().any(|x| codes.contains(x)) && seated.insert(c) {
+                    vacant -= 1;
+                }
+            }
+        }
+    }
+    let plan = SeatReservationPlan {
+        seated: seated.into_iter().map(|i| ranked[i].bond_id.clone()).collect(),
+        primary_matches,
+        reserved_counts,
+        uncovered_packages,
+    };
+    Ok((plan, relaxed.into_iter().collect()))
+}
+
 /// Evidence flags for SP1 documentation grading (§11.4.1 / `objective_ballot.py::grade`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DocEvidenceFlags {

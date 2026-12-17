@@ -546,6 +546,8 @@ pub fn select_sp1_seats(
     rank_cands: &[crate::seat_rank::SeatCandidate],
     accept_bonds: &std::collections::HashMap<String, String>,
     accept_packages: &std::collections::HashMap<String, Vec<bitaid_core::packages::PackageCode>>,
+    classes: &[wire::SeatClass],
+    timely: &std::collections::HashSet<String>,
 ) -> Result<(Vec<String>, Vec<bitaid_core::packages::PackageCode>), String> {
     let (ranked_all, _) =
         crate::seat_rank::rank_seats(rank_cands, rank_cands.len().max(1), 0, true);
@@ -561,7 +563,23 @@ pub fn select_sp1_seats(
             offered_packages: accept_packages.get(&rc.pubkey).cloned().unwrap_or_default(),
         })
         .collect();
-    let plan = bitaid_core::packages::reserve_seats(offer, &sp1_cands)?;
+    let plan = if classes.is_empty() {
+        bitaid_core::packages::reserve_seats(offer, &sp1_cands)?
+    } else {
+        // per-service seat classes (§3.6 Seats): a unit meets class k when its bond and labor meet
+        // the bars and a pool majority witnessed its accept within the five-second cut
+        let pcs = package_classes(classes)?;
+        let by_bond: std::collections::HashMap<String, &crate::seat_rank::SeatCandidate> = ranked_all
+            .iter()
+            .map(|rc| (accept_bonds.get(&rc.pubkey).cloned().unwrap_or_else(|| rc.pubkey.clone()), rc))
+            .collect();
+        let meets = |bond: &str, k: usize| {
+            by_bond.get(bond).is_some_and(|rc| {
+                classes[k].admits(rc.bond_sats, rc.labor_score) && timely.contains(&rc.accept_hash)
+            })
+        };
+        bitaid_core::packages::reserve_seats_with_classes(offer, &sp1_cands, &pcs, &meets)?.0
+    };
     let mut seated = Vec::with_capacity(plan.seated.len());
     for bid in &plan.seated {
         let pk = accept_bonds
@@ -644,6 +662,9 @@ pub fn can_close_class_window(
 ) -> bool {
     if nearby.len() < seats { return false; }
     if classes.is_empty() || elapsed >= BAR_HOLD { return true; }
+    // per-service (SP1) classes: no early close inside the hold, so a qualifier accepting within
+    // the five seconds is never cut off by a local estimate that ignores services
+    if classes.iter().any(|c| c.package.is_some()) { return false; }
     let ids = nearby.iter().map(|c| c.accept_hash.clone()).collect();
     relaxed_seat_classes(nearby, seats, classes, &ids).is_empty()
 }
@@ -662,6 +683,20 @@ pub fn select_ordinary_seats(
     }
     let (seated, _) = crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes), timely);
     seated.into_iter().map(|rc| rc.pubkey).collect()
+}
+
+/// SP1 seat classes as core per-service classes, in committed order (indices match `classes`).
+pub fn package_classes(classes: &[wire::SeatClass]) -> Result<Vec<bitaid_core::packages::PackageClass>, String> {
+    classes
+        .iter()
+        .map(|c| {
+            let package = c
+                .package
+                .and_then(bitaid_core::packages::PackageCode::from_u8)
+                .ok_or("SP1 seat class without a package")?;
+            Ok(bitaid_core::packages::PackageClass { package, count: c.count as usize })
+        })
+        .collect()
 }
 
 /// The template's seat classes as ranking bars.
@@ -1370,7 +1405,16 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
 
     if let Some(offer) = offer_opt {
         let expected_seats = if ctx.roster.set_version == 0 {
-            select_sp1_seats(offer, &rank_cands, &accept_bonds, &accept_packages)
+            let classes = &ctx.alerted.template.seat_classes;
+            let timely = if classes.is_empty() {
+                HashSet::new()
+            } else {
+                let ow = ctx.omission_witness.as_ref()
+                    .ok_or_else(|| RankingError::Invalid("bar cut requires pool identities".into()))?;
+                bar_majority(&ctx.alerted.case_hex, ow.pool_members, &ctx.roster.witness_lists)
+                    .map_err(RankingError::Invalid)?
+            };
+            select_sp1_seats(offer, &rank_cands, &accept_bonds, &accept_packages, classes, &timely)
                 .map_err(RankingError::Invalid)?
                 .0
         } else {
@@ -1826,6 +1870,98 @@ mod tests {
 
     fn xo_hex(k: &Keypair) -> String {
         hex::encode(k.x_only_public_key().0.serialize())
+    }
+
+    /// A minimal valid template around an SP1 offer, for template checks.
+    fn mk_template_for_classes(offer: ServiceOffer) -> Template {
+        Template {
+            pots: [50_000, offer.caller_reward, offer.caller_bounty],
+            intervener_pct: offer.intervener_pct,
+            good_faith_pct: offer.good_faith_pct,
+            max_signers: 4,
+            joining_window: 10,
+            dispute_blocks: 3,
+            arb_fee: 10_000,
+            refund_delay: 200,
+            refund_xpub: "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".into(),
+            commit_blocks: 6,
+            reveal_blocks: 3,
+            review_delay: 2,
+            review_pct: Some(0),
+            min_labor_score: 0,
+            stepdown_if_unfilled: false,
+            endpoint_blocks: 0,
+            service_offer: Some(offer),
+            seat_classes: vec![],
+        }
+    }
+
+    #[test]
+    fn sp1_seat_classes_use_bond_labor_and_the_witnessed_cut() {
+        use std::collections::HashSet;
+        let offer = ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![
+                PackageSpec { code: PackageCode::Medical, endpoint: "med".into(), split_bps: 6_000 },
+                PackageSpec { code: PackageCode::RescueAndTransport, endpoint: "tr".into(), split_bps: 4_000 },
+            ],
+            caller_bounty: 100_000,
+            caller_reward: 400_000,
+            intervener_pct: 70,
+            good_faith_pct: 0,
+            max_seats: 3,
+            frozen: false,
+            insurer_layers: vec![],
+        };
+        let med = PackageCode::Medical.as_u8();
+        let rc = |pk: &str, labor: u32, bond: u64| crate::seat_rank::SeatCandidate {
+            pubkey: pk.into(),
+            labor_score: labor,
+            clean_no_show: true,
+            claimed_eta_secs: 60,
+            bond_sats: bond,
+            accept_hash: format!("h-{pk}"),
+        };
+        // m1 outranks m2 for Medical; only m2 carries a 2M bond
+        let cands = vec![rc("m1", 9, 1_000_000), rc("m2", 8, 2_000_000), rc("t1", 7, 1_000_000), rc("x", 1, 1_000_000)];
+        let bonds: HashMap<String, String> = cands.iter().map(|c| (c.pubkey.clone(), format!("bond-{}", c.pubkey))).collect();
+        let pk = |v: &[PackageCode]| v.to_vec();
+        let pkgs: HashMap<String, Vec<PackageCode>> = [
+            ("m1".to_string(), pk(&[PackageCode::Medical])),
+            ("m2".to_string(), pk(&[PackageCode::Medical])),
+            ("t1".to_string(), pk(&[PackageCode::RescueAndTransport])),
+            ("x".to_string(), pk(&[PackageCode::Medical, PackageCode::RescueAndTransport])),
+        ]
+        .into();
+        let class = vec![wire::SeatClass { count: 1, min_bond_sats: 2_000_000, min_labor: 0, package: Some(med) }];
+        let all: HashSet<String> = cands.iter().map(|c| c.accept_hash.clone()).collect();
+        // no classes: plain rank puts m1 on Medical
+        let (plain, _) = select_sp1_seats(&offer, &cands, &bonds, &pkgs, &[], &HashSet::new()).unwrap();
+        assert!(plain.contains(&"m1".to_string()) && plain.contains(&"t1".to_string()));
+        // timely and qualifying: m2 takes the restricted Medical primary
+        let (seated, uncovered) = select_sp1_seats(&offer, &cands, &bonds, &pkgs, &class, &all).unwrap();
+        assert!(uncovered.is_empty());
+        assert!(seated.contains(&"m2".to_string()) && seated.contains(&"t1".to_string()), "{seated:?}");
+        // m2 qualified by bond but the pool did not witness it within the cut: no priority
+        let late: HashSet<String> = all.iter().filter(|h| *h != "h-m2").cloned().collect();
+        let (seated_late, _) = select_sp1_seats(&offer, &cands, &bonds, &pkgs, &class, &late).unwrap();
+        assert!(seated_late.contains(&"m1".to_string()), "{seated_late:?}");
+
+        // template checks for SP1 classes
+        let mut t = mk_template_for_classes(offer.clone());
+        t.seat_classes = class.clone();
+        assert!(t.check().is_ok(), "{:?}", t.check());
+        t.seat_classes = vec![wire::SeatClass { count: 1, min_bond_sats: 1, min_labor: 0, package: None }];
+        assert!(t.check().unwrap_err().contains("must name a package"));
+        t.seat_classes = vec![wire::SeatClass { count: 1, min_bond_sats: 1, min_labor: 0, package: Some(1) }];
+        assert!(t.check().is_err(), "a package the offer does not fund");
+        t.seat_classes = vec![wire::SeatClass { count: 3, min_bond_sats: 1, min_labor: 0, package: Some(med) }];
+        assert!(t.check().is_err(), "more restricted seats than the package or the cap allows");
+        // an ordinary template may not name a package
+        let mut o = mk_template_for_classes(offer);
+        o.service_offer = None;
+        o.seat_classes = vec![wire::SeatClass { count: 1, min_bond_sats: 1, min_labor: 0, package: Some(med) }];
+        assert!(o.check().unwrap_err().contains("no service offer"));
     }
 
     #[test]
@@ -2560,11 +2696,11 @@ mod tests {
         let (r0, r1, r2) = (xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id));
         let plain = with_classes(vec![]);
         check(&plain, vec![r1.clone(), r2.clone()], 3).expect("plain ranking seats the two nearest");
-        let classed = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 2_500_000, min_labor: 0 }]);
+        let classed = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 2_500_000, min_labor: 0, package: None }]);
         assert!(classed.template.check().is_ok(), "one restricted seat of two is within the cap");
         check(&classed, vec![r0.clone(), r1.clone()], 3).expect("restricted seat to the qualifying unit, open seat by rank");
         assert!(check(&classed, vec![r1.clone(), r2.clone()], 3).is_err(), "a roster ignoring the class is refused");
-        let unmet = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 9_000_000, min_labor: 0 }]);
+        let unmet = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 9_000_000, min_labor: 0, package: None }]);
         check(&unmet, vec![r1.clone(), r2.clone()], 3).expect("an unmet bar relaxes to ordinary ranking");
         let cands_rc: Vec<crate::seat_rank::SeatCandidate> = [(&r0, 3_000_000u64, 1_000u32), (&r1, 2_000_000, 100), (&r2, 1_500_000, 100)]
             .iter()

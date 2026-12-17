@@ -133,6 +133,10 @@ pub struct SeatClass {
     /// minimum Labor Score
     #[serde(default)]
     pub min_labor: u32,
+    /// SP1 only: the service (package code) whose seats this class restricts (§3.6 Seats).
+    /// Ordinary templates leave it empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<u8>,
 }
 
 impl SeatClass {
@@ -183,26 +187,41 @@ impl Template {
             return Err("min_labor_score customization is forbidden; pool enforces canonical ranking".into());
         }
         if !self.seat_classes.is_empty() {
-            if self.service_offer.is_some() {
-                return Err("seat classes on SP1 service offers are not supported yet".into());
-            }
-            let n = self.max_signers as usize;
-            let mut restricted = 0usize;
             for (i, c) in self.seat_classes.iter().enumerate() {
-                if c.count == 0 {
-                    return Err(format!("seat class {i} reserves no seats"));
-                }
                 if c.min_bond_sats == 0 && c.min_labor == 0 {
                     return Err(format!("seat class {i} sets no bar"));
                 }
-                restricted += c.count as usize;
             }
-            let cap = n.saturating_sub(min_open_seats(n));
-            if restricted > cap {
-                return Err(format!(
-                    "{restricted} restricted seats exceed the cap of {cap} for {n} seats (at least {} must stay open, §5.2)",
-                    min_open_seats(n)
-                ));
+            if let Some(ref offer) = self.service_offer {
+                // per-service classes: each names a funded package; per package and in total within the caps
+                let mut pcs = Vec::with_capacity(self.seat_classes.len());
+                for (i, c) in self.seat_classes.iter().enumerate() {
+                    let code = c
+                        .package
+                        .and_then(bitaid_core::packages::PackageCode::from_u8)
+                        .ok_or_else(|| format!("seat class {i} on an SP1 offer must name a package"))?;
+                    pcs.push(bitaid_core::packages::PackageClass { package: code, count: c.count as usize });
+                }
+                bitaid_core::packages::check_package_classes(offer, &pcs)?;
+            } else {
+                if self.seat_classes.iter().any(|c| c.package.is_some()) {
+                    return Err("a seat class names a package but the template has no service offer".into());
+                }
+                let n = self.max_signers as usize;
+                let mut restricted = 0usize;
+                for (i, c) in self.seat_classes.iter().enumerate() {
+                    if c.count == 0 {
+                        return Err(format!("seat class {i} reserves no seats"));
+                    }
+                    restricted += c.count as usize;
+                }
+                let cap = n.saturating_sub(min_open_seats(n));
+                if restricted > cap {
+                    return Err(format!(
+                        "{restricted} restricted seats exceed the cap of {cap} for {n} seats (at least {} must stay open, §5.2)",
+                        min_open_seats(n)
+                    ));
+                }
             }
         }
         if let Some(ref offer) = self.service_offer {
@@ -1898,7 +1917,7 @@ mod seat_class_tests {
         for (n, open) in [(3usize, 1usize), (5, 1), (8, 2), (12, 3), (1, 1), (2, 1), (4, 1)] {
             assert_eq!(min_open_seats(n), open, "n = {n}");
         }
-        assert!(SeatClass { count: 1, min_bond_sats: 10, min_labor: 0 }.admits(10, 0));
-        assert!(!SeatClass { count: 1, min_bond_sats: 10, min_labor: 3 }.admits(10, 2));
+        assert!(SeatClass { count: 1, min_bond_sats: 10, min_labor: 0, package: None }.admits(10, 0));
+        assert!(!SeatClass { count: 1, min_bond_sats: 10, min_labor: 3, package: None }.admits(10, 2));
     }
 }
