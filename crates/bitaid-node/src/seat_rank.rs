@@ -883,7 +883,7 @@ mod tests {
         assert!(r.is_empty());
         // two such seats: w and n, one open seat to a
         let bar2 = ClassBar { count: 2, ..bar };
-        assert_eq!(names(&rank_seats_with_classes(&cands, 3, &[bar2], &timely).0), ["w", "n", "a"], &timely);
+        assert_eq!(names(&rank_seats_with_classes(&cands, 3, &[bar2], &timely).0), ["w", "n", "a"]);
         // a bar nobody meets relaxes: the seat joins the open ones
         let none = ClassBar { count: 1, min_bond_sats: 1_000_000, min_labor: 0 };
         let (s, r) = rank_seats_with_classes(&cands, 3, &[none], &timely);
