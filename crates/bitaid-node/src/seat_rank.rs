@@ -177,14 +177,15 @@ pub struct ClassBar {
 /// Initial seating with restricted seat classes (§5.2 / §3.6, PR #74).
 ///
 /// Restricted seats are filled first, class by class in committed order, each by the best-ranked
-/// unit meeting that class's bars. A restricted seat no candidate qualifies for relaxes at window
-/// close and joins the open seats. The open and relaxed seats then go to the best-ranked remaining
+/// unit with a majority-witnessed timely accept. An unmet seat relaxes at the bar hold
+/// deadline and joins the open seats. The open and relaxed seats then go to the best-ranked remaining
 /// units, which may include units that meet a bar. Returns `(seated, relaxed)`, where `relaxed`
 /// lists `(class index, seats relaxed)`. Deterministic, so every node and auditor recomputes it.
 pub fn rank_seats_with_classes(
     candidates: &[SeatCandidate],
     max_seats: usize,
     classes: &[ClassBar],
+    timely: &std::collections::HashSet<String>,
 ) -> (Vec<SeatCandidate>, Vec<(usize, usize)>) {
     let mut sorted = candidates.to_vec();
     sorted.sort_by(|a, b| rank_key(a).cmp(&rank_key(b)));
@@ -198,7 +199,9 @@ pub fn rank_seats_with_classes(
             if filled == class.count || seated.len() == max_seats {
                 break;
             }
-            if !taken[i] && c.bond_sats >= class.min_bond_sats && c.labor_score >= class.min_labor {
+            if !taken[i] && timely.contains(&c.accept_hash)
+                && c.bond_sats >= class.min_bond_sats && c.labor_score >= class.min_labor
+            {
                 taken[i] = true;
                 seated.push(c.clone());
                 filled += 1;
@@ -869,30 +872,39 @@ mod tests {
         // a, b, c are near veterans; w is a far veteran with a big bond; n is a newcomer
         let cands = vec![c("a", 9, 60, 1_000), c("b", 8, 60, 1_000), c("c", 7, 60, 1_000), c("w", 6, 1_000, 50_000), c("n", 0, 60, 90_000)];
         let names = |v: &[SeatCandidate]| v.iter().map(|x| x.pubkey.clone()).collect::<Vec<_>>();
-        // no classes: plain rank
-        let (s, r) = rank_seats_with_classes(&cands, 3, &[]);
+        let timely = cands.iter().map(|c| c.accept_hash.clone()).collect();
+        let (s, r) = rank_seats_with_classes(&cands, 3, &[], &timely);
         assert_eq!(names(&s), ["a", "b", "c"]);
         assert!(r.is_empty());
         // one seat needing a 40k bond: best qualifying by rank is w (veteran) ahead of n (newcomer)
         let bar = ClassBar { count: 1, min_bond_sats: 40_000, min_labor: 0 };
-        let (s, r) = rank_seats_with_classes(&cands, 3, &[bar]);
+        let (s, r) = rank_seats_with_classes(&cands, 3, &[bar], &timely);
         assert_eq!(names(&s), ["w", "a", "b"]);
         assert!(r.is_empty());
         // two such seats: w and n, one open seat to a
         let bar2 = ClassBar { count: 2, ..bar };
-        assert_eq!(names(&rank_seats_with_classes(&cands, 3, &[bar2]).0), ["w", "n", "a"]);
+        assert_eq!(names(&rank_seats_with_classes(&cands, 3, &[bar2], &timely).0), ["w", "n", "a"]);
         // a bar nobody meets relaxes: the seat joins the open ones
         let none = ClassBar { count: 1, min_bond_sats: 1_000_000, min_labor: 0 };
-        let (s, r) = rank_seats_with_classes(&cands, 3, &[none]);
+        let (s, r) = rank_seats_with_classes(&cands, 3, &[none], &timely);
         assert_eq!(names(&s), ["a", "b", "c"]);
         assert_eq!(r, vec![(0, 1)]);
         // independent of input order
         let mut rev = cands.clone();
         rev.reverse();
-        assert_eq!(rank_seats_with_classes(&rev, 3, &[bar2]).0, rank_seats_with_classes(&cands, 3, &[bar2]).0);
+        assert_eq!(rank_seats_with_classes(&rev, 3, &[bar2], &timely).0, rank_seats_with_classes(&cands, 3, &[bar2], &timely).0);
         // fewer candidates than seats: restricted first, nobody invented
-        let (s, _) = rank_seats_with_classes(&cands[..2], 3, &[bar]);
+        let (s, _) = rank_seats_with_classes(&cands[..2], 3, &[bar], &timely);
         assert_eq!(names(&s), ["a", "b"]);
+        // w is better ranked but arrived after the hold. Only n keeps priority.
+        let early = ["n".to_string()].into_iter().collect();
+        let (s, r) = rank_seats_with_classes(&cands, 3, &[bar2], &early);
+        assert_eq!(names(&s), ["n", "a", "b"]);
+        assert_eq!(r, vec![(0, 1)]);
+        // No timely match: late candidates still compete for open seats.
+        let (s, r) = rank_seats_with_classes(&cands, 4, &[bar], &Default::default());
+        assert_eq!(names(&s), ["a", "b", "c", "w"]);
+        assert_eq!(r, vec![(0, 1)]);
     }
 
     use super::*;

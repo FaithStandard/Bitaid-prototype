@@ -1767,6 +1767,8 @@ fn publish_local_accept_witness(
                 case_id: case_id.to_string(),
                 set_version,
                 witnessed: local_w.clone(),
+                bar_hashes: (set_version == 0 && !a.template.seat_classes.is_empty())
+                    .then(|| case::bar_cut(seen_map, acc, at_time)),
             },
         );
         accept_witnesses
@@ -1800,6 +1802,7 @@ fn cache_verified_witness_list(
             case_id: cid,
             set_version: sv,
             witnessed,
+            ..
         } = w_env.msg
         else {
             continue;
@@ -2096,7 +2099,13 @@ fn pool_member(mut n: Node) -> i32 {
                     seen,
                 );
                 let fa = first_acc?;
-                let local_close = fa + stretch;
+                // Reserving nonces announces the caller's early close. Keep the two
+                // receipt cuts in one signed packet, even on a stretched window.
+                let local_close = if !a.template.seat_classes.is_empty() && assigned.contains_key(cid) {
+                    (fa + stretch).min(Instant::now())
+                } else {
+                    fa + stretch
+                };
                 if Instant::now() >= local_close {
                     Some((cid.clone(), local_close, window_cutoff, slack))
                 } else {
@@ -2719,7 +2728,13 @@ fn pool_member(mut n: Node) -> i32 {
                 // a responder's first Accept stands, as the replay reads it (review N3)
                 let ck_acc = n.case_keys.get(case_id).copied();
                 let raw_ev = event_raw_bytes(case_id, ck_acc, &ev);
-                if let Some(info) = case::AcceptInfo::from_event(&env.msg, &ev.id) {
+                let id = if alerts.get(case_id).is_some_and(|a| !a.template.seat_classes.is_empty()) {
+                    if raw_ev.is_empty() { continue; }
+                    signed_accept_hash(&raw_ev)
+                } else {
+                    ev.id.clone()
+                };
+                if let Some(info) = case::AcceptInfo::from_event(&env.msg, &id) {
                     accepted.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(info);
                     if !raw_ev.is_empty() {
                         accepted_raw.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(raw_ev);
@@ -2740,6 +2755,7 @@ fn pool_member(mut n: Node) -> i32 {
                 case_id,
                 set_version,
                 witnessed,
+                ..
             } => {
                 if m.view.identities().contains(&s) {
                     accept_witnesses
@@ -3269,7 +3285,32 @@ fn pool_member(mut n: Node) -> i32 {
                             prev_omission_digests: prev_om_digs,
                         }),
                     };
-                    match case::verify_roster_ranking(&rank_ctx) {
+                    // A withheld signed cut that changes priority needs a genuine
+                    // correction, even when every applicant is already in the roster.
+                    let mut refresh_cut = false;
+                    if r.set_version == 0 && !a.template.seat_classes.is_empty() {
+                        let mut union = r.witness_lists.clone();
+                        if let Some(direct) = accept_witness_raw.get(&(case_id.clone(), 0)) {
+                            for (pk, raw) in direct {
+                                if !embedded_witnesses.contains_key(pk) {
+                                    union.push(wire::b64(raw));
+                                }
+                            }
+                        }
+                        if union.len() > r.witness_lists.len() {
+                            if let Ok(all) = case::bar_majority(case_id, &pool_ids, &union) {
+                                refresh_cut = case::bar_majority(case_id, &pool_ids, &r.witness_lists)
+                                    .map_or(true, |in_roster| in_roster != all);
+                            }
+                        }
+                    }
+                    let ranking = case::verify_roster_ranking(&rank_ctx);
+                    let ranking = if refresh_cut && !matches!(&ranking, Err(case::RankingError::Omission { .. })) {
+                        Err(case::RankingError::Omission {
+                            missing: Vec::new(), detail: "missing signed bar cuts change priority".into(),
+                        })
+                    } else { ranking };
+                    match ranking {
                         Err(case::RankingError::Omission { missing, detail }) => {
                             n.log(&format!(
                                 "roster v{} reissue {} for {} refused: {detail}",
@@ -3409,7 +3450,7 @@ fn pool_member(mut n: Node) -> i32 {
                     case_id: case_id.clone(),
                     set_version: r.set_version,
                     reissue: r.reissue,
-                    bound: hex::encode(case::bound_id(a, &r)),
+                    bound: hex::encode(case::roster_ack_id(a, &r)),
                 };
                 if !new_proven_faults.is_empty() {
                     seat_faults
@@ -5237,6 +5278,12 @@ fn archivist(mut n: Node) -> i32 {
 
 // =================================================================== shared by the signers
 
+// Stable across direct relay receipt and RosterOmission re-delivery.
+fn signed_accept_hash(raw: &[u8]) -> String {
+    use bitcoin::hashes::Hash as _;
+    hex::encode(bitcoin::hashes::sha256::Hash::hash(raw).to_byte_array())
+}
+
 fn event_raw_bytes(cid: &str, ck: Option<[u8; 32]>, ev: &crate::nostr::Event) -> Vec<u8> {
     let Some(raw) = wire::unb64(&ev.content) else {
         return vec![];
@@ -5260,7 +5307,7 @@ enum WaitRosterResult {
 /// Waits until a threshold of the pool's members has confirmed this exact roster (`RosterAck` with
 /// `set_version`, `reissue`, and `bound`), OR returns early if the caller publishes a superseding roster.
 fn wait_roster_acks(n: &mut Node, view: &pool::PoolView, a: &Alerted, r: &Rostered) -> WaitRosterResult {
-    let want = hex::encode(case::bound_id(a, r));
+    let want = hex::encode(case::roster_ack_id(a, r));
     let ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
     let (c, v, ri) = (a.case_hex.clone(), r.set_version, r.reissue);
     let mut acks = std::collections::HashSet::new();
@@ -5374,7 +5421,7 @@ fn wait_caller_roster_acks(
     a: &Alerted,
     r: &Rostered,
 ) -> CallerRosterWait {
-    let want = hex::encode(case::bound_id(a, r));
+    let want = hex::encode(case::roster_ack_id(a, r));
     let want_digest = hex::encode(case::roster_digest(a, r));
     let ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
     let (c, v, ri) = (a.case_hex.clone(), r.set_version, r.reissue);
@@ -11342,6 +11389,47 @@ fn caller(mut n: Node) -> i32 {
         n.check("template within protocol bounds", false, &e);
         return n.summary();
     }
+    // Local, advisory sample only. Never make dispatch wait for archive downloads.
+    if !template.seat_classes.is_empty() {
+        let home = cell_of(num("--lat", 13.6929f64), num("--lon", -89.2182f64)).to_string();
+        let recent = |h: u32| h <= tip_now && tip_now - h < 4_320;
+        let cases: std::collections::HashSet<_> = n.history.iter().filter_map(|env| {
+            match &env.msg {
+                Msg::Alert { case_id, cell, .. } if cell == &home && recent(env.height) =>
+                    Some(case_id.clone()),
+                _ => None,
+            }
+        }).collect();
+        let scores = crate::seat_rank::replay_responder_standings(&n.history);
+        let mut sample = HashMap::<String, u64>::new();
+        let mut values = HashMap::new();
+        for env in &n.history {
+            if let Msg::Accept { case_id, bond, .. } = &env.msg {
+                if !cases.contains(case_id) || !recent(env.height) { continue; }
+                let Ok(op) = OutPoint::from_str(bond) else { continue };
+                let value = values.entry(op).or_insert_with(|| n.rpc.output(&op).map(|(v, _)| v));
+                if let Some(sats) = *value {
+                    let best = sample.entry(env.sender.clone()).or_default();
+                    *best = (*best).max(sats);
+                }
+            }
+        }
+        for (i, bar) in template.seat_classes.iter().enumerate() {
+            let count = sample.iter().filter(|(pk, value)| {
+                **value >= bar.min_bond_sats
+                    && scores.get(*pk).map_or(0, |(s, _)| *s) >= bar.min_labor
+            }).count();
+            let advice = if sample.is_empty() {
+                "Insufficient local history to estimate availability."
+            } else if count <= bar.count as usize {
+                "Few matches. This bar may rarely fill and can delay seating by up to 5 s."
+            } else { "Recent activity does not guarantee availability." };
+            n.log(&format!(
+                "Seat class {} in {home}: {count} of {} local responder keys match (last 4320 blocks, observed bonds and current labor). {advice}",
+                i + 1, sample.len()
+            ));
+        }
+    }
     if flag("--mine") {
         n.rpc.mine(1).ok();
     }
@@ -11645,7 +11733,7 @@ fn caller(mut n: Node) -> i32 {
     let window = Duration::from_secs(template.joining_window as u64);
     let mut end = alert_t + Duration::from_secs(crate::reply(600));
     let mut first_loc_req: Option<Duration> = None;
-    let mut first_accept = None;
+    let mut first_accept: Option<Duration> = None;
     let mut cancelled_early: Option<String> = None;
     // Replay standings up front so the joining loop only closes early once `max` *established*
     // (labor_score > 0, clean standing) responders have accepted (§5.2); otherwise wait out the
@@ -11680,7 +11768,27 @@ fn caller(mut n: Node) -> i32 {
             })
             .count()
     };
-    while Instant::now() < end && established_count(&accepts, &tight_radius_accepts) < max {
+    while Instant::now() < end {
+        if established_count(&accepts, &tight_radius_accepts) >= max {
+            if template.seat_classes.is_empty() { break; }
+            let nearby: Vec<_> = accepts.iter().filter_map(|(who, _, _)| {
+                let (eta, hash, sats) = rank_meta.get(who)?;
+                let score = pre_standings.get(who).map(|(ls, _)| *ls).unwrap_or(0)
+                    .max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                if score == 0 || !tight_radius_accepts.contains(who)
+                    || pre_standings.get(who).is_some_and(|(_, st)| !st.is_clean_at(pre_rank_h))
+                { return None; }
+                Some(crate::seat_rank::SeatCandidate {
+                    pubkey: who.clone(), labor_score: score, clean_no_show: true,
+                    claimed_eta_secs: *eta, bond_sats: *sats, accept_hash: hash.clone(),
+                })
+            }).collect();
+            let nearby = case::dedup_bond_candidates(nearby, &accept_bonds, &Default::default());
+            let elapsed = alert_t.elapsed().saturating_sub(first_accept.unwrap_or_default());
+            if case::can_close_class_window(&nearby, max, &template.seat_classes, elapsed) {
+                break;
+            }
+        }
         // Flush any live caller triage/text/audio/duress updates to confirmed responders.
         while let Some(crate::commands::Command::CallerUpdate { kind, body }) =
             crate::commands::take(Duration::ZERO, |x| {
@@ -11781,7 +11889,11 @@ fn caller(mut n: Node) -> i32 {
             cancelled_early = Some(reason);
             break;
         }
-        let left = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
+        let mut left = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
+        if let Some(start) = first_accept.filter(|_| !template.seat_classes.is_empty()) {
+            let remaining = (alert_t + start + case::BAR_HOLD).saturating_duration_since(Instant::now());
+            if !remaining.is_zero() { left = left.min(remaining); }
+        }
         let got = n.wait(left, |env, ev| match &env.msg {
             Msg::LocationRequest {
                 case_id,
@@ -11827,7 +11939,11 @@ fn caller(mut n: Node) -> i32 {
                 bf: *bond_fallback,
                 spk: payout_spk.clone(),
                 eta_secs: *claimed_eta_secs,
-                accept_hash: ev.id.clone(),
+                accept_hash: if template.seat_classes.is_empty() {
+                    ev.id.clone()
+                } else {
+                    signed_accept_hash(&event_raw_bytes(&c, None, ev))
+                },
                 acc_lat: *acc_lat,
                 acc_lon: *acc_lon,
                 offered_packages: offered_packages.clone(),
@@ -12101,6 +12217,18 @@ fn caller(mut n: Node) -> i32 {
         &accept_bonds,
         &std::collections::HashSet::new(),
     );
+    let mut witness_envelopes: HashMap<u32, HashMap<String, String>> = HashMap::new();
+    collect_accept_witnesses(
+        &mut n, &view, &c, 0, Duration::from_secs(crate::slow(6).min(10)),
+        witness_envelopes.entry(0).or_default(),
+    );
+    let bar_votes = |lists: &HashMap<String, String>| {
+        if template.seat_classes.is_empty() {
+            return Ok(std::collections::HashSet::<String>::new());
+        }
+        let signed: Vec<_> = lists.values().cloned().collect();
+        case::bar_majority(&c, &view.identities(), &signed)
+    };
     let (mut seated, mut committed_candidates): (Vec<_>, Vec<String>) = if let Some(ref offer) =
         template.service_offer
     {
@@ -12143,7 +12271,14 @@ fn caller(mut n: Node) -> i32 {
         }
     } else {
         let cand_list: Vec<String> = rank_cands.iter().map(|rc| rc.pubkey.clone()).collect();
-        let seated_pks = case::select_ordinary_seats(&rank_cands, template.max_signers as usize, &template.seat_classes);
+        let timely = match bar_votes(&witness_envelopes[&0]) {
+            Ok(ids) => ids,
+            Err(e) => {
+                n.check("pool witnessed the bar cutoff", false, &e);
+                return n.summary();
+            }
+        };
+        let seated_pks = case::select_ordinary_seats(&rank_cands, template.max_signers as usize, &template.seat_classes, &timely);
         n.log(&format!(
             "ranked {} accept(s): {} seated, {} candidate(s)",
             accepts.len(),
@@ -12164,18 +12299,9 @@ fn caller(mut n: Node) -> i32 {
     let mut reissue: u8 = 0;
     let mut faulted_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fault_proofs: Vec<wire::SigningFaultProof> = Vec::new();
-    let mut witness_envelopes: HashMap<u32, HashMap<String, String>> = HashMap::new();
+
     let mut answered_omissions: Vec<String> = Vec::new();
     let mut cosign_session = 1u32;
-    // Wait briefly (all pool_n lists, or 6 s bounded) for initial AcceptWitness envelopes at v0.
-    collect_accept_witnesses(
-        &mut n,
-        &view,
-        &c,
-        0,
-        Duration::from_secs(crate::slow(6).min(10)),
-        witness_envelopes.entry(0).or_default(),
-    );
     // the caller's pot key: fresh for this case, never the scoped key (review finding 16)
     let pot_k = random_scalar();
     keep_case_key(&n, &c, "pot", &pot_k);
@@ -12450,7 +12576,14 @@ fn caller(mut n: Node) -> i32 {
                             }
                         }
                     } else {
-                        case::select_ordinary_seats(&cands, template.max_signers as usize, &template.seat_classes)
+                        let timely = match bar_votes(&witness_envelopes[&version]) {
+                            Ok(ids) => ids,
+                            Err(e) => {
+                                n.check("pool witnessed the corrected bar cutoff", false, &e);
+                                return n.summary();
+                            }
+                        };
+                        case::select_ordinary_seats(&cands, template.max_signers as usize, &template.seat_classes, &timely)
                     };
                     seated = next_pks
                         .iter()
@@ -14550,10 +14683,10 @@ fn responder(mut n: Node) -> i32 {
         node: n.name.clone(),
         case: c.clone(),
         status: "pending".into(),
-        detail: format!("Seat pending: ranking at window close (ETA ~{} min, {})", claimed_eta_secs.div_ceil(60), mode.as_str()),
+        detail: format!("Head out now. Seat and payment eligibility pending (ETA ~{} min, {})", claimed_eta_secs.div_ceil(60), mode.as_str()),
     });
     n.log(&format!(
-        "ACCEPT sent ({:.2} s after asking; mode={}, eta={} s)",
+        "Head out now. Seat pending. ACCEPT sent ({:.2} s after asking; mode={}, eta={} s)",
         confirm_after_ask.as_secs_f64(),
         mode.as_str(),
         claimed_eta_secs

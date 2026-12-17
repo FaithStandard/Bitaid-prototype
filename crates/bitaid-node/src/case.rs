@@ -634,18 +634,33 @@ pub fn select_sp1_replacement_seats(
     Ok(out)
 }
 
+/// The caller checks local, eligible nearby veterans only for timing. The
+/// signed pool cut, never the caller's clock, decides restricted priority.
+pub fn can_close_class_window(
+    nearby: &[crate::seat_rank::SeatCandidate],
+    seats: usize,
+    classes: &[wire::SeatClass],
+    elapsed: std::time::Duration,
+) -> bool {
+    if nearby.len() < seats { return false; }
+    if classes.is_empty() || elapsed >= BAR_HOLD { return true; }
+    let ids = nearby.iter().map(|c| c.accept_hash.clone()).collect();
+    relaxed_seat_classes(nearby, seats, classes, &ids).is_empty()
+}
+
 /// Deterministic ordinary (non-SP1) initial seating under canonical §5.2 ranking
 /// (no caller min_labor_score or stepdown customization).
 pub fn select_ordinary_seats(
     rank_cands: &[crate::seat_rank::SeatCandidate],
     max_signers: usize,
     classes: &[crate::wire::SeatClass],
+    timely: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     if classes.is_empty() {
         let (seated, _) = crate::seat_rank::rank_seats(rank_cands, max_signers, 0, true);
         return seated.into_iter().map(|rc| rc.pubkey).collect();
     }
-    let (seated, _) = crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes));
+    let (seated, _) = crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes), timely);
     seated.into_iter().map(|rc| rc.pubkey).collect()
 }
 
@@ -661,18 +676,19 @@ pub fn class_bars(classes: &[crate::wire::SeatClass]) -> Vec<crate::seat_rank::C
         .collect()
 }
 
-/// Restricted seats that relaxed at window close for want of a qualifying unit, as
+/// Restricted seats that relaxed at the bar cutoff for want of a qualifying unit, as
 /// `(class index, seats)`: public audit data every node derives from the template and candidates
 /// (§3.6 audit fields, PR #74).
 pub fn relaxed_seat_classes(
     rank_cands: &[crate::seat_rank::SeatCandidate],
     max_signers: usize,
     classes: &[crate::wire::SeatClass],
+    timely: &std::collections::HashSet<String>,
 ) -> Vec<(usize, usize)> {
     if classes.is_empty() {
         return Vec::new();
     }
-    crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes)).1
+    crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes), timely).1
 }
 
 /// Deterministic ordinary (non-SP1) replacement seating preserving non-released `pinned`
@@ -718,12 +734,75 @@ pub fn roster_digest(a: &Alerted, r: &Rostered) -> [u8; 32] {
         b.extend_from_slice(om.as_bytes());
         b.push(0);
     }
+    if r.set_version == 0 && !a.template.seat_classes.is_empty() {
+        for witness in &r.witness_lists {
+            b.extend_from_slice(&tagged("Bitaid/bar-witness/v1", witness.as_bytes()));
+        }
+    }
     tagged("Bitaid/roster-digest/v1", &b)
 }
 
 /// Canonical 32-byte digest of a signed `Msg::RosterOmission` envelope's raw signed bytes.
 pub fn roster_omission_digest(raw_envelope: &[u8]) -> [u8; 32] {
     tagged("Bitaid/roster-omission-digest/v1", raw_envelope)
+}
+
+/// Bind classed roster acknowledgements to the witness evidence as well as the seats.
+pub fn roster_ack_id(a: &Alerted, r: &Rostered) -> [u8; 32] {
+    if r.set_version == 0 && !a.template.seat_classes.is_empty() {
+        roster_digest(a, r)
+    } else {
+        bound_id(a, r)
+    }
+}
+
+pub const BAR_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A second cut over the original receipt times, before the omission grace margin.
+/// Sign both cuts in one envelope. A shorter actual window truncates the hold.
+pub fn bar_cut(
+    seen: &std::collections::HashMap<String, std::time::Instant>,
+    accepts: &std::collections::HashMap<String, AcceptInfo>,
+    close: std::time::Instant,
+) -> Vec<String> {
+    let Some(first) = seen.values().min() else { return vec![] };
+    let cutoff = (*first + BAR_HOLD).min(close);
+    let mut ids: Vec<_> = seen.iter().filter_map(|(pk, at)| {
+        if *at > cutoff { return None; }
+        Some(accepts.get(pk)?.accept_hash.clone())
+    }).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Each designated signer has one vote per signed Accept hash. An empty cut
+/// is evidence, an absent cut is not. Never shrink the denominator.
+pub fn bar_majority(
+    case_id: &str,
+    pool: &[String],
+    lists: &[String],
+) -> Result<std::collections::HashSet<String>, String> {
+    use std::collections::{HashSet, HashMap};
+    let mut voters = HashSet::new();
+    let mut counts = HashMap::<String, usize>::new();
+    for list in lists {
+        let bytes = wire::unb64(list).ok_or("invalid bar witness encoding")?;
+        let env = wire::verify(&bytes).map_err(|_| "invalid bar witness signature")?;
+        let Msg::AcceptWitness { case_id: cid, set_version: 0, bar_hashes: Some(ids), .. } = env.msg
+            else { return Err("missing initial bar cut".into()) };
+        if cid != case_id || !pool.contains(&env.sender) || !voters.insert(env.sender) {
+            return Err("wrong case, foreign or duplicate bar witness".into());
+        }
+        for id in ids.into_iter().collect::<HashSet<_>>() {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    let majority = pool.len() / 2 + 1;
+    if voters.len() < majority {
+        return Err("insufficient signed bar cuts".into());
+    }
+    Ok(counts.into_iter().filter_map(|(id, count)| (count >= majority).then_some(id)).collect())
 }
 
 /// Parses and verifies base64-encoded BIP340-signed `Msg::AcceptWitness` envelopes from
@@ -743,6 +822,7 @@ pub fn parse_embedded_witness_lists(
             case_id: cid,
             set_version: sv,
             witnessed,
+            ..
         } = env.msg
         else {
             return Err("embedded witness list: expected AcceptWitness".into());
@@ -1324,7 +1404,16 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
     } else {
         let max_signers = ctx.alerted.template.max_signers as usize;
         let expected_seats = if ctx.roster.set_version == 0 {
-            select_ordinary_seats(&rank_cands, max_signers, &ctx.alerted.template.seat_classes)
+            let classes = &ctx.alerted.template.seat_classes;
+            let timely = if classes.is_empty() {
+                HashSet::new()
+            } else {
+                let ow = ctx.omission_witness.as_ref()
+                    .ok_or_else(|| RankingError::Invalid("bar cut requires pool identities".into()))?;
+                bar_majority(&ctx.alerted.case_hex, ow.pool_members, &ctx.roster.witness_lists)
+                    .map_err(RankingError::Invalid)?
+            };
+            select_ordinary_seats(&rank_cands, max_signers, classes, &timely)
         } else {
             let prev = ctx
                 .prev_roster
@@ -2432,8 +2521,19 @@ mod tests {
             a.template.seat_classes = classes;
             a
         };
-        let check = |a: &Alerted, seats: Vec<String>| {
-            let r = mk_roster(0, seats, all_cands.clone());
+        let members = [kp(70), kp(71), kp(72), kp(73)];
+        let pool_members: Vec<_> = members.iter().map(xo_hex).collect();
+        let cuts = |votes: usize| -> Vec<String> {
+            members.iter().enumerate().map(|(i, k)| wire::b64(&wire::sign(k, tip,
+                Msg::AcceptWitness {
+                    case_id: alerted.case_hex.clone(), set_version: 0,
+                    witnessed: all_cands.clone(),
+                    bar_hashes: Some(if i < votes { vec!["h0".into(), "h0".into()] } else { vec![] }),
+                }))).collect()
+        };
+        let check = |a: &Alerted, seats: Vec<String>, votes: usize| {
+            let mut r = mk_roster(0, seats, all_cands.clone());
+            if !a.template.seat_classes.is_empty() { r.witness_lists = cuts(votes); }
             verify_roster_ranking(&RosterRankingCtx {
                 alerted: a,
                 roster: &r,
@@ -2458,13 +2558,13 @@ mod tests {
         };
         let (r0, r1, r2) = (xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id));
         let plain = with_classes(vec![]);
-        check(&plain, vec![r1.clone(), r2.clone()]).expect("plain ranking seats the two nearest");
+        check(&plain, vec![r1.clone(), r2.clone()], 3).expect("plain ranking seats the two nearest");
         let classed = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 2_500_000, min_labor: 0 }]);
         assert!(classed.template.check().is_ok(), "one restricted seat of two is within the cap");
-        check(&classed, vec![r0.clone(), r1.clone()]).expect("restricted seat to the qualifying unit, open seat by rank");
-        assert!(check(&classed, vec![r1.clone(), r2.clone()]).is_err(), "a roster ignoring the class is refused");
+        check(&classed, vec![r0.clone(), r1.clone()], 3).expect("restricted seat to the qualifying unit, open seat by rank");
+        assert!(check(&classed, vec![r1.clone(), r2.clone()], 3).is_err(), "a roster ignoring the class is refused");
         let unmet = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 9_000_000, min_labor: 0 }]);
-        check(&unmet, vec![r1.clone(), r2.clone()]).expect("an unmet bar relaxes to ordinary ranking");
+        check(&unmet, vec![r1.clone(), r2.clone()], 3).expect("an unmet bar relaxes to ordinary ranking");
         let cands_rc: Vec<crate::seat_rank::SeatCandidate> = [(&r0, 3_000_000u64, 1_000u32), (&r1, 2_000_000, 100), (&r2, 1_500_000, 100)]
             .iter()
             .map(|(pk, b, eta)| crate::seat_rank::SeatCandidate {
@@ -2476,8 +2576,25 @@ mod tests {
                 accept_hash: (*pk).clone(),
             })
             .collect();
-        assert_eq!(relaxed_seat_classes(&cands_rc, 2, &unmet.template.seat_classes), vec![(0, 1)]);
-        assert!(relaxed_seat_classes(&cands_rc, 2, &classed.template.seat_classes).is_empty());
+        assert!(!can_close_class_window(&cands_rc, 2, &unmet.template.seat_classes, BAR_HOLD - std::time::Duration::from_millis(1)));
+        assert!(can_close_class_window(&cands_rc, 2, &unmet.template.seat_classes, BAR_HOLD));
+        assert!(can_close_class_window(&cands_rc, 2, &classed.template.seat_classes, std::time::Duration::ZERO));
+        assert!(!can_close_class_window(&cands_rc[..1], 2, &unmet.template.seat_classes, BAR_HOLD));
+        check(&classed, vec![r1.clone(), r2.clone()], 2).expect("half the pool cannot keep a bar");
+        assert!(check(&classed, vec![r0.clone(), r1.clone()], 2).is_err());
+        let signed = cuts(3);
+        assert!(bar_majority(&alerted.case_hex, &pool_members, &signed[..2]).is_err());
+        assert!(bar_majority("wrong", &pool_members, &signed).is_err());
+        let duplicate = vec![signed[0].clone(); 3];
+        assert!(bar_majority(&alerted.case_hex, &pool_members, &duplicate).is_err());
+        let now = std::time::Instant::now();
+        let arrivals = [(r0.clone(), now), (r1.clone(), now + BAR_HOLD),
+            (r2.clone(), now + BAR_HOLD + std::time::Duration::from_millis(1))].into();
+        assert_eq!(bar_cut(&arrivals, &accs, now + BAR_HOLD * 2), vec!["h0", "h1"]);
+        assert_eq!(bar_cut(&arrivals, &accs, now), vec!["h0"]);
+        let early = [r0.clone()].into_iter().collect();
+        assert_eq!(relaxed_seat_classes(&cands_rc, 2, &unmet.template.seat_classes, &early), vec![(0, 1)]);
+        assert!(relaxed_seat_classes(&cands_rc, 2, &classed.template.seat_classes, &early).is_empty());
     }
 
     #[test]
@@ -2650,6 +2767,7 @@ mod tests {
                     case_id: alerted.case_hex.clone(),
                     set_version: 0,
                     witnessed: w,
+                    bar_hashes: None,
                 },
             ))
         };

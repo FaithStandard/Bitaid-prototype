@@ -265,7 +265,7 @@ fun ResponderHomeBody(
         ) {
             Text(
                 text = snap.seatStatusDetail.ifBlank {
-                    if (snap.seatStatus == "pending") "Seat pending: ranking at window close…" else "Standby: you'll join if a seat opens"
+                    if (snap.seatStatus == "pending") "Head out now. Seat and payment eligibility pending." else "Standby: you'll join if a seat opens"
                 },
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
