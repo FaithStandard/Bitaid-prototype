@@ -164,6 +164,9 @@ elif [ -n "${RANKED_SEAT:-}" ]; then
   R3_ENV="BITAID_PUBKEY_FILE=m3logs/r3.pub"
   R3X="--accept-delay-ms 2000"
   CX="$CX --max-signers 2 --test-labor-pubkey-file m3logs/r3.pub"
+  # SEAT_CLASS=COUNT:MIN_BOND:MIN_LABOR adds a restricted seat class (§5.2): with 1:3000000:0 only
+  # r1 (4M) qualifies for the restricted seat and r3 (labor) takes the open seat
+  [ -n "${SEAT_CLASS:-}" ] && CX="$CX --seat-class $SEAT_CLASS"
 else
   R2X=""
   R3X="--bad-partial --accept-delay-ms 300"
