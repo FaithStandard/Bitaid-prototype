@@ -461,6 +461,16 @@ fn a_has_two_doors_and_the_door_used_is_public() {
     assert_eq!(door_of(&a, &wit(STALL_LEAF)), Some(Door::Fallback));
     assert_eq!(door_of(&a, &wit(funding_leaf::WITHDRAW)), None, "ordinary routes are not counted");
     assert_eq!(door_of(&a, &bitcoin::Witness::new()), None);
+    // an annex (last item starting 0x50) moves the revealed script one place earlier
+    let annexed = |leaf: usize| {
+        bitcoin::Witness::from_slice(&[vec![1u8; 64], a.scripts[leaf].to_bytes(), a.control(leaf).serialize(), vec![0x50, 7, 7]])
+    };
+    assert_eq!(door_of(&a, &annexed(PREFERRED_LEAF)), Some(Door::Preferred));
+    assert_eq!(door_of(&a, &annexed(STALL_LEAF)), Some(Door::Fallback));
+    assert_eq!(door_of(&a, &bitcoin::Witness::from_slice(&[vec![1u8; 64]])), None, "key path");
+    // a legacy A (four leaves, no preferred door) and the plain three-leaf funding output are never classified
+    let legacy = bitaid_core::outputs::funding(&secp, &xk(1), &xk(2), &xk(3), 900_000);
+    assert_eq!(door_of(&legacy, &wit(STALL_LEAF)), None);
     let other = funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), &xk(5), 900_000, &committee);
     assert_eq!(door_of(&a, &bitcoin::Witness::from_slice(&[vec![1u8; 64], other.scripts[PREFERRED_LEAF].to_bytes(), other.control(PREFERRED_LEAF).serialize()])), None, "another key generation is not this A's door");
 }

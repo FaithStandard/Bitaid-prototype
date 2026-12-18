@@ -131,10 +131,19 @@ pub enum Door {
     Fallback,
 }
 
-/// Classify a confirmed spend of output A by its revealed script (BIP 341: the leaf script is the
-/// second-to-last witness item). `None` for any other route (ordinary leaves, unrelated spends).
+/// Classify a confirmed spend of output A by its revealed script (BIP 341). The leaf script is the
+/// second-to-last witness item, or third-to-last when an annex (a last item starting 0x50, with at
+/// least two items before it) is present. `None` for any other route (ordinary leaves, recovery,
+/// unrelated spends), for a key-path or malformed witness, and for an A without the two doors (legacy
+/// layout): the caller dispatches by the registered output type and version first.
 pub fn door_of(a: &ScriptTree, witness: &bitcoin::Witness) -> Option<Door> {
-    let n = witness.len();
+    if a.scripts.len() <= PREFERRED_LEAF {
+        return None; // not a two-door A
+    }
+    let mut n = witness.len();
+    if n >= 3 && witness.last().is_some_and(|l| l.first() == Some(&0x50)) {
+        n -= 1; // drop the annex
+    }
     if n < 2 {
         return None;
     }
