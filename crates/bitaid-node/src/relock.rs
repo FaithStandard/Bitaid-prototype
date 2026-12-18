@@ -896,7 +896,7 @@ fn verify_pending_forfeitures_moved(
             active_holders.push(wire::xonly(h).ok_or("invalid holder key in relock")?);
         }
         let (_, digest) = new_bond
-            .entry_seizure(new_oracle, &active_holders)
+            .entry_seizure(new_oracle, None, &active_holders)
             .ok_or("could not build moved entry_seizure holding_tree")?;
         if !new_bond.verify_forfeit_sig(&digest, sig) {
             return Err("invalid moved entry_seizure signature on new bond".into());
@@ -1748,7 +1748,7 @@ pub fn prepare_relock_request_with_signers(
     let entry_seizure = if is_entry {
         let hx: Vec<XOnlyPublicKey> = reg_holders.iter().filter_map(|h| wire::xonly(h)).collect();
         let (_, digest) = new_bond
-            .entry_seizure(&new_oracle, &hx)
+            .entry_seizure(&new_oracle, None, &hx)
             .ok_or("cannot build entry_seizure for new bond")?;
         Some(sign_policy_digest(&new_bond, new_scoped_sks, &digest)?)
     } else {

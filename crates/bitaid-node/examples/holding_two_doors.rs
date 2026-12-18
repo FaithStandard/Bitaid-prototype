@@ -5,7 +5,7 @@
 //!   BITAID_RPC=http://u:p@127.0.0.1:18543 BITAID_WALLET=w cargo run --example holding_two_doors
 use bitaid_core::oracle::{random_scalar, sign_bip340};
 use bitaid_core::txbuild;
-use bitaid_node::arb::{holding_tree, holding_tree_with, HOLDING_PREFERRED_LEAF, HOLD_RETURN};
+use bitaid_node::arb::{holding_preferred_digest, holding_preferred_witness, holding_tree, holding_tree_with, HOLDING_PREFERRED_LEAF, HOLD_RETURN};
 use bitaid_node::chain::Rpc;
 use bitaid_node::node::xo;
 use bitcoin::consensus::encode::serialize_hex;
@@ -74,7 +74,10 @@ fn main() {
     check("Preferred door: the ordinary key alone is refused", send(&tx).is_err(), String::new());
     tx.input[0].witness = wit(vec![sign_bip340(&random_scalar(), &dp).to_vec()], HOLDING_PREFERRED_LEAF);
     check("Preferred door: another key generation is refused", send(&tx).is_err(), String::new());
-    tx.input[0].witness = wit(vec![sign_bip340(&preferred, &dp).to_vec()], HOLDING_PREFERRED_LEAF);
+    // the node's helpers build the same digest and witness
+    let dh = holding_preferred_digest(&xo(&ordinary), &xo(&preferred), &holders, &xo(&cold), &tx, value).unwrap();
+    check("Node helper: preferred-door digest matches", dh == dp, String::new());
+    holding_preferred_witness(&xo(&ordinary), &xo(&preferred), &holders, &xo(&cold), &mut tx, &sign_bip340(&preferred, &dh)).unwrap();
     let r = send(&tx);
     check("Preferred door: the preferred key alone moves the held bond", r.is_ok(), format!("{:?}", r.err()));
     rpc.mine(1).unwrap();

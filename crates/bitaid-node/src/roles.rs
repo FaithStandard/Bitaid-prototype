@@ -9396,7 +9396,7 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
                     .map(|(osig, a2, signers)| (osig, a2, signers, arch))
             })
             .and_then(|(osig, _, signers, arch)| {
-                arb::holding_witness(&oxo, &holders, &b.cold, &mut mv, &osig, &arch)
+                arb::holding_witness(&oxo, None, &holders, &b.cold, &mut mv, &osig, &arch)
                     .ok_or("move witness incomplete")?;
                 n.rpc.package(&mv).map(|t| (t, signers))
             });
@@ -9854,7 +9854,7 @@ fn arbitrator(mut n: Node) -> i32 {
     let bh = n.rpc.block_hash(n.rpc.height()).unwrap_or_default();
     let holders = arb::holding_committee(&archs, &bh);
     let hx: Vec<bitcoin::XOnlyPublicKey> = holders.iter().filter_map(|h| wire::xonly(h)).collect();
-    let Some((_, ed)) = entry.entry_seizure(&wire::xonly(&okey).unwrap(), &hx) else {
+    let Some((_, ed)) = entry.entry_seizure(&wire::xonly(&okey).unwrap(), None, &hx) else {
         n.log("no archivist to hold entry-bond seizures: not registered");
         return 1;
     };

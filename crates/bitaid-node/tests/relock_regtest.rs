@@ -1375,7 +1375,7 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
     );
     let holders = vec![h32(&arch)];
     let hx = vec![xo(&arch)];
-    let (_, ed) = entry_bond.entry_seizure(&xo(&oracle1), &hx).unwrap();
+    let (_, ed) = entry_bond.entry_seizure(&xo(&oracle1), None, &hx).unwrap();
     let mut history = vec![
         env_at(&arch, h_reg, Msg::Announce { role: "archivist".into(), key: h32(&arch), url: "http://127.0.0.1:7481".into() }),
         env_at(&arb_id, h_reg, Msg::SeatOffer {
@@ -1456,7 +1456,7 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
         desc_rot.fallback_height,
         p2tr_spk(&arb_id),
     );
-    let (mut es_tx, es_d) = new_entry.entry_seizure(&xo(&oracle2), &hx).unwrap();
+    let (mut es_tx, es_d) = new_entry.entry_seizure(&xo(&oracle2), None, &hx).unwrap();
     let es_sig_hex = match &history.iter().find(|e| matches!(e.msg, Msg::RelockRequest { .. })).unwrap().msg {
         Msg::RelockRequest { entry_seizure: Some(s), .. } => s.clone(),
         _ => unreachable!(),
@@ -1465,9 +1465,9 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
     let es_txid = rt.rpc.package(&es_tx).expect("broadcast moved entry_seizure into holding_tree(oracle2)");
     rt.mine(1);
     let seize_spk = p2tr_spk(&arch);
-    let (mut mv_tx, mv_d) = arb::holding_move(&xo(&oracle2), &hx, &xo(&cold), &es_tx, val, &seize_spk, None).unwrap();
+    let (mut mv_tx, mv_d) = arb::holding_move(&xo(&oracle2), None, &hx, &xo(&cold), &es_tx, val, &seize_spk, None).unwrap();
     let arch_sigs = HashMap::from([(xo(&arch), schnorr_sign(&arch, &mv_d).to_vec())]);
-    arb::holding_witness(&xo(&oracle2), &hx, &xo(&cold), &mut mv_tx, &schnorr_sign(&oracle2, &mv_d), &arch_sigs).unwrap();
+    arb::holding_witness(&xo(&oracle2), None, &hx, &xo(&cold), &mut mv_tx, &schnorr_sign(&oracle2, &mv_d), &arch_sigs).unwrap();
     let mv_txid = rt.rpc.package(&mv_tx).expect("move seized entry bond out of holding_tree");
     rt.mine(1);
     assert!(rt.rpc.tx_height(&es_txid.to_string()).is_some());

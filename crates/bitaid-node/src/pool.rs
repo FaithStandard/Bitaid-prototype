@@ -35,6 +35,9 @@ pub struct PoolView {
     pub public: PoolPublic,
     /// the co-signing key: the one in funding and bond scripts, signs transactions only
     pub cosign: PoolPublic,
+    /// the preferred co-signing key (B.1 two doors): a separate key generation at ⌈3N/4⌉ of the pool,
+    /// signs only the two-door distributions; `None` for a pool set up without it
+    pub preferred: Option<PoolPublic>,
     pub batch: BatchPublic,
 }
 
@@ -46,6 +49,14 @@ impl PoolView {
     /// The attestation key (x-only, hex).
     pub fn attest_hex(&self) -> String {
         hex::encode(self.public.xonly())
+    }
+    /// The preferred co-signing key (x-only, hex), if the pool has one.
+    pub fn preferred_hex(&self) -> Option<String> {
+        self.preferred.as_ref().map(|p| hex::encode(p.xonly()))
+    }
+    /// The preferred key's threshold, as its key generation recorded it.
+    pub fn preferred_threshold(&self) -> Option<usize> {
+        self.preferred.as_ref().and_then(|p| p.public.min_signers()).map(|t| t as usize)
     }
     /// Both keys, as a registration names the pool.
     pub fn pool_id(&self) -> String {
@@ -179,6 +190,21 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
             frost::keys::PublicKeyPackage::deserialize(&hex::decode(first.split('|').nth(i)?).ok()?).ok()
         };
         let (public, cosign) = (pk(1)?, pk(2)?);
+        // "key|attest|cosign|ids" or, with the preferred key, "key|attest|cosign|preferred|ids"
+        let preferred = if first.split('|').count() == 5 {
+            let p = pk(3)?;
+            let want = bitaid_core::stall::preferred_threshold(members.len());
+            if p.min_signers() != Some(want as u16) || p.verifying_key() == cosign.verifying_key() {
+                n.log(&format!(
+                    "pool setup: preferred key threshold {:?} is not ⌈3N/4⌉ = {want}, or reuses the co-signing key; not using this pool",
+                    p.min_signers()
+                ));
+                return None;
+            }
+            Some(PoolPublic { public: p })
+        } else {
+            None
+        };
         let batch = nonces::public_view(&members, &by_dealer, &q);
         let t = t as usize;
         return Some(PoolView {
@@ -188,6 +214,7 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
             ids,
             public: PoolPublic { public },
             cosign: PoolPublic { public: cosign },
+            preferred,
             batch,
         });
     }
@@ -212,6 +239,8 @@ pub struct Member {
     pub key: MemberKey,
     /// co-signing share
     pub cosign_key: MemberKey,
+    /// preferred co-signing share (⌈3N/4⌉), when the pool was set up with two doors
+    pub preferred_key: Option<MemberKey>,
     pub batch: Batch,
     pub view: PoolView,
     /// this member's setup announcements (hello, nonce commitments, ready), sent again from time to
@@ -336,9 +365,19 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     // nonces, the other only co-signs transactions with fresh nonces. One key doing both would let
     // a party steering many cases combine attestations into a co-signature (ROS); forgeries under
     // the attestation key sign nothing that spends.
-    let key = dkg(n, &name, me, &cfg, &members, &hellos, "")?;
-    let cosign_key = dkg(n, &name, me, &cfg, &members, &hellos, "cosign")?;
+    let key = dkg(n, &name, me, &cfg, &members, &hellos, "", cfg.t)?;
+    let cosign_key = dkg(n, &name, me, &cfg, &members, &hellos, "cosign", cfg.t)?;
     n.log(&format!("pool keys: attestation {}, co-signing {}", hex::encode(key.xonly()), hex::encode(cosign_key.xonly())));
+    // ---- the preferred co-signing key (B.1 two doors), its own key generation at ⌈3N/4⌉ of the
+    // members present; off unless BITAID_TWO_DOORS=1 (activation stays off)
+    let preferred_key = if two_doors_enabled() {
+        let tp = bitaid_core::stall::preferred_threshold(members.len()) as u16;
+        let k = dkg(n, &name, me, &cfg, &members, &hellos, "preferred", tp)?;
+        n.log(&format!("pool keys: preferred {} at {tp} of {}", hex::encode(k.xonly()), members.len()));
+        Some(k)
+    } else {
+        None
+    };
     let keys = n.keys;
     let ids = hellos.clone();
     let idx = |m: u16| wire::xonly(&hellos[&m]).unwrap();
@@ -523,15 +562,21 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
         ));
     }
     let batch = nonces::finish(me, &members, &commits, &received, &qualified);
-    let public_hex = format!(
+    let mut public_hex = format!(
         "{}|{}",
         hex::encode(key.public.serialize().unwrap()),
         hex::encode(cosign_key.public.serialize().unwrap())
     );
+    let mut key_hex = format!("{}{}", hex::encode(key.xonly()), hex::encode(cosign_key.xonly()));
+    if let Some(p) = &preferred_key {
+        public_hex.push('|');
+        public_hex.push_str(&hex::encode(p.public.serialize().unwrap()));
+        key_hex.push_str(&hex::encode(p.xonly()));
+    }
     let ready_msg = Msg::PoolReady {
         pool: name.clone(),
         member: me,
-        key: format!("{}{}", hex::encode(key.xonly()), hex::encode(cosign_key.xonly())),
+        key: key_hex,
         public: public_hex,
         members: members.clone(),
         qualified: qualified.iter().copied().collect(),
@@ -549,19 +594,27 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
         ids: hellos.clone(),
         public: key.pool(),
         cosign: cosign_key.pool(),
+        preferred: preferred_key.as_ref().map(|k| k.pool()),
         batch: batch.public(),
     };
     Ok(Member {
         cfg,
         key,
         cosign_key,
+        preferred_key,
         batch,
         view,
         announced: vec![hello_msg, commit_msg, ready_msg],
     })
 }
 
-/// One FROST key generation among the members (`purpose` keeps two runs apart).
+/// Whether pools are set up with the preferred co-signing key (B.1 two doors). Off by default.
+pub fn two_doors_enabled() -> bool {
+    crate::config::var("BITAID_TWO_DOORS").is_ok_and(|v| v == "1")
+}
+
+/// One FROST key generation among the members (`purpose` keeps the runs apart) at threshold `t`.
+#[allow(clippy::too_many_arguments)]
 fn dkg(
     n: &mut Node,
     name: &str,
@@ -570,12 +623,13 @@ fn dkg(
     members: &[u16],
     hellos: &BTreeMap<u16, wire::Hex32>,
     purpose: &str,
+    t: u16,
 ) -> Result<MemberKey, String> {
     let idx = |m: u16| wire::xonly(&hellos[&m]).unwrap();
     let name = &name.to_string();
     let mut rng = rand::thread_rng();
     let (s1, p1) =
-        frost::keys::dkg::part1(conv::id(me), cfg.n, cfg.t, &mut rng).map_err(|e| e.to_string())?;
+        frost::keys::dkg::part1(conv::id(me), cfg.n, t, &mut rng).map_err(|e| e.to_string())?;
     send_pool(
         n,
         name,

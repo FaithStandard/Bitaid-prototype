@@ -483,6 +483,7 @@ pub fn holding_committee(archivists: &[String], block_hash: &str) -> Vec<String>
 #[allow(clippy::too_many_arguments)]
 pub fn holding_move(
     oracle: &XOnlyPublicKey,
+    preferred: Option<&XOnlyPublicKey>,
     holders: &[XOnlyPublicKey],
     cold: &XOnlyPublicKey,
     seized: &Transaction,
@@ -490,7 +491,7 @@ pub fn holding_move(
     seizure: &ScriptBuf,
     keep: Option<(u64, ScriptBuf)>,
 ) -> Option<(Transaction, [u8; 32])> {
-    let (t, _) = holding_tree(oracle, holders, cold)?;
+    let (t, _) = holding_tree_with(oracle, preferred, holders, cold)?;
     // what the case is owed to its seizure output; any remainder back under the bond's script
     let outs = match keep {
         // a remainder too small to relay goes with the seizure; a due too small to relay is not
@@ -519,13 +520,14 @@ pub fn holding_move(
 /// Completes the move with the oracle's co-signature and a majority of the committee's signatures.
 pub fn holding_witness(
     oracle: &XOnlyPublicKey,
+    preferred: Option<&XOnlyPublicKey>,
     holders: &[XOnlyPublicKey],
     cold: &XOnlyPublicKey,
     tx: &mut Transaction,
     osig: &[u8; 64],
     arch: &HashMap<XOnlyPublicKey, Vec<u8>>,
 ) -> Option<()> {
-    let (t, pol) = holding_tree(oracle, holders, cold)?;
+    let (t, pol) = holding_tree_with(oracle, preferred, holders, cold)?;
     let mut items: Vec<Vec<u8>> = vec![osig.to_vec()];
     if pol.devices.len() == 1 {
         items.push(arch.get(&pol.devices[0])?.clone());
@@ -547,6 +549,38 @@ pub fn holding_witness(
     items.push(t.scripts[0].to_bytes());
     items.push(t.control(0).serialize());
     tx.input[0].witness = Witness::from_slice(&items);
+    Some(())
+}
+
+/// The sighash of a holding move on the preferred door (leaf 2).
+pub fn holding_preferred_digest(
+    oracle: &XOnlyPublicKey,
+    preferred: &XOnlyPublicKey,
+    holders: &[XOnlyPublicKey],
+    cold: &XOnlyPublicKey,
+    tx: &Transaction,
+    value: u64,
+) -> Option<[u8; 32]> {
+    let (t, _) = holding_tree_with(oracle, Some(preferred), holders, cold)?;
+    let prev = [txbuild::txout(value, t.script_pubkey())];
+    Some(txbuild::scriptspend_digest(tx, 0, &prev, &t.scripts[HOLDING_PREFERRED_LEAF]))
+}
+
+/// Completes a holding move on the preferred door: the pool's preferred key alone (B.1 two doors).
+pub fn holding_preferred_witness(
+    oracle: &XOnlyPublicKey,
+    preferred: &XOnlyPublicKey,
+    holders: &[XOnlyPublicKey],
+    cold: &XOnlyPublicKey,
+    tx: &mut Transaction,
+    psig: &[u8; 64],
+) -> Option<()> {
+    let (t, _) = holding_tree_with(oracle, Some(preferred), holders, cold)?;
+    tx.input[0].witness = bitcoin::Witness::from_slice(&[
+        psig.to_vec(),
+        t.scripts[HOLDING_PREFERRED_LEAF].to_bytes(),
+        t.control(HOLDING_PREFERRED_LEAF).serialize(),
+    ]);
     Some(())
 }
 
@@ -770,9 +804,10 @@ impl Bond {
     pub fn entry_seizure(
         &self,
         oracle: &XOnlyPublicKey,
+        preferred: Option<&XOnlyPublicKey>,
         holders: &[XOnlyPublicKey],
     ) -> Option<(Transaction, [u8; 32])> {
-        let (t, _) = holding_tree(oracle, holders, &self.cold)?;
+        let (t, _) = holding_tree_with(oracle, preferred, holders, &self.cold)?;
         Some(self.penalty_tx(oracle, self.value, &t.script_pubkey()))
     }
     /// A unit's release (§10.2): the whole output back under the bond's script, signed by the cold
@@ -1475,7 +1510,7 @@ impl Replay {
                 }) else {
                     continue;
                 };
-                let Some((_, d)) = b.entry_seizure(&oracle, &holders) else {
+                let Some((_, d)) = b.entry_seizure(&oracle, None, &holders) else {
                     continue;
                 };
                 if b.op.to_string() == *stake
@@ -2808,10 +2843,10 @@ impl Replay {
             .filter_map(|(w, part)| {
                 let (b, pre, holders) = self.entries.get(&w)?.clone();
                 let bo = self.bond_oracle(&b.op);
-                let (tx, d) = b.entry_seizure(&bo, &holders)?;
+                let (tx, d) = b.entry_seizure(&bo, None, &holders)?;
                 let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
                 let (mv, d2) =
-                    holding_move(&bo, &holders, &b.cold, &tx, b.value, &spk, keep)?;
+                    holding_move(&bo, None, &holders, &b.cold, &tx, b.value, &spk, keep)?;
                 let paid = part.map(|p| p.min(b.value)).unwrap_or(b.value);
                 Some((w, b, pre, tx, d, mv, d2, paid, holders))
             })
@@ -3199,7 +3234,7 @@ impl Replay {
                     if Some(cand_b.op) == primary_op {
                         continue;
                     }
-                    if let Some((tx, d)) = cand_b.entry_seizure(cand_oracle, cand_holders) {
+                    if let Some((tx, d)) = cand_b.entry_seizure(cand_oracle, None, cand_holders) {
                         out.push((
                             tx.compute_txid(),
                             0,

@@ -1090,7 +1090,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         .iter()
         .map(|d| hex::encode(schnorr_sign(&arb1_sc, d)))
         .collect();
-    let (es_tx, es_d) = arb1_entry_bond.entry_seizure(&xo(&oracle), &[xo(&arch)]).unwrap();
+    let (es_tx, es_d) = arb1_entry_bond.entry_seizure(&xo(&oracle), None, &[xo(&arch)]).unwrap();
     let _ = es_tx;
     let entry_pre = hex::encode(schnorr_sign(&arb1_sc, &es_d));
 
@@ -1221,8 +1221,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     // Move seized entry bond from holding_tree into case seizure_spk on regtest
     let osig2 = schnorr_sign(&oracle, &d2);
     let arch_sig2 = schnorr_sign(&arch, &d2).to_vec();
-    arb::holding_witness(
-        &xo(&oracle),
+    arb::holding_witness(&xo(&oracle), None,
         &[xo(&arch)],
         &xo(&arb1_c),
         &mut mv_tx,
@@ -1244,7 +1243,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         let bop = rt.rpc.fund(&bond(&secp, &xo(&rk), &xo(&rk), &xo(&oracle), tip + 20_000).script_pubkey(), entry_val).unwrap();
         let h_reg = rt.mine(1);
         let rbond = Bond::single(bop, entry_val, xo(&rk), xo(&rk), tip + 20_000, p2tr_spk(&rk));
-        let (etx, ed) = rbond.entry_seizure(&xo(&oracle), &[xo(&arch)]).unwrap();
+        let (etx, ed) = rbond.entry_seizure(&xo(&oracle), None, &[xo(&arch)]).unwrap();
         let _ = etx;
         rev_hist.push(env_at(&rk, h_reg, Msg::SeatOffer {
             case_id: arb::registry_case(),
