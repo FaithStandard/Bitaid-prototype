@@ -388,7 +388,45 @@ fn terminal_log_is_durable_idempotent_and_refuses_a_conflicting_path() {
     for v in 0..8 {
         assert_eq!(log.get(&c, v).unwrap(), Some(incident.clone()), "version {v} kept");
     }
-    log.authorize(&a, 1, incident).unwrap(); // a re-locked version is separate
-    assert!(!path.with_extension("lock").exists(), "lock released");
+    log.authorize(&a, 1, incident.clone()).unwrap(); // a re-locked version is separate
+
+    // forced termination while holding the lock: another process takes the OS lock on the sidecar
+    // and is killed with SIGKILL; the OS releases it, the log reopens and still refuses a conflict
+    let lp = log.lock_path();
+    assert!(lp.exists(), "stable sidecar, never deleted");
+    // the shell opens the sidecar on fd 9, takes the lock, then execs sleep: the killed pid holds it
+    let mut holder = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("exec 9<>\"$1\"; flock -x 9; exec sleep 60")
+        .arg("sh")
+        .arg(&lp)
+        .spawn()
+        .expect("sh and flock(1) available");
+    // wait until the holder actually has the lock
+    let probe = std::fs::OpenOptions::new().read(true).write(true).open(&lp).unwrap();
+    let mut held = false;
+    for _ in 0..200 {
+        match probe.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                held = true;
+                break;
+            }
+            Ok(()) => {
+                probe.unlock().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(held, "holder took the lock");
+    let busy = TerminalLog::open(&path).unwrap().authorize(&op(12), 0, incident.clone());
+    assert!(busy.unwrap_err().contains("locked by another writer"), "a live lock is never broken");
+    holder.kill().unwrap(); // SIGKILL: no cleanup runs in the holder
+    holder.wait().unwrap();
+    let after = TerminalLog::open(&path).unwrap();
+    let e = after.authorize(&b, 0, Terminal::Stall { plan: plan.clone() }).unwrap_err();
+    assert!(e.contains("already"), "{e}");
+    after.authorize(&op(12), 0, incident).unwrap();
+    assert!(lp.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

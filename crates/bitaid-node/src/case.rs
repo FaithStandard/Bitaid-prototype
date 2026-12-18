@@ -1191,72 +1191,212 @@ pub fn open_signed_accept(a: &Alerted, who: &str, raw: &[u8]) -> Option<AcceptIn
     AcceptInfo::from_event(&e.msg, &signed_accept_hash(raw))
 }
 
-/// Digest of the final stall transcript both groups replay: the case, the latest caller-signed
-/// roster (raw bytes, or none if no roster was ever issued) and the omission notices it binds
-/// (sorted). Members attesting expiry must agree on it.
-pub fn stall_transcript_digest(case_hex: &str, latest_roster_raw: Option<&[u8]>, bound_notices: &[String]) -> [u8; 32] {
-    use bitcoin::hashes::Hash as _;
-    let mut b = Vec::new();
-    b.extend_from_slice(&(case_hex.len() as u32).to_le_bytes());
-    b.extend_from_slice(case_hex.as_bytes());
-    match latest_roster_raw {
-        Some(r) => {
-            b.push(1);
-            b.extend_from_slice(&bitcoin::hashes::sha256::Hash::hash(r).to_byte_array());
+/// The reconciled decision record both stall groups must agree on before any expiry vote or
+/// signature: everything needed to reconstruct the winners and the payout, committed directly.
+/// Vectors are normalized (sorted where order carries no meaning) before hashing; the roster chain
+/// and the winners keep their order. Two views that differ in any accept, witness cut, release,
+/// roster, correction, ranking input, winner, destination or amount hash differently, including two
+/// views with no caller roster at all.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StallDecision {
+    pub case_hex: String,
+    pub funding_a: String,
+    pub version: u32,
+    pub deadline_secs: u32,
+    pub corrections: u8,
+    pub commission_sats: u64,
+    /// Canonical signed hashes of the verified, eligible-at-intake accepts.
+    pub accept_hashes: Vec<String>,
+    /// Hashes of the signed AcceptWitness records used (direct and embedded), i.e. both receipt cuts.
+    pub witness_records: Vec<String>,
+    /// Released responder keys.
+    pub releases: Vec<String>,
+    /// sha256 of each caller-signed roster, in issue order (empty: no roster was ever issued).
+    pub roster_chain: Vec<String>,
+    /// Correction evidence: bound RosterOmission digests.
+    pub corrections_bound: Vec<String>,
+    /// Digest of the ranking inputs (standings snapshot) the replay used.
+    pub ranking_snapshot: String,
+    /// Reconstructed winners in seat order with their payout destinations.
+    pub winners: Vec<(String, String)>,
+    /// `bitaid_core::stall::StallPlan::digest` of the exact distribution.
+    pub plan: String,
+}
+
+impl StallDecision {
+    pub fn digest(&self) -> [u8; 32] {
+        let mut c = self.clone();
+        for v in [&mut c.accept_hashes, &mut c.witness_records, &mut c.releases, &mut c.corrections_bound] {
+            v.sort();
+            v.dedup();
         }
-        None => b.push(0),
+        bitaid_core::hashes::tagged("Bitaid/stall-decision/v1", &serde_json::to_vec(&c).expect("decision serializes"))
     }
-    let mut n: Vec<&String> = bound_notices.iter().collect();
-    n.sort();
-    n.dedup();
-    b.extend_from_slice(&(n.len() as u32).to_le_bytes());
-    for d in n {
-        b.extend_from_slice(d.as_bytes());
-    }
-    bitaid_core::hashes::tagged("Bitaid/stall-transcript/v1", &b)
 }
 
-/// A member may attest expiry only once its own clock has passed the start (its receipt of the first
-/// valid acceptance) plus the frozen duration. Neither early closure nor a reissue restarts it.
-pub fn may_attest_expiry(first_accept_seen_unix: u64, now_unix: u64, deadline_secs: u32) -> bool {
-    now_unix > first_accept_seen_unix.saturating_add(deadline_secs as u64)
+/// A member's local signing gate for `StallExpiry` (§3.6). Started on the member's first locally
+/// verified valid acceptance for the alert, on a monotonic clock: wall-clock jumps cannot reach it,
+/// and early closure, corrections or message order never reset it. After a restart without
+/// trustworthy elapsed time the member waits the full interval again from recovery.
+#[derive(Clone, Debug)]
+pub struct ExpiryTimer {
+    start_accept: String,
+    started: std::time::Instant,
 }
 
-/// Replayable evidence of roster-deadline expiry: a majority of distinct pool members signed
-/// `StallExpiry` for this case with exactly this start, duration and final transcript. Outsiders and
-/// mismatching attestations count for nothing; duplicates count once. Missing evidence is pending,
-/// never expiry. Returns the number of attesting members.
+/// What survives a restart: the start evidence, never an elapsed time.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedExpiryTimer {
+    pub start_accept: String,
+}
+
+impl ExpiryTimer {
+    /// Start on the first verified acceptance. Later acceptances do not move the start.
+    pub fn start(start_accept: &str, now: std::time::Instant) -> Self {
+        Self { start_accept: start_accept.to_string(), started: now }
+    }
+    pub fn persist(&self) -> PersistedExpiryTimer {
+        PersistedExpiryTimer { start_accept: self.start_accept.clone() }
+    }
+    /// After a restart: the full interval runs again from recovery.
+    pub fn recover(p: &PersistedExpiryTimer, now: std::time::Instant) -> Self {
+        Self { start_accept: p.start_accept.clone(), started: now }
+    }
+    pub fn start_accept(&self) -> &str {
+        &self.start_accept
+    }
+    pub fn elapsed(&self, now: std::time::Instant, deadline_secs: u32) -> bool {
+        now.saturating_duration_since(self.started) > std::time::Duration::from_secs(deadline_secs as u64)
+    }
+    /// The vote this member may sign now, or `None` while its own interval has not elapsed.
+    pub fn vote(&self, now: std::time::Instant, d: &StallDecision) -> Option<Msg> {
+        self.elapsed(now, d.deadline_secs).then(|| Msg::StallExpiry {
+            case_id: d.case_hex.clone(),
+            funding_a: d.funding_a.clone(),
+            version: d.version,
+            start_accept: self.start_accept.clone(),
+            deadline_secs: d.deadline_secs,
+            decision: hex::encode(d.digest()),
+        })
+    }
+}
+
+/// Why expiry is not (yet) established.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpiryError {
+    /// Fewer than a strict majority of the designated pool voted on this record. Pending.
+    Pending(String),
+    /// Votes reference start accepts the verifier does not hold: fetch them before counting.
+    Incomplete { fetch: Vec<String> },
+}
+
+/// Expiry evidence: a strict majority of the full designated pool signed `StallExpiry` on the same
+/// alert, A and version, frozen duration and reconciled decision record. Each vote's own start
+/// accept must be an original signed accept for this alert (`accepts_by_hash`, keyed by canonical
+/// hash) that is in the record's verified accept set. Members need not agree on their start. Each
+/// member counts once. Votes for another record stay pending until reconciled; expiry never
+/// overrides an accepted roster or an existing terminal authorization (those are checked by
+/// `resolve` and the terminal log).
 pub fn verify_stall_expiry(
-    case_hex: &str,
-    raws: &[Vec<u8>],
+    a: &Alerted,
+    d: &StallDecision,
+    votes: &[Vec<u8>],
     pool_members: &[String],
-    first_accept: &str,
-    deadline_secs: u32,
-    transcript: &[u8; 32],
-) -> Result<usize, String> {
-    use std::collections::HashSet;
+    accepts_by_hash: &std::collections::HashMap<String, Vec<u8>>,
+) -> Result<usize, ExpiryError> {
+    use std::collections::{BTreeSet, HashSet};
     let pool: HashSet<&str> = pool_members.iter().map(String::as_str).collect();
     if pool.is_empty() {
-        return Err("empty pool".into());
+        return Err(ExpiryError::Pending("empty pool".into()));
     }
-    let want = hex::encode(transcript);
-    let mut members: HashSet<String> = HashSet::new();
-    for raw in raws {
+    if d.case_hex != a.case_hex {
+        return Err(ExpiryError::Pending("decision record is for another case".into()));
+    }
+    let want = hex::encode(d.digest());
+    let in_record: HashSet<&str> = d.accept_hashes.iter().map(String::as_str).collect();
+    let mut members: BTreeSet<String> = BTreeSet::new();
+    let mut fetch: BTreeSet<String> = BTreeSet::new();
+    for raw in votes {
         let Ok(e) = wire::verify(raw) else { continue };
         if !pool.contains(e.sender.as_str()) {
             continue;
         }
-        if let Msg::StallExpiry { case_id, first_accept: fa, deadline_secs: d, transcript: t } = &e.msg {
-            if case_id == case_hex && fa == first_accept && *d == deadline_secs && *t == want {
-                members.insert(e.sender.clone());
-            }
+        let Msg::StallExpiry { case_id, funding_a, version, start_accept, deadline_secs, decision } = &e.msg else {
+            continue;
+        };
+        if *case_id != a.case_hex
+            || *funding_a != d.funding_a
+            || *version != d.version
+            || *deadline_secs != d.deadline_secs
+            || *decision != want
+        {
+            continue;
+        }
+        if !in_record.contains(start_accept.as_str()) {
+            continue; // the start must be a verified, eligible accept of this record
+        }
+        let Some(acc_raw) = accepts_by_hash.get(start_accept) else {
+            fetch.insert(start_accept.clone());
+            continue;
+        };
+        let ok = signed_accept_hash(acc_raw) == *start_accept
+            && wire::verify(acc_raw).ok().is_some_and(|ae| {
+                matches!(&ae.msg, Msg::Accept { case_id, .. } if *case_id == a.case_hex)
+                    && open_signed_accept(a, &ae.sender, acc_raw).is_some()
+            });
+        if ok {
+            members.insert(e.sender.clone());
         }
     }
     let majority = pool.len() / 2 + 1;
-    if members.len() < majority {
-        return Err(format!("deadline expiry attested by {} of {} pool members, {majority} needed", members.len(), pool.len()));
+    if members.len() >= majority {
+        return Ok(members.len());
     }
-    Ok(members.len())
+    if !fetch.is_empty() {
+        return Err(ExpiryError::Incomplete { fetch: fetch.into_iter().collect() });
+    }
+    Err(ExpiryError::Pending(format!(
+        "expiry voted by {} of {} pool members on this record, {majority} needed",
+        members.len(),
+        pool.len()
+    )))
+}
+
+/// Direct witness votes for a roster's set version, deterministic in arrival order (see
+/// `verify_active_stall`). Members whose signed records conflict are left out.
+pub fn direct_witness_votes(
+    a: &Alerted,
+    roster: &Rostered,
+    raws: &[Vec<u8>],
+    pool_members: &[String],
+) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    let embedded = parse_embedded_witness_lists(&a.case_hex, roster.set_version, pool_members, &roster.witness_lists)
+        .unwrap_or_default();
+    let mut records: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+    for raw in raws {
+        let Ok(w) = wire::verify(raw) else { continue };
+        let Msg::AcceptWitness { case_id, set_version, witnessed, .. } = w.msg else { continue };
+        if case_id != a.case_hex || set_version != roster.set_version || !pool_members.contains(&w.sender) {
+            continue;
+        }
+        let mut list = witnessed;
+        list.sort();
+        list.dedup();
+        records.entry(w.sender).or_default().insert(list);
+    }
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    for (member, lists) in records {
+        if lists.len() != 1 {
+            continue; // two different signed lists from one member
+        }
+        let only: HashSet<String> = lists.into_iter().next().unwrap().into_iter().collect();
+        if embedded.get(&member).is_some_and(|e| *e != only) {
+            continue; // direct record conflicts with the one embedded in the roster
+        }
+        out.insert(member, only);
+    }
+    out
 }
 
 /// Everything the stall-proof replay needs besides the rosters and notices. Accepts and witness
@@ -1358,16 +1498,11 @@ pub fn verify_active_stall(
         .iter()
         .filter_map(|(pk, raw)| open_signed_accept(a, pk, raw).map(|i| (pk.clone(), i)))
         .collect();
-    // witness evidence from the original signed AcceptWitness envelopes for this set version
-    let mut witnesses: std::collections::HashMap<String, HashSet<String>> = std::collections::HashMap::new();
-    for raw in env.witnesses_raw {
-        let Ok(w) = wire::verify(raw) else { continue };
-        let Msg::AcceptWitness { case_id, set_version, witnessed, .. } = w.msg else { continue };
-        if case_id != a.case_hex || set_version != succ.set_version || !pool.contains(w.sender.as_str()) {
-            continue;
-        }
-        witnesses.entry(w.sender).or_insert_with(|| witnessed.into_iter().collect());
-    }
+    // witness evidence from the original signed AcceptWitness envelopes for this set version,
+    // independent of arrival order: identical records count once; a member with two different
+    // signed lists (directly, or a direct list differing from its list embedded in the successor)
+    // is in conflict and its direct vote is excluded until reconciled. The pool denominator stays full.
+    let witnesses = direct_witness_votes(a, &succ, env.witnesses_raw, env.pool_members);
 
     // key -> members with a bound, valid notice for it carrying exactly the replay's accept
     let mut delivered: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2184,55 +2319,6 @@ mod tests {
             seat_classes: vec![],
             stall: None,
         }
-    }
-
-    #[test]
-    fn stall_expiry_needs_a_pool_majority_on_the_same_start_duration_and_transcript() {
-        let pool: Vec<Keypair> = (60..65).map(kp).collect();
-        let members: Vec<String> = pool.iter().map(xo_hex).collect();
-        let case_hex = "cd".repeat(32);
-        let fa = "aa".repeat(32);
-        let roster = vec![1u8, 2, 3];
-        let tr = stall_transcript_digest(&case_hex, Some(&roster), &["n2".into(), "n1".into(), "n1".into()]);
-        assert_eq!(tr, stall_transcript_digest(&case_hex, Some(&roster), &["n1".into(), "n2".into()]), "order and duplicates free");
-        assert_ne!(tr, stall_transcript_digest(&case_hex, None, &["n1".into(), "n2".into()]), "no roster differs");
-        assert_ne!(tr, stall_transcript_digest(&case_hex, Some(&[9u8][..]), &["n1".into(), "n2".into()]), "another roster differs");
-        let att = |k: &Keypair, fa: &str, d: u32, t: &[u8; 32]| {
-            wire::sign(
-                k,
-                1_000,
-                Msg::StallExpiry { case_id: case_hex.clone(), first_accept: fa.into(), deadline_secs: d, transcript: hex::encode(t) },
-            )
-        };
-        let three: Vec<Vec<u8>> = (0..3).map(|i| att(&pool[i], &fa, 180, &tr)).collect();
-        assert_eq!(verify_stall_expiry(&case_hex, &three, &members, &fa, 180, &tr).unwrap(), 3);
-        // duplicates count once; two members are not a majority of five
-        let dup = vec![three[0].clone(), three[0].clone(), three[1].clone()];
-        assert!(verify_stall_expiry(&case_hex, &dup, &members, &fa, 180, &tr).unwrap_err().contains("2 of 5"));
-        // an outsider does not complete the quorum
-        let mut out = three[..2].to_vec();
-        out.push(att(&kp(99), &fa, 180, &tr));
-        assert!(verify_stall_expiry(&case_hex, &out, &members, &fa, 180, &tr).is_err());
-        // a different start, duration or transcript does not count toward this one
-        for odd in [att(&pool[2], &"bb".repeat(32), 180, &tr), att(&pool[2], &fa, 120, &tr), att(&pool[2], &fa, 180, &[0u8; 32])] {
-            let mut v = three[..2].to_vec();
-            v.push(odd);
-            assert!(verify_stall_expiry(&case_hex, &v, &members, &fa, 180, &tr).is_err());
-        }
-        // another case's attestations are ignored
-        let other: Vec<Vec<u8>> = (0..3)
-            .map(|i| {
-                wire::sign(
-                    &pool[i],
-                    1_000,
-                    Msg::StallExpiry { case_id: "ef".repeat(32), first_accept: fa.clone(), deadline_secs: 180, transcript: hex::encode(tr) },
-                )
-            })
-            .collect();
-        assert!(verify_stall_expiry(&case_hex, &other, &members, &fa, 180, &tr).is_err());
-        // each member's own clock: strictly after start + duration
-        assert!(!may_attest_expiry(1_000, 1_180, 180));
-        assert!(may_attest_expiry(1_000, 1_181, 180));
     }
 
     #[test]
@@ -3857,6 +3943,126 @@ mod tests {
             .map(|i| notice_raw(&m_kps[i], &prev_open, vec![xo_hex(&r1_id)], vec![]))
             .collect();
         assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &omit_r0(listed.iter().map(dig).collect()), &listed, &env), NO_DELIVERY));
+
+        // 3c. Witness records are order-free: identical records count once, conflicting ones are excluded.
+        let wsign = |k: &Keypair, list: Vec<String>| {
+            wire::sign(k, tip, Msg::AcceptWitness { case_id: alerted.case_hex.clone(), set_version: 0, witnessed: list, bar_hashes: None })
+        };
+        let full = vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)];
+        let r_any = open_caller_roster(&alerted, &succ_ok).unwrap();
+        let mut dupes = witness_raw.clone();
+        dupes.push(witness_raw[1].clone());
+        assert_eq!(direct_witness_votes(&alerted, &r_any, &dupes, &pool_members).len(), 3, "identical relays count once");
+        // member 2 also signed a list without r0: conflicting, excluded whatever the order
+        let mut conflicted = witness_raw.clone();
+        conflicted.push(wsign(&m_kps[2], vec![xo_hex(&r1_id), xo_hex(&r2_id)]));
+        let fwd = direct_witness_votes(&alerted, &r_any, &conflicted, &pool_members);
+        let mut rev_in = conflicted.clone();
+        rev_in.reverse();
+        let rev = direct_witness_votes(&alerted, &r_any, &rev_in, &pool_members);
+        assert_eq!(fwd, rev, "arrival order does not matter");
+        assert!(!fwd.contains_key(&pool_members[2]) && fwd.len() == 2, "conflicting member excluded");
+        let env_conf = StallReplay { witnesses_raw: &conflicted, ..env };
+        let env_conf_rev = StallReplay { witnesses_raw: &rev_in, ..env };
+        let p1 = verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_conf);
+        assert_eq!(p1, verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_conf_rev), "same proof result either order");
+        assert!(refused_for(p1, "replay accepts the successor"), "2 of 4 remaining witnesses: no majority, full denominator kept");
+        let _ = full;
+
+        // 3d. Expiry (§3.6): independent monotonic timers, per-member starts, one reconciled record.
+        let epool: Vec<Keypair> = (60..65).map(kp).collect();
+        let emembers: Vec<String> = epool.iter().map(xo_hex).collect();
+        let (ha, hb, hc) = (signed_accept_hash(&r0_a), signed_accept_hash(&r1_raw), signed_accept_hash(&r2_raw));
+        let by_hash: HashMap<String, Vec<u8>> =
+            [(ha.clone(), r0_a.clone()), (hb.clone(), r1_raw.clone()), (hc.clone(), r2_raw.clone())].into();
+        let decision = |winners: Vec<(String, String)>, roster_chain: Vec<String>| StallDecision {
+            case_hex: alerted.case_hex.clone(),
+            funding_a: format!("{}:0", "ab".repeat(32)),
+            version: 0,
+            deadline_secs: 180,
+            corrections: 2,
+            commission_sats: 0,
+            accept_hashes: vec![hc.clone(), ha.clone(), hb.clone()],
+            witness_records: witness_raw.iter().map(|r| signed_accept_hash(r)).collect(),
+            releases: vec![],
+            roster_chain,
+            corrections_bound: vec![],
+            ranking_snapshot: "00".repeat(32),
+            winners,
+            plan: "11".repeat(32),
+        };
+        let w_ab = vec![(xo_hex(&r0_id), "5120aa".to_string()), (xo_hex(&r1_id), "5120bb".to_string())];
+        let d = decision(w_ab.clone(), vec![]);
+        // no roster at all, but different winners or destinations: different records
+        assert_ne!(d.digest(), decision(vec![(xo_hex(&r0_id), "5120aa".into())], vec![]).digest());
+        assert_ne!(d.digest(), decision(vec![(xo_hex(&r0_id), "5120aa".into()), (xo_hex(&r1_id), "5120cc".into())], vec![]).digest());
+        let mut d_other_acc = d.clone();
+        d_other_acc.accept_hashes = vec![ha.clone(), hb.clone()];
+        assert_ne!(d.digest(), d_other_acc.digest(), "a different accept set is a different record");
+        let mut reordered = d.clone();
+        reordered.accept_hashes.reverse();
+        assert_eq!(d.digest(), reordered.digest(), "set fields are order-free");
+
+        // five members with first receipts A/B/C/A/B, all valid
+        let t0 = std::time::Instant::now();
+        let starts = [&ha, &hb, &hc, &ha, &hb];
+        let timers: Vec<ExpiryTimer> = (0..5)
+            .map(|i| ExpiryTimer::start(starts[i], t0 + std::time::Duration::from_secs(i as u64)))
+            .collect();
+        let at = |secs: u64| t0 + std::time::Duration::from_secs(secs);
+        let vote = |i: usize, now: std::time::Instant, d: &StallDecision| timers[i].vote(now, d).map(|m| wire::sign(&epool[i], tip, m));
+        // three elapsed votes on the shared record suffice, though their starts differ
+        let three: Vec<Vec<u8>> = (0..3).map(|i| vote(i, at(183), &d).unwrap()).collect();
+        assert_eq!(verify_stall_expiry(&alerted, &d, &three, &emembers, &by_hash), Ok(3));
+        // two elapsed plus an early one: the honest gate refuses to sign the third, so it stays pending
+        assert!(vote(4, at(183), &d).is_none(), "member 4 started at t0+4s: not elapsed at t0+183s");
+        let two = three[..2].to_vec();
+        assert!(matches!(verify_stall_expiry(&alerted, &d, &two, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        // votes on a different record do not combine with these
+        let d2 = decision(vec![(xo_hex(&r0_id), "5120aa".into())], vec![]);
+        let mut mixed = two.clone();
+        mixed.push(vote(2, at(183), &d2).unwrap());
+        assert!(matches!(verify_stall_expiry(&alerted, &d, &mixed, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        // a member counts once; an outsider never
+        let mut again = two.clone();
+        again.push(vote(0, at(190), &d).unwrap());
+        again.push(wire::sign(&kp(99), tip, timers[2].vote(at(190), &d).unwrap()));
+        assert!(matches!(verify_stall_expiry(&alerted, &d, &again, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        // missing start evidence: fetch before counting
+        let mut partial = by_hash.clone();
+        partial.remove(&hc);
+        assert_eq!(
+            verify_stall_expiry(&alerted, &d, &three, &emembers, &partial),
+            Err(ExpiryError::Incomplete { fetch: vec![hc.clone()] })
+        );
+        // a start that is not a verified accept of this record does not count
+        let stray = ExpiryTimer::start(&"ee".repeat(32), t0);
+        let mut strays = two.clone();
+        strays.push(wire::sign(&epool[2], tip, stray.vote(at(183), &d).unwrap()));
+        assert!(matches!(verify_stall_expiry(&alerted, &d, &strays, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        // another funding version is another vote
+        let mut d_v1 = d.clone();
+        d_v1.version = 1;
+        let mut wrong_v = two.clone();
+        wrong_v.push(vote(2, at(183), &d_v1).unwrap());
+        assert!(matches!(verify_stall_expiry(&alerted, &d, &wrong_v, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        // the gate is monotonic only (Instant): no wall-clock input exists to jump forward, and an
+        // Instant earlier than the start never counts as elapsed
+        assert!(!timers[0].elapsed(t0, 180) && !timers[1].elapsed(t0, 180));
+        assert!(!timers[0].elapsed(at(180), 180) && timers[0].elapsed(at(181), 180), "strictly after the full interval");
+        // restart: only the start evidence survives; the full interval runs again from recovery
+        let saved = serde_json::to_string(&timers[0].persist()).unwrap();
+        let back: PersistedExpiryTimer = serde_json::from_str(&saved).unwrap();
+        let recovered = ExpiryTimer::recover(&back, at(500));
+        assert_eq!(recovered.start_accept(), ha.as_str());
+        assert!(recovered.vote(at(600), &d).is_none(), "100 s after recovery: wait");
+        assert!(recovered.vote(at(681), &d).is_some(), "full interval after recovery");
+        // the record is for this case only
+        let mut d_case = d.clone();
+        d_case.case_hex = "12".repeat(32);
+        assert_ne!(d_case.case_hex, alerted.case_hex);
+        let r_case = verify_stall_expiry(&alerted, &d_case, &three, &emembers, &by_hash);
+        assert!(matches!(r_case, Err(ExpiryError::Pending(_))), "{r_case:?} case {}", alerted.case_hex);
 
         // 4. Provable signing fault proof: real bad partial passes, forged or mismatched view fails, SilentTimeout obeys silent_ok
         let sc = |k: &Keypair| musig2::secp::Scalar::from_slice(&k.secret_key().secret_bytes()).unwrap();

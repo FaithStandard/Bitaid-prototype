@@ -588,22 +588,20 @@ pub enum Terminal {
     Stall { plan: String },
 }
 
-/// Durable record of terminal authorizations. Every authorization takes an exclusive lock file,
-/// re-reads the record from disk, decides, and commits atomically (temp file, fsync, rename) before
-/// it returns; only then may signatures be released. So two handles, or two processes, cannot both
-/// approve incompatible decisions. Re-recording the same decision is idempotent (a restart replays
+/// Durable record of terminal authorizations. Every authorization takes an OS-held exclusive lock on
+/// a stable sidecar file (`<log>.lock`, never deleted; the OS releases the lock if the process dies),
+/// re-reads the record from disk, decides, and commits atomically (temp file, fsync, rename, fsync of
+/// the directory) before it returns; only then may signatures be released. So two handles, or two
+/// processes, cannot both approve incompatible decisions, and a crash never leaves it locked. A live
+/// lock is never broken on timeout. Re-recording the same decision is idempotent (a restart replays
 /// it); a conflicting path for the same funding version is refused.
 #[derive(Debug)]
 pub struct TerminalLog {
     path: std::path::PathBuf,
 }
 
-struct LockGuard(std::path::PathBuf);
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+/// Holds the OS lock; dropping the file (or the process dying) releases it.
+struct LockGuard(#[allow(dead_code)] std::fs::File);
 
 impl TerminalLog {
     pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
@@ -618,17 +616,26 @@ impl TerminalLog {
             Err(e) => Err(format!("terminal log: {e}")),
         }
     }
+    /// The sidecar lock file's path.
+    pub fn lock_path(&self) -> std::path::PathBuf {
+        self.path.with_extension("lock")
+    }
     fn lock(&self) -> Result<LockGuard, String> {
-        let lp = self.path.with_extension("lock");
-        for _ in 0..200 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lp) {
-                Ok(_) => return Ok(LockGuard(lp)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                Err(e) => return Err(format!("terminal log lock: {e}")),
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .map_err(|e| format!("terminal log lock: {e}"))?;
+        for _ in 0..500 {
+            match f.try_lock() {
+                Ok(()) => return Ok(LockGuard(f)),
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("terminal log lock: {e}")),
             }
         }
+        // never break a live lock: report and let the caller retry later
         Err("terminal log is locked by another writer".into())
     }
     fn key(funding_a: &OutPoint, version: u32) -> String {
@@ -651,9 +658,15 @@ impl TerminalLog {
         map.insert(k, t);
         let bytes = serde_json::to_vec_pretty(&map).expect("log serializes");
         let tmp = self.path.with_extension("tmp");
+        let dir = match self.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
         std::fs::write(&tmp, &bytes)
             .and_then(|_| std::fs::File::open(&tmp).and_then(|f| f.sync_all()))
             .and_then(|_| std::fs::rename(&tmp, &self.path))
+            // make the rename itself durable
+            .and_then(|_| std::fs::File::open(&dir).and_then(|d| d.sync_all()))
             .map_err(|e| format!("terminal log not written: {e}"))
     }
 }

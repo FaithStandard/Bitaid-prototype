@@ -722,18 +722,22 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         missing_witnesses: Vec<String>,
     },
-    /// Pool member attestation (§3.6 stall exit) that the roster deadline has expired by its own
-    /// clock, counted from its receipt of the first valid acceptance. A majority of distinct members
-    /// signing the same start, duration and final transcript is the replayable evidence both stall
-    /// groups require; no local timer or caller timestamp authorizes payment.
+    /// Pool member vote (§3.6 stall exit) that its own roster-deadline interval has fully elapsed,
+    /// measured by its monotonic timer from its first locally verified valid acceptance (`start_accept`,
+    /// a per-member fact: members need not agree on it). The vote is bound to the alert's A and
+    /// version, the frozen duration, and the reconciled decision record (`case::StallDecision`).
+    /// A strict majority of the designated pool on the same record is the expiry evidence.
     StallExpiry {
         case_id: Hex32,
-        /// Canonical signed hash of the first valid acceptance recorded for the alert (the start).
-        first_accept: Hex32,
+        /// A's outpoint ("txid:vout") and funding version this vote is for.
+        funding_a: String,
+        version: u32,
+        /// Canonical signed hash of the acceptance that started this member's timer.
+        start_accept: Hex32,
         /// The template's frozen `stall_deadline_secs`.
         deadline_secs: u32,
-        /// `case::stall_transcript_digest` of the final transcript this member holds.
-        transcript: Hex32,
+        /// `StallDecision::digest` of the reconciled decision record.
+        decision: Hex32,
     },
     /// Every signer, round 1: nonces for every message of the set (encrypted with the case key).
     SigNonces {
