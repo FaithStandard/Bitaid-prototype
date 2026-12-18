@@ -5,7 +5,7 @@
 //!   BITAID_RPC=http://u:p@127.0.0.1:18543 BITAID_WALLET=w cargo run --example holding_two_doors
 use bitaid_core::oracle::{random_scalar, sign_bip340};
 use bitaid_core::txbuild;
-use bitaid_node::arb::{holding_preferred_digest, holding_preferred_witness, holding_tree, holding_tree_with, HOLDING_PREFERRED_LEAF, HOLD_RETURN};
+use bitaid_node::arb::{holding_door_of, holding_preferred_digest, holding_preferred_witness, holding_tree, holding_tree_with, HOLDING_PREFERRED_LEAF, HOLD_RETURN};
 use bitaid_node::chain::Rpc;
 use bitaid_node::node::xo;
 use bitcoin::consensus::encode::serialize_hex;
@@ -80,6 +80,7 @@ fn main() {
     holding_preferred_witness(&xo(&ordinary), &xo(&preferred), &holders, &xo(&cold), &mut tx, &sign_bip340(&preferred, &dh)).unwrap();
     let r = send(&tx);
     check("Preferred door: the preferred key alone moves the held bond", r.is_ok(), format!("{:?}", r.err()));
+    check("Classified as the preferred door", holding_door_of(&t, &tx.input[0].witness) == Some(bitaid_core::stall::Door::Preferred), String::new());
     rpc.mine(1).unwrap();
 
     // fallback door: ordinary key with 1 of 3 refused, with 2 of 3 (a majority) pays
@@ -95,6 +96,8 @@ fn main() {
         wit(vec![os.clone(), vec![], sign_bip340(&arch[1], &d0).to_vec(), sign_bip340(&arch[0], &d0).to_vec()], 0);
     let r = send(&tx);
     check("Fallback door: ordinary key + 2 of 3 archivists moves the held bond", r.is_ok(), format!("{:?}", r.err()));
+    check("Classified as the fallback door", holding_door_of(&t, &tx.input[0].witness) == Some(bitaid_core::stall::Door::Fallback), String::new());
+    check("A holding without the preferred door is never classified", holding_door_of(&plain, &tx.input[0].witness).is_none(), String::new());
     rpc.mine(1).unwrap();
 
     // owner's recovery unchanged: the cold key alone before HOLD_RETURN is refused

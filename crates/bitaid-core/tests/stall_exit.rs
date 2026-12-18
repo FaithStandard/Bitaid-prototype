@@ -543,3 +543,26 @@ fn a_failed_preferred_round_may_retry_only_the_identical_transaction() {
     assert!(log.authorize(&a, 0, Terminal::Incident { txid: "33".repeat(32) }).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pool_health_counts_each_outpoint_once_and_reports_no_data_honestly() {
+    let s = |n: u8, epoch: u32, purpose: &'static str, door: Door| DoorSpend { outpoint: op(n), key_generation: 1, epoch, purpose, door };
+    let spends = vec![
+        s(1, 10, "stall", Door::Preferred),
+        s(2, 10, "stall", Door::Preferred),
+        s(3, 10, "stall", Door::Fallback),
+        s(3, 10, "stall", Door::Preferred), // the same outpoint again: counted once
+        s(4, 10, "entry-holding", Door::Fallback),
+        s(5, 11, "stall", Door::Fallback),
+    ];
+    let h = pool_health(&spends);
+    let st10 = h.iter().find(|x| x.epoch == 10 && x.purpose == "stall").unwrap();
+    assert_eq!((st10.preferred, st10.fallback), (2, 1));
+    assert!((st10.share.unwrap() - 1.0 / 3.0).abs() < 1e-9);
+    assert_eq!(h.iter().find(|x| x.purpose == "entry-holding").unwrap().share, Some(1.0));
+    assert!(pool_health(&[]).is_empty(), "no observations: no rows, never a healthy zero");
+    let r = rolling_fallback_share(&h, 1, 11, 2).unwrap();
+    assert!((r - 3.0 / 5.0).abs() < 1e-9, "two epochs, all purposes: 3 fallback of 5");
+    assert_eq!(rolling_fallback_share(&h, 1, 30, 2), None, "an outage with no spends is no data");
+    assert_eq!(rolling_fallback_share(&h, 2, 11, 5), None, "another key generation");
+}

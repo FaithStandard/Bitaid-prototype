@@ -804,3 +804,71 @@ mod outpoint_text {
 fn short(k: &str) -> &str {
     &k[..8.min(k.len())]
 }
+
+// ------------------------------------------------------------------ pool health (B.1)
+
+/// One confirmed two-door spend observed on chain, already classified against its committed
+/// template (only eligible two-door outputs; legacy, recovery and unrelated spends never enter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoorSpend {
+    /// The spent outpoint: each counts once, whatever witness carried it.
+    pub outpoint: OutPoint,
+    /// Pool key generation the output committed to.
+    pub key_generation: u32,
+    /// Reporting epoch of the confirming block.
+    pub epoch: u32,
+    /// "stall", "insurer-layer0", "entry-holding"
+    pub purpose: &'static str,
+    pub door: Door,
+}
+
+/// Pool health for one (key generation, epoch, purpose): the counts, the fallback share and the
+/// sample size. `share` is `None` with no observations: no data, never "healthy".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Health {
+    pub key_generation: u32,
+    pub epoch: u32,
+    pub purpose: &'static str,
+    pub preferred: usize,
+    pub fallback: usize,
+    pub share: Option<f64>,
+}
+
+/// Aggregate observed spends per (key generation, epoch, purpose), each outpoint once (the first
+/// observation stands), sorted. Fallback use alone proves neither a failed preferred round nor a
+/// dishonest member; a complete outage may produce no spends at all.
+pub fn pool_health(spends: &[DoorSpend]) -> Vec<Health> {
+    let mut seen = HashSet::new();
+    let mut m: BTreeMap<(u32, u32, &'static str), (usize, usize)> = BTreeMap::new();
+    for s in spends {
+        if !seen.insert(s.outpoint) {
+            continue;
+        }
+        let e = m.entry((s.key_generation, s.epoch, s.purpose)).or_default();
+        match s.door {
+            Door::Preferred => e.0 += 1,
+            Door::Fallback => e.1 += 1,
+        }
+    }
+    m.into_iter()
+        .map(|((g, ep, pu), (p, f))| Health {
+            key_generation: g,
+            epoch: ep,
+            purpose: pu,
+            preferred: p,
+            fallback: f,
+            share: (p + f > 0).then(|| f as f64 / (p + f) as f64),
+        })
+        .collect()
+}
+
+/// Rolling fallback share over the last `window` epochs up to `epoch` (all purposes, one key
+/// generation): `None` with no observations in the window.
+pub fn rolling_fallback_share(h: &[Health], key_generation: u32, epoch: u32, window: u32) -> Option<f64> {
+    let (mut p, mut f) = (0usize, 0usize);
+    for x in h.iter().filter(|x| x.key_generation == key_generation && x.epoch <= epoch && x.epoch + window > epoch) {
+        p += x.preferred;
+        f += x.fallback;
+    }
+    (p + f > 0).then(|| f as f64 / (p + f) as f64)
+}

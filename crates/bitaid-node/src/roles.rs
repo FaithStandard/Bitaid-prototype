@@ -1907,6 +1907,8 @@ fn pool_member(mut n: Node) -> i32 {
     let mut taken: HashMap<u32, String> = HashMap::new();
     let mut digests: HashMap<(String, u32), [u8; 32]> = HashMap::new();
     let mut session_commits: HashMap<(String, u32), String> = HashMap::new();
+    // sessions this member committed to with its preferred share (B.1 two doors)
+    let mut preferred_sessions: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
     let mut sessions: HashMap<(String, u32), frost_secp256k1_tr::round1::SigningNonces> =
         HashMap::new();
     let mut commits: HashMap<String, BTreeMap<String, String>> = HashMap::new();
@@ -3496,8 +3498,20 @@ fn pool_member(mut n: Node) -> i32 {
                 session,
                 tx,
                 input,
+                door,
             } => {
+                let preferred_door = door == "preferred";
+                if !door.is_empty() && !preferred_door {
+                    continue;
+                }
+                if preferred_door && m.preferred_key.is_none() {
+                    n.log("preferred-door co-signature refused: this member holds no preferred share");
+                    continue;
+                }
                 if *case_id == arb::registry_case() {
+                    if preferred_door {
+                        continue; // no two-door registry outputs
+                    }
                     let Ok(t) = deserialize_hex::<Transaction>(tx) else {
                         continue;
                     };
@@ -3913,6 +3927,14 @@ fn pool_member(mut n: Node) -> i32 {
                                 later_due.insert(case_id.clone(), (Instant::now(), rev, rel));
                             }
                             let (_, rev, rel) = later_due[case_id].clone();
+                            // the preferred door co-signs only what its own replay lists for it
+                            let rev = if preferred_door {
+                                arb::Replay::build(&n.history, a, r, &n.rpc)
+                                    .map(|rp| rp.preferred_review_due(a, r))
+                                    .unwrap_or_default()
+                            } else {
+                                rev
+                            };
                             if let Some((_, _, d, what)) = rev
                                 .iter()
                                 .find(|x| x.0 == id && x.1 == *input as usize)
@@ -3965,8 +3987,21 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                     continue;
                 }
+                // the preferred share signs nothing but a two-door distribution its replay lists
+                if preferred_door
+                    && !arb::Replay::build(&n.history, a, r, &n.rpc)
+                        .is_some_and(|rp| rp.preferred_review_due(a, r).iter().any(|x| x.2 == d))
+                {
+                    n.log("preferred-door co-signature refused: not a two-door distribution the case calls for");
+                    continue;
+                }
                 digests.insert(key.clone(), d);
-                let (nonces, commitment) = m.commit();
+                let Some((nonces, commitment)) = m.commit_door(preferred_door) else {
+                    continue;
+                };
+                if preferred_door {
+                    preferred_sessions.insert(key.clone());
+                }
                 session_commits.insert(key, commitment.clone());
                 sessions.insert((case_id.clone(), *session), nonces);
                 n.send_case(
@@ -4004,7 +4039,8 @@ fn pool_member(mut n: Node) -> i32 {
                     n.log(&format!("stalling on co-signing session {session} (test)"));
                     continue;
                 }
-                match m.sign(package, &nonces, d) {
+                let pref_session = preferred_sessions.contains(&(case_id.clone(), *session));
+                match m.sign_door(pref_session, package, &nonces, d) {
                     Ok(share) => {
                         n.send_case(
                             case_id,
@@ -9375,6 +9411,33 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
             })
             .and_then(|t| {
                 n.rpc.confirm(&[t]);
+                // B.1 two doors: the preferred key first, for exactly this unsigned move; the
+                // committee path below only after that attempt failed (logged)
+                let unsigned = mv.compute_txid();
+                if let Some(p) = rp.entry_preferred(a, &w, &oxo) {
+                    let pd = arb::holding_preferred_digest(&oxo, &p, &holders, &b.cold, &mv, b.value)
+                        .ok_or("cannot build the preferred-door digest")?;
+                    match pool::cosign_preferred(n, view, &c, &serialize_hex(&mv), 0, &pd, session + 7, 2) {
+                        Ok((psig, _, signers)) => {
+                            arb::holding_preferred_witness(&oxo, &p, &holders, &b.cold, &mut mv, &psig)
+                                .ok_or("preferred move witness incomplete")?;
+                            n.check(
+                                &format!(
+                                    "the move of {}'s seized entry bond signed through the preferred door by {} pool members (no archivist needed)",
+                                    crate::pre(&w, 8),
+                                    signers.len()
+                                ),
+                                mv.compute_txid() == unsigned,
+                                "",
+                            );
+                            return Err(format!("PREFERRED:{}", serialize_hex(&mv)));
+                        }
+                        Err(e) => n.log(&format!(
+                            "preferred door failed for the move of {}'s seized entry bond ({e}); falling back to the ordinary key and its archivist committee for the same transaction",
+                            crate::pre(&w, 8)
+                        )),
+                    }
+                }
                 // out of the holding output only with a majority of its archivist committee, each
                 // signing after its own replay (this archivist's own signature among them if it sits
                 // on the committee)
@@ -9401,6 +9464,15 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
                     .ok_or("move witness incomplete")?;
                 n.rpc.package(&mv).map(|t| (t, signers))
             });
+        // a move signed through the preferred door is carried out of the chain above as a marker,
+        // then broadcast here
+        let res = match res {
+            Err(e) if e.starts_with("PREFERRED:") => {
+                let pm: Transaction = deserialize_hex(&e["PREFERRED:".len()..]).map_err(|x| x.to_string()).unwrap_or(mv.clone());
+                n.rpc.package(&pm).map(|t| (t, vec![]))
+            }
+            other => other,
+        };
         session += 10;
         n.check(
             &if paid < b.value {

@@ -552,6 +552,30 @@ pub fn holding_witness(
     Some(())
 }
 
+/// Which door spent a two-door holding output (B.1 pool health): leaf 2 preferred, leaf 0 the
+/// committee fallback; `None` for the cold recovery, a holding without the preferred door, or a
+/// malformed witness. An annex (last item starting 0x50) is skipped.
+pub fn holding_door_of(t: &ScriptTree, witness: &Witness) -> Option<bitaid_core::stall::Door> {
+    if t.scripts.len() <= HOLDING_PREFERRED_LEAF {
+        return None;
+    }
+    let mut n = witness.len();
+    if n >= 3 && witness.last().is_some_and(|l| l.first() == Some(&0x50)) {
+        n -= 1;
+    }
+    if n < 2 {
+        return None;
+    }
+    let script = witness.nth(n - 2)?;
+    if script == t.scripts[HOLDING_PREFERRED_LEAF].as_bytes() {
+        Some(bitaid_core::stall::Door::Preferred)
+    } else if script == t.scripts[0].as_bytes() {
+        Some(bitaid_core::stall::Door::Fallback)
+    } else {
+        None
+    }
+}
+
 /// The sighash of a holding move on the preferred door (leaf 2).
 pub fn holding_preferred_digest(
     oracle: &XOnlyPublicKey,
@@ -2820,6 +2844,27 @@ impl Replay {
             return None;
         }
         self.entry_pref.get(w).copied().flatten()
+    }
+
+    /// What the preferred door may co-sign after a confirmed review (B.1 two doors): the move of each
+    /// seized entry bond whose holding output has the preferred door, the identical unsigned
+    /// transaction the fallback would sign, with the preferred leaf's digest.
+    pub fn preferred_review_due(&self, a: &Alerted, r: &Rostered) -> Vec<(bitcoin::Txid, usize, [u8; 32], String)> {
+        let mut out = vec![];
+        for (w, b, _, _, _, mv, _, paid, holders) in self.entry_seizures(a, r) {
+            let bo = self.bond_oracle(&b.op);
+            let Some(p) = self.entry_preferred(a, &w, &bo) else { continue };
+            if let Some(d) = holding_preferred_digest(&bo, &p, &holders, &b.cold, &mv, b.value) {
+                let _ = paid;
+                out.push((
+                    mv.compute_txid(),
+                    0,
+                    d,
+                    format!("the move of {}'s seized entry bond into the case's seizure output (preferred door)", crate::pre(&w, 8)),
+                ));
+            }
+        }
+        out
     }
 
     pub fn entry_seizures(

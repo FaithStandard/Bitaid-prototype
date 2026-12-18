@@ -788,6 +788,10 @@ pub enum Msg {
         tx: String,
         /// the input to co-sign
         input: u32,
+        /// "preferred" asks for the pool's preferred key on a B.1 two-door output; empty = the
+        /// ordinary co-signing key
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        door: String,
     },
     PoolCommit {
         case_id: Hex32,

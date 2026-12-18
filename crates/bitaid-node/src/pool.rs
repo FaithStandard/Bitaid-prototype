@@ -855,11 +855,19 @@ impl ExitStore {
 impl Member {
     /// This member's FROST commitment for a co-signing session, after checking what it will sign.
     pub fn commit(&self) -> (frost::round1::SigningNonces, String) {
-        let (nonces, c) = frost::round1::commit(
-            self.cosign_key.key_package.signing_share(),
-            &mut rand::thread_rng(),
-        );
-        (nonces, hex::encode(c.serialize().unwrap()))
+        self.commit_door(false).expect("co-signing share")
+    }
+
+    /// The share a session uses: the preferred share for a preferred-door session (B.1), if held.
+    fn share_for(&self, preferred: bool) -> Option<&MemberKey> {
+        if preferred { self.preferred_key.as_ref() } else { Some(&self.cosign_key) }
+    }
+
+    /// A commitment under the ordinary or the preferred co-signing share.
+    pub fn commit_door(&self, preferred: bool) -> Option<(frost::round1::SigningNonces, String)> {
+        let k = self.share_for(preferred)?;
+        let (nonces, c) = frost::round1::commit(k.key_package.signing_share(), &mut rand::thread_rng());
+        Some((nonces, hex::encode(c.serialize().unwrap())))
     }
 
     /// Signs a package only if its message is the digest this member already checked.
@@ -869,20 +877,32 @@ impl Member {
         nonces: &frost::round1::SigningNonces,
         digest: &[u8; 32],
     ) -> Result<String, &'static str> {
+        self.sign_door(false, package_hex, nonces, digest)
+    }
+
+    /// `sign` under the ordinary or the preferred co-signing share.
+    pub fn sign_door(
+        &self,
+        preferred: bool,
+        package_hex: &str,
+        nonces: &frost::round1::SigningNonces,
+        digest: &[u8; 32],
+    ) -> Result<String, &'static str> {
+        let key = self.share_for(preferred).ok_or("no preferred share")?;
         let pkg = hex::decode(package_hex)
             .ok()
             .and_then(|b| frost::SigningPackage::deserialize(&b).ok())
             .ok_or("unreadable package")?;
         if !pkg
             .signing_commitments()
-            .contains_key(&conv::id(self.cosign_key.id))
+            .contains_key(&conv::id(key.id))
         {
             return Err("this member was not chosen for the session");
         }
         if pkg.message() != digest {
             return Err("not the digest this member checked");
         }
-        let sh = frost::round2::sign(&pkg, nonces, &self.cosign_key.key_package)
+        let sh = frost::round2::sign(&pkg, nonces, &key.key_package)
             .map_err(|_| "signing failed")?;
         Ok(hex::encode(sh.serialize()))
     }
@@ -1038,6 +1058,27 @@ pub fn cosign(
     cosign_tries(n, view, case, tx_hex, input, digest, first, 5)
 }
 
+/// A co-signature through the pool's preferred key (B.1 two doors): the same rounds, members asked
+/// with door "preferred", at least the preferred threshold of members, verified against the
+/// preferred group key. Fails at once if the pool has no preferred key.
+pub fn cosign_preferred(
+    n: &mut Node,
+    view: &PoolView,
+    case: &str,
+    tx_hex: &str,
+    input: u32,
+    digest: &[u8; 32],
+    first: u32,
+    tries: u32,
+) -> Result<([u8; 64], u32, Vec<u16>), String> {
+    let p = view.preferred.clone().ok_or("the pool has no preferred key")?;
+    let t = view.preferred_threshold().ok_or("preferred key without a recorded threshold")?;
+    let mut v = view.clone();
+    v.t = t;
+    v.cosign = p;
+    cosign_door(n, &v, case, tx_hex, input, digest, first, tries, "preferred")
+}
+
 /// `cosign` with at most `tries` sessions (one, to test a refusal at a given moment).
 #[allow(clippy::too_many_arguments)]
 pub fn cosign_tries(
@@ -1049,6 +1090,21 @@ pub fn cosign_tries(
     digest: &[u8; 32],
     first: u32,
     tries: u32,
+) -> Result<([u8; 64], u32, Vec<u16>), String> {
+    cosign_door(n, view, case, tx_hex, input, digest, first, tries, "")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cosign_door(
+    n: &mut Node,
+    view: &PoolView,
+    case: &str,
+    tx_hex: &str,
+    input: u32,
+    digest: &[u8; 32],
+    first: u32,
+    tries: u32,
+    door: &str,
 ) -> Result<([u8; 64], u32, Vec<u16>), String> {
     // a member that committed and did not sign is left out of the next session only: kept out for
     // good, two such members of four would leave fewer than t, though a member over Tor that misses
@@ -1068,6 +1124,7 @@ pub fn cosign_tries(
                 session,
                 tx: tx_hex.into(),
                 input,
+                door: door.into(),
             },
             false,
         );
