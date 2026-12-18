@@ -1,11 +1,19 @@
 //! The pre-incident stall exit (Specification §3.6 "Stall before incident signing", Appendix B.1
-//! "Pre-incident stall leaf").
+//! "Pre-incident stall leaf"), with two doors (FaithStandard's decision, 2026-12-18).
 //!
-//! Funding output A (deposit and bounty) gets a fourth leaf: the oracle pool's signature together with
-//! exactly a majority, 3, of an archivist committee of 5 keys committed at A's creation. The committee
-//! is drawn by a future block hash, weighted by archival labor, without replacement, from archivists
-//! active at the seed height, and is disjoint from the pool, so neither group can spend A alone. B (the
-//! outcome reward) has no such leaf.
+//! Funding output A (deposit and bounty) gets two more leaves, either of which pays the stall
+//! distribution:
+//! - the **preferred door**: the pool's preferred key alone, a FROST group key of the same pool at
+//!   [`preferred_threshold`] (⌈3N/4⌉ of the effective pool N at key generation);
+//! - the **fallback door**: the pool's ordinary key ([`ordinary_threshold`], ⌊N/2⌋+1) together with
+//!   exactly a majority, 3, of an archivist committee of 5 keys committed at A's creation, drawn from the
+//!   senior cohort ([`senior_eligible`]) by a future block hash, weighted by archival labor, without
+//!   replacement, and disjoint from the pool.
+//!
+//! Honest software tries the preferred door first and releases fallback signatures only after a
+//! logged failed attempt or timeout, for the identical unsigned transaction ([`Terminal::Stall`]
+//! binds it). Both leaves are valid on chain at once; which one a spend used is public
+//! ([`door_of`]). B (the outcome reward) has no stall route.
 //!
 //! The draw cannot depend on A's own outpoint (A's txid commits to the committee). So the caller first
 //! anchors a [`DrawRequest`] at height H naming a stable funding identity (the confirmed input that
@@ -26,8 +34,24 @@ use bitcoin::{OutPoint, ScriptBuf, Transaction, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-/// Leaf index of the stall leaf in output A (after the three ordinary funding leaves).
+/// Leaf index of the fallback door in output A: ordinary pool key plus 3 of 5 archivists.
 pub const STALL_LEAF: usize = 3;
+/// Leaf index of the preferred door in output A: the pool's preferred key alone.
+pub const PREFERRED_LEAF: usize = 4;
+
+/// Preferred co-signing threshold for an effective pool of `n` members at key generation: ⌈3n/4⌉.
+/// A ratio of the pool as it stands at each rotation, never a fixed size (80% at n = 5, → 75%).
+pub fn preferred_threshold(n: usize) -> usize {
+    (3 * n).div_ceil(4)
+}
+
+/// Ordinary co-signing threshold for an effective pool of `n`: a strict majority, ⌊n/2⌋ + 1.
+pub fn ordinary_threshold(n: usize) -> usize {
+    n / 2 + 1
+}
+
+/// Blocks between the senior cohort snapshot and the draw's anchor height (about 90 days).
+pub const SENIOR_LAG: u32 = 12_960;
 /// Committee size m, fixed for this version: no caller selection or shrinking.
 pub const COMMITTEE_SIZE: usize = 5;
 /// Signatures the leaf takes: exactly a majority of m.
@@ -72,16 +96,19 @@ fn canonical_key(k: &str) -> Result<XOnlyPublicKey, String> {
     Ok(x)
 }
 
-/// Output A with the stall leaf. Leaves 0..=2 are the ordinary funding leaves of
-/// [`crate::outputs::funding_with`]; leaf 3 is the oracle with exactly 3 of the 5 committee keys.
+/// Output A with both stall doors. Leaves 0..=2 are the ordinary funding leaves of
+/// [`crate::outputs::funding_with`] (ordinary key `oracle`); leaf 3 is the fallback door (ordinary key
+/// with exactly 3 of the 5 committee keys); leaf 4 is the preferred door (`preferred` alone).
 pub fn funding_a<C: Verification>(
     secp: &Secp256k1<C>,
     wallet: &XOnlyPublicKey,
     scoped: &KeyPolicy,
     oracle: &XOnlyPublicKey,
+    preferred: &XOnlyPublicKey,
     fallback_height: u32,
     committee: &[XOnlyPublicKey],
 ) -> ScriptTree {
+    assert_ne!(oracle, preferred, "the preferred key is a separate group key");
     assert_eq!(committee.len(), COMMITTEE_SIZE, "stall committee must have {COMMITTEE_SIZE} keys");
     let committee_policy = KeyPolicy::of(THRESHOLD, committee.to_vec());
     ScriptTree::new(
@@ -92,8 +119,33 @@ pub fn funding_a<C: Verification>(
             policy_and(scoped, oracle),
             after_height(fallback_height, wallet),
             policy_and(&committee_policy, oracle),
+            crate::scripts::single_key(preferred),
         ],
     )
+}
+
+/// Which door spent a stall output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Door {
+    Preferred,
+    Fallback,
+}
+
+/// Classify a confirmed spend of output A by its revealed script (BIP 341: the leaf script is the
+/// second-to-last witness item). `None` for any other route (ordinary leaves, unrelated spends).
+pub fn door_of(a: &ScriptTree, witness: &bitcoin::Witness) -> Option<Door> {
+    let n = witness.len();
+    if n < 2 {
+        return None;
+    }
+    let script = witness.nth(n - 2)?;
+    if script == a.scripts[PREFERRED_LEAF].as_bytes() {
+        Some(Door::Preferred)
+    } else if script == a.scripts[STALL_LEAF].as_bytes() {
+        Some(Door::Fallback)
+    } else {
+        None
+    }
 }
 
 // ------------------------------------------------------------------ activity and eligibility
@@ -145,6 +197,51 @@ pub fn eligible_at(statuses: &[ArchivistStatus], snapshot_height: u32, pool: &Ha
     v
 }
 
+/// The senior archivist set for a draw anchored at H (§3.6 / B.1, FaithStandard 2026-12-18).
+///
+/// - The cohort is the archivist population at `H − SENIOR_LAG` (`cohort`, the log's state then). It
+///   qualifies with **substantial** seasoned labor: at or above the labor of the cohort member at the
+///   one-third point, so the senior set holds the top two-thirds of the cohort (the §8.3 ⅔ invariant,
+///   provisional until a cell-scoped base-slot standard is fixed). A flood of identities after the
+///   cohort height cannot lower this bar: the bar is computed from the cohort alone.
+/// - A senior must also be eligible and live now (`now`, the log's state at H; [`is_active`]).
+/// - The pool is excluded. The draw weight is the current labor.
+///
+/// Returns the eligible set sorted by key; empty if the cohort has no qualifying member.
+pub fn senior_eligible(
+    cohort: &[ArchivistStatus],
+    cohort_height: u32,
+    now: &[ArchivistStatus],
+    height: u32,
+    pool: &HashSet<String>,
+) -> Vec<Eligible> {
+    let mut labors: Vec<u64> = cohort
+        .iter()
+        .filter(|s| s.registered && s.bonded && !s.exited && !s.suspended && s.labor > 0)
+        .filter(|s| s.last_available.is_some_and(|h| h <= cohort_height))
+        .map(|s| s.labor)
+        .collect();
+    if labors.is_empty() {
+        return Vec::new();
+    }
+    labors.sort_unstable();
+    let bar = labors[labors.len() / 3];
+    let qualified: HashSet<&str> = cohort
+        .iter()
+        .filter(|s| s.registered && s.bonded && !s.exited && !s.suspended && s.labor >= bar)
+        .filter(|s| s.last_available.is_some_and(|h| h <= cohort_height))
+        .map(|s| s.key.as_str())
+        .collect();
+    let mut v: Vec<Eligible> = now
+        .iter()
+        .filter(|s| qualified.contains(s.key.as_str()) && is_active(s, height) && !pool.contains(&s.key))
+        .map(|s| Eligible { key: s.key.clone(), labor: s.labor })
+        .collect();
+    v.sort_by(|a, b| a.key.cmp(&b.key));
+    v.dedup_by(|a, b| a.key == b.key);
+    v
+}
+
 /// Commitment to a frozen eligible set (order-free: sorted by key before hashing).
 pub fn eligibility_root(eligible: &[Eligible]) -> [u8; 32] {
     let mut v: Vec<&Eligible> = eligible.iter().collect();
@@ -180,6 +277,8 @@ pub struct DrawRequest {
     pub pool: Vec<String>,
     /// The completed snapshot height H at which eligibility is frozen and the request is anchored.
     pub snapshot_height: u32,
+    /// The senior cohort height, always `snapshot_height − SENIOR_LAG`.
+    pub cohort_height: u32,
     /// [`eligibility_root`] of the set frozen at `snapshot_height`.
     pub eligibility_root: [u8; 32],
     /// The block whose hash seeds the draw: always `snapshot_height + 1`.
@@ -204,6 +303,7 @@ impl DrawRequest {
             b.extend_from_slice(k.as_bytes());
         }
         b.extend_from_slice(&self.snapshot_height.to_le_bytes());
+        b.extend_from_slice(&self.cohort_height.to_le_bytes());
         b.extend_from_slice(&self.eligibility_root);
         b.extend_from_slice(&self.seed_height.to_le_bytes());
         tagged("Bitaid/stall-draw-request/v1", &b)
@@ -234,6 +334,9 @@ impl DrawLog {
         }
         if r.seed_height != r.snapshot_height + 1 {
             return Err("the seed block must be the one after the anchor".into());
+        }
+        if r.cohort_height != r.snapshot_height.saturating_sub(SENIOR_LAG) || r.snapshot_height < SENIOR_LAG {
+            return Err(format!("the senior cohort must be frozen {SENIOR_LAG} blocks before the anchor"));
         }
         let k = Self::key(&r.chain, &r.funding_identity);
         match self.by_identity.get(&k) {
@@ -356,6 +459,7 @@ pub fn verify_a<C: Verification>(
     wallet: &XOnlyPublicKey,
     scoped: &KeyPolicy,
     oracle: &XOnlyPublicKey,
+    preferred: &XOnlyPublicKey,
     fallback_height: u32,
 ) -> Result<OutPoint, String> {
     if log.get(&req.chain, &req.funding_identity) != Some(req) {
@@ -374,7 +478,7 @@ pub fn verify_a<C: Verification>(
     if draw_committee(req, &seed, eligible)? != published {
         return Err("stall committee is not the draw from its anchored request and seed block".into());
     }
-    let tree = funding_a(secp, wallet, scoped, oracle, fallback_height, &keys);
+    let tree = funding_a(secp, wallet, scoped, oracle, preferred, fallback_height, &keys);
     let out = bind_output(req, tx, &tree.script_pubkey(), canon.a_value)?;
     log.record_bound(&req.chain, &out, req.version);
     Ok(out)
@@ -382,13 +486,16 @@ pub fn verify_a<C: Verification>(
 
 // ------------------------------------------------------------------ backing at alert time
 
-/// What the app shows about the exit at alert time.
+/// What the app shows about the exit at alert time. The preferred door's reachability is a pool
+/// health fact the app shows separately; this is about A's own committee and fallbacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Backing {
-    /// At least three committed archivists are active and both fallbacks are far enough away.
+    /// At least three committed archivists are active and both fallbacks are far enough away: both
+    /// doors are available.
     Backed,
-    /// Fewer than three committed archivists active (missing data counts as inactive). The alert keeps
-    /// ordinary incident eligibility; an A re-lock is required before the next alert, never during this one.
+    /// Fewer than three committed archivists active (missing data counts as inactive): the fallback
+    /// door is unavailable, the preferred door still works. Shown as "backup unavailable"; an A
+    /// re-lock is required before the next alert, never during this one.
     CommitteeUnbacked { active: usize, needed: usize },
     /// A's or B's fallback is too close: an ordinary backing failure, separate from the committee.
     FallbackTooClose,
@@ -585,7 +692,10 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Terminal {
     Incident { txid: String },
-    Stall { plan: String },
+    /// The stall distribution: its plan and the **unsigned** transaction (txid, which commits to
+    /// inputs, outputs and amounts but not witnesses). A failed signing round may be retried through
+    /// the other door only for this identical transaction; either witness is the same spend.
+    Stall { plan: String, unsigned_txid: String },
 }
 
 /// Durable record of terminal authorizations. Every authorization takes an OS-held exclusive lock on

@@ -30,7 +30,7 @@ fn status(i: u8, labor: u64, seen: Option<u32>) -> ArchivistStatus {
     }
 }
 fn statuses() -> Vec<ArchivistStatus> {
-    (10..40u8).map(|i| status(i, 1 + (i as u64 % 7) * 10, Some(950))).collect()
+    (10..40u8).map(|i| status(i, 1 + (i as u64 % 7) * 10, Some(20_950))).collect()
 }
 fn pool() -> Vec<String> {
     (10..14u8).map(hx).collect()
@@ -43,13 +43,14 @@ fn request(identity: OutPoint, version: u32, el: &[Eligible]) -> DrawRequest {
         output_index: 0,
         caller: hx(1),
         pool: pool(),
-        snapshot_height: 999,
+        snapshot_height: 20_999,
+        cohort_height: 20_999 - SENIOR_LAG,
         eligibility_root: eligibility_root(el),
-        seed_height: 1_000,
+        seed_height: 21_000,
     }
 }
 fn header(h: u32) -> Option<[u8; 32]> {
-    (h <= 2_000).then(|| {
+    (h <= 22_000).then(|| {
         let mut b = [0u8; 32];
         b[..4].copy_from_slice(&h.to_le_bytes());
         b[31] = 0xaa;
@@ -61,7 +62,7 @@ fn header(h: u32) -> Option<[u8; 32]> {
 fn leaf_is_oracle_plus_exactly_three_of_five_and_ordinary_leaves_unchanged() {
     let secp = Secp256k1::new();
     let committee: Vec<_> = (20..25).map(xk).collect();
-    let a = funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000, &committee);
+    let a = funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), &xk(4), 900_000, &committee);
     let plain = bitaid_core::outputs::funding(&secp, &xk(1), &xk(2), &xk(3), 900_000);
     assert_eq!(funding_leaf::STALL, STALL_LEAF);
     for i in 0..3 {
@@ -112,7 +113,7 @@ fn activity_needs_current_standing_and_fresh_availability() {
         f(&mut x);
         assert!(!is_active(&x, 1_000));
     }
-    let el = eligible_at(&statuses(), 1_000, &pool().into_iter().collect());
+    let el = eligible_at(&statuses(), 21_000, &pool().into_iter().collect());
     assert_eq!(el.len(), 26, "pool excluded");
     assert!(el.windows(2).all(|w| w[0].key < w[1].key), "sorted");
 }
@@ -124,29 +125,29 @@ fn draw_is_anchored_unique_order_free_weighted_and_binds_the_real_outpoint() {
     let reg = pool();
     let scoped = KeyPolicy::single(xk(2));
     let canon = Canonical { header: &header, registry_pool: &reg, a_value: 1_400_000 };
-    let el = eligible_at(&statuses(), 999, &p);
+    let el = eligible_at(&statuses(), 20_999, &p);
     let identity = op(9);
     let req = request(identity, 0, &el);
-    let seed = header(1_000).unwrap();
+    let seed = header(21_000).unwrap();
 
     // anchored at the snapshot height H, seeded by H+1; one request per funding identity, ever
     let mut log = DrawLog::default();
-    assert!(log.anchor(&req, 998).unwrap_err().contains("anchor height"));
-    assert!(log.anchor(&DrawRequest { seed_height: 1_002, ..req.clone() }, 999).unwrap_err().contains("after the anchor"));
-    log.anchor(&req, 999).unwrap();
-    log.anchor(&req, 999).unwrap(); // idempotent
+    assert!(log.anchor(&req, 20_998).unwrap_err().contains("anchor height"));
+    assert!(log.anchor(&DrawRequest { seed_height: 21_002, ..req.clone() }, 20_999).unwrap_err().contains("after the anchor"));
+    log.anchor(&req, 20_999).unwrap();
+    log.anchor(&req, 20_999).unwrap(); // idempotent
     for reroll in [
         DrawRequest { output_index: 1, ..req.clone() },
         DrawRequest { caller: hx(2), ..req.clone() },
         DrawRequest { version: 1, ..req.clone() },
-        DrawRequest { snapshot_height: 1_000, seed_height: 1_001, ..req.clone() },
+        DrawRequest { snapshot_height: 21_000, cohort_height: 21_000 - SENIOR_LAG, seed_height: 21_001, ..req.clone() },
     ] {
         let at = reroll.snapshot_height;
         assert!(log.anchor(&reroll, at).unwrap_err().contains("already anchored"), "{reroll:?}");
     }
     // a version that does not follow the funding history is refused
     let mut fresh = DrawLog::default();
-    assert!(fresh.anchor(&DrawRequest { version: 3, ..request(op(7), 3, &el) }, 999).unwrap_err().contains("preceding A"));
+    assert!(fresh.anchor(&DrawRequest { version: 3, ..request(op(7), 3, &el) }, 20_999).unwrap_err().contains("preceding A"));
 
     let c = draw_committee(&req, &seed, &el).unwrap();
     assert_eq!(c.len(), 5);
@@ -160,42 +161,42 @@ fn draw_is_anchored_unique_order_free_weighted_and_binds_the_real_outpoint() {
     // does not match the root; liveness is rechecked at alert time instead
     let mut later = statuses();
     later[20].suspended = true;
-    later.push(status(45, 70, Some(1_000)));
-    let el_later = eligible_at(&later, 1_000, &p);
+    later.push(status(45, 70, Some(21_000)));
+    let el_later = eligible_at(&later, 21_000, &p);
     assert_ne!(eligibility_root(&el_later), req.eligibility_root);
     assert!(draw_committee(&req, &seed, &el_later).unwrap_err().contains("eligibility root"));
     assert_eq!(draw_committee(&req, &seed, &el).unwrap(), c, "the snapshot at H stands");
 
     // build A from the draw, then bind the actual transaction: no placeholder txid anywhere
     let keys = committee_keys(&c, &p).unwrap();
-    let a = funding_a(&secp, &xk(1), &scoped, &xk(3), 900_000, &keys);
+    let a = funding_a(&secp, &xk(1), &scoped, &xk(3), &xk(4), 900_000, &keys);
     let tx = bitaid_core::txbuild::payout(identity, &[(1_400_000, a.script_pubkey())]);
 
     // canonical sources: a wrong header, another pool or another amount are refused
     let bad_header = |h: u32| header(h).map(|mut b| { b[0] ^= 1; b });
     let fake = Canonical { header: &bad_header, ..canon };
-    assert!(verify_a(&secp, &mut log, &req, &fake, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000).is_err(), "seed not canonical");
+    assert!(verify_a(&secp, &mut log, &req, &fake, &el, &c, &tx, &xk(1), &scoped, &xk(3), &xk(4), 900_000).is_err(), "seed not canonical");
     let other_pool: Vec<String> = (14..18u8).map(hx).collect();
-    assert!(verify_a(&secp, &mut log, &req, &Canonical { registry_pool: &other_pool, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000)
+    assert!(verify_a(&secp, &mut log, &req, &Canonical { registry_pool: &other_pool, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), &xk(4), 900_000)
         .unwrap_err()
         .contains("registry"));
-    assert!(verify_a(&secp, &mut log, &req, &Canonical { a_value: 1_500_000, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000)
+    assert!(verify_a(&secp, &mut log, &req, &Canonical { a_value: 1_500_000, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), &xk(4), 900_000)
         .unwrap_err()
         .contains("template requires"));
     let no_seed = |_h: u32| None;
-    assert!(verify_a(&secp, &mut log, &req, &Canonical { header: &no_seed, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000)
+    assert!(verify_a(&secp, &mut log, &req, &Canonical { header: &no_seed, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), &xk(4), 900_000)
         .unwrap_err()
         .contains("not yet"));
 
-    let real = verify_a(&secp, &mut log, &req, &canon, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000).unwrap();
+    let real = verify_a(&secp, &mut log, &req, &canon, &el, &c, &tx, &xk(1), &scoped, &xk(3), &xk(4), 900_000).unwrap();
     assert_eq!(real, OutPoint { txid: tx.compute_txid(), vout: 0 });
 
     // substituted request, committee or output are refused
     let unanchored = DrawRequest { output_index: 1, ..req.clone() };
-    assert!(verify_a(&secp, &mut log, &unanchored, &canon, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000).is_err());
+    assert!(verify_a(&secp, &mut log, &unanchored, &canon, &el, &c, &tx, &xk(1), &scoped, &xk(3), &xk(4), 900_000).is_err());
     let mut swapped = c.clone();
     swapped[0] = el.iter().find(|e| !c.contains(&e.key)).unwrap().key.clone();
-    assert!(verify_a(&secp, &mut log, &req, &canon, &el, &swapped, &tx, &xk(1), &scoped, &xk(3), 900_000).is_err());
+    assert!(verify_a(&secp, &mut log, &req, &canon, &el, &swapped, &tx, &xk(1), &scoped, &xk(3), &xk(4), 900_000).is_err());
     let mut wrong_out = tx.clone();
     wrong_out.output[0].script_pubkey = bitaid_core::outputs::funding(&secp, &xk(1), &xk(2), &xk(3), 900_000).script_pubkey();
     assert!(bind_output(&req, &wrong_out, &a.script_pubkey(), 1_400_000).unwrap_err().contains("output script"));
@@ -203,16 +204,16 @@ fn draw_is_anchored_unique_order_free_weighted_and_binds_the_real_outpoint() {
     assert!(bind_output(&req, &elsewhere, &a.script_pubkey(), 1_400_000).unwrap_err().contains("funding identity"));
 
     // re-lock from scratch: the bound A is the identity and the version is derived from history
-    let el2 = eligible_at(&statuses(), 1_050, &p);
-    let re = DrawRequest { snapshot_height: 1_050, seed_height: 1_051, ..request(real, 1, &el2) };
-    assert!(log.anchor(&DrawRequest { version: 2, ..re.clone() }, 1_050).unwrap_err().contains("must be version 1"));
-    assert!(log.anchor(&DrawRequest { version: 0, ..re.clone() }, 1_050).unwrap_err().contains("next version"));
-    log.anchor(&re, 1_050).unwrap();
-    let c2 = draw_committee(&re, &header(1_051).unwrap(), &el2).unwrap();
+    let el2 = eligible_at(&statuses(), 21_050, &p);
+    let re = DrawRequest { snapshot_height: 21_050, cohort_height: 21_050 - SENIOR_LAG, seed_height: 21_051, ..request(real, 1, &el2) };
+    assert!(log.anchor(&DrawRequest { version: 2, ..re.clone() }, 21_050).unwrap_err().contains("must be version 1"));
+    assert!(log.anchor(&DrawRequest { version: 0, ..re.clone() }, 21_050).unwrap_err().contains("next version"));
+    log.anchor(&re, 21_050).unwrap();
+    let c2 = draw_committee(&re, &header(21_051).unwrap(), &el2).unwrap();
     assert_ne!(c2, c);
-    let a2 = funding_a(&secp, &xk(1), &scoped, &xk(3), 900_000, &committee_keys(&c2, &p).unwrap());
+    let a2 = funding_a(&secp, &xk(1), &scoped, &xk(3), &xk(4), 900_000, &committee_keys(&c2, &p).unwrap());
     let relock = bitaid_core::txbuild::payout(real, &[(1_400_000, a2.script_pubkey())]);
-    verify_a(&secp, &mut log, &re, &canon, &el2, &c2, &relock, &xk(1), &scoped, &xk(3), 900_000).unwrap();
+    verify_a(&secp, &mut log, &re, &canon, &el2, &c2, &relock, &xk(1), &scoped, &xk(3), &xk(4), 900_000).unwrap();
 
     // weighting: a 99-labor archivist is drawn far more often than five 1-labor ones together
     let mut heavy = 0;
@@ -230,7 +231,7 @@ fn draw_is_anchored_unique_order_free_weighted_and_binds_the_real_outpoint() {
     assert!((360..=400).contains(&heavy), "labor-weighted: {heavy}/400");
 
     // fewer than five drawable: no stall backing
-    let few = eligible_at(&statuses()[..8], 999, &p);
+    let few = eligible_at(&statuses()[..8], 20_999, &p);
     assert!(draw_committee(&request(op(4), 0, &few), &seed, &few).unwrap_err().contains("only 4"));
 }
 
@@ -359,22 +360,22 @@ fn terminal_log_is_durable_idempotent_and_refuses_a_conflicting_path() {
     let incident = Terminal::Incident { txid: "ab".repeat(32) };
     {
         let log = TerminalLog::open(&path).unwrap();
-        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone() }).unwrap();
-        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone() }).unwrap();
+        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap();
+        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap();
     }
     // restart: the record survives; the same decision is idempotent; a conflicting path is refused
     let log = TerminalLog::open(&path).unwrap();
-    assert_eq!(log.get(&a, 0).unwrap(), Some(Terminal::Stall { plan: plan.clone() }));
-    log.authorize(&a, 0, Terminal::Stall { plan: plan.clone() }).unwrap();
+    assert_eq!(log.get(&a, 0).unwrap(), Some(Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }));
+    log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap();
     assert!(log.authorize(&a, 0, incident.clone()).unwrap_err().contains("already"));
-    assert!(log.authorize(&a, 0, Terminal::Stall { plan: "00".repeat(32) }).is_err(), "another plan");
+    assert!(log.authorize(&a, 0, Terminal::Stall { plan: "00".repeat(32), unsigned_txid: "cd".repeat(32) }).is_err(), "another plan");
 
     // two handles opened before either writes: the incident through one refuses the stall through the other
     let b = op(10);
     let h1 = TerminalLog::open(&path).unwrap();
     let h2 = TerminalLog::open(&path).unwrap();
     h1.authorize(&b, 0, incident.clone()).unwrap();
-    assert!(h2.authorize(&b, 0, Terminal::Stall { plan: plan.clone() }).unwrap_err().contains("already"));
+    assert!(h2.authorize(&b, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap_err().contains("already"));
     assert_eq!(h2.get(&b, 0).unwrap(), Some(incident.clone()));
     // and concurrent writers on different versions both land
     let c = op(11);
@@ -424,9 +425,111 @@ fn terminal_log_is_durable_idempotent_and_refuses_a_conflicting_path() {
     holder.kill().unwrap(); // SIGKILL: no cleanup runs in the holder
     holder.wait().unwrap();
     let after = TerminalLog::open(&path).unwrap();
-    let e = after.authorize(&b, 0, Terminal::Stall { plan: plan.clone() }).unwrap_err();
+    let e = after.authorize(&b, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap_err();
     assert!(e.contains("already"), "{e}");
     after.authorize(&op(12), 0, incident).unwrap();
     assert!(lp.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thresholds_are_ratios_of_the_effective_pool() {
+    // (N, preferred ⌈3N/4⌉, ordinary ⌊N/2⌋+1)
+    for (n, pref, ord) in [(4, 3, 3), (5, 4, 3), (7, 6, 4), (21, 16, 11), (100, 75, 51), (1_000, 750, 501), (1_001, 751, 501)] {
+        assert_eq!(preferred_threshold(n), pref, "N = {n}");
+        assert_eq!(ordinary_threshold(n), ord, "N = {n}");
+        assert!(preferred_threshold(n) >= ordinary_threshold(n));
+        assert!(preferred_threshold(n) * 4 >= 3 * n, "never below 75%");
+    }
+    // at small N the integer is above 75% (5 -> 80%); it approaches 75% as N grows
+    assert!(preferred_threshold(5) as f64 / 5.0 > 0.79);
+    assert!((preferred_threshold(1_001) as f64 / 1_001.0 - 0.75).abs() < 0.001);
+}
+
+#[test]
+fn a_has_two_doors_and_the_door_used_is_public() {
+    let secp = Secp256k1::new();
+    let committee: Vec<_> = (20..25).map(xk).collect();
+    let a = funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), &xk(4), 900_000, &committee);
+    assert_eq!(a.scripts.len(), 5);
+    assert_eq!(a.scripts[PREFERRED_LEAF].to_asm_string(), format!("OP_PUSHBYTES_32 {} OP_CHECKSIG", xk(4)));
+    assert!(a.scripts[STALL_LEAF].to_asm_string().ends_with(&format!("{} OP_CHECKSIG", xk(3))), "fallback uses the ordinary key");
+    let wit = |leaf: usize| {
+        bitcoin::Witness::from_slice(&[vec![1u8; 64], a.scripts[leaf].to_bytes(), a.control(leaf).serialize()])
+    };
+    assert_eq!(door_of(&a, &wit(PREFERRED_LEAF)), Some(Door::Preferred));
+    assert_eq!(door_of(&a, &wit(STALL_LEAF)), Some(Door::Fallback));
+    assert_eq!(door_of(&a, &wit(funding_leaf::WITHDRAW)), None, "ordinary routes are not counted");
+    assert_eq!(door_of(&a, &bitcoin::Witness::new()), None);
+    let other = funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), &xk(5), 900_000, &committee);
+    assert_eq!(door_of(&a, &bitcoin::Witness::from_slice(&[vec![1u8; 64], other.scripts[PREFERRED_LEAF].to_bytes(), other.control(PREFERRED_LEAF).serialize()])), None, "another key generation is not this A's door");
+}
+
+#[test]
+#[should_panic(expected = "separate group key")]
+fn the_preferred_key_cannot_be_the_ordinary_key() {
+    let secp = Secp256k1::new();
+    let committee: Vec<_> = (20..25).map(xk).collect();
+    funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), &xk(3), 900_000, &committee);
+}
+
+#[test]
+fn senior_cohort_is_frozen_and_a_surge_cannot_lower_the_bar() {
+    let h = 30_000u32;
+    let ch = h - SENIOR_LAG;
+    let p: HashSet<String> = pool().into_iter().collect();
+    // the cohort 90 days ago: labors 10, 20, ..., 90 (keys 20..29)
+    let cohort: Vec<ArchivistStatus> = (20..29u8).map(|i| status(i, (i as u64 - 19) * 10, Some(ch - 10))).collect();
+    // now: the same nine, live, plus a surge of 40 fresh identities with modest labor
+    let mut now: Vec<ArchivistStatus> = (20..29u8).map(|i| status(i, (i as u64 - 19) * 10 + 5, Some(h - 1))).collect();
+    let fresh: Vec<ArchivistStatus> = (100..140u8).map(|i| status(i, 95, Some(h - 1))).collect();
+    now.extend(fresh.clone());
+    let el = senior_eligible(&cohort, ch, &now, h, &p);
+    // bar = labor at the one-third point of the cohort (sorted 10..90 -> index 3 -> 40): seniors 40..90
+    assert_eq!(el.len(), 6, "top two-thirds of the cohort");
+    assert!(el.iter().all(|e| fresh.iter().all(|f| f.key != e.key)), "no fresh identity, whatever its current labor");
+    // the surge does not move the bar: same result with or without it
+    let without: Vec<ArchivistStatus> = now[..9].to_vec();
+    assert_eq!(senior_eligible(&cohort, ch, &without, h, &p), el);
+    // a senior must also be live now
+    let mut offline = now.clone();
+    offline[8].last_available = Some(h - 200);
+    assert_eq!(senior_eligible(&cohort, ch, &offline, h, &p).len(), 5);
+    // a cohort member who joined after the cohort height does not count
+    let mut late = cohort.clone();
+    late[8].last_available = Some(ch + 1);
+    assert!(senior_eligible(&late, ch, &now, h, &p).iter().all(|e| e.key != hx(28)));
+    // the pool is excluded
+    let mut with_pool = cohort.clone();
+    with_pool.push(status(10, 1_000, Some(ch - 1)));
+    let mut now_pool = now.clone();
+    now_pool.push(status(10, 1_000, Some(h - 1)));
+    assert!(senior_eligible(&with_pool, ch, &now_pool, h, &p).iter().all(|e| !p.contains(&e.key)));
+    // no history: empty, never a silent downgrade
+    assert!(senior_eligible(&[], ch, &now, h, &p).is_empty());
+
+    // the request must freeze its cohort SENIOR_LAG blocks before the anchor
+    let req = DrawRequest { snapshot_height: h, cohort_height: ch, seed_height: h + 1, ..request(op(30), 0, &el) };
+    let mut log = DrawLog::default();
+    assert!(log.anchor(&DrawRequest { cohort_height: ch + 1, ..req.clone() }, h).unwrap_err().contains("senior cohort"));
+    log.anchor(&req, h).unwrap();
+    let mut too_early = DrawLog::default();
+    let early = DrawRequest { snapshot_height: 100, cohort_height: 0, seed_height: 101, ..req.clone() };
+    assert!(too_early.anchor(&early, 100).unwrap_err().contains("senior cohort"), "no cohort exists yet");
+}
+
+#[test]
+fn a_failed_preferred_round_may_retry_only_the_identical_transaction() {
+    let dir = std::env::temp_dir().join(format!("bitaid-retry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = TerminalLog::open(dir.join("terminal.json")).unwrap();
+    let a = op(40);
+    let same = Terminal::Stall { plan: "aa".repeat(32), unsigned_txid: "11".repeat(32) };
+    log.authorize(&a, 0, same.clone()).unwrap(); // recorded before the preferred round
+    // the preferred round fails; the fallback round for the identical unsigned tx is the same decision
+    log.authorize(&a, 0, same.clone()).unwrap();
+    // a different allocation, or an incident, is never a retry
+    assert!(log.authorize(&a, 0, Terminal::Stall { plan: "aa".repeat(32), unsigned_txid: "22".repeat(32) }).is_err());
+    assert!(log.authorize(&a, 0, Terminal::Incident { txid: "33".repeat(32) }).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

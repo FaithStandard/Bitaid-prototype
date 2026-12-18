@@ -25,6 +25,15 @@ fn main() {
     let mut rep = Report(0, 0);
     let oracle = Oracle::new();
     let ox = xo(&oracle.secret_for_tests());
+    // the pool's preferred group key (⌈3N/4⌉; a single test key here, FROST thresholds are tested
+    // with real keys in bitaid-oracle's regtest_two_doors)
+    let preferred = Oracle::new();
+    let px = xo(&preferred.secret_for_tests());
+    // the senior cohort needs 12,960 blocks of history
+    if rpc.height() < stall::SENIOR_LAG + 50 {
+        let need = stall::SENIOR_LAG + 50 - rpc.height();
+        rpc.mine(need);
+    }
     let (wallet, scoped) = (random_scalar(), random_scalar());
     let caller_hex = hex::encode(xo(&random_scalar()).serialize());
     let pool: Vec<String> = (0..4).map(|_| hex::encode(xo(&random_scalar()).serialize())).collect();
@@ -68,7 +77,8 @@ fn main() {
     rpc.mine(1);
     let anchored = rpc.height();
     let seed_h = anchored + 1;
-    let el = stall::eligible_at(&statuses(anchored), anchored, &pool_set);
+    let cohort_h = anchored - stall::SENIOR_LAG;
+    let el = stall::senior_eligible(&statuses(cohort_h - 1), cohort_h, &statuses(anchored), anchored, &pool_set);
     let req = DrawRequest {
         chain: "regtest".into(),
         funding_identity: identity,
@@ -77,6 +87,7 @@ fn main() {
         caller: caller_hex.clone(),
         pool: pool.clone(),
         snapshot_height: anchored,
+        cohort_height: cohort_h,
         eligibility_root: stall::eligibility_root(&el),
         seed_height: seed_h,
     };
@@ -86,7 +97,7 @@ fn main() {
     let seed = block_hash(seed_h).unwrap();
     let committee = stall::draw_committee(&req, &seed, &el).unwrap();
     let ckeys = stall::committee_keys(&committee, &pool_set).unwrap();
-    let a_tree = stall::funding_a(&secp, &xo(&wallet), &scoped_pol, &ox, fb, &ckeys);
+    let a_tree = stall::funding_a(&secp, &xo(&wallet), &scoped_pol, &ox, &px, fb, &ckeys);
     let mut create = txbuild::payout(identity, &[(av, a_tree.script_pubkey())]);
     let spend_two = |tx: &mut Transaction, tree: &ScriptTree, leaf: usize, val: u64| {
         let prev = [txbuild::txout(val, tree.script_pubkey())];
@@ -102,7 +113,7 @@ fn main() {
     let r = rpc.package(&create);
     rep.check("Creation: A built from the anchored draw is broadcast", r.is_ok(), &reasons(&r));
     rpc.mine(1);
-    let a_op = stall::verify_a(&secp, &mut log, &req, &canon, &el, &committee, &create, &xo(&wallet), &scoped_pol, &ox, fb);
+    let a_op = stall::verify_a(&secp, &mut log, &req, &canon, &el, &committee, &create, &xo(&wallet), &scoped_pol, &ox, &px, fb);
     rep.check(
         "Creation: A's actual outpoint is bound to the request after the fact (no placeholder txid)",
         a_op.as_ref().is_ok_and(|o| o.txid == create.compute_txid()),
@@ -163,11 +174,13 @@ fn main() {
     // ---- re-lock before the stall spend: version 1, identity = the preceding A, a fresh draw
     let anchored2 = rpc.height();
     let seed2 = anchored2 + 1;
-    let el2 = stall::eligible_at(&statuses(anchored2), anchored2, &pool_set);
+    let cohort2 = anchored2 - stall::SENIOR_LAG;
+    let el2 = stall::senior_eligible(&statuses(cohort2 - 1), cohort2, &statuses(anchored2), anchored2, &pool_set);
     let req2 = DrawRequest {
         funding_identity: a_op,
         version: 1,
         snapshot_height: anchored2,
+        cohort_height: cohort2,
         eligibility_root: stall::eligibility_root(&el2),
         seed_height: seed2,
         ..req.clone()
@@ -181,13 +194,13 @@ fn main() {
     rpc.mine(1);
     let sb2 = block_hash(seed2).unwrap();
     let committee2 = stall::draw_committee(&req2, &sb2, &el2).unwrap();
-    let a2_tree = stall::funding_a(&secp, &xo(&wallet), &scoped_pol, &ox, fb, &stall::committee_keys(&committee2, &pool_set).unwrap());
+    let a2_tree = stall::funding_a(&secp, &xo(&wallet), &scoped_pol, &ox, &px, fb, &stall::committee_keys(&committee2, &pool_set).unwrap());
     let mut relock = txbuild::payout(a_op, &[(av, a2_tree.script_pubkey())]);
     spend_two(&mut relock, &a_tree, funding_leaf::WITHDRAW, av);
     let r = rpc.package(&relock);
     rep.check("Re-lock: A version 1 built from a fresh anchored draw is broadcast", r.is_ok(), &reasons(&r));
     rpc.mine(1);
-    let a2_op = stall::verify_a(&secp, &mut log, &req2, &canon, &el2, &committee2, &relock, &xo(&wallet), &scoped_pol, &ox, fb);
+    let a2_op = stall::verify_a(&secp, &mut log, &req2, &canon, &el2, &committee2, &relock, &xo(&wallet), &scoped_pol, &ox, &px, fb);
     rep.check("Re-lock: the new A's actual outpoint binds to its request", a2_op.is_ok(), &format!("{a2_op:?}"));
     let a2_op = a2_op.unwrap();
 
@@ -205,9 +218,34 @@ fn main() {
     t2.input[0].witness = Witness::from_slice(&w);
     let r = rpc.package(&t2);
     rep.check("Re-lock: the old committee cannot spend the re-locked A", r.is_err(), &reasons(&r));
-    t2.input[0].witness = stall_wit(&a2_tree, &t2, av, &committee2, &[0, 2, 4], true);
+    // preferred door first: the ordinary key's signature in the preferred leaf is refused
+    let pleaf = &a2_tree.scripts[stall::PREFERRED_LEAF];
+    let pctl = a2_tree.control(stall::PREFERRED_LEAF).serialize();
+    let dp = txbuild::scriptspend_digest(&t2, 0, &prev2, pleaf);
+    t2.input[0].witness = Witness::from_slice(&[oracle.cosign(&dp).to_vec(), pleaf.to_bytes(), pctl.clone()]);
     let r = rpc.package(&t2);
-    rep.check("Stall leaf: the oracle with exactly 3 of the fresh 5 pays the winners and one commission", r.is_ok(), &reasons(&r));
+    rep.check("Preferred door: the ordinary key alone cannot use it", r.is_err() && reasons(&r).contains("script-verify"), &reasons(&r));
+    // the preferred round "fails" (not enough members); the identical unsigned tx goes through the fallback
+    let unsigned = t2.compute_txid();
+    t2.input[0].witness = stall_wit(&a2_tree, &t2, av, &committee2, &[0, 2, 4], true);
+    rep.check("Retry: the fallback spends the identical unsigned transaction", t2.compute_txid() == unsigned, "");
+    let r = rpc.package(&t2);
+    rep.check("Fallback door: the ordinary key with exactly 3 of the fresh 5 pays the winners and one commission", r.is_ok(), &reasons(&r));
+    rep.check("The spend is classified as the fallback door", stall::door_of(&a2_tree, &t2.input[0].witness) == Some(stall::Door::Fallback), "");
+    rpc.mine(1);
+
+    // preferred door on another A: the preferred key alone pays, no archivists needed
+    let a4op = rpc.fund(&a2_tree.script_pubkey(), av);
+    let mut t4 = txbuild::payout(a4op, &outs);
+    let d4 = txbuild::scriptspend_digest(&t4, 0, &prev2, pleaf);
+    let other_gen = Oracle::new();
+    t4.input[0].witness = Witness::from_slice(&[other_gen.cosign(&d4).to_vec(), pleaf.to_bytes(), pctl.clone()]);
+    let r = rpc.package(&t4);
+    rep.check("Preferred door: a key from another generation is refused", r.is_err(), &reasons(&r));
+    t4.input[0].witness = Witness::from_slice(&[preferred.cosign(&d4).to_vec(), pleaf.to_bytes(), pctl.clone()]);
+    let r = rpc.package(&t4);
+    rep.check("Preferred door: the preferred key alone pays the same distribution", r.is_ok(), &reasons(&r));
+    rep.check("The spend is classified as the preferred door", stall::door_of(&a2_tree, &t4.input[0].witness) == Some(stall::Door::Preferred), "");
     rpc.mine(1);
 
     // ---- B has no stall leaf: A's leaf and control block do not open B
@@ -226,7 +264,7 @@ fn main() {
     tb.input[0].witness = Witness::from_slice(&items);
     let r = rpc.package(&tb);
     rep.check("B: the stall leaf cannot be used on the outcome reward", r.is_err(), &reasons(&r));
-    rep.check("B: its tree has only the three ordinary leaves", b_tree.scripts.len() == 3 && a_tree.scripts.len() == 4, "");
+    rep.check("B: its tree has only the three ordinary leaves (A has five: two stall doors)", b_tree.scripts.len() == 3 && a_tree.scripts.len() == 5, "");
 
     // ---- the ordinary incident leaf of A (scoped key + oracle) is unchanged
     let a3op = rpc.fund(&a_tree.script_pubkey(), av);

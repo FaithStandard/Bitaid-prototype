@@ -17,6 +17,11 @@ pub fn nums() -> XOnlyPublicKey {
 }
 
 /// Two keys must sign: `<a> OP_CHECKSIGVERIFY <b> OP_CHECKSIG`. Witness: `[sig_b, sig_a, script, control]`.
+/// `<k> OP_CHECKSIG`: one key alone (used for a pool's preferred group key).
+pub fn single_key(k: &XOnlyPublicKey) -> ScriptBuf {
+    Builder::new().push_x_only_key(k).push_opcode(OP_CHECKSIG).into_script()
+}
+
 pub fn two_keys(a: &XOnlyPublicKey, b: &XOnlyPublicKey) -> ScriptBuf {
     Builder::new()
         .push_x_only_key(a)

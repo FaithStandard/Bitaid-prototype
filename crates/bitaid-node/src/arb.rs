@@ -428,21 +428,37 @@ pub fn holding_tree(
     holders: &[XOnlyPublicKey],
     cold: &XOnlyPublicKey,
 ) -> Option<(ScriptTree, KeyPolicy)> {
-    let first = *holders.first()?;
-    let _ = first;
+    holding_tree_with(oracle, None, holders, cold)
+}
+
+/// Leaf of the holding output's preferred door, when the pool has a preferred key.
+pub const HOLDING_PREFERRED_LEAF: usize = 2;
+
+/// The holding output with the two-door distribution (FaithStandard 2026-12-18): leaf 0, the
+/// ordinary pool key with a majority of the archivist committee (the fallback door); leaf 1, the
+/// owner's cold key after HOLD_RETURN (unchanged recovery); leaf 2, when `preferred` is given, the
+/// pool's preferred key alone (⌈3N/4⌉), tried first by honest software. It grants no new authority
+/// to start a seizure: it only spends what is already held, under the same review the log requires.
+pub fn holding_tree_with(
+    oracle: &XOnlyPublicKey,
+    preferred: Option<&XOnlyPublicKey>,
+    holders: &[XOnlyPublicKey],
+    cold: &XOnlyPublicKey,
+) -> Option<(ScriptTree, KeyPolicy)> {
+    let _first = *holders.first()?;
     let pol = KeyPolicy::of(holders.len() / 2 + 1, holders.to_vec());
     let secp = Secp256k1::verification_only();
-    Some((
-        ScriptTree::new(
-            &secp,
-            bitaid_core::scripts::nums(),
-            vec![
-                bitaid_core::scripts::policy_and(&pol, oracle),
-                bitaid_core::scripts::after_relative(HOLD_RETURN, cold),
-            ],
-        ),
-        pol,
-    ))
+    let mut leaves = vec![
+        bitaid_core::scripts::policy_and(&pol, oracle),
+        bitaid_core::scripts::after_relative(HOLD_RETURN, cold),
+    ];
+    if let Some(p) = preferred {
+        if p == oracle {
+            return None; // the preferred key is a separate group key
+        }
+        leaves.push(bitaid_core::scripts::single_key(p));
+    }
+    Some((ScriptTree::new(&secp, bitaid_core::scripts::nums(), leaves), pol))
 }
 
 /// The archivist committee for entry bonds joining at a block: up to 9 announced archivists, drawn by
