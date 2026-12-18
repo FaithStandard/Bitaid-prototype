@@ -252,6 +252,7 @@ fn m3_two_package_medical_and_transport_single_source() {
         stepdown_if_unfilled: false,
         service_offer: Some(offer.clone()),
         seat_classes: vec![],
+        stall: None,
     };
     std::env::remove_var("BITAID_SP1_EXPERIMENTAL");
     tmpl.check().expect("SP1 Template::check passes without experimental flag");
@@ -1070,6 +1071,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         stepdown_if_unfilled: true,
         service_offer: Some(offer.clone()),
         seat_classes: vec![],
+        stall: None,
     };
     tmpl.check().expect("valid multi-source SP1 template");
 

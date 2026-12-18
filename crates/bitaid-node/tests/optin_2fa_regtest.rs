@@ -181,6 +181,7 @@ fn test_template() -> Template {
         stepdown_if_unfilled: false,
         service_offer: None,
         seat_classes: vec![],
+        stall: None,
     }
 }
 

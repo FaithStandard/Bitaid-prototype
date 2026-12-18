@@ -5124,6 +5124,7 @@ mod record_tests {
                 endpoint_blocks: 60,
                 service_offer: None,
                 seat_classes: vec![],
+                stall: None,
             },
             funding: op(1),
             funding_value: 1_000_000,

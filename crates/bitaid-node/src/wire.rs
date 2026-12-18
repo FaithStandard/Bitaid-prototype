@@ -119,6 +119,19 @@ pub struct Template {
     /// by rank among units meeting them; every other seat is open from broadcast. Empty = all open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_classes: Vec<SeatClass>,
+    /// Pre-incident stall exit terms (§3.6), frozen at registration. `None` = no stall exit (gated off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallTerms>,
+}
+
+/// The §3.6 stall-exit terms a template freezes. Prototype values are fixed: two correction rounds and
+/// a deadline of three joining windows plus two minutes. The commission is an explicit accepted quote
+/// (0 in dev); whether it is economic against the bounty is checked when A is created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallTerms {
+    pub stall_deadline_secs: u32,
+    pub stall_corrections: u8,
+    pub stall_commission_sats: u64,
 }
 
 /// One restricted seat class (§5.2). Bars are amounts only: a class can never name an insurer,
@@ -155,6 +168,15 @@ impl Template {
     /// refused by every checker, so no caller can set a parameter that empties a mechanism. Production
     /// floors (BITAID_PRODUCTION=1) add the spec's windows and forbid a set review rate.
     pub fn check(&self) -> Result<(), String> {
+        if let Some(t) = &self.stall {
+            if t.stall_corrections != bitaid_core::stall::CORRECTIONS {
+                return Err(format!("stall_corrections must be {}", bitaid_core::stall::CORRECTIONS));
+            }
+            let want = bitaid_core::stall::deadline_secs(self.joining_window);
+            if t.stall_deadline_secs != want {
+                return Err(format!("stall_deadline_secs must be {want} for a {} s joining window", self.joining_window));
+            }
+        }
         let dust = bitaid_core::payouts::DUST;
         if self.pots.iter().any(|p| *p != 0 && *p < dust) {
             return Err(format!("a non-empty pot below {dust} sats"));

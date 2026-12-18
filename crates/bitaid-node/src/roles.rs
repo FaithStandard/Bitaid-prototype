@@ -11408,6 +11408,7 @@ fn caller(mut n: Node) -> i32 {
         endpoint_blocks,
         service_offer,
         seat_classes,
+        stall: None,
     };
     if let Err(e) = template.check() {
         n.check("template within protocol bounds", false, &e);

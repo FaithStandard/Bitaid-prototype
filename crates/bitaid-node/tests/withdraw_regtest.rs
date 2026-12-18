@@ -300,6 +300,7 @@ fn test_template(refund_xpub: String) -> Template {
         refund_xpub,
         service_offer: None,
         seat_classes: vec![],
+        stall: None,
     }
 }
 

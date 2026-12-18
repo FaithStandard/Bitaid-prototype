@@ -200,6 +200,7 @@ fn base_template(pots: [u64; 3], max_signers: u8) -> Template {
         stepdown_if_unfilled: false,
         service_offer: None,
         seat_classes: vec![],
+        stall: None,
     }
 }
 

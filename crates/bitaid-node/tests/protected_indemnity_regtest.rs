@@ -231,6 +231,7 @@ fn t01_protected_payout_end_to_end() {
         stepdown_if_unfilled: false,
         service_offer: None,
         seat_classes: vec![],
+        stall: None,
     };
 
     let tip = rt.rpc.height();
