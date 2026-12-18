@@ -43,9 +43,18 @@ fn request(identity: OutPoint, version: u32, el: &[Eligible]) -> DrawRequest {
         output_index: 0,
         caller: hx(1),
         pool: pool(),
+        snapshot_height: 999,
         eligibility_root: eligibility_root(el),
         seed_height: 1_000,
     }
+}
+fn header(h: u32) -> Option<[u8; 32]> {
+    (h <= 2_000).then(|| {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(&h.to_le_bytes());
+        b[31] = 0xaa;
+        b
+    })
 }
 
 #[test]
@@ -112,23 +121,32 @@ fn activity_needs_current_standing_and_fresh_availability() {
 fn draw_is_anchored_unique_order_free_weighted_and_binds_the_real_outpoint() {
     let secp = Secp256k1::new();
     let p: HashSet<String> = pool().into_iter().collect();
-    let el = eligible_at(&statuses(), 1_000, &p);
+    let reg = pool();
+    let scoped = KeyPolicy::single(xk(2));
+    let canon = Canonical { header: &header, registry_pool: &reg, a_value: 1_400_000 };
+    let el = eligible_at(&statuses(), 999, &p);
     let identity = op(9);
     let req = request(identity, 0, &el);
-    let seed = [7u8; 32];
+    let seed = header(1_000).unwrap();
 
-    // one outstanding request per funding identity and version; no rerolling
+    // anchored at the snapshot height H, seeded by H+1; one request per funding identity, ever
     let mut log = DrawLog::default();
-    assert!(log.anchor(&req, 1_000).unwrap_err().contains("after"), "seed must be in the future");
-    log.anchor(&req, 990).unwrap();
-    log.anchor(&req, 995).unwrap(); // idempotent
+    assert!(log.anchor(&req, 998).unwrap_err().contains("anchor height"));
+    assert!(log.anchor(&DrawRequest { seed_height: 1_002, ..req.clone() }, 999).unwrap_err().contains("after the anchor"));
+    log.anchor(&req, 999).unwrap();
+    log.anchor(&req, 999).unwrap(); // idempotent
     for reroll in [
-        DrawRequest { seed_height: 1_001, ..req.clone() },
         DrawRequest { output_index: 1, ..req.clone() },
         DrawRequest { caller: hx(2), ..req.clone() },
+        DrawRequest { version: 1, ..req.clone() },
+        DrawRequest { snapshot_height: 1_000, seed_height: 1_001, ..req.clone() },
     ] {
-        assert!(log.anchor(&reroll, 990).unwrap_err().contains("already anchored"));
+        let at = reroll.snapshot_height;
+        assert!(log.anchor(&reroll, at).unwrap_err().contains("already anchored"), "{reroll:?}");
     }
+    // a version that does not follow the funding history is refused
+    let mut fresh = DrawLog::default();
+    assert!(fresh.anchor(&DrawRequest { version: 3, ..request(op(7), 3, &el) }, 999).unwrap_err().contains("preceding A"));
 
     let c = draw_committee(&req, &seed, &el).unwrap();
     assert_eq!(c.len(), 5);
@@ -137,47 +155,70 @@ fn draw_is_anchored_unique_order_free_weighted_and_binds_the_real_outpoint() {
     let mut rev = el.clone();
     rev.reverse();
     assert_eq!(draw_committee(&req, &seed, &rev).unwrap(), c, "order free");
-    let mut other = el.clone();
-    other.pop();
-    assert!(draw_committee(&req, &seed, &other).unwrap_err().contains("eligibility root"), "substituted set");
-    assert_ne!(draw_committee(&req, &[8u8; 32], &el).unwrap(), c, "the seed block matters");
+
+    // eligibility changing between request and draw: the frozen snapshot still draws; the updated set
+    // does not match the root; liveness is rechecked at alert time instead
+    let mut later = statuses();
+    later[20].suspended = true;
+    later.push(status(45, 70, Some(1_000)));
+    let el_later = eligible_at(&later, 1_000, &p);
+    assert_ne!(eligibility_root(&el_later), req.eligibility_root);
+    assert!(draw_committee(&req, &seed, &el_later).unwrap_err().contains("eligibility root"));
+    assert_eq!(draw_committee(&req, &seed, &el).unwrap(), c, "the snapshot at H stands");
 
     // build A from the draw, then bind the actual transaction: no placeholder txid anywhere
     let keys = committee_keys(&c, &p).unwrap();
-    let a = funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000, &keys);
-    let mut tx = bitaid_core::txbuild::payout(identity, &[(1_400_000, a.script_pubkey())]);
-    tx.version = bitcoin::transaction::Version::TWO;
-    let real = verify_a(&secp, &log, &req, &seed, &el, &c, &tx, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000).unwrap();
+    let a = funding_a(&secp, &xk(1), &scoped, &xk(3), 900_000, &keys);
+    let tx = bitaid_core::txbuild::payout(identity, &[(1_400_000, a.script_pubkey())]);
+
+    // canonical sources: a wrong header, another pool or another amount are refused
+    let bad_header = |h: u32| header(h).map(|mut b| { b[0] ^= 1; b });
+    let fake = Canonical { header: &bad_header, ..canon };
+    assert!(verify_a(&secp, &mut log, &req, &fake, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000).is_err(), "seed not canonical");
+    let other_pool: Vec<String> = (14..18u8).map(hx).collect();
+    assert!(verify_a(&secp, &mut log, &req, &Canonical { registry_pool: &other_pool, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000)
+        .unwrap_err()
+        .contains("registry"));
+    assert!(verify_a(&secp, &mut log, &req, &Canonical { a_value: 1_500_000, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000)
+        .unwrap_err()
+        .contains("template requires"));
+    let no_seed = |_h: u32| None;
+    assert!(verify_a(&secp, &mut log, &req, &Canonical { header: &no_seed, ..canon }, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000)
+        .unwrap_err()
+        .contains("not yet"));
+
+    let real = verify_a(&secp, &mut log, &req, &canon, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000).unwrap();
     assert_eq!(real, OutPoint { txid: tx.compute_txid(), vout: 0 });
 
-    // substituted request, seed, committee or output are refused
-    let unanchored = DrawRequest { seed_height: 1_005, ..req.clone() };
-    assert!(verify_a(&secp, &log, &unanchored, &seed, &el, &c, &tx, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000).is_err());
-    assert!(verify_a(&secp, &log, &req, &[8u8; 32], &el, &c, &tx, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000).is_err());
+    // substituted request, committee or output are refused
+    let unanchored = DrawRequest { output_index: 1, ..req.clone() };
+    assert!(verify_a(&secp, &mut log, &unanchored, &canon, &el, &c, &tx, &xk(1), &scoped, &xk(3), 900_000).is_err());
     let mut swapped = c.clone();
     swapped[0] = el.iter().find(|e| !c.contains(&e.key)).unwrap().key.clone();
-    assert!(verify_a(&secp, &log, &req, &seed, &el, &swapped, &tx, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000).is_err());
+    assert!(verify_a(&secp, &mut log, &req, &canon, &el, &swapped, &tx, &xk(1), &scoped, &xk(3), 900_000).is_err());
     let mut wrong_out = tx.clone();
     wrong_out.output[0].script_pubkey = bitaid_core::outputs::funding(&secp, &xk(1), &xk(2), &xk(3), 900_000).script_pubkey();
-    assert!(bind_output(&req, &wrong_out, &a.script_pubkey()).unwrap_err().contains("output script"));
+    assert!(bind_output(&req, &wrong_out, &a.script_pubkey(), 1_400_000).unwrap_err().contains("output script"));
     let elsewhere = bitaid_core::txbuild::payout(op(5), &[(1_400_000, a.script_pubkey())]);
-    assert!(bind_output(&req, &elsewhere, &a.script_pubkey()).unwrap_err().contains("funding identity"));
+    assert!(bind_output(&req, &elsewhere, &a.script_pubkey(), 1_400_000).unwrap_err().contains("funding identity"));
 
-    // re-lock from scratch: the preceding A is the identity, version 1, a fresh committee
-    let el2 = eligible_at(&statuses(), 1_090, &p);
-    let re = DrawRequest { funding_identity: real, version: 1, seed_height: 1_090, ..request(real, 1, &el2) };
+    // re-lock from scratch: the bound A is the identity and the version is derived from history
+    let el2 = eligible_at(&statuses(), 1_050, &p);
+    let re = DrawRequest { snapshot_height: 1_050, seed_height: 1_051, ..request(real, 1, &el2) };
+    assert!(log.anchor(&DrawRequest { version: 2, ..re.clone() }, 1_050).unwrap_err().contains("must be version 1"));
+    assert!(log.anchor(&DrawRequest { version: 0, ..re.clone() }, 1_050).unwrap_err().contains("next version"));
     log.anchor(&re, 1_050).unwrap();
-    let c2 = draw_committee(&re, &[9u8; 32], &el2).unwrap();
+    let c2 = draw_committee(&re, &header(1_051).unwrap(), &el2).unwrap();
     assert_ne!(c2, c);
-    let a2 = funding_a(&secp, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000, &committee_keys(&c2, &p).unwrap());
+    let a2 = funding_a(&secp, &xk(1), &scoped, &xk(3), 900_000, &committee_keys(&c2, &p).unwrap());
     let relock = bitaid_core::txbuild::payout(real, &[(1_400_000, a2.script_pubkey())]);
-    verify_a(&secp, &log, &re, &[9u8; 32], &el2, &c2, &relock, &xk(1), &KeyPolicy::single(xk(2)), &xk(3), 900_000).unwrap();
+    verify_a(&secp, &mut log, &re, &canon, &el2, &c2, &relock, &xk(1), &scoped, &xk(3), 900_000).unwrap();
 
     // weighting: a 99-labor archivist is drawn far more often than five 1-labor ones together
     let mut heavy = 0;
     let mut light: Vec<ArchivistStatus> = (50..55u8).map(|i| status(i, 1, Some(999))).collect();
     light.push(status(60, 99, Some(999)));
-    let elw = eligible_at(&light, 1_000, &HashSet::new());
+    let elw = eligible_at(&light, 999, &HashSet::new());
     for s in 0..400u32 {
         let mut sd = [0u8; 32];
         sd[..4].copy_from_slice(&s.to_le_bytes());
@@ -189,7 +230,7 @@ fn draw_is_anchored_unique_order_free_weighted_and_binds_the_real_outpoint() {
     assert!((360..=400).contains(&heavy), "labor-weighted: {heavy}/400");
 
     // fewer than five drawable: no stall backing
-    let few = eligible_at(&statuses()[..8], 1_000, &p);
+    let few = eligible_at(&statuses()[..8], 999, &p);
     assert!(draw_committee(&request(op(4), 0, &few), &seed, &few).unwrap_err().contains("only 4"));
 }
 
@@ -284,10 +325,11 @@ fn rows_resolve_in_order_with_exact_splits_and_guards() {
     f.deadline_passed = true;
     f.commission = 300_003;
     assert!(resolve(&f).is_err());
-    assert!(check_economics(300_002, 300_003, 5, 330).unwrap_err().contains("exceeds"));
-    assert!(check_economics(300_002, 299_000, 5, 330).unwrap_err().contains("below dust"));
-    check_economics(300_002, 2_000, 5, 330).unwrap();
-    check_economics(300_002, 0, 5, 330).unwrap();
+    assert!(check_economics(300_002, 300_003, 5, 330, 330).unwrap_err().contains("exceeds"));
+    assert!(check_economics(300_002, 299_000, 5, 330, 330).unwrap_err().contains("below dust"));
+    assert!(check_economics(300_002, 1, 5, 330, 330).unwrap_err().contains("dust threshold"), "1 sat fee");
+    check_economics(300_002, 2_000, 5, 330, 330).unwrap(); // a relayable quote
+    check_economics(300_002, 0, 5, 330, 330).unwrap(); // zero: no fee output
 
     // dev default: zero commission, and zero amounts are omitted
     let mut f = facts(2);
@@ -314,17 +356,39 @@ fn terminal_log_is_durable_idempotent_and_refuses_a_conflicting_path() {
     let mut f = facts(3);
     f.deadline_passed = true;
     let plan = hex::encode(resolve(&f).unwrap().unwrap().digest());
+    let incident = Terminal::Incident { txid: "ab".repeat(32) };
     {
-        let mut log = TerminalLog::open(&path).unwrap();
+        let log = TerminalLog::open(&path).unwrap();
         log.authorize(&a, 0, Terminal::Stall { plan: plan.clone() }).unwrap();
         log.authorize(&a, 0, Terminal::Stall { plan: plan.clone() }).unwrap();
     }
     // restart: the record survives; the same decision is idempotent; a conflicting path is refused
-    let mut log = TerminalLog::open(&path).unwrap();
-    assert_eq!(log.get(&a, 0), Some(&Terminal::Stall { plan: plan.clone() }));
+    let log = TerminalLog::open(&path).unwrap();
+    assert_eq!(log.get(&a, 0).unwrap(), Some(Terminal::Stall { plan: plan.clone() }));
     log.authorize(&a, 0, Terminal::Stall { plan: plan.clone() }).unwrap();
-    assert!(log.authorize(&a, 0, Terminal::Incident { txid: "ab".repeat(32) }).unwrap_err().contains("already"));
+    assert!(log.authorize(&a, 0, incident.clone()).unwrap_err().contains("already"));
     assert!(log.authorize(&a, 0, Terminal::Stall { plan: "00".repeat(32) }).is_err(), "another plan");
-    log.authorize(&a, 1, Terminal::Incident { txid: "ab".repeat(32) }).unwrap(); // re-locked version is separate
+
+    // two handles opened before either writes: the incident through one refuses the stall through the other
+    let b = op(10);
+    let h1 = TerminalLog::open(&path).unwrap();
+    let h2 = TerminalLog::open(&path).unwrap();
+    h1.authorize(&b, 0, incident.clone()).unwrap();
+    assert!(h2.authorize(&b, 0, Terminal::Stall { plan: plan.clone() }).unwrap_err().contains("already"));
+    assert_eq!(h2.get(&b, 0).unwrap(), Some(incident.clone()));
+    // and concurrent writers on different versions both land
+    let c = op(11);
+    std::thread::scope(|s| {
+        for v in 0..8u32 {
+            let path = path.clone();
+            let incident = incident.clone();
+            s.spawn(move || TerminalLog::open(&path).unwrap().authorize(&c, v, incident).unwrap());
+        }
+    });
+    for v in 0..8 {
+        assert_eq!(log.get(&c, v).unwrap(), Some(incident.clone()), "version {v} kept");
+    }
+    log.authorize(&a, 1, incident).unwrap(); // a re-locked version is separate
+    assert!(!path.with_extension("lock").exists(), "lock released");
     let _ = std::fs::remove_dir_all(&dir);
 }

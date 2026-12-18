@@ -8,11 +8,13 @@
 //! outcome reward) has no such leaf.
 //!
 //! The draw cannot depend on A's own outpoint (A's txid commits to the committee). So the caller first
-//! anchors a [`DrawRequest`] naming a stable funding identity (the confirmed input that will fund A,
-//! or the preceding A for a re-lock), the version, A's intended output index, the caller and pool,
-//! the frozen eligibility root and a future seed height. One request per identity and version
-//! ([`DrawLog`]); the committee follows from the request hash and the seed block; A is built; and
-//! [`bind_output`] then binds the actual new outpoint to the request and checks its script.
+//! anchors a [`DrawRequest`] at height H naming a stable funding identity (the confirmed input that
+//! will fund A, or the preceding A for a re-lock), the version (0, or one past the preceding A's, as
+//! the funding history says), A's intended output index, the caller and pool, and the root of the
+//! eligible set frozen from the completed snapshot at H. The seed is always block H+1, so a status
+//! change after H cannot invalidate the root. One request per funding identity ([`DrawLog`]); the
+//! committee follows from the request hash and the canonical seed header; A is built; and
+//! [`verify_a`] binds the actual new outpoint, checking the script, the amount and the pool.
 //!
 //! What the two groups may sign is fixed by [`resolve`]: one of three rows, resolved in order, each
 //! with an exact satoshi split, recorded once per funding version in a [`TerminalLog`].
@@ -128,10 +130,11 @@ pub struct Eligible {
     pub labor: u64,
 }
 
-/// The eligible set frozen for a seed height: archivists active at `seed_height - 1`, minus the pool,
-/// sorted by key.
-pub fn eligible_at(statuses: &[ArchivistStatus], seed_height: u32, pool: &HashSet<String>) -> Vec<Eligible> {
-    let h = seed_height.saturating_sub(1);
+/// The eligible set frozen from the completed snapshot at `snapshot_height` (the request's anchor
+/// height H): archivists active at H, minus the pool, sorted by key. `statuses` must be the log's
+/// state as of H; later changes belong to the next request, and liveness is rechecked at alert time.
+pub fn eligible_at(statuses: &[ArchivistStatus], snapshot_height: u32, pool: &HashSet<String>) -> Vec<Eligible> {
+    let h = snapshot_height;
     let mut v: Vec<Eligible> = statuses
         .iter()
         .filter(|s| is_active(s, h) && !pool.contains(&s.key))
@@ -175,9 +178,11 @@ pub struct DrawRequest {
     pub caller: String,
     /// Pool identity keys (hex x-only), excluded from the draw.
     pub pool: Vec<String>,
-    /// [`eligibility_root`] of the set frozen at `seed_height - 1`.
+    /// The completed snapshot height H at which eligibility is frozen and the request is anchored.
+    pub snapshot_height: u32,
+    /// [`eligibility_root`] of the set frozen at `snapshot_height`.
     pub eligibility_root: [u8; 32],
-    /// The future block whose hash seeds the draw.
+    /// The block whose hash seeds the draw: always `snapshot_height + 1`.
     pub seed_height: u32,
 }
 
@@ -198,40 +203,60 @@ impl DrawRequest {
         for k in &pool {
             b.extend_from_slice(k.as_bytes());
         }
+        b.extend_from_slice(&self.snapshot_height.to_le_bytes());
         b.extend_from_slice(&self.eligibility_root);
         b.extend_from_slice(&self.seed_height.to_le_bytes());
         tagged("Bitaid/stall-draw-request/v1", &b)
     }
 }
 
-/// One outstanding draw per funding identity and version. A request is anchored at a height
-/// strictly before its seed height; a second, different request for the same identity and version
-/// is refused (no rerolling by nonce, output index or seed height). Re-anchoring the same request is
-/// idempotent.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// The funding history and its draw requests.
+///
+/// - One request per funding identity, ever: no second request under another version, seed, output
+///   index or caller (no rerolls). Re-anchoring the identical request is idempotent.
+/// - The request is anchored at its snapshot height H and seeded by H+1.
+/// - Version 0 only for an identity that is not itself a bound A; version v > 0 only when the identity
+///   is the A bound at version v-1. So versions follow the funding history, not the caller.
+#[derive(Clone, Debug, Default)]
 pub struct DrawLog {
     by_identity: BTreeMap<String, DrawRequest>,
+    /// Bound A outpoints -> their version.
+    bound: BTreeMap<String, u32>,
 }
 
 impl DrawLog {
-    fn key(r: &DrawRequest) -> String {
-        format!("{}:{}:{}", r.chain, r.funding_identity, r.version)
+    fn key(chain: &str, identity: &OutPoint) -> String {
+        format!("{chain}:{identity}")
     }
     pub fn anchor(&mut self, r: &DrawRequest, anchored_at: u32) -> Result<(), String> {
-        if r.seed_height <= anchored_at {
-            return Err("seed height must be after the request is anchored".into());
+        if r.snapshot_height != anchored_at {
+            return Err("eligibility must be frozen at the anchor height".into());
         }
-        match self.by_identity.get(&Self::key(r)) {
-            Some(prev) if prev == r => Ok(()),
-            Some(_) => Err("a different draw request is already anchored for this funding identity and version".into()),
-            None => {
-                self.by_identity.insert(Self::key(r), r.clone());
-                Ok(())
-            }
+        if r.seed_height != r.snapshot_height + 1 {
+            return Err("the seed block must be the one after the anchor".into());
         }
+        let k = Self::key(&r.chain, &r.funding_identity);
+        match self.by_identity.get(&k) {
+            Some(prev) if prev == r => return Ok(()),
+            Some(_) => return Err("a draw request is already anchored for this funding identity".into()),
+            None => {}
+        }
+        let prior = self.bound.get(&k).copied();
+        match (r.version, prior) {
+            (0, None) => {}
+            (0, Some(_)) => return Err("version 0 cannot spend an existing A; a re-lock takes the next version".into()),
+            (v, Some(p)) if v == p + 1 => {}
+            (v, Some(p)) => return Err(format!("re-lock of A version {p} must be version {}, not {v}", p + 1)),
+            (v, None) => return Err(format!("version {v} needs the preceding A as its funding identity")),
+        }
+        self.by_identity.insert(k, r.clone());
+        Ok(())
     }
-    pub fn get(&self, chain: &str, identity: &OutPoint, version: u32) -> Option<&DrawRequest> {
-        self.by_identity.get(&format!("{chain}:{identity}:{version}"))
+    pub fn get(&self, chain: &str, identity: &OutPoint) -> Option<&DrawRequest> {
+        self.by_identity.get(&Self::key(chain, identity))
+    }
+    fn record_bound(&mut self, chain: &str, a: &OutPoint, version: u32) {
+        self.bound.insert(Self::key(chain, a), version);
     }
 }
 
@@ -287,7 +312,7 @@ pub fn draw_committee(req: &DrawRequest, seed_block_hash: &[u8; 32], eligible: &
 /// Bind the actual new A to its anchored request: `tx` spends the funding identity, and its output
 /// at the request's index pays exactly `a_spk` (A rebuilt from the drawn committee). Returns A's
 /// actual outpoint, which downstream authorizations must use.
-pub fn bind_output(req: &DrawRequest, tx: &Transaction, a_spk: &ScriptBuf) -> Result<OutPoint, String> {
+pub fn bind_output(req: &DrawRequest, tx: &Transaction, a_spk: &ScriptBuf, a_value: u64) -> Result<OutPoint, String> {
     if !tx.input.iter().any(|i| i.previous_output == req.funding_identity) {
         return Err("A's transaction does not spend the request's funding identity".into());
     }
@@ -298,17 +323,33 @@ pub fn bind_output(req: &DrawRequest, tx: &Transaction, a_spk: &ScriptBuf) -> Re
     if &out.script_pubkey != a_spk {
         return Err("A's output script is not the one built from the drawn committee".into());
     }
+    if out.value.to_sat() != a_value {
+        return Err(format!("A pays {} sats, the template requires {a_value}", out.value.to_sat()));
+    }
     Ok(OutPoint { txid: tx.compute_txid(), vout: req.output_index })
 }
 
-/// Full check of a published A at creation or re-lock: redraw from the anchored request, rebuild A
-/// with the published keys, and bind the transaction.
+/// What [`verify_a`] checks a published A against: canonical sources, never the publisher's claims.
+pub struct Canonical<'a> {
+    /// Canonical block hash at a height (from the node's header chain).
+    pub header: &'a dyn Fn(u32) -> Option<[u8; 32]>,
+    /// The pool's identities in the registry for this case.
+    pub registry_pool: &'a [String],
+    /// A's amount the template requires (deposit + bounty).
+    pub a_value: u64,
+}
+
+/// Full check of a published A at creation or re-lock: the request is the anchored one, its pool is
+/// the registry's, the seed is the canonical header at H+1, the published committee is the redraw, A
+/// is rebuilt with it and the transaction spends the identity and pays exactly that script and amount.
+/// Records the binding, so the next re-lock must name this A and the next version. Returns A's actual
+/// outpoint.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_a<C: Verification>(
     secp: &Secp256k1<C>,
-    log: &DrawLog,
+    log: &mut DrawLog,
     req: &DrawRequest,
-    seed_block_hash: &[u8; 32],
+    canon: &Canonical<'_>,
     eligible: &[Eligible],
     published: &[String],
     tx: &Transaction,
@@ -317,16 +358,26 @@ pub fn verify_a<C: Verification>(
     oracle: &XOnlyPublicKey,
     fallback_height: u32,
 ) -> Result<OutPoint, String> {
-    if log.get(&req.chain, &req.funding_identity, req.version) != Some(req) {
-        return Err("draw request is not the one anchored for this funding identity and version".into());
+    if log.get(&req.chain, &req.funding_identity) != Some(req) {
+        return Err("draw request is not the one anchored for this funding identity".into());
     }
+    let mut a: Vec<&String> = req.pool.iter().collect();
+    let mut b: Vec<&String> = canon.registry_pool.iter().collect();
+    a.sort();
+    b.sort();
+    if a != b {
+        return Err("draw request's pool is not the registry's pool".into());
+    }
+    let seed = (canon.header)(req.seed_height).ok_or("seed block not yet in the canonical chain")?;
     let pool: HashSet<String> = req.pool.iter().cloned().collect();
     let keys = committee_keys(published, &pool)?;
-    if draw_committee(req, seed_block_hash, eligible)? != published {
+    if draw_committee(req, &seed, eligible)? != published {
         return Err("stall committee is not the draw from its anchored request and seed block".into());
     }
-    let a = funding_a(secp, wallet, scoped, oracle, fallback_height, &keys);
-    bind_output(req, tx, &a.script_pubkey())
+    let tree = funding_a(secp, wallet, scoped, oracle, fallback_height, &keys);
+    let out = bind_output(req, tx, &tree.script_pubkey(), canon.a_value)?;
+    log.record_bound(&req.chain, &out, req.version);
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ backing at alert time
@@ -368,11 +419,15 @@ pub fn backing(
 
 // ------------------------------------------------------------------ economics and the rows
 
-/// Refuse an uneconomic template up front: the commission is at most the bounty, and with every seat
-/// filled each winner's share of the bounty after the commission is at least dust.
-pub fn check_economics(bounty: u64, commission: u64, max_seats: usize, dust: u64) -> Result<(), String> {
+/// Refuse an uneconomic template up front: the commission is at most the bounty, a positive
+/// commission is itself at least `fee_dust` (its output's dust threshold; zero means no output),
+/// and with every seat filled each winner's share of the bounty after the commission is at least dust.
+pub fn check_economics(bounty: u64, commission: u64, max_seats: usize, dust: u64, fee_dust: u64) -> Result<(), String> {
     if max_seats == 0 {
         return Err("no seats".into());
+    }
+    if commission > 0 && commission < fee_dust {
+        return Err(format!("signing commission {commission} is below its output's dust threshold {fee_dust}"));
     }
     if commission > bounty {
         return Err(format!("signing commission {commission} exceeds the bounty {bounty}"));
@@ -533,51 +588,73 @@ pub enum Terminal {
     Stall { plan: String },
 }
 
-/// Durable record of terminal authorizations, written atomically (temp file + rename) before any
-/// signature is released. Re-recording the same decision is idempotent (a restart replays it);
-/// a conflicting path for the same funding version is refused.
+/// Durable record of terminal authorizations. Every authorization takes an exclusive lock file,
+/// re-reads the record from disk, decides, and commits atomically (temp file, fsync, rename) before
+/// it returns; only then may signatures be released. So two handles, or two processes, cannot both
+/// approve incompatible decisions. Re-recording the same decision is idempotent (a restart replays
+/// it); a conflicting path for the same funding version is refused.
 #[derive(Debug)]
 pub struct TerminalLog {
     path: std::path::PathBuf,
-    map: BTreeMap<String, Terminal>,
+}
+
+struct LockGuard(std::path::PathBuf);
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 impl TerminalLog {
     pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
-        let path = path.into();
-        let map = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("terminal log: {e}"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(format!("terminal log: {e}")),
-        };
-        Ok(Self { path, map })
+        let log = Self { path: path.into() };
+        log.read()?;
+        Ok(log)
+    }
+    fn read(&self) -> Result<BTreeMap<String, Terminal>, String> {
+        match std::fs::read(&self.path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("terminal log: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(format!("terminal log: {e}")),
+        }
+    }
+    fn lock(&self) -> Result<LockGuard, String> {
+        let lp = self.path.with_extension("lock");
+        for _ in 0..200 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lp) {
+                Ok(_) => return Ok(LockGuard(lp)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(e) => return Err(format!("terminal log lock: {e}")),
+            }
+        }
+        Err("terminal log is locked by another writer".into())
     }
     fn key(funding_a: &OutPoint, version: u32) -> String {
         format!("{funding_a}#{version}")
     }
-    pub fn get(&self, funding_a: &OutPoint, version: u32) -> Option<&Terminal> {
-        self.map.get(&Self::key(funding_a, version))
+    /// The recorded decision, read fresh from disk.
+    pub fn get(&self, funding_a: &OutPoint, version: u32) -> Result<Option<Terminal>, String> {
+        Ok(self.read()?.remove(&Self::key(funding_a, version)))
     }
-    /// Record `t` for this funding version, or confirm it was already recorded. Only after this
-    /// returns Ok may the caller release signatures.
-    pub fn authorize(&mut self, funding_a: &OutPoint, version: u32, t: Terminal) -> Result<(), String> {
+    /// Record `t` for this funding version, or confirm it was already recorded.
+    pub fn authorize(&self, funding_a: &OutPoint, version: u32, t: Terminal) -> Result<(), String> {
+        let _guard = self.lock()?;
+        let mut map = self.read()?;
         let k = Self::key(funding_a, version);
-        match self.map.get(&k) {
+        match map.get(&k) {
             Some(prev) if *prev == t => return Ok(()),
             Some(prev) => return Err(format!("funding version already terminally authorized: {prev:?}")),
             None => {}
         }
-        self.map.insert(k.clone(), t);
-        let bytes = serde_json::to_vec_pretty(&self.map).expect("log serializes");
+        map.insert(k, t);
+        let bytes = serde_json::to_vec_pretty(&map).expect("log serializes");
         let tmp = self.path.with_extension("tmp");
-        let res = std::fs::write(&tmp, &bytes)
+        std::fs::write(&tmp, &bytes)
             .and_then(|_| std::fs::File::open(&tmp).and_then(|f| f.sync_all()))
-            .and_then(|_| std::fs::rename(&tmp, &self.path));
-        if let Err(e) = res {
-            self.map.remove(&k);
-            return Err(format!("terminal log not written: {e}"));
-        }
-        Ok(())
+            .and_then(|_| std::fs::rename(&tmp, &self.path))
+            .map_err(|e| format!("terminal log not written: {e}"))
     }
 }
 

@@ -1170,9 +1170,101 @@ impl From<String> for RankingError {
     }
 }
 
-/// Everything the stall-proof replay needs besides the signed transcript itself.
+/// Canonical hash of a signed `Msg::Accept` envelope: sha256 of the raw signed bytes. The same
+/// derivation ingestion uses for classed cases; stable across direct receipt and re-delivery inside
+/// a `RosterOmission`.
+pub fn signed_accept_hash(raw: &[u8]) -> String {
+    use bitcoin::hashes::Hash as _;
+    hex::encode(bitcoin::hashes::sha256::Hash::hash(raw).to_byte_array())
+}
+
+/// Open a raw signed accept for this case from `who`, with its canonical hash as `accept_hash`.
+pub fn open_signed_accept(a: &Alerted, who: &str, raw: &[u8]) -> Option<AcceptInfo> {
+    let e = wire::verify(raw).ok()?;
+    if e.sender != who {
+        return None;
+    }
+    match &e.msg {
+        Msg::Accept { case_id, .. } if *case_id == a.case_hex => {}
+        _ => return None,
+    }
+    AcceptInfo::from_event(&e.msg, &signed_accept_hash(raw))
+}
+
+/// Digest of the final stall transcript both groups replay: the case, the latest caller-signed
+/// roster (raw bytes, or none if no roster was ever issued) and the omission notices it binds
+/// (sorted). Members attesting expiry must agree on it.
+pub fn stall_transcript_digest(case_hex: &str, latest_roster_raw: Option<&[u8]>, bound_notices: &[String]) -> [u8; 32] {
+    use bitcoin::hashes::Hash as _;
+    let mut b = Vec::new();
+    b.extend_from_slice(&(case_hex.len() as u32).to_le_bytes());
+    b.extend_from_slice(case_hex.as_bytes());
+    match latest_roster_raw {
+        Some(r) => {
+            b.push(1);
+            b.extend_from_slice(&bitcoin::hashes::sha256::Hash::hash(r).to_byte_array());
+        }
+        None => b.push(0),
+    }
+    let mut n: Vec<&String> = bound_notices.iter().collect();
+    n.sort();
+    n.dedup();
+    b.extend_from_slice(&(n.len() as u32).to_le_bytes());
+    for d in n {
+        b.extend_from_slice(d.as_bytes());
+    }
+    bitaid_core::hashes::tagged("Bitaid/stall-transcript/v1", &b)
+}
+
+/// A member may attest expiry only once its own clock has passed the start (its receipt of the first
+/// valid acceptance) plus the frozen duration. Neither early closure nor a reissue restarts it.
+pub fn may_attest_expiry(first_accept_seen_unix: u64, now_unix: u64, deadline_secs: u32) -> bool {
+    now_unix > first_accept_seen_unix.saturating_add(deadline_secs as u64)
+}
+
+/// Replayable evidence of roster-deadline expiry: a majority of distinct pool members signed
+/// `StallExpiry` for this case with exactly this start, duration and final transcript. Outsiders and
+/// mismatching attestations count for nothing; duplicates count once. Missing evidence is pending,
+/// never expiry. Returns the number of attesting members.
+pub fn verify_stall_expiry(
+    case_hex: &str,
+    raws: &[Vec<u8>],
+    pool_members: &[String],
+    first_accept: &str,
+    deadline_secs: u32,
+    transcript: &[u8; 32],
+) -> Result<usize, String> {
+    use std::collections::HashSet;
+    let pool: HashSet<&str> = pool_members.iter().map(String::as_str).collect();
+    if pool.is_empty() {
+        return Err("empty pool".into());
+    }
+    let want = hex::encode(transcript);
+    let mut members: HashSet<String> = HashSet::new();
+    for raw in raws {
+        let Ok(e) = wire::verify(raw) else { continue };
+        if !pool.contains(e.sender.as_str()) {
+            continue;
+        }
+        if let Msg::StallExpiry { case_id, first_accept: fa, deadline_secs: d, transcript: t } = &e.msg {
+            if case_id == case_hex && fa == first_accept && *d == deadline_secs && *t == want {
+                members.insert(e.sender.clone());
+            }
+        }
+    }
+    let majority = pool.len() / 2 + 1;
+    if members.len() < majority {
+        return Err(format!("deadline expiry attested by {} of {} pool members, {majority} needed", members.len(), pool.len()));
+    }
+    Ok(members.len())
+}
+
+/// Everything the stall-proof replay needs besides the rosters and notices. Accepts and witness
+/// lists are the original signed envelopes; the replay rebuilds eligibility and witness evidence
+/// from them, never from pre-parsed state.
 pub struct StallReplay<'a> {
-    pub accepts: &'a std::collections::HashMap<String, AcceptInfo>,
+    /// Responder key -> its raw signed accept, as ingested.
+    pub accepts_raw: &'a std::collections::HashMap<String, Vec<u8>>,
     pub standings: &'a std::collections::HashMap<String, (u32, crate::seat_rank::ResponderStanding)>,
     pub released: &'a std::collections::HashSet<String>,
     pub twofa_keys: &'a std::collections::HashMap<String, crate::twofa::TwoFaKey>,
@@ -1182,7 +1274,8 @@ pub struct StallReplay<'a> {
     pub min_bond: u64,
     pub fallback_margin: u32,
     pub test_labor_pk: Option<&'a str>,
-    pub direct_witnesses: &'a std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// Raw signed `Msg::AcceptWitness` envelopes from pool members (first per member stands).
+    pub witnesses_raw: &'a [Vec<u8>],
     pub pool_members: &'a [String],
 }
 
@@ -1259,7 +1352,24 @@ pub fn verify_active_stall(
     let in_prev: HashSet<&str> = prev.candidates.iter().map(String::as_str).collect();
     let in_succ: HashSet<&str> = succ.candidates.iter().map(String::as_str).collect();
 
-    // key -> members with a bound, valid notice for it (BTree for deterministic output)
+    // eligibility from the original signed accepts, hashed canonically
+    let accepts: std::collections::HashMap<String, AcceptInfo> = env
+        .accepts_raw
+        .iter()
+        .filter_map(|(pk, raw)| open_signed_accept(a, pk, raw).map(|i| (pk.clone(), i)))
+        .collect();
+    // witness evidence from the original signed AcceptWitness envelopes for this set version
+    let mut witnesses: std::collections::HashMap<String, HashSet<String>> = std::collections::HashMap::new();
+    for raw in env.witnesses_raw {
+        let Ok(w) = wire::verify(raw) else { continue };
+        let Msg::AcceptWitness { case_id, set_version, witnessed, .. } = w.msg else { continue };
+        if case_id != a.case_hex || set_version != succ.set_version || !pool.contains(w.sender.as_str()) {
+            continue;
+        }
+        witnesses.entry(w.sender).or_insert_with(|| witnessed.into_iter().collect());
+    }
+
+    // key -> members with a bound, valid notice for it carrying exactly the replay's accept
     let mut delivered: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut supplied: HashSet<String> = HashSet::new();
     for raw in notices_raw {
@@ -1284,19 +1394,15 @@ pub fn verify_active_stall(
             if in_prev.contains(x.as_str()) || in_succ.contains(x.as_str()) {
                 continue;
             }
-            let Some(info) = env.accepts.get(x) else { continue };
+            // the replay's accept for X, by canonical hash; no hash, no proof
+            let Some(info) = accepts.get(x) else { continue };
+            if info.accept_hash.is_empty() {
+                continue;
+            }
             let carries_exact = missing_accepts.iter().any(|b| {
-                let Some(r) = wire::unb64(b) else { return false };
-                let Ok(ae) = wire::verify(&r) else { return false };
-                if ae.sender != *x {
-                    return false;
-                }
-                match &ae.msg {
-                    Msg::Accept { case_id: c, musig_key, bond, .. } => {
-                        *c == a.case_hex && *musig_key == info.musig_key && *bond == info.bond
-                    }
-                    _ => false,
-                }
+                wire::unb64(b)
+                    .and_then(|r| open_signed_accept(a, x, &r))
+                    .is_some_and(|carried| carried.accept_hash == info.accept_hash)
             });
             if carries_exact {
                 delivered.entry(x.clone()).or_default().insert(e.sender.clone());
@@ -1322,7 +1428,7 @@ pub fn verify_active_stall(
         alerted: a,
         roster: &succ,
         prev_roster: None,
-        accepts: env.accepts,
+        accepts: &accepts,
         standings: env.standings,
         released: env.released,
         twofa_keys: env.twofa_keys,
@@ -1333,7 +1439,7 @@ pub fn verify_active_stall(
         fallback_margin: env.fallback_margin,
         test_labor_pk: env.test_labor_pk,
         omission_witness: Some(OmissionWitness {
-            direct_witnesses: env.direct_witnesses,
+            direct_witnesses: &witnesses,
             pool_members: env.pool_members,
             previously_flagged: &flagged,
             prev_omission_digests: &answered,
@@ -2078,6 +2184,55 @@ mod tests {
             seat_classes: vec![],
             stall: None,
         }
+    }
+
+    #[test]
+    fn stall_expiry_needs_a_pool_majority_on_the_same_start_duration_and_transcript() {
+        let pool: Vec<Keypair> = (60..65).map(kp).collect();
+        let members: Vec<String> = pool.iter().map(xo_hex).collect();
+        let case_hex = "cd".repeat(32);
+        let fa = "aa".repeat(32);
+        let roster = vec![1u8, 2, 3];
+        let tr = stall_transcript_digest(&case_hex, Some(&roster), &["n2".into(), "n1".into(), "n1".into()]);
+        assert_eq!(tr, stall_transcript_digest(&case_hex, Some(&roster), &["n1".into(), "n2".into()]), "order and duplicates free");
+        assert_ne!(tr, stall_transcript_digest(&case_hex, None, &["n1".into(), "n2".into()]), "no roster differs");
+        assert_ne!(tr, stall_transcript_digest(&case_hex, Some(&[9u8][..]), &["n1".into(), "n2".into()]), "another roster differs");
+        let att = |k: &Keypair, fa: &str, d: u32, t: &[u8; 32]| {
+            wire::sign(
+                k,
+                1_000,
+                Msg::StallExpiry { case_id: case_hex.clone(), first_accept: fa.into(), deadline_secs: d, transcript: hex::encode(t) },
+            )
+        };
+        let three: Vec<Vec<u8>> = (0..3).map(|i| att(&pool[i], &fa, 180, &tr)).collect();
+        assert_eq!(verify_stall_expiry(&case_hex, &three, &members, &fa, 180, &tr).unwrap(), 3);
+        // duplicates count once; two members are not a majority of five
+        let dup = vec![three[0].clone(), three[0].clone(), three[1].clone()];
+        assert!(verify_stall_expiry(&case_hex, &dup, &members, &fa, 180, &tr).unwrap_err().contains("2 of 5"));
+        // an outsider does not complete the quorum
+        let mut out = three[..2].to_vec();
+        out.push(att(&kp(99), &fa, 180, &tr));
+        assert!(verify_stall_expiry(&case_hex, &out, &members, &fa, 180, &tr).is_err());
+        // a different start, duration or transcript does not count toward this one
+        for odd in [att(&pool[2], &"bb".repeat(32), 180, &tr), att(&pool[2], &fa, 120, &tr), att(&pool[2], &fa, 180, &[0u8; 32])] {
+            let mut v = three[..2].to_vec();
+            v.push(odd);
+            assert!(verify_stall_expiry(&case_hex, &v, &members, &fa, 180, &tr).is_err());
+        }
+        // another case's attestations are ignored
+        let other: Vec<Vec<u8>> = (0..3)
+            .map(|i| {
+                wire::sign(
+                    &pool[i],
+                    1_000,
+                    Msg::StallExpiry { case_id: "ef".repeat(32), first_accept: fa.clone(), deadline_secs: 180, transcript: hex::encode(tr) },
+                )
+            })
+            .collect();
+        assert!(verify_stall_expiry(&case_hex, &other, &members, &fa, 180, &tr).is_err());
+        // each member's own clock: strictly after start + duration
+        assert!(!may_attest_expiry(1_000, 1_180, 180));
+        assert!(may_attest_expiry(1_000, 1_181, 180));
     }
 
     #[test]
@@ -3480,8 +3635,8 @@ mod tests {
                 },
             )
         };
-        let accept_raw = |id: &Keypair, mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint| -> String {
-            wire::b64(&wire::sign(
+        let accept_bytes = |id: &Keypair, mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>| -> Vec<u8> {
+            wire::sign(
                 id,
                 tip,
                 Msg::Accept {
@@ -3499,13 +3654,55 @@ mod tests {
                     lat: None,
                     lon: None,
                     accuracy_m: None,
-                    offered_packages: vec![],
+                    offered_packages: pkgs,
                     twofa_sig: None,
                 },
-            ))
+            )
         };
-        let r0_accept = accept_raw(&r0_id, &r0_mk, &r0_sc, &r0_c, b0_op);
-        let r3_accept = accept_raw(&r3_id, &r3_mk, &r3_sc, &r3_c, b3_op);
+        let raw_acc = |i: usize, pkgs: Vec<PackageCode>| -> Vec<u8> {
+            let (id, mk, sc, c, op) = [
+                (&r0_id, &r0_mk, &r0_sc, &r0_c, b0_op),
+                (&r1_id, &r1_mk, &r1_sc, &r1_c, b1_op),
+                (&r2_id, &r2_mk, &r2_sc, &r2_c, b2_op),
+                (&r3_id, &r3_mk, &r3_sc, &r3_c, b3_op),
+            ][i];
+            accept_bytes(id, mk, sc, c, op, pkgs)
+        };
+        // r0's accept A (as ingested) and a second signed accept B: same identity, case, bond and
+        // MuSig key, different offered packages
+        let r0_a = raw_acc(0, vec![]);
+        let r0_b = raw_acc(0, vec![PackageCode::Medical]);
+        assert_ne!(signed_accept_hash(&r0_a), signed_accept_hash(&r0_b));
+        let r0_accept = wire::b64(&r0_a);
+        let r0_accept_b = wire::b64(&r0_b);
+        // each signing yields new bytes, so one signed copy per responder, as ingested
+        let (r1_raw, r2_raw, r3_raw) = (raw_acc(1, vec![]), raw_acc(2, vec![]), raw_acc(3, vec![]));
+        let r3_accept = wire::b64(&r3_raw);
+        let ingested = |r0: &Vec<u8>| -> HashMap<String, Vec<u8>> {
+            [
+                (xo_hex(&r0_id), r0.clone()),
+                (xo_hex(&r1_id), r1_raw.clone()),
+                (xo_hex(&r2_id), r2_raw.clone()),
+                (xo_hex(&r3_id), r3_raw.clone()),
+            ]
+            .into()
+        };
+        let accepts_a = ingested(&r0_a);
+        let accepts_b = ingested(&r0_b);
+        let witness_raw: Vec<Vec<u8>> = (0..3)
+            .map(|i| {
+                wire::sign(
+                    &m_kps[i],
+                    tip,
+                    Msg::AcceptWitness {
+                        case_id: alerted.case_hex.clone(),
+                        set_version: 0,
+                        witnessed: vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
+                        bar_hashes: None,
+                    },
+                )
+            })
+            .collect();
         let prev_raw = roster_raw(&caller, &r_omit_v0);
         let prev_open = open_caller_roster(&alerted, &prev_raw).unwrap();
         let notice_raw = |k: &Keypair, against: &Rostered, missing: Vec<String>, accepts: Vec<String>| -> Vec<u8> {
@@ -3536,7 +3733,7 @@ mod tests {
             succ_with(answered, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk])
         };
         let env = StallReplay {
-            accepts: &accs,
+            accepts_raw: &accepts_a,
             standings: &standings,
             released: &rel,
             twofa_keys: &twofa,
@@ -3546,7 +3743,7 @@ mod tests {
             min_bond: 1_000_000,
             fallback_margin: 100,
             test_labor_pk: None,
-            direct_witnesses: &w_maj,
+            witnesses_raw: &witness_raw,
             pool_members: &pool_members,
         };
         let refused_for = |r: Result<Vec<String>, StallProofError>, why: &str| match r {
@@ -3570,6 +3767,43 @@ mod tests {
             verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3[..2], &env),
             Err(StallProofError::Incomplete { fetch: vec![dig(&n3[2])] })
         );
+
+        // the exact accept: two notices carry accept A and one carries accept B (same identity, case,
+        // bond and MuSig key, different packages). Neither accept has a quorum.
+        let n_mixed: Vec<Vec<u8>> = vec![
+            notice_raw(&m_kps[0], &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept.clone()]),
+            notice_raw(&m_kps[1], &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept.clone()]),
+            notice_raw(&m_kps[2], &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept_b.clone()]),
+        ];
+        let succ_mixed = omit_r0(n_mixed.iter().map(dig).collect());
+        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_mixed, &n_mixed, &env), NO_DELIVERY), "2 A + 1 B, replay A");
+        let env_b = StallReplay { accepts_raw: &accepts_b, ..env };
+        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_mixed, &n_mixed, &env_b), NO_DELIVERY), "2 A + 1 B, replay B");
+        // three A notices with replay B: no proof; with replay A: proven
+        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_b), NO_DELIVERY), "3 A, replay B");
+        assert_eq!(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env).unwrap(), vec![xo_hex(&r0_id)], "3 A, replay A");
+        // no ingested raw accept for r0: no hash, no proof
+        let mut no_raw = accepts_a.clone();
+        no_raw.remove(&xo_hex(&r0_id));
+        let env_none = StallReplay { accepts_raw: &no_raw, ..env };
+        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_none), NO_DELIVERY));
+        // witness evidence is rebuilt from the signed envelopes: forged or outsider witness lists count for nothing
+        let forged: Vec<Vec<u8>> = (0..3)
+            .map(|i| {
+                wire::sign(
+                    &kp(90 + i as u8),
+                    tip,
+                    Msg::AcceptWitness {
+                        case_id: alerted.case_hex.clone(),
+                        set_version: 0,
+                        witnessed: vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
+                        bar_hashes: None,
+                    },
+                )
+            })
+            .collect();
+        let env_forged = StallReplay { witnesses_raw: &forged, ..env };
+        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_forged), "replay accepts the successor"));
 
         // one early (bound) plus two late (unbound) notices: no forfeiture
         let succ_one = omit_r0(vec![dig(&n3[0])]);

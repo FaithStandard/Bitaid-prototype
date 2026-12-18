@@ -722,6 +722,19 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         missing_witnesses: Vec<String>,
     },
+    /// Pool member attestation (§3.6 stall exit) that the roster deadline has expired by its own
+    /// clock, counted from its receipt of the first valid acceptance. A majority of distinct members
+    /// signing the same start, duration and final transcript is the replayable evidence both stall
+    /// groups require; no local timer or caller timestamp authorizes payment.
+    StallExpiry {
+        case_id: Hex32,
+        /// Canonical signed hash of the first valid acceptance recorded for the alert (the start).
+        first_accept: Hex32,
+        /// The template's frozen `stall_deadline_secs`.
+        deadline_secs: u32,
+        /// `case::stall_transcript_digest` of the final transcript this member holds.
+        transcript: Hex32,
+    },
     /// Every signer, round 1: nonces for every message of the set (encrypted with the case key).
     SigNonces {
         case_id: Hex32,
@@ -1501,6 +1514,7 @@ impl Msg {
             Msg::RosterAck { .. } => "roster-ack",
             Msg::AcceptWitness { .. } => "accept-witness",
             Msg::RosterOmission { .. } => "roster-omission",
+            Msg::StallExpiry { .. } => "stall-expiry",
             Msg::SigNonces { .. } => "sig-nonces",
             Msg::SigPartials { .. } => "sig-partials",
             Msg::CoopCloseNonces { .. } => "coop-close-nonces",
@@ -1594,6 +1608,7 @@ impl Msg {
             | Msg::RosterAck { case_id, .. }
             | Msg::AcceptWitness { case_id, .. }
             | Msg::RosterOmission { case_id, .. }
+            | Msg::StallExpiry { case_id, .. }
             | Msg::SigNonces { case_id, .. }
             | Msg::SigPartials { case_id, .. }
             | Msg::CoopCloseNonces { case_id, .. }

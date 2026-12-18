@@ -5303,8 +5303,7 @@ fn archivist(mut n: Node) -> i32 {
 
 // Stable across direct relay receipt and RosterOmission re-delivery.
 fn signed_accept_hash(raw: &[u8]) -> String {
-    use bitcoin::hashes::Hash as _;
-    hex::encode(bitcoin::hashes::sha256::Hash::hash(raw).to_byte_array())
+    case::signed_accept_hash(raw)
 }
 
 fn event_raw_bytes(cid: &str, ck: Option<[u8; 32]>, ev: &crate::nostr::Event) -> Vec<u8> {

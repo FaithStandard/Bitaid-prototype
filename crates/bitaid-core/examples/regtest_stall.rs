@@ -10,7 +10,7 @@ mod common;
 use bitaid_core::oracle::{random_scalar, sign_bip340, Oracle};
 use bitaid_core::outputs::{self, funding_leaf};
 use bitaid_core::scripts::{nums, two_keys, KeyPolicy};
-use bitaid_core::stall::{self, ArchivistStatus, DrawLog, DrawRequest, StallFacts, StallRow};
+use bitaid_core::stall::{self, ArchivistStatus, Canonical, DrawLog, DrawRequest, StallFacts, StallRow};
 use bitaid_core::tree::ScriptTree;
 use bitaid_core::txbuild;
 use bitcoin::secp256k1::Secp256k1;
@@ -51,10 +51,14 @@ fn main() {
             })
             .collect()
     };
-    let block_hash = |h: u32| -> [u8; 32] {
+    let block_hash = |h: u32| -> Option<[u8; 32]> {
+        if h > rpc.height() {
+            return None;
+        }
         let s = rpc.n(&["getblockhash", &h.to_string()]);
-        hex::decode(s.as_str().unwrap()).unwrap().try_into().unwrap()
+        hex::decode(s.as_str()?).ok()?.try_into().ok()
     };
+    let canon = Canonical { header: &block_hash, registry_pool: &pool, a_value: av };
     let mut log = DrawLog::default();
 
     // ---- creation: a confirmed funding input the caller controls (wallet + oracle leaf)
@@ -63,8 +67,8 @@ fn main() {
     let identity = rpc.fund(&id_tree.script_pubkey(), id_val);
     rpc.mine(1);
     let anchored = rpc.height();
-    let seed_h = anchored + 2;
-    let el = stall::eligible_at(&statuses(anchored), seed_h, &pool_set);
+    let seed_h = anchored + 1;
+    let el = stall::eligible_at(&statuses(anchored), anchored, &pool_set);
     let req = DrawRequest {
         chain: "regtest".into(),
         funding_identity: identity,
@@ -72,12 +76,14 @@ fn main() {
         output_index: 0,
         caller: caller_hex.clone(),
         pool: pool.clone(),
+        snapshot_height: anchored,
         eligibility_root: stall::eligibility_root(&el),
         seed_height: seed_h,
     };
     log.anchor(&req, anchored).unwrap();
-    rpc.mine(2);
-    let seed = block_hash(seed_h);
+    rep.check("Creation: the seed block is not yet in the chain at anchoring", block_hash(seed_h).is_none(), "");
+    rpc.mine(1);
+    let seed = block_hash(seed_h).unwrap();
     let committee = stall::draw_committee(&req, &seed, &el).unwrap();
     let ckeys = stall::committee_keys(&committee, &pool_set).unwrap();
     let a_tree = stall::funding_a(&secp, &xo(&wallet), &scoped_pol, &ox, fb, &ckeys);
@@ -96,16 +102,16 @@ fn main() {
     let r = rpc.package(&create);
     rep.check("Creation: A built from the anchored draw is broadcast", r.is_ok(), &reasons(&r));
     rpc.mine(1);
-    let a_op = stall::verify_a(&secp, &log, &req, &seed, &el, &committee, &create, &xo(&wallet), &scoped_pol, &ox, fb);
+    let a_op = stall::verify_a(&secp, &mut log, &req, &canon, &el, &committee, &create, &xo(&wallet), &scoped_pol, &ox, fb);
     rep.check(
         "Creation: A's actual outpoint is bound to the request after the fact (no placeholder txid)",
         a_op.as_ref().is_ok_and(|o| o.txid == create.compute_txid()),
         &format!("{a_op:?}"),
     );
     let a_op = a_op.unwrap();
-    let reroll = DrawRequest { seed_height: seed_h + 1, ..req.clone() };
+    let reroll = DrawRequest { output_index: 1, ..req.clone() };
     rep.check(
-        "Creation: a second request for the same input and version (a reroll) is refused",
+        "Creation: a second request for the same funding input (a reroll) is refused",
         log.anchor(&reroll, anchored).is_err(),
         "",
     );
@@ -156,18 +162,24 @@ fn main() {
 
     // ---- re-lock before the stall spend: version 1, identity = the preceding A, a fresh draw
     let anchored2 = rpc.height();
-    let seed2 = anchored2 + 2;
-    let el2 = stall::eligible_at(&statuses(anchored2), seed2, &pool_set);
+    let seed2 = anchored2 + 1;
+    let el2 = stall::eligible_at(&statuses(anchored2), anchored2, &pool_set);
     let req2 = DrawRequest {
         funding_identity: a_op,
         version: 1,
+        snapshot_height: anchored2,
         eligibility_root: stall::eligibility_root(&el2),
         seed_height: seed2,
         ..req.clone()
     };
+    rep.check(
+        "Re-lock: the version follows the funding history (version 2 refused)",
+        log.anchor(&DrawRequest { version: 2, ..req2.clone() }, anchored2).is_err(),
+        "",
+    );
     log.anchor(&req2, anchored2).unwrap();
-    rpc.mine(2);
-    let sb2 = block_hash(seed2);
+    rpc.mine(1);
+    let sb2 = block_hash(seed2).unwrap();
     let committee2 = stall::draw_committee(&req2, &sb2, &el2).unwrap();
     let a2_tree = stall::funding_a(&secp, &xo(&wallet), &scoped_pol, &ox, fb, &stall::committee_keys(&committee2, &pool_set).unwrap());
     let mut relock = txbuild::payout(a_op, &[(av, a2_tree.script_pubkey())]);
@@ -175,7 +187,7 @@ fn main() {
     let r = rpc.package(&relock);
     rep.check("Re-lock: A version 1 built from a fresh anchored draw is broadcast", r.is_ok(), &reasons(&r));
     rpc.mine(1);
-    let a2_op = stall::verify_a(&secp, &log, &req2, &sb2, &el2, &committee2, &relock, &xo(&wallet), &scoped_pol, &ox, fb);
+    let a2_op = stall::verify_a(&secp, &mut log, &req2, &canon, &el2, &committee2, &relock, &xo(&wallet), &scoped_pol, &ox, fb);
     rep.check("Re-lock: the new A's actual outpoint binds to its request", a2_op.is_ok(), &format!("{a2_op:?}"));
     let a2_op = a2_op.unwrap();
 
