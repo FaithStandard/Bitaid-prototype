@@ -1428,6 +1428,8 @@ pub struct Replay {
     pub review_outcome: Option<StagedReviewOutcome>,
     /// each registered arbitrator's entry bond and its verified pre-signed seizure
     pub entries: HashMap<String, (Bond, String, Vec<XOnlyPublicKey>)>,
+    /// the preferred key each entry seizure's holding output was built with (B.1), if any
+    pub entry_pref: HashMap<String, Option<XOnlyPublicKey>>,
     /// per arbitrator, the other cases in which it voted for a verdict a staged review overturned
     pub prior_overturns: HashMap<String, usize>,
     /// the bonded arbitrator that flagged the case, if the draw passed it over (§10.3)
@@ -1497,11 +1499,21 @@ impl Replay {
                 sigs,
                 stake,
                 holders,
+                preferred,
                 ..
             } = &e.msg
             {
                 let holders: Vec<XOnlyPublicKey> =
                     holders.iter().filter_map(|h| wire::xonly(h)).collect();
+                // only empty or the case pool's own committed preferred key: an arbitrator never
+                // names a key of its own choosing for its holding output
+                let pref = if preferred.is_empty() {
+                    None
+                } else if *preferred == a.preferred_key {
+                    wire::xonly(preferred)
+                } else {
+                    continue;
+                };
                 let Some(b) = hist.iter().find_map(|x| match &x.msg {
                     Msg::SeatOffer { case_id, .. } if *case_id == reg && x.sender == e.sender => {
                         Bond::from_offer(&x.msg)
@@ -1510,7 +1522,7 @@ impl Replay {
                 }) else {
                     continue;
                 };
-                let Some((_, d)) = b.entry_seizure(&oracle, None, &holders) else {
+                let Some((_, d)) = b.entry_seizure(&oracle, pref.as_ref(), &holders) else {
                     continue;
                 };
                 if b.op.to_string() == *stake
@@ -1523,12 +1535,13 @@ impl Replay {
                         }
                         let (pb, _, psig, ph) = cands[0].clone();
                         rp.entries.insert(e.sender.clone(), (pb, psig, ph));
+                        rp.entry_pref.insert(e.sender.clone(), pref);
                         rp.entry_alts.insert(e.sender.clone(), cands);
                     }
                 }
             }
         }
-        let logs = ledger(hist, rpc, &crate::case::pool_id(&a.oracle_key, &a.attest_key));
+        let logs = ledger(hist, rpc, &crate::case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key));
         for (w, cases) in overturned_votes(&logs) {
             let n = cases.iter().filter(|c| **c != rp.case).count();
             rp.prior_overturns.insert(w, n);
@@ -1618,6 +1631,7 @@ impl Replay {
             review: ReviewState::NotDrawn,
             review_outcome: None,
             entries: HashMap::new(),
+            entry_pref: HashMap::new(),
             prior_overturns: HashMap::new(),
             flagger: None,
             released: vec![],
@@ -2799,6 +2813,15 @@ impl Replay {
     /// After a confirmed review, the entry bonds of those who voted for the overturned verdict (§10.8,
     /// B.1): (arbitrator, bond, pre-signature, seizure, its digest, move to the seizure output, its digest).
     #[allow(clippy::type_complexity)]
+    /// The preferred key an arbitrator's entry seizure was built with: only for a bond under the
+    /// case's own pool key, and only the key the arbitrator recorded (which must have been the pool's).
+    pub fn entry_preferred(&self, a: &Alerted, w: &str, bond_oracle: &XOnlyPublicKey) -> Option<XOnlyPublicKey> {
+        if hex::encode(bond_oracle.serialize()) != a.oracle_key {
+            return None;
+        }
+        self.entry_pref.get(w).copied().flatten()
+    }
+
     pub fn entry_seizures(
         &self,
         a: &Alerted,
@@ -2843,10 +2866,11 @@ impl Replay {
             .filter_map(|(w, part)| {
                 let (b, pre, holders) = self.entries.get(&w)?.clone();
                 let bo = self.bond_oracle(&b.op);
-                let (tx, d) = b.entry_seizure(&bo, None, &holders)?;
+                let pref = self.entry_preferred(a, &w, &bo);
+                let (tx, d) = b.entry_seizure(&bo, pref.as_ref(), &holders)?;
                 let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
                 let (mv, d2) =
-                    holding_move(&bo, None, &holders, &b.cold, &tx, b.value, &spk, keep)?;
+                    holding_move(&bo, pref.as_ref(), &holders, &b.cold, &tx, b.value, &spk, keep)?;
                 let paid = part.map(|p| p.min(b.value)).unwrap_or(b.value);
                 Some((w, b, pre, tx, d, mv, d2, paid, holders))
             })
@@ -5183,6 +5207,7 @@ mod record_tests {
             scoped_key: String::new(),
             oracle_key: String::new(),
             attest_key: String::new(),
+            preferred_key: String::new(),
             fallback_height: 500,
         };
         let r_one = vec![s1.clone()];

@@ -60,7 +60,7 @@ impl PoolView {
     }
     /// Both keys, as a registration names the pool.
     pub fn pool_id(&self) -> String {
-        crate::case::pool_id(&self.key_hex(), &self.attest_hex())
+        crate::case::pool_id_full(&self.key_hex(), &self.attest_hex(), &self.preferred_hex().unwrap_or_default())
     }
     pub fn member_of(&self, identity: &str) -> Option<u16> {
         self.ids

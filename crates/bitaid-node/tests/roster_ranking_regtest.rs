@@ -245,6 +245,7 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
             scoped_key: h32(&caller_sc),
             oracle_key: h32(&oracle_kp),
             attest_key: h32(&attest_kp),
+            preferred_key: String::new(),
             fallback_height: bf,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),

@@ -260,6 +260,7 @@ fn t01_protected_payout_end_to_end() {
             scoped_key: h32(&caller_sc),
             oracle_key: h32(&oracle_kp),
             attest_key: h32(&attest_kp),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),

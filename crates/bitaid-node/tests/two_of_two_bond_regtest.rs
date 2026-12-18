@@ -298,6 +298,7 @@ fn setup_2of2_case(
             scoped_key: h32(&caller_scoped_kp),
             oracle_key: h32(oracle_kp),
             attest_key: h32(attest_kp),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),
@@ -828,6 +829,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
             value: fx.bond_value,
             sigs: phone_only_sigs,
             holders: vec![],
+            preferred: String::new(),
         },
     ));
     let rp_bad = Replay::build(&hist_phone_only, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
@@ -854,6 +856,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
             value: fx.bond_value,
             sigs: combined_sigs,
             holders: vec![],
+            preferred: String::new(),
         },
     ));
     let rp_good = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
@@ -925,6 +928,7 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         value: fx.bond_value,
         sigs: combined_sigs,
         holders: vec![],
+        preferred: String::new(),
     }));
     fx.history.push(env_at(&resp_id, bh, Msg::BallotCommit { case_id: fx.alerted.case_hex.clone(), commitment: hex::encode(b_resp.commitment(&s1, &h32(&resp_id))) }));
     fx.history.push(env_at(&caller, bh, Msg::BallotCommit { case_id: fx.alerted.case_hex.clone(), commitment: hex::encode(b_caller.commitment(&s2, &h32(&caller))) }));

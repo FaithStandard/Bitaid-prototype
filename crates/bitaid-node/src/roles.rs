@@ -6855,7 +6855,7 @@ fn wait_forfeits(
 /// The arbitrators barred at `at` for missed stakes (§10.3), from every case of this pool this node
 /// has read.
 fn stake_struck(n: &Node, a: &Alerted, at: u32) -> std::collections::HashSet<String> {
-    let opid = case::pool_id(&a.oracle_key, &a.attest_key);
+    let opid = case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key);
     let alerts: Vec<Alerted> = n
         .history
         .iter()
@@ -7624,7 +7624,7 @@ fn escalate_tier(
             return None;
         };
         let mut seat_h: HashMap<String, u32> = seats.iter().map(|x| (x.clone(), told)).collect();
-        let opid = case::pool_id(&a.oracle_key, &a.attest_key);
+        let opid = case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key);
         stake_or_replace(n, &c, tier, &mut seats, &mut seat_h, &ids, &mut forfeited, &mut stakes, &offers, &oxo, fee, seizure.as_ref(), &refund_spk, value, &opid, cb)?;
         n.check(
         &format!("tier {tier}: every seat committed a case unit of at least twice the case value ({} sats) under its bond's script and pre-signed its forfeitures (2× to 4×, into the case's seizure output) and its seat forfeiture", 2 * value),
@@ -7929,7 +7929,7 @@ fn escalate_tier(
                 return None;
             };
             let mut seat_h: HashMap<String, u32> = HashMap::from([(new.clone(), told)]);
-            let opid = case::pool_id(&a.oracle_key, &a.attest_key);
+            let opid = case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key);
             stake_or_replace(n, &c, tier, &mut seats, &mut seat_h, &ids, &mut forfeited, &mut stakes, &offers, &oxo, fee, seizure.as_ref(), &refund_spk, value, &opid, cb)?;
             let new = seats[pos].clone();
             let spk = offers.iter().find(|o| o.0 == new).unwrap().1.clone();
@@ -8416,6 +8416,7 @@ fn take_seat(
                 value,
                 sigs,
                 holders: vec![],
+                preferred: String::new(),
             },
             false,
         );
@@ -9396,7 +9397,7 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
                     .map(|(osig, a2, signers)| (osig, a2, signers, arch))
             })
             .and_then(|(osig, _, signers, arch)| {
-                arb::holding_witness(&oxo, None, &holders, &b.cold, &mut mv, &osig, &arch)
+                arb::holding_witness(&oxo, rp.entry_preferred(a, &w, &oxo).as_ref(), &holders, &b.cold, &mut mv, &osig, &arch)
                     .ok_or("move witness incomplete")?;
                 n.rpc.package(&mv).map(|t| (t, signers))
             });
@@ -9854,7 +9855,10 @@ fn arbitrator(mut n: Node) -> i32 {
     let bh = n.rpc.block_hash(n.rpc.height()).unwrap_or_default();
     let holders = arb::holding_committee(&archs, &bh);
     let hx: Vec<bitcoin::XOnlyPublicKey> = holders.iter().filter_map(|h| wire::xonly(h)).collect();
-    let Some((_, ed)) = entry.entry_seizure(&wire::xonly(&okey).unwrap(), None, &hx) else {
+    // the pool's preferred key (B.1 two doors), when the pool has one: the holding output gets the
+    // preferred door too, and the Forfeits record names it so every verifier rebuilds the same script
+    let epref = view.preferred_hex().unwrap_or_default();
+    let Some((_, ed)) = entry.entry_seizure(&wire::xonly(&okey).unwrap(), wire::xonly(&epref).as_ref(), &hx) else {
         n.log("no archivist to hold entry-bond seizures: not registered");
         return 1;
     };
@@ -9868,6 +9872,7 @@ fn arbitrator(mut n: Node) -> i32 {
             value: bond_value,
             sigs: vec![hex::encode(sign_bip340(&bs, &ed))],
             holders,
+            preferred: epref.clone(),
         },
         false,
     );
@@ -11474,6 +11479,7 @@ fn caller(mut n: Node) -> i32 {
         scoped_key: scoped_hex,
         oracle_key: okey.clone(),
         attest_key: view.attest_hex(),
+        preferred_key: view.preferred_hex().unwrap_or_default(),
         fallback_height: fallback,
         template: template.clone(),
         wallet_sig: hex::encode(sign_bip340(&w, &d)),
@@ -15070,6 +15076,7 @@ fn responder(mut n: Node) -> i32 {
                         value: my_bond.value,
                         sigs: forfeit_sigs,
                         holders: vec![],
+                        preferred: String::new(),
                     },
                     false,
                 );

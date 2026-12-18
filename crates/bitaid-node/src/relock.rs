@@ -234,12 +234,13 @@ pub(crate) fn alert_oracle_pair(msg: &Msg) -> Option<(String, String)> {
     let Msg::Registration {
         oracle_key,
         attest_key,
+        preferred_key,
         ..
     } = reg.msg
     else {
         return None;
     };
-    let pool_id = crate::case::pool_id(&oracle_key, &attest_key);
+    let pool_id = crate::case::pool_id_full(&oracle_key, &attest_key, &preferred_key);
     Some((oracle_key, pool_id))
 }
 

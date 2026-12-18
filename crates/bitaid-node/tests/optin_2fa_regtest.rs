@@ -263,6 +263,7 @@ fn setup_case_with_accepts(
             scoped_key: h32(&caller_scoped_kp),
             oracle_key: h32(oracle),
             attest_key: h32(attest),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tpl.clone(),
             wallet_sig: hex::encode(schnorr_sign(&caller_wallet_kp, &digest)),

@@ -466,6 +466,9 @@ pub enum Msg {
         /// the pool's attestation key (outcomes are attested under it, never co-signed)
         #[serde(default)]
         attest_key: Hex32,
+        /// The pool's preferred co-signing key (B.1 two doors); empty for a pool without one.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        preferred_key: Hex32,
         fallback_height: u32,
         template: Template,
         /// wallet key's BIP340 signature over (scoped key, template hash, funding outpoint)
@@ -1018,6 +1021,11 @@ pub enum Msg {
         /// the oracle pool, must co-sign moving the seized bond out of the holding output (B.1)
         #[serde(default)]
         holders: Vec<Hex32>,
+        /// an entry bond's seizure only: the pool's preferred co-signing key the holding output was
+        /// built with (B.1 two doors), or empty for the holding without a preferred door. Verifiers
+        /// accept only empty or the case pool's committed preferred key, never another.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        preferred: Hex32,
     },
     /// Whoever collects a case's seizure output asks its archivists to co-sign the distribution (§12).
     SeizureRequest {

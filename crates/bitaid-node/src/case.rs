@@ -36,6 +36,8 @@ pub struct Alerted {
     pub scoped_key: String,
     pub oracle_key: String,
     pub attest_key: String,
+    /// the pool's preferred co-signing key (B.1 two doors), empty if the pool has none
+    pub preferred_key: String,
     pub fallback_height: u32,
 }
 
@@ -48,6 +50,12 @@ pub fn exposure_bond(a: &Alerted, floor: u64) -> u64 {
 /// How a registration names its pool: the co-signing key, then the attestation key.
 pub fn pool_id(cosign: &str, attest: &str) -> String {
     format!("{cosign}{attest}")
+}
+
+/// The full pool id: with a preferred co-signing key (B.1 two doors) the id commits to it too, so
+/// every holder of the id rebuilds the same two-door scripts. Without one it is `pool_id`.
+pub fn pool_id_full(cosign: &str, attest: &str, preferred: &str) -> String {
+    format!("{cosign}{attest}{preferred}")
 }
 
 /// The commitment an alert makes to its exact location: coordinates to six decimals (about 0.1 m)
@@ -87,6 +95,7 @@ impl Alerted {
             scoped_key,
             oracle_key,
             attest_key,
+            preferred_key,
             fallback_height,
             template: rt,
             wallet_sig,
@@ -100,7 +109,10 @@ impl Alerted {
         rt.check()?;
         // `oracle_expected` is the pool's id: both its keys, which must be distinct (review N7: no
         // co-signing-key-only allowance; every caller passes the full id)
-        if pool_id(&oracle_key, &attest_key) != oracle_expected || oracle_key == attest_key {
+        if pool_id_full(&oracle_key, &attest_key, &preferred_key) != oracle_expected
+            || oracle_key == attest_key
+            || (!preferred_key.is_empty() && (preferred_key == oracle_key || preferred_key == attest_key))
+        {
             return Err("registration names another oracle".into());
         }
         let d = registration_digest(&scoped_key, &rt, &funding);
@@ -147,6 +159,7 @@ impl Alerted {
             scoped_key,
             oracle_key,
             attest_key,
+            preferred_key,
             fallback_height,
         })
     }
@@ -2522,6 +2535,7 @@ mod tests {
             scoped_key: xo_hex(&caller),
             oracle_key: xo_hex(&oracle_kp),
             attest_key: xo_hex(&attest_kp),
+            preferred_key: String::new(),
             fallback_height: bf + 500,
         };
 
@@ -2687,6 +2701,7 @@ mod tests {
             scoped_key: xo_hex(&caller),
             oracle_key: xo_hex(&oracle_kp),
             attest_key: xo_hex(&attest_kp),
+            preferred_key: String::new(),
             fallback_height: bf + 500,
         };
         let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>, ah: &str| AcceptInfo {
@@ -2921,6 +2936,7 @@ mod tests {
             scoped_key: xo_hex(&caller),
             oracle_key: xo_hex(&oracle_kp),
             attest_key: xo_hex(&attest_kp),
+            preferred_key: String::new(),
             fallback_height: bf + 500,
         };
         let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, ah: &str| AcceptInfo {
@@ -3273,6 +3289,7 @@ mod tests {
             scoped_key: xo_hex(&caller),
             oracle_key: xo_hex(&oracle_kp),
             attest_key: xo_hex(&attest_kp),
+            preferred_key: String::new(),
             fallback_height: bf + 500,
         };
         let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, ah: &str| AcceptInfo {

@@ -255,6 +255,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
             scoped_key: h32(&caller_sc),
             oracle_key: h32(&oracle),
             attest_key: h32(&attest),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),
@@ -455,7 +456,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         mk_accept(&r1, &r1_m, &r1_sc, &r1_cold, b1_op),
         mk_accept(&r2, &r2_m, &r2_sc, &r2_cold, b2_op),
         roster_env.clone(),
-        env_at(&r0, h_inc, Msg::Forfeits { case_id: cid.clone(), tier: 0, stake: b0_op.to_string(), value: bond_val, sigs: sigs0.clone(), holders: vec![] }),
+        env_at(&r0, h_inc, Msg::Forfeits { case_id: cid.clone(), tier: 0, stake: b0_op.to_string(), value: bond_val, sigs: sigs0.clone(), holders: vec![], preferred: String::new() }),
     ];
     for (rk, sbyte) in [(&r0, 0x21u8), (&r1, 0x22), (&r2, 0x23)] {
         let salt = [sbyte; 32];
@@ -715,6 +716,7 @@ fn p02_cooperative_close_pays_exact_shares_all_three_pots_one_tx() {
         scoped_key: h32(&caller),
         oracle_key: h32(&kp(99)),
         attest_key: h32(&kp(99)),
+        preferred_key: String::new(),
         fallback_height: rt.rpc.height() + 1000,
     };
     let _ = refund_xpub;
@@ -847,6 +849,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
         scoped_key: h32(&csc),
         oracle_key: h32(&oracle_cosign),
         attest_key: h32(&oracle_kp),
+        preferred_key: String::new(),
         fallback_height: tip_s + 15_000,
         template: tmpl_s.clone(),
         wallet_sig: hex::encode(schnorr_sign(&cw, &case::registration_digest(&h32(&csc), &tmpl_s, &fop_s.to_string()))),
@@ -980,6 +983,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
             scoped_key: h32(&caller_sc),
             oracle_key: h32(&oracle),
             attest_key: h32(&attest),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),
@@ -1159,6 +1163,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         review: pay_outcome.state.clone(),
         review_outcome: Some(pay_outcome),
         entries: HashMap::from([(h32(&arb1), (arb1_entry_bond.clone(), entry_pre.clone(), vec![xo(&arch)]))]),
+        entry_pref: HashMap::new(),
         prior_overturns: HashMap::from([(h32(&arb1), 1)]), // repeat offender!
         flagger: Some(h32(&flagger)),
         loser_pays: HashMap::new(),
@@ -1265,6 +1270,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
             value: entry_val,
             sigs: vec![hex::encode(schnorr_sign(&rk, &ed))],
             holders: vec![xo(&arch).to_string()],
+            preferred: String::new(),
         }));
     }
     rev_hist.push(env_at(&arb1, h0 + 1, Msg::Escalate { case_id: rp.case.clone(), tier: 1, reason: "test".into(), post: String::new() }));

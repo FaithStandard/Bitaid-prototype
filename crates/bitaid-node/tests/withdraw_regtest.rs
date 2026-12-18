@@ -380,6 +380,7 @@ fn setup_responder_case(
             scoped_key: h32(&caller_scoped_kp),
             oracle_key: pool.oracle_hex.clone(),
             attest_key: h32(attest_kp),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),
@@ -526,6 +527,7 @@ fn setup_responder_case(
         value: 1_000_000,
         sigs,
         holders: vec![],
+        preferred: String::new(),
     };
 
     let mut history = vec![
@@ -1360,6 +1362,7 @@ fn w10_caller_funding_output_withdrawal_psbt() {
             scoped_key: h32(&scoped2),
             oracle_key: pool.oracle_hex.clone(),
             attest_key: h32(&attest),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),

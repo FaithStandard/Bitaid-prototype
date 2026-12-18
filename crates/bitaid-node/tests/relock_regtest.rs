@@ -311,6 +311,7 @@ fn setup_closed_responder_case(
             scoped_key: h32(&caller_scoped_kp),
             oracle_key: h32(oracle_kp),
             attest_key: h32(attest_kp),
+            preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
             wallet_sig: hex::encode(reg_sig),
@@ -458,6 +459,7 @@ fn setup_closed_responder_case(
         value: val,
         sigs: sigs.clone(),
         holders: vec![],
+        preferred: String::new(),
     };
 
     let mut history = vec![
@@ -1398,6 +1400,7 @@ fn t10_idle_arbitrator_entry_bond_relock_requires_entry_seizure_and_cooldown_wai
             value: val,
             sigs: vec![hex::encode(sign_forfeit_leaf_digest(&s0, &ed))],
             holders: holders.clone(),
+            preferred: String::new(),
         }),
     ];
 
