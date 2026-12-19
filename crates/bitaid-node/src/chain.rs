@@ -1000,6 +1000,35 @@ impl Rpc {
         Txid::from_str(txid.as_str().unwrap_or("")).map_err(|e| e.to_string())
     }
 
+    /// `pay_many`, labelled in this node's own wallet with `tag` (the wallet keeps it across restarts),
+    /// so a payment can be found again instead of made twice (`find_tagged`).
+    pub fn pay_many_tagged(&self, to: &[(ScriptBuf, u64)], tag: &str) -> Result<Txid, String> {
+        let net = self.network();
+        let mut m = serde_json::Map::new();
+        for (spk, sats) in to {
+            let a = Address::from_script(spk, net).map_err(|e| e.to_string())?;
+            let prev = m.get(&a.to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            m.insert(a.to_string(), json!(prev + *sats as f64 / 1e8));
+        }
+        let params = match self.wallet_fee_rate() {
+            Some(r) => json!(["", m, null, tag, null, true, null, "unset", r]),
+            None => json!(["", m, null, tag]),
+        };
+        let txid = self.wcall("sendmany", params)?;
+        self.note_sent(txid.as_str());
+        Txid::from_str(txid.as_str().unwrap_or("")).map_err(|e| e.to_string())
+    }
+
+    /// A payment this wallet made under `tag` (`pay_many_tagged`), not abandoned or conflicted.
+    pub fn find_tagged(&self, tag: &str) -> Option<String> {
+        let v = self.wcall("listtransactions", json!(["*", 100000, 0, true])).ok()?;
+        v.as_array()?
+            .iter()
+            .filter(|x| x["category"] == "send" && x["comment"] == tag && x["confirmations"].as_i64().unwrap_or(0) >= 0)
+            .filter(|x| x["abandoned"] != true)
+            .find_map(|x| x["txid"].as_str().map(str::to_string))
+    }
+
     /// What `txid` paid to `spk` (0 if unknown).
     /// The value of output `vout` of `txid` if it pays exactly `spk` (spent or not: a replay reads
     /// stakes long after they were forfeited).

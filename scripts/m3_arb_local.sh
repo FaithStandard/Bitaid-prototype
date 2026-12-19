@@ -43,7 +43,7 @@ for i in $(seq 1 ${ARCHIVISTS:-1}); do
   aname="archivist"; [ $i -gt 1 ] && aname="archivist$i"
   aout="$L/archivist.out"; alog="$L/archivist.log"
   [ $i -gt 1 ] && { aout="$L/archivist$i.out"; alog="$L/archivist$i.log"; }
-  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
+  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P ${REPEAT_SEATS:+--repeat-review-seats} --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
 done
 # MISCONDUCT=1: r3 (seat 0) finds r1-liar (seat 1) at fault, having harmed it; so does the panel's
 # footage. r1-liar's whole bond is forfeited and r3 repaid its pot share from it first (§11.8, §12)
@@ -141,9 +141,11 @@ done
 # with a review, wait for it to settle before the next case
 [ -n "$REVIEW_PCT" ] && for i in $(seq 1 300); do [ $(grep -c "cleared the verdict\|seizure distributed\|passed it over\|verdict stands" $L/archivist.out 2>/dev/null) -ge $c ] && break; sleep 2; done
 done
-# EXPECT="a|b|...": the exact outcomes this run must show (substrings in the nodes' output); the run
-# waits for all of them and fails if any is missing, instead of passing on the absence of FAIL
-expect_all() { [ -z "$EXPECT" ] && return 1; echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do grep -qF -- "$pat" $L/*.out 2>/dev/null || exit 1; done; }
+# EXPECT="a|b#2|...": the exact outcomes this run must show (substrings in the nodes' output); "#N"
+# asks for N distinct lines (two seized bonds: two moves, not one seen twice). The run waits for all
+# of them and fails if any is missing, instead of passing on the absence of FAIL
+seen() { p="${1%#*}"; want=1; [ "$p" != "$1" ] && want="${1##*#}"; got=$(grep -hF -- "$p" $L/*.out 2>/dev/null | sed 's/^\[[^]]*\] *//' | sort -u | wc -l); [ "$got" -ge "$want" ]; }
+expect_all() { [ -z "$EXPECT" ] && return 1; echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do seen "$pat" || exit 1; done; }
 [ -n "$FLAG" ] && for i in $(seq 1 400); do
   if [ -n "$EXPECT" ]; then expect_all && break; else grep -q "seizure distributed\|cleared the verdict\|FAIL" $L/archivist.out 2>/dev/null && break; fi
   grep -q "FAIL" $L/archivist.out 2>/dev/null && break; sleep 2
@@ -165,7 +167,7 @@ if [ -n "$AUDIT" ]; then
   grep -h "PASS\|FAIL" $L/audit-links.out $L/audit-archive.out
 fi
 if [ -n "$EXPECT" ]; then
-  miss=$(echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do grep -qF -- "$pat" $L/*.out 2>/dev/null || echo "$pat"; done)
+  miss=$(echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do seen "$pat" || echo "$pat"; done)
   if [ -n "$miss" ]; then { echo "$miss" | sed 's/^/[FAIL] expect expected outcome never shown: /'; echo "[expect] 0 passed, 1 failed"; } > $L/expect.out
   else { echo "[PASS] expect every expected outcome shown: $EXPECT"; echo "[expect] 1 passed, 0 failed"; } > $L/expect.out; fi
 fi

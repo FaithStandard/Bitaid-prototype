@@ -18,6 +18,16 @@ use std::str::FromStr;
 /// Review stages are numbered above every arbitration tier: stage s is tier REVIEW_BASE + s (§10.3).
 /// Tier REVIEW_BASE itself is the 3-seat preliminary opening (PR #64).
 pub const REVIEW_BASE: u32 = 100;
+
+/// A review stage's start (§10.3): the later of its last seating and the last required payment.
+pub fn review_stage_start(roster: &[u32], paid: &[u32]) -> u32 {
+    roster.iter().chain(paid.iter()).copied().max().unwrap_or(0)
+}
+
+/// A commitment counts when anchored at or after the stage start and strictly before start + window.
+pub fn commit_in_window(start: u32, window: u32, anchored: u32) -> bool {
+    anchored >= start && anchored < start.saturating_add(window)
+}
 /// 3-seat preliminary review opening before Stage 1's remaining seats are drawn.
 pub const REVIEW_PRELIM: usize = 3;
 /// Panels of the staged review: 30 in production, 5 at prototype scale.
@@ -971,6 +981,9 @@ pub struct Tier {
     pub forfeits: HashMap<String, (Bond, Vec<String>)>,
     /// per seat, the height it was seated at (the Seated or Reseated block)
     pub seat_height: HashMap<String, u32>,
+    /// a review stage's one clock (§10.3): the later of its final valid roster and the last required
+    /// confirmed payment; None while either is missing (the stage is pending and no commitment counts)
+    pub stage_start: Option<u32>,
     /// per seat, its momentum when seated (§10.4), from every tier committed on chain before that height
     pub momentum: HashMap<String, f64>,
     /// seats that committed a vote (a commitment without a reveal is charged as incoherent)
@@ -1139,6 +1152,9 @@ pub struct StagedReviewOutcome {
     pub fault_strong: bool,
     /// Closed via unanimous 3/3 valid upholds on both questions (never grants future immunity against fresh flags).
     pub prelim_clear: bool,
+    /// Ended because too few independent arbitrators were left to seat an automatic review: the
+    /// verdict stands for want of reviewers, never as a finding that it was right.
+    pub insufficient_reviewers: bool,
     pub paid_seats: usize,
     pub fault_result: Option<QuestionResult>,
     pub pay_result: Option<QuestionResult>,
@@ -1187,12 +1203,14 @@ pub fn evaluate_staged_review(
         } else {
             ReviewState::Pending(0)
         };
+        let short = matches!(state, ReviewState::Cleared(0));
         return StagedReviewOutcome {
             state,
             fault_overturn: None,
             pay_overturn: None,
             fault_strong: false,
             prelim_clear: false,
+            insufficient_reviewers: short,
             paid_seats,
             fault_result: None,
             pay_result: None,
@@ -1210,6 +1228,7 @@ pub fn evaluate_staged_review(
                 pay_overturn: None,
                 fault_strong: false,
                 prelim_clear: false,
+                insufficient_reviewers: false,
                 paid_seats,
                 fault_result: None,
                 pay_result: None,
@@ -1227,6 +1246,7 @@ pub fn evaluate_staged_review(
                 pay_overturn: None,
                 fault_strong: false,
                 prelim_clear: true,
+                insufficient_reviewers: false,
                 paid_seats,
                 fault_result: Some(QuestionResult {
                     winner_key: fk0,
@@ -1267,6 +1287,7 @@ pub fn evaluate_staged_review(
                     pay_overturn: None,
                     fault_strong: false,
                     prelim_clear: false,
+                    insufficient_reviewers: true,
                     paid_seats,
                     fault_result: None,
                     pay_result: None,
@@ -1278,6 +1299,7 @@ pub fn evaluate_staged_review(
                 pay_overturn: None,
                 fault_strong: false,
                 prelim_clear: false,
+                insufficient_reviewers: false,
                 paid_seats,
                 fault_result: None,
                 pay_result: None,
@@ -1293,6 +1315,7 @@ pub fn evaluate_staged_review(
                 pay_overturn: None,
                 fault_strong: false,
                 prelim_clear: false,
+                insufficient_reviewers: false,
                 paid_seats,
                 fault_result: None,
                 pay_result: None,
@@ -1357,6 +1380,7 @@ pub fn evaluate_staged_review(
                 pay_overturn: None,
                 fault_strong: false,
                 prelim_clear: false,
+                insufficient_reviewers: false,
                 paid_seats,
                 fault_result: Some(finalize_question(&fk0, &best_fault, fc, fault_key, false)),
                 pay_result: Some(finalize_question(&pk0, &best_pay, pc, pay_key, false)),
@@ -1374,6 +1398,7 @@ pub fn evaluate_staged_review(
                 pay_overturn,
                 fault_strong,
                 prelim_clear: false,
+                insufficient_reviewers: false,
                 paid_seats,
                 fault_result: Some(finalize_question(&fk0, &best_fault, fc, fault_key, f_pass)),
                 pay_result: Some(finalize_question(&pk0, &best_pay, pc, pay_key, p_pass)),
@@ -1387,6 +1412,7 @@ pub fn evaluate_staged_review(
         pay_overturn: None,
         fault_strong: false,
         prelim_clear: false,
+        insufficient_reviewers: false,
         paid_seats,
         fault_result: None,
         pay_result: None,
@@ -2019,12 +2045,11 @@ impl Replay {
                     .find_map(|e| matches!(e.msg, Msg::Flag { .. }).then_some(e.height))?
                     .max(d.height)
             }
-        } else if st == 1 {
-            let prev = self.reviews.get(&REVIEW_BASE)?;
-            prev.seat_height.values().copied().min()? + a.template.commit_blocks + a.template.reveal_blocks
         } else {
+            // the next stage is drawn only once this one's full voting time has run, on its own clock
+            // (a stage still pending has no start, so nothing after it is drawn)
             let prev = self.reviews.get(&(REVIEW_BASE + st - 1))?;
-            prev.seat_height.values().copied().min()? + a.template.commit_blocks + a.template.reveal_blocks
+            prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks
         };
         Some(base + crate::draw_blocks())
     }
@@ -3602,38 +3627,15 @@ fn read_tier(
         .collect();
     let offers_now = t.offers.clone();
     let is_review = registry.is_some();
-    let deadline = |w: &str, seated_at: u32| -> u32 {
-        // every seat, a review seat included, counts from the block confirming its fee: for a review
-        // panel that is the one payment of the whole panel, after any replacements, so time spent
-        // replacing others never runs down an honest seat's window. A review with no fee payment on
-        // record (an automatic draw) counts from the seating.
-        let paid_at = offers_now.get(w).and_then(|o| {
-            fee_tx_list
-                .iter()
-                .filter(|txid| rpc.paid_to(txid, &o.payout) >= fee_amt)
-                .filter_map(|txid| rpc.tx_height(txid))
-                .min()
-        });
-        paid_at.unwrap_or(seated_at).saturating_add(commit_blocks)
+    // the earliest confirmed payment of a seat's fee, by the tier's payer (§10.4)
+    let paid_at = |w: &str| -> Option<u32> {
+        let o = offers_now.get(w)?;
+        fee_tx_list
+            .iter()
+            .filter(|txid| rpc.paid_to(txid, &o.payout) >= fee_amt)
+            .filter_map(|txid| rpc.tx_height(txid))
+            .min()
     };
-    // a commitment stated at or after its seat's deadline does not count, live or in the replay
-    // (review finding D-5)
-    // (review stages only: an arbitration seat is out when, and only when, its seat forfeiture is on
-    // the chain, which takes the pool's co-signature; see the replacements below)
-    let late: Vec<String> = vcommits
-        .keys()
-        .filter(|_| is_review)
-        .filter(|w| match (t.seat_height.get(*w), commit_h.get(*w)) {
-            // the fee confirms at or after the draw, so a commit before draw + commit_blocks is in
-            // time without looking the fee up (the lookup is costly in a replay)
-            (Some(sh), Some(ch)) => *ch >= sh + commit_blocks && *ch >= deadline(w, *sh),
-            _ => false,
-        })
-        .cloned()
-        .collect();
-    for w in late {
-        vcommits.remove(&w);
-    }
     // an arbitration seat's forfeiture, if the chain has it: the transaction its stake pre-signed,
     // which only the pool's co-signature completes, and the block that confirmed it. That, and
     // nothing a sender states, is what says a seat missed its deadline.
@@ -3763,6 +3765,26 @@ fn read_tier(
                 t.seat_height.insert(seat.clone(), told);
             }
         }
+    }
+    // a review stage's one clock, once its roster is final (replacements above applied): the later of
+    // the last seating and, on a paid stage, the last seat's earliest confirmed payment. A commitment
+    // counts only when anchored at or after that start and strictly before start + commit_blocks,
+    // live and in the replay (D-5); until the start exists none counts and the stage is pending.
+    if is_review {
+        let roster: Vec<u32> = t.seats.iter().filter_map(|w| t.seat_height.get(w).copied()).collect();
+        let paid: Option<Vec<u32>> = if payer.is_some() {
+            t.seats.iter().map(|w| paid_at(w)).collect()
+        } else {
+            Some(vec![])
+        };
+        t.stage_start = (roster.len() == t.seats.len() && !roster.is_empty())
+            .then(|| paid.map(|p| review_stage_start(&roster, &p)))
+            .flatten();
+        let start = t.stage_start;
+        vcommits.retain(|w, _| match (start, commit_h.get(w)) {
+            (Some(st), Some(ch)) => commit_in_window(st, commit_blocks, *ch),
+            _ => false,
+        });
     }
     // lapse (§10.5): only an arbitration tier, judged by the chain alone
     if !is_review {
@@ -5527,5 +5549,18 @@ mod record_tests {
         assert_eq!(evaluate_staged_review(&fv, sched, None, [&None, &None, &None], false, 2).state, ReviewState::Cleared(0));
         // the same pool on a flagged, prepaid review: pending, never cleared by the shortfall
         assert_eq!(evaluate_staged_review(&fv, sched, None, [&None, &None, &None], true, 2).state, ReviewState::Pending(0));
+    }
+
+    #[test]
+    fn a_review_stage_runs_on_one_clock_from_its_final_roster_and_payment() {
+        // drawn at 100, a replacement seated at 120, the panel's payment confirmed at 130, window 30
+        let start = review_stage_start(&[100, 100, 120], &[130, 130, 130]);
+        assert_eq!(start, 130);
+        assert!(commit_in_window(start, 30, 159));
+        assert!(!commit_in_window(start, 30, 160));
+        assert!(!commit_in_window(start, 30, 129));
+        // no payment due (an automatic draw): the roster alone sets the start
+        assert_eq!(review_stage_start(&[100, 100, 120], &[]), 120);
+        assert!(commit_in_window(120, 30, 149) && !commit_in_window(120, 30, 150));
     }
 }
