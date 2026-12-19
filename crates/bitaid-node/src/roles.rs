@@ -9286,6 +9286,25 @@ fn review_stage(
         },
         |v| v.len() >= size,
     );
+    // only the reveals replay counts: the same commit deadlines every node applies (a commitment at
+    // or after its seat's deadline does not count). A late reveal left in would make this stage's
+    // on-chain commitment one that replay never matches, and the review would stop there.
+    let reveals: Vec<(String, Ballot)> = match arb::Replay::build_core(&n.history, a, r, &n.rpc)
+        .and_then(|rp| rp.reviews.get(&k).map(|t| t.reveals.iter().map(|x| x.0.clone()).collect::<std::collections::HashSet<String>>()))
+    {
+        Some(counted) => {
+            let (keep, late): (Vec<_>, Vec<_>) = reveals.into_iter().partition(|x| counted.contains(&x.0));
+            if !late.is_empty() {
+                n.log(&format!(
+                    "review stage {st}: {} reveal(s) left out, their commitments came after the seat's deadline: {}",
+                    late.len(),
+                    late.iter().map(|x| crate::pre(&x.0, 8)).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            keep
+        }
+        None => reveals,
+    };
     let cc = c.clone();
     let mut committed = n.wait(
         Duration::from_secs(crate::reply(if reveals.len() < size { 20 } else { 180 })),

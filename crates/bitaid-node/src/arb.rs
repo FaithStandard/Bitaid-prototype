@@ -3603,10 +3603,10 @@ fn read_tier(
     let offers_now = t.offers.clone();
     let is_review = registry.is_some();
     let deadline = |w: &str, seated_at: u32| -> u32 {
-        // a review seat counts from its draw
-        if is_review {
-            return seated_at.saturating_add(commit_blocks);
-        }
+        // every seat, a review seat included, counts from the block confirming its fee: for a review
+        // panel that is the one payment of the whole panel, after any replacements, so time spent
+        // replacing others never runs down an honest seat's window. A review with no fee payment on
+        // record (an automatic draw) counts from the seating.
         let paid_at = offers_now.get(w).and_then(|o| {
             fee_tx_list
                 .iter()
