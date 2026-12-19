@@ -8687,13 +8687,26 @@ fn convene_review(
             ks.iter()
                 .map(|k| {
                     let t = &rp.reviews[k];
+                    // seats whose commitment or reveal is missing from this node's record, and
+                    // reveals the record holds that replay did not count
+                    let has = |commit: bool, w: &String| {
+                        n.history.iter().any(|e| &e.sender == w && match &e.msg {
+                            Msg::VerdictCommit { case_id, tier, .. } => commit && *case_id == c && tier == k,
+                            Msg::VerdictReveal { case_id, tier, .. } => !commit && *case_id == c && tier == k,
+                            _ => false,
+                        })
+                    };
+                    let short = |v: Vec<&String>| v.iter().map(|w| crate::pre(w, 8)).collect::<Vec<_>>().join(",");
                     format!(
-                        "{}: {} seats, fee_paid {}, committed {}, {} reveals",
+                        "{}: {} seats, fee_paid {}, committed {}, {} reveals (no commit on record: [{}]; no reveal on record: [{}]; on record but not counted: [{}])",
                         review_stage_label(*k),
                         t.seats.len(),
                         t.fee_paid,
                         t.committed,
-                        t.reveals.len()
+                        t.reveals.len(),
+                        short(t.seats.iter().filter(|w| !has(true, w)).collect()),
+                        short(t.seats.iter().filter(|w| !has(false, w)).collect()),
+                        short(t.seats.iter().filter(|w| has(false, w) && !t.reveals.iter().any(|x| &x.0 == *w)).collect()),
                     )
                 })
                 .collect::<Vec<_>>()
