@@ -241,21 +241,21 @@ fn backing_counts_active_committed_keys_and_fallbacks_separately() {
     let mut st: Vec<ArchivistStatus> = (20..25u8).map(|i| status(i, 10, Some(990))).collect();
     st[3].last_available = None;
     st[4].exited = true;
-    assert_eq!(backing(&committee, &st, 1_000, 10_000, Some(10_000), 4_320), Backing::Backed, "3 of 5 active");
+    assert_eq!(backing(&committee, &st, 1_000, 10_000, 4_320), Backing::Backed, "3 of 5 active");
     st[2].last_available = Some(800); // expired
     assert_eq!(
-        backing(&committee, &st, 1_000, 10_000, None, 4_320),
+        backing(&committee, &st, 1_000, 10_000, 4_320),
         Backing::CommitteeUnbacked { active: 2, needed: 3 },
         "three active falling to two"
     );
-    assert_eq!(backing(&committee, &st, 1_000, 5_000, None, 4_320), Backing::FallbackTooClose);
-    assert_eq!(backing(&committee, &st[..0], 1_000, 10_000, Some(5_300), 4_320), Backing::FallbackTooClose, "B counts too");
+    assert_eq!(backing(&committee, &st, 1_000, 5_000, 4_320), Backing::FallbackTooClose);
 }
 
 fn facts(winners: usize) -> StallFacts {
     StallFacts {
         winners: (0..winners).map(|i| format!("w{i}")).collect(),
         max_seats: 5,
+        funding_value: 1_300_003,
         deposit: 1_000_001,
         bounty: 300_002,
         commission: 1_000,
@@ -337,6 +337,7 @@ fn rows_resolve_in_order_with_exact_splits_and_guards() {
     f.deadline_passed = true;
     f.commission = 0;
     f.bounty = 1;
+    f.funding_value = f.deposit + 1;
     let p = resolve(&f).unwrap().unwrap();
     assert_eq!(p.from_a, vec![("w0".to_string(), 1)], "zero share omitted");
 
@@ -565,4 +566,54 @@ fn pool_health_counts_each_outpoint_once_and_reports_no_data_honestly() {
     assert!((r - 3.0 / 5.0).abs() < 1e-9, "two epochs, all purposes: 3 fallback of 5");
     assert_eq!(rolling_fallback_share(&h, 1, 30, 2), None, "an outage with no spends is no data");
     assert_eq!(rolling_fallback_share(&h, 2, 11, 5), None, "another key generation");
+}
+
+#[test]
+fn single_funding_output_returns_the_callers_reward_in_every_row() {
+    // Astra's worked amounts: deposit 100,000, bounty 50,000, own reward 80,000, commission 2,000
+    let base = |winners: usize| StallFacts {
+        winners: (0..winners).map(|i| format!("w{i}")).collect(),
+        max_seats: 5,
+        funding_value: 230_000,
+        deposit: 100_000,
+        bounty: 50_000,
+        reward: 80_000,
+        commission: 2_000,
+        ..Default::default()
+    };
+    // no winners: everything back, no fee
+    let mut f = base(0);
+    f.deadline_passed = true;
+    let p = resolve(&f).unwrap().unwrap();
+    assert_eq!((p.row.clone(), p.to_wallet, p.commission, p.from_a.len()), (StallRow::NoWinners, 230_000, 0, 0));
+    assert_eq!(p.from_funding(), 230_000);
+    // active stall: reward back, winners 148,000, fee 2,000
+    let mut f = base(2);
+    f.active_stall_proven = true;
+    f.intake_closed = true;
+    let p = resolve(&f).unwrap().unwrap();
+    assert_eq!(p.row, StallRow::ActiveStall);
+    assert_eq!((p.to_wallet, p.commission), (80_000, 2_000));
+    assert_eq!(p.from_a.iter().map(|x| x.1).sum::<u64>(), 148_000);
+    assert_eq!(p.from_funding(), 230_000);
+    // silence: deposit and reward back (180,000), winners 48,000, fee 2,000
+    let mut f = base(3);
+    f.deadline_passed = true;
+    let p = resolve(&f).unwrap().unwrap();
+    assert_eq!(p.row, StallRow::Silence);
+    assert_eq!((p.to_wallet, p.commission), (180_000, 2_000));
+    assert_eq!(p.from_a.iter().map(|x| x.1).sum::<u64>(), 48_000);
+    assert_eq!(p.from_funding(), 230_000);
+    // reward zero: the same rows without it
+    let mut z = base(2);
+    z.reward = 0;
+    z.funding_value = 150_000;
+    z.deadline_passed = true;
+    let p = resolve(&z).unwrap().unwrap();
+    assert_eq!((p.to_wallet, p.from_a.iter().map(|x| x.1).sum::<u64>(), p.commission), (100_000, 48_000, 2_000));
+    // the funding value must reconcile
+    let mut bad = base(2);
+    bad.funding_value = 229_999;
+    bad.deadline_passed = true;
+    assert!(resolve(&bad).unwrap_err().contains("is not the funding output"));
 }

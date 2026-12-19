@@ -506,7 +506,8 @@ pub enum Backing {
     /// door is unavailable, the preferred door still works. Shown as "backup unavailable"; an A
     /// re-lock is required before the next alert, never during this one.
     CommitteeUnbacked { active: usize, needed: usize },
-    /// A's or B's fallback is too close: an ordinary backing failure, separate from the committee.
+    /// The funding output's fallback is too close: an ordinary backing failure, separate from the
+    /// committee.
     FallbackTooClose,
 }
 
@@ -515,12 +516,10 @@ pub fn backing(
     committee: &[String],
     statuses: &[ArchivistStatus],
     height: u32,
-    fallback_a: u32,
-    fallback_b: Option<u32>,
+    fallback: u32,
     margin: u32,
 ) -> Backing {
-    let far = |fb: u32| fb.saturating_sub(height) > margin;
-    if !far(fallback_a) || fallback_b.is_some_and(|fb| !far(fb)) {
+    if fallback.saturating_sub(height) <= margin {
         return Backing::FallbackTooClose;
     }
     let active = committee
@@ -572,8 +571,13 @@ pub struct StallFacts {
     pub winners: Vec<String>,
     /// Seats in the template; more winners than this is a contradictory input.
     pub max_seats: usize,
+    /// The single caller funding output (Specification #77): deposit + bounty + the caller's own
+    /// reward. `funding_value` is the output's value on chain and must equal their sum.
+    pub funding_value: u64,
     pub deposit: u64,
     pub bounty: u64,
+    /// The caller's own reward: never part of a stall row, always returned to the caller's wallet.
+    pub reward: u64,
     /// Fixed signing commission accepted at registration (0 in dev). Charged once, capped by the bounty.
     pub commission: u64,
     /// Verified, effective pre-incident insurer authorizations (sum), only on an active stall.
@@ -593,16 +597,21 @@ pub enum StallRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StallPlan {
     pub row: StallRow,
-    /// From A: (winner, sats), in reconstructed seat order.
+    /// From the funding output: (winner, sats), in reconstructed seat order.
     pub from_a: Vec<(String, u64)>,
-    /// From A back to the caller's wallet.
+    /// From the funding output back to the caller's wallet (always including its own reward).
     pub to_wallet: u64,
-    /// From A to the signers' bound destination (once).
+    /// From the funding output to the signers' bound destination (once).
     pub commission: u64,
     /// From the insurer's protected parent, in its child: (winner, sats). No commission.
     pub from_insurer: Vec<(String, u64)>,
-    /// B is released from the alert hold on final closure, never spent through A.
-    pub release_b: bool,
+}
+
+impl StallPlan {
+    /// Everything this plan pays out of the funding output.
+    pub fn from_funding(&self) -> u64 {
+        self.from_a.iter().map(|x| x.1).sum::<u64>() + self.to_wallet + self.commission
+    }
 }
 
 impl StallPlan {
@@ -645,19 +654,26 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
     if f.active_stall_proven && f.winners.is_empty() {
         return Err("an active stall implies an eligible applicant, so winners cannot be empty".into());
     }
+    let rows = f.deposit.checked_add(f.bounty).ok_or("amounts overflow")?;
+    let total = rows.checked_add(f.reward).ok_or("amounts overflow")?;
+    if total != f.funding_value {
+        return Err(format!(
+            "deposit {} + bounty {} + reward {} = {total} is not the funding output's {} sats",
+            f.deposit, f.bounty, f.reward, f.funding_value
+        ));
+    }
     if f.accepted_roster {
         return Ok(None); // awaiting pool signing: neither silence nor a stall
     }
-    let a_total = f.deposit.checked_add(f.bounty).ok_or("A amounts overflow")?;
+    let a_total = rows;
     if f.active_stall_proven && f.intake_closed {
         let insurer = f.insurer_layer0.min(f.troll_cap);
         return Ok(Some(StallPlan {
             row: StallRow::ActiveStall,
             from_a: split_equal(&f.winners, a_total - f.commission),
-            to_wallet: 0,
+            to_wallet: f.reward,
             commission: f.commission,
             from_insurer: split_equal(&f.winners, insurer),
-            release_b: true,
         }));
     }
     if !f.deadline_passed {
@@ -667,10 +683,9 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
         return Ok(Some(StallPlan {
             row: StallRow::NoWinners,
             from_a: Vec::new(),
-            to_wallet: a_total,
+            to_wallet: total,
             commission: 0,
             from_insurer: Vec::new(),
-            release_b: true,
         }));
     }
     if f.active_stall_proven {
@@ -679,19 +694,17 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
         return Ok(Some(StallPlan {
             row: StallRow::ActiveStall,
             from_a: split_equal(&f.winners, a_total - f.commission),
-            to_wallet: 0,
+            to_wallet: f.reward,
             commission: f.commission,
             from_insurer: split_equal(&f.winners, insurer),
-            release_b: true,
         }));
     }
     Ok(Some(StallPlan {
         row: StallRow::Silence,
         from_a: split_equal(&f.winners, f.bounty - f.commission),
-        to_wallet: f.deposit,
+        to_wallet: f.deposit + f.reward,
         commission: f.commission,
         from_insurer: Vec::new(),
-        release_b: true,
     }))
 }
 

@@ -40,8 +40,9 @@ fn main() {
     let pool_set: HashSet<String> = pool.iter().cloned().collect();
     let fb = rpc.height() + 52_560;
     let scoped_pol = KeyPolicy::single(xo(&scoped));
-    let (deposit, bounty) = (1_000_000u64, 400_000u64);
-    let av = deposit + bounty;
+    // one caller funding output (Specification #77): deposit + bounty + the caller's own reward
+    let (deposit, bounty, reward) = (1_000_000u64, 400_000u64, 300_000u64);
+    let av = deposit + bounty + reward;
 
     // eight archivists with their signing keys
     let arch: Vec<Scalar> = (0..8).map(|_| random_scalar()).collect();
@@ -134,16 +135,23 @@ fn main() {
         intake_closed: true,
         winners: winners.clone(),
         max_seats: 5,
+        funding_value: av,
         deposit,
         bounty,
+        reward,
         commission: 2_000,
         ..Default::default()
     })
     .unwrap()
     .unwrap();
-    rep.check("Plan: an active stall pays the three reconstructed winners, nothing back", plan.row == StallRow::ActiveStall && plan.to_wallet == 0, "");
+    rep.check(
+        "Plan: an active stall pays the three reconstructed winners and returns only the caller's own reward",
+        plan.row == StallRow::ActiveStall && plan.to_wallet == reward,
+        "",
+    );
     let mut outs: Vec<(u64, bitcoin::ScriptBuf)> = plan.from_a.iter().map(|(_, v)| (*v, rpc.new_spk())).collect();
     outs.push((plan.commission, rpc.new_spk()));
+    outs.push((plan.to_wallet, rpc.new_spk()));
     rep.check("Plan reconciles A to the satoshi", outs.iter().map(|o| o.0).sum::<u64>() == av, "");
 
     // stall leaf witness: oracle last in script, so first on the stack; committee keys in reverse

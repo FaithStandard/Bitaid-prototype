@@ -1453,7 +1453,7 @@ pub struct Replay {
     /// each registered arbitrator's entry bond and its verified pre-signed seizure
     pub entries: HashMap<String, (Bond, String, Vec<XOnlyPublicKey>)>,
     /// the preferred key each entry seizure's holding output was built with (B.1), if any
-    pub entry_pref: HashMap<String, Option<XOnlyPublicKey>>,
+    pub entry_pref: HashMap<String, (OutPoint, Option<XOnlyPublicKey>)>,
     /// per arbitrator, the other cases in which it voted for a verdict a staged review overturned
     pub prior_overturns: HashMap<String, usize>,
     /// the bonded arbitrator that flagged the case, if the draw passed it over (§10.3)
@@ -1559,7 +1559,9 @@ impl Replay {
                         }
                         let (pb, _, psig, ph) = cands[0].clone();
                         rp.entries.insert(e.sender.clone(), (pb, psig, ph));
-                        rp.entry_pref.insert(e.sender.clone(), pref);
+                        // bound to the exact bond output the arbitrator pre-signed with that key; a
+                        // re-locked candidate was pre-signed without the preferred door
+                        rp.entry_pref.insert(e.sender.clone(), (b.op, pref));
                         rp.entry_alts.insert(e.sender.clone(), cands);
                     }
                 }
@@ -2839,11 +2841,20 @@ impl Replay {
     #[allow(clippy::type_complexity)]
     /// The preferred key an arbitrator's entry seizure was built with: only for a bond under the
     /// case's own pool key, and only the key the arbitrator recorded (which must have been the pool's).
-    pub fn entry_preferred(&self, a: &Alerted, w: &str, bond_oracle: &XOnlyPublicKey) -> Option<XOnlyPublicKey> {
+    pub fn entry_preferred(
+        &self,
+        a: &Alerted,
+        w: &str,
+        bond_op: &OutPoint,
+        bond_oracle: &XOnlyPublicKey,
+    ) -> Option<XOnlyPublicKey> {
         if hex::encode(bond_oracle.serialize()) != a.oracle_key {
             return None;
         }
-        self.entry_pref.get(w).copied().flatten()
+        match self.entry_pref.get(w) {
+            Some((op, p)) if op == bond_op => *p,
+            _ => None,
+        }
     }
 
     /// What the preferred door may co-sign after a confirmed review (B.1 two doors): the move of each
@@ -2853,7 +2864,7 @@ impl Replay {
         let mut out = vec![];
         for (w, b, _, _, _, mv, _, paid, holders) in self.entry_seizures(a, r) {
             let bo = self.bond_oracle(&b.op);
-            let Some(p) = self.entry_preferred(a, &w, &bo) else { continue };
+            let Some(p) = self.entry_preferred(a, &w, &b.op, &bo) else { continue };
             if let Some(d) = holding_preferred_digest(&bo, &p, &holders, &b.cold, &mv, b.value) {
                 let _ = paid;
                 out.push((
@@ -2911,7 +2922,7 @@ impl Replay {
             .filter_map(|(w, part)| {
                 let (b, pre, holders) = self.entries.get(&w)?.clone();
                 let bo = self.bond_oracle(&b.op);
-                let pref = self.entry_preferred(a, &w, &bo);
+                let pref = self.entry_preferred(a, &w, &b.op, &bo);
                 let (tx, d) = b.entry_seizure(&bo, pref.as_ref(), &holders)?;
                 let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
                 let (mv, d2) =
@@ -3303,7 +3314,8 @@ impl Replay {
                     if Some(cand_b.op) == primary_op {
                         continue;
                     }
-                    if let Some((tx, d)) = cand_b.entry_seizure(cand_oracle, None, cand_holders) {
+                    let cpref = self.entry_preferred(_a, &w, &cand_b.op, cand_oracle);
+                    if let Some((tx, d)) = cand_b.entry_seizure(cand_oracle, cpref.as_ref(), cand_holders) {
                         out.push((
                             tx.compute_txid(),
                             0,

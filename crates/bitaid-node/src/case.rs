@@ -1218,6 +1218,10 @@ pub struct StallDecision {
     pub deadline_secs: u32,
     pub corrections: u8,
     pub commission_sats: u64,
+    /// The single caller funding output's value and the caller's own reward in it (returned in every
+    /// row), so two views that disagree on what the output holds never share a record.
+    pub funding_value: u64,
+    pub reward_sats: u64,
     /// Canonical signed hashes of the verified, eligible-at-intake accepts.
     pub accept_hashes: Vec<String>,
     /// Hashes of the signed AcceptWitness records used (direct and embedded), i.e. both receipt cuts.
@@ -3999,6 +4003,8 @@ mod tests {
             deadline_secs: 180,
             corrections: 2,
             commission_sats: 0,
+            funding_value: 230_000,
+            reward_sats: 80_000,
             accept_hashes: vec![hc.clone(), ha.clone(), hb.clone()],
             witness_records: witness_raw.iter().map(|r| signed_accept_hash(r)).collect(),
             releases: vec![],
@@ -4016,6 +4022,9 @@ mod tests {
         let mut d_other_acc = d.clone();
         d_other_acc.accept_hashes = vec![ha.clone(), hb.clone()];
         assert_ne!(d.digest(), d_other_acc.digest(), "a different accept set is a different record");
+        let mut d_reward = d.clone();
+        d_reward.reward_sats = 0;
+        assert_ne!(d.digest(), d_reward.digest(), "a different reward is a different record");
         let mut reordered = d.clone();
         reordered.accept_hashes.reverse();
         assert_eq!(d.digest(), reordered.digest(), "set fields are order-free");

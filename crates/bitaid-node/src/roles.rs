@@ -1955,7 +1955,10 @@ fn pool_member(mut n: Node) -> i32 {
     // co-signatures already checked, with the block they were checked at: honoured again only for
     // REUSE_BLOCKS (a requester retrying a session), after which the check is made afresh, since a
     // review or a spent bond may have changed what the case calls for
-    let mut approved: HashMap<(String, bitcoin::Txid, u32), ([u8; 32], u32)> = HashMap::new();
+    // keyed by door too (0 ordinary, 1 preferred): both doors of a B.1 two-door output sign the same
+    // unsigned transaction and input over different leaf digests, so an approval for one is never
+    // reused for the other
+    let mut approved: HashMap<(String, bitcoin::Txid, u32, u8), ([u8; 32], u32)> = HashMap::new();
     let mut due_arb_at: HashMap<String, u32> = HashMap::new();
     // the tip when each case was ruled final here
     let mut ruled_at: HashMap<String, u32> = HashMap::new();
@@ -3521,7 +3524,7 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                     let key = (case_id.clone(), *session);
                     let d = if let Some((d, _)) = approved
-                        .get(&(case_id.clone(), t.compute_txid(), *input))
+                        .get(&(case_id.clone(), t.compute_txid(), *input, 0))
                         .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS)
                     {
                         *d
@@ -3634,7 +3637,7 @@ fn pool_member(mut n: Node) -> i32 {
                             }
                         }
                     };
-                    approved.insert((case_id.clone(), t.compute_txid(), *input), (d, n.tip()));
+                    approved.insert((case_id.clone(), t.compute_txid(), *input, 0), (d, n.tip()));
                     if let Some(prev) = digests.get(&key) {
                         if *prev != d {
                             n.log("co-signature refused: this session is already for another transaction");
@@ -3823,7 +3826,7 @@ fn pool_member(mut n: Node) -> i32 {
                         &tree.scripts[funding_leaf::ACCEPT],
                     )
                 } else if let Some((d, _)) = approved
-                    .get(&(case_id.clone(), t.compute_txid(), *input))
+                    .get(&(case_id.clone(), t.compute_txid(), *input, u8::from(preferred_door)))
                     .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS)
                 {
                     // asked again in a later session (the requester retries when too few members
@@ -3966,7 +3969,7 @@ fn pool_member(mut n: Node) -> i32 {
                     n.log("co-signature refused: not the template's incident transaction");
                     continue;
                 };
-                approved.insert((case_id.clone(), t.compute_txid(), *input), (d, n.tip()));
+                let approval = (case_id.clone(), t.compute_txid(), *input, u8::from(preferred_door));
                 // a session's nonces are made once: a request repeated (by anyone: requests are
                 // public) gets the same commitment again, never fresh nonces that would void the
                 // package the first requester builds; one for another transaction is refused
@@ -3995,6 +3998,8 @@ fn pool_member(mut n: Node) -> i32 {
                     n.log("preferred-door co-signature refused: not a two-door distribution the case calls for");
                     continue;
                 }
+                // cached only after the final per-door check
+                approved.insert(approval, (d, n.tip()));
                 digests.insert(key.clone(), d);
                 let Some((nonces, commitment)) = m.commit_door(preferred_door) else {
                     continue;
@@ -9334,6 +9339,85 @@ fn holding_sigs(
     got
 }
 
+/// A holding move signed through one door of a B.1 two-door holding output.
+struct SignedMove {
+    tx: Transaction,
+    door: bitaid_core::stall::Door,
+    signers: Vec<u16>,
+}
+
+/// Signs the move of a seized entry bond out of its holding output (B.1 two doors): the preferred
+/// key first when the holding has the preferred door; the ordinary key with a majority of the
+/// archivist committee only after that round failed (logged), for exactly the same unsigned
+/// transaction. Returns the signed transaction, never broadcasts it.
+#[allow(clippy::too_many_arguments)]
+fn sign_holding_move(
+    n: &mut Node,
+    view: &pool::PoolView,
+    c: &str,
+    w: &str,
+    b: &arb::Bond,
+    oxo: &bitcoin::XOnlyPublicKey,
+    pref: Option<&bitcoin::XOnlyPublicKey>,
+    holders: &[bitcoin::XOnlyPublicKey],
+    mut mv: Transaction,
+    d2: &[u8; 32],
+    session: u32,
+) -> Result<SignedMove, String> {
+    let unsigned = mv.compute_txid();
+    if let Some(p) = pref {
+        let pd = arb::holding_preferred_digest(oxo, p, holders, &b.cold, &mv, b.value)
+            .ok_or("cannot build the preferred-door digest")?;
+        // sessions: seizure +0..4, ordinary move +5..9, preferred move +10..11
+        match pool::cosign_preferred(n, view, c, &serialize_hex(&mv), 0, &pd, session + 10, 2) {
+            Ok((psig, _, signers)) => {
+                arb::holding_preferred_witness(oxo, p, holders, &b.cold, &mut mv, &psig)
+                    .ok_or("preferred move witness incomplete")?;
+                if mv.compute_txid() != unsigned {
+                    return Err("the preferred move is not the unsigned transaction".into());
+                }
+                n.check(
+                    &format!(
+                        "the move of {}'s seized entry bond signed through the preferred door by {} pool members (no archivist needed)",
+                        crate::pre(w, 8),
+                        signers.len()
+                    ),
+                    true,
+                    "",
+                );
+                return Ok(SignedMove { tx: mv, door: bitaid_core::stall::Door::Preferred, signers });
+            }
+            Err(e) => n.log(&format!(
+                "preferred door failed for the move of {}'s seized entry bond ({e}); falling back to the ordinary key and its archivist committee for the same transaction",
+                crate::pre(w, 8)
+            )),
+        }
+    }
+    // out of the holding output only with a majority of its archivist committee, each signing after
+    // its own replay (this archivist's own signature among them if it sits on the committee)
+    let arch = holding_sigs(n, c, &mv, d2, holders);
+    let need = holders.len() / 2 + 1;
+    n.check(
+        &format!(
+            "the move of {}'s seized entry bond signed by {} of its {} committee archivist(s) after their own replay",
+            crate::pre(w, 8),
+            arch.len(),
+            holders.len()
+        ),
+        arch.len() >= need,
+        "",
+    );
+    if arch.len() < need {
+        return Err("too few committee archivists signed the move".to_string());
+    }
+    let (osig, _, signers) = pool::cosign(n, view, c, &serialize_hex(&mv), 0, d2, session + 5)?;
+    arb::holding_witness(oxo, pref, holders, &b.cold, &mut mv, &osig, &arch).ok_or("move witness incomplete")?;
+    if mv.compute_txid() != unsigned {
+        return Err("the fallback move is not the unsigned transaction".into());
+    }
+    Ok(SignedMove { tx: mv, door: bitaid_core::stall::Door::Fallback, signers })
+}
+
 fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered) {
     let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else {
         return;
@@ -9401,7 +9485,7 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
     n.rpc.mine(1).ok();
     // the entry bonds of the same arbitrators, by the seizure each pre-signed when it joined: into the
     // holding output, then into this case's seizure output (§10.8, B.1)
-    for (w, b, pre, mut tx, d, mut mv, d2, paid, holders) in rp.entry_seizures(a, r) {
+    for (w, b, pre, mut tx, d, mv, d2, paid, holders) in rp.entry_seizures(a, r) {
         let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, session)
             .and_then(|(osig, _, _)| {
                 if !b.witness_from_pre(&oxo, &mut tx, &pre, &osig) {
@@ -9411,69 +9495,25 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
             })
             .and_then(|t| {
                 n.rpc.confirm(&[t]);
-                // B.1 two doors: the preferred key first, for exactly this unsigned move; the
-                // committee path below only after that attempt failed (logged)
-                let unsigned = mv.compute_txid();
-                if let Some(p) = rp.entry_preferred(a, &w, &oxo) {
-                    let pd = arb::holding_preferred_digest(&oxo, &p, &holders, &b.cold, &mv, b.value)
-                        .ok_or("cannot build the preferred-door digest")?;
-                    match pool::cosign_preferred(n, view, &c, &serialize_hex(&mv), 0, &pd, session + 7, 2) {
-                        Ok((psig, _, signers)) => {
-                            arb::holding_preferred_witness(&oxo, &p, &holders, &b.cold, &mut mv, &psig)
-                                .ok_or("preferred move witness incomplete")?;
-                            n.check(
-                                &format!(
-                                    "the move of {}'s seized entry bond signed through the preferred door by {} pool members (no archivist needed)",
-                                    crate::pre(&w, 8),
-                                    signers.len()
-                                ),
-                                mv.compute_txid() == unsigned,
-                                "",
-                            );
-                            return Err(format!("PREFERRED:{}", serialize_hex(&mv)));
-                        }
-                        Err(e) => n.log(&format!(
-                            "preferred door failed for the move of {}'s seized entry bond ({e}); falling back to the ordinary key and its archivist committee for the same transaction",
-                            crate::pre(&w, 8)
-                        )),
-                    }
-                }
-                // out of the holding output only with a majority of its archivist committee, each
-                // signing after its own replay (this archivist's own signature among them if it sits
-                // on the committee)
-                let arch = holding_sigs(n, &c, &mv, &d2, &holders);
-                let need = holders.len() / 2 + 1;
-                n.check(
-                    &format!(
-                        "the move of {}'s seized entry bond signed by {} of its {} committee archivist(s) after their own replay",
-                        crate::pre(&w, 8),
-                        arch.len(),
-                        holders.len()
-                    ),
-                    arch.len() >= need,
-                    "",
-                );
-                if arch.len() < need {
-                    return Err("too few committee archivists signed the move".to_string());
-                }
-                pool::cosign(n, view, &c, &serialize_hex(&mv), 0, &d2, session + 5)
-                    .map(|(osig, a2, signers)| (osig, a2, signers, arch))
+                let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
+                sign_holding_move(n, view, &c, &w, &b, &oxo, pref.as_ref(), &holders, mv.clone(), &d2, session)
             })
-            .and_then(|(osig, _, signers, arch)| {
-                arb::holding_witness(&oxo, rp.entry_preferred(a, &w, &oxo).as_ref(), &holders, &b.cold, &mut mv, &osig, &arch)
-                    .ok_or("move witness incomplete")?;
-                n.rpc.package(&mv).map(|t| (t, signers))
+            .and_then(|signed| {
+                // one broadcast, whichever door signed; a relay failure is reported as such
+                n.rpc
+                    .package(&signed.tx)
+                    .map(|t| (t, signed.signers.clone(), signed.door))
+                    .map_err(|e| format!("the {:?}-door move was signed but not relayed: {e}", signed.door))
             });
-        // a move signed through the preferred door is carried out of the chain above as a marker,
-        // then broadcast here
-        let res = match res {
-            Err(e) if e.starts_with("PREFERRED:") => {
-                let pm: Transaction = deserialize_hex(&e["PREFERRED:".len()..]).map_err(|x| x.to_string()).unwrap_or(mv.clone());
-                n.rpc.package(&pm).map(|t| (t, vec![]))
-            }
-            other => other,
-        };
-        session += 10;
+        let res = res.map(|(t, s, door)| {
+            n.check(
+                &format!("the move of {}'s seized entry bond confirmed through the {door:?} door", crate::pre(&w, 8)),
+                true,
+                "",
+            );
+            (t, s)
+        });
+        session += 20;
         n.check(
             &if paid < b.value {
                 format!(

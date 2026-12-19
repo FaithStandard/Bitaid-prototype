@@ -194,6 +194,19 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
         let preferred = if first.split('|').count() == 5 {
             let p = pk(3)?;
             let want = bitaid_core::stall::preferred_threshold(members.len());
+            // with two doors the ordinary key is exactly a strict majority of the effective pool,
+            // and the three group keys are pairwise distinct
+            let ord = bitaid_core::stall::ordinary_threshold(members.len());
+            if cosign.min_signers() != Some(ord as u16)
+                || public.verifying_key() == cosign.verifying_key()
+                || public.verifying_key() == p.verifying_key()
+            {
+                n.log(&format!(
+                    "pool setup: two-door pool whose ordinary threshold {:?} is not ⌊N/2⌋+1 = {ord}, or whose keys repeat; not using this pool",
+                    cosign.min_signers()
+                ));
+                return None;
+            }
             if p.min_signers() != Some(want as u16) || p.verifying_key() == cosign.verifying_key() {
                 n.log(&format!(
                     "pool setup: preferred key threshold {:?} is not ⌈3N/4⌉ = {want}, or reuses the co-signing key; not using this pool",
@@ -365,6 +378,17 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     // nonces, the other only co-signs transactions with fresh nonces. One key doing both would let
     // a party steering many cases combine attestations into a co-signature (ROS); forgeries under
     // the attestation key sign nothing that spends.
+    // with two doors (B.1) the ordinary key must be exactly a strict majority of the members present
+    if two_doors_enabled() {
+        let ord = bitaid_core::stall::ordinary_threshold(members.len()) as u16;
+        if cfg.t != ord {
+            return Err(format!(
+                "two-door pool setup refused: threshold {} is not a strict majority of {} members ({ord})",
+                cfg.t,
+                members.len()
+            ));
+        }
+    }
     let key = dkg(n, &name, me, &cfg, &members, &hellos, "", cfg.t)?;
     let cosign_key = dkg(n, &name, me, &cfg, &members, &hellos, "cosign", cfg.t)?;
     n.log(&format!("pool keys: attestation {}, co-signing {}", hex::encode(key.xonly()), hex::encode(cosign_key.xonly())));
@@ -373,6 +397,9 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     let preferred_key = if two_doors_enabled() {
         let tp = bitaid_core::stall::preferred_threshold(members.len()) as u16;
         let k = dkg(n, &name, me, &cfg, &members, &hellos, "preferred", tp)?;
+        if k.xonly() == key.xonly() || k.xonly() == cosign_key.xonly() || key.xonly() == cosign_key.xonly() {
+            return Err("two-door pool setup refused: the three group keys are not distinct".into());
+        }
         n.log(&format!("pool keys: preferred {} at {tp} of {}", hex::encode(k.xonly()), members.len()));
         Some(k)
     } else {
