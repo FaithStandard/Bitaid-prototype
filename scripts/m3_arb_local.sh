@@ -166,6 +166,25 @@ if [ -n "$AUDIT" ]; then
   fi
   grep -h "PASS\|FAIL" $L/audit-links.out $L/audit-archive.out
 fi
+# EXPECT_MOVES="Preferred:2": that many distinct seized entry bonds (by outpoint) moved through that
+# door, each move read from the chain: its transaction confirmed, and the door the node read from
+# its witness (one bond's move cannot stand in for two)
+moves_ok() {
+  door="${1%%:*}"; want="${1##*:}"
+  grep -h "^\[PASS\].*seized entry bond .* confirmed on chain in .* through the $door door" $L/*.out 2>/dev/null \
+    | sed 's/.*seized entry bond \([0-9a-f]*:[0-9]*\) confirmed on chain in \([0-9a-f]*\) .*/\1 \2/' | sort -u > $L/moves.$door
+  ok=0
+  while read -r op tx; do
+    c=$($CLI getrawtransaction "$tx" 1 2>/dev/null | grep -o '"confirmations": *[0-9]*' | grep -o '[0-9]*$')
+    [ "${c:-0}" -gt 0 ] && ok=$((ok + 1))
+  done < $L/moves.$door
+  ops=$(cut -d' ' -f1 $L/moves.$door | sort -u | wc -l)
+  [ "$ops" -ge "$want" ] && [ "$ok" -ge "$want" ]
+}
+if [ -n "$EXPECT_MOVES" ]; then
+  if moves_ok "$EXPECT_MOVES"; then { echo "[PASS] moves $EXPECT_MOVES: distinct bonds, each move confirmed on chain"; echo "[moves] 1 passed, 0 failed"; } > $L/moves.out
+  else { echo "[FAIL] moves expected $EXPECT_MOVES; seen: $(tr '\n' ';' < $L/moves.${EXPECT_MOVES%%:*})"; echo "[moves] 0 passed, 1 failed"; } > $L/moves.out; fi
+fi
 if [ -n "$EXPECT" ]; then
   miss=$(echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do seen "$pat" || echo "$pat"; done)
   if [ -n "$miss" ]; then { echo "$miss" | sed 's/^/[FAIL] expect expected outcome never shown: /'; echo "[expect] 0 passed, 1 failed"; } > $L/expect.out
@@ -175,5 +194,5 @@ kill $PIDS 2>/dev/null
 [ "$CHALLENGE" = bad ] && CHALLENGER=4
 [ -n "$CHALLENGE" ] && for i in $(seq 1 150); do grep -q "passed" $L/arb${CHALLENGER:-1}.out 2>/dev/null && break; sleep 2; done
 [ -n "$HOSTILE" ] && { for i in $(seq 1 60); do grep -q "passed" $L/hostile.out 2>/dev/null && break; sleep 2; done; kill $HP 2>/dev/null; }
-cat $L/caller.out $L/r1.out $L/r3.out $L/arb${CHALLENGER:-1}.out $([ -n "$EXPECT" ] && echo $L/expect.out) $([ -n "$HOSTILE" ] && echo $L/hostile.out) $([ -n "$AUDIT" ] && echo $L/audit.out) | tee arb_result.txt
+cat $L/caller.out $L/r1.out $L/r3.out $L/arb${CHALLENGER:-1}.out $([ -n "$EXPECT" ] && echo $L/expect.out) $([ -n "$EXPECT_MOVES" ] && echo $L/moves.out) $([ -n "$HOSTILE" ] && echo $L/hostile.out) $([ -n "$AUDIT" ] && echo $L/audit.out) | tee arb_result.txt
 grep -h "FAIL" $L/*.out >/dev/null && exit 1 || exit 0

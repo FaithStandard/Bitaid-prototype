@@ -8697,11 +8697,20 @@ fn convene_review(
                         })
                     };
                     let short = |v: Vec<&String>| v.iter().map(|w| crate::pre(w, 8)).collect::<Vec<_>>().join(",");
+                    let heights = |commit: bool| -> String {
+                        n.history.iter().filter(|e| t.seats.contains(&e.sender) && match &e.msg {
+                            Msg::VerdictCommit { case_id, tier, .. } => commit && *case_id == c && tier == k,
+                            Msg::VerdictReveal { case_id, tier, .. } => !commit && *case_id == c && tier == k,
+                            _ => false,
+                        }).map(|e| format!("{}@{}", crate::pre(&e.sender, 4), e.height)).collect::<Vec<_>>().join(",")
+                    };
                     format!(
-                        "{}: {} seats, start {:?}, fee_paid {}, committed {}, {} reveals (no commit on record: [{}]; no reveal on record: [{}]; on record but not counted: [{}])",
+                        "{}: {} seats, start {:?}, commits [{}], reveals at [{}], fee_paid {}, committed {}, {} reveals (no commit on record: [{}]; no reveal on record: [{}]; on record but not counted: [{}])",
                         review_stage_label(*k),
                         t.seats.len(),
                         t.stage_start,
+                        heights(true),
+                        heights(false),
                         t.fee_paid,
                         t.committed,
                         t.reveals.len(),
@@ -8733,8 +8742,19 @@ fn convene_review(
         arb::ReviewState::Pending(st) => {
             let k = arb::REVIEW_BASE + st;
             let lbl = review_stage_label(k);
-            // seated validly already (by anyone): its panel has not committed yet
-            if rp.reviews.contains_key(&k) {
+            // seated validly already (by anyone): its panel has not committed yet. Once its reveal
+            // window has closed with no commitment on record (a convener that stopped midway), any
+            // archivist records it from replay's ballots, at most every two minutes
+            if let Some(t) = rp.reviews.get(&k) {
+                let close = t.stage_start.map(|h| h + a.template.commit_blocks + a.template.reveal_blocks);
+                let stalled = !t.committed && close.is_some_and(|cl| n.tip() >= cl + crate::draw_depth() + 2);
+                let recent = first_seen.get(&format!("rec:{c}:{k}")).is_some_and(|x| x.elapsed() < secs(120));
+                if stalled && !recent {
+                    first_seen.insert(format!("rec:{c}:{k}"), Instant::now());
+                    n.log(&format!("case {}: review {lbl} seated and its reveal window closed with no commitment on record; recording it from replay", crate::pre(&c, 8)));
+                    let seats = t.seats.clone();
+                    let _ = record_stage(n, a, r, k, &seats, vec![], close.unwrap_or(0), Instant::now());
+                }
                 return false;
             }
             // convened by me but no valid seating recorded by replay: after a bounded wait, log why
@@ -8845,7 +8865,9 @@ fn convene_review(
                 }
                 // recorded (with or without a two-thirds finding): replay decides from here; a stage
                 // replay never accepts is retried by the check above
-                StageRun::Recorded => {}
+                StageRun::Recorded => {
+                    first_seen.insert(format!("rec:{c}:{k}"), Instant::now());
+                }
             }
             false
         }
@@ -8898,6 +8920,30 @@ fn review_stage_label(tier: u32) -> String {
     } else {
         format!("stage {}", tier.saturating_sub(arb::REVIEW_BASE))
     }
+}
+
+/// The flagger's durable record of review payments: tag -> {roster, amounts, txid}. Kept next to the
+/// link keys (test chains), written whole through a temporary file and a rename.
+fn review_payments_path(me: &str) -> String {
+    let dir = crate::config::var("BITAID_LINK_DIR")
+        .unwrap_or_else(|_| format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into())));
+    format!("{dir}/review_payments_{}.json", crate::pre(me, 8))
+}
+
+fn review_payments(me: &str) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(review_payments_path(me))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_review_payments(me: &str, book: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let path = review_payments_path(me);
+    if let Some(d) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(book).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
 }
 
 /// How one attempt at a review stage ended, for the convener's retry policy (never the decision,
@@ -9301,14 +9347,33 @@ fn review_stage(
             );
         }
     }
-    // the findings, by commit-reveal, and the stage's commitment
+    // the stage's one clock (Astra's review): nothing is collected or recorded until the chain
+    // fixes it (final roster, confirmed payment); a payment notice alone is not a confirmation
+    let t_clock = Instant::now();
+    let start = loop {
+        if let Some(h) = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.reviews.get(&k).and_then(|t| t.stage_start)) {
+            break Some(h);
+        }
+        if t_clock.elapsed() > secs(180) {
+            break None;
+        }
+        n.wait(Duration::from_secs(2), |_, _| None::<()>);
+    };
+    let Some(start) = start else {
+        return StageRun::SeatingFailed("the stage clock never started (no final roster and confirmed payment on record)".into());
+    };
+    let (cb, rb) = (a.template.commit_blocks, a.template.reveal_blocks);
+    let close = start + cb + rb;
+    n.log(&format!(
+        "review stage {st} clock: starts at block {start}; commitments before {}, reveals before {close}",
+        start + cb
+    ));
+    // the findings, by commit-reveal: every reveal received until the reveal window closes (or
+    // all are in); what counts is what replay validates, below
     let (cc, ss) = (c.clone(), seats.clone());
     let mut seen = std::collections::HashSet::new();
-    // each seat reveals once its commit deadline has passed (counted from its commit, at most the
-    // commit blocks after the seating)
-    let until = n.tip() + 2 * a.template.commit_blocks + a.template.reveal_blocks;
-    let reveals: Vec<(String, Ballot)> = n.collect_until(
-        until,
+    let received: Vec<(String, Ballot)> = n.collect_until(
+        close,
         secs(86_400),
         |env, _| match &env.msg {
             Msg::VerdictReveal {
@@ -9327,26 +9392,52 @@ fn review_stage(
         },
         |v| v.len() >= size,
     );
-    let received = reveals.len();
-    // only the reveals replay counts: the same commit deadlines every node applies (a commitment at
-    // or after its seat's deadline does not count). A late reveal left in would make this stage's
-    // on-chain commitment one that replay never matches, and the review would stop there.
-    let reveals: Vec<(String, Ballot)> = match arb::Replay::build_core(&n.history, a, r, &n.rpc)
-        .and_then(|rp| rp.reviews.get(&k).map(|t| t.reveals.iter().map(|x| x.0.clone()).collect::<std::collections::HashSet<String>>()))
-    {
-        Some(counted) => {
-            let (keep, late): (Vec<_>, Vec<_>) = reveals.into_iter().partition(|x| counted.contains(&x.0));
-            if !late.is_empty() {
-                n.log(&format!(
-                    "review stage {st}: {} reveal(s) left out, their commitments came after the seat's deadline: {}",
-                    late.len(),
-                    late.iter().map(|x| crate::pre(&x.0, 8)).collect::<Vec<_>>().join(", ")
-                ));
+    record_stage(n, a, r, k, &seats, received, close, t0)
+}
+
+/// Records a review stage from exactly the ballots replay validates (Astra's review): every
+/// convener builds the same commitment, and nothing is recorded while replay is unavailable.
+#[allow(clippy::too_many_arguments)]
+fn record_stage(
+    n: &mut Node,
+    a: &Alerted,
+    r: &Rostered,
+    k: u32,
+    seats: &[String],
+    received: Vec<(String, Ballot)>,
+    close: u32,
+    t0: Instant,
+) -> StageRun {
+    let c = a.case_hex.clone();
+    let st = k.saturating_sub(arb::REVIEW_BASE);
+    let size = arb::panel_size(k);
+    let received_n = received.len();
+    // wait for the record to hold what was received (anchoring lags delivery), then take replay's
+    // ballots as they are, in its order
+    let t_rec = Instant::now();
+    let mut counted: Option<Vec<(String, Ballot)>> = None;
+    while t_rec.elapsed() < secs(120) {
+        if let Some(v) = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.reviews.get(&k).map(|t| t.reveals.clone())) {
+            let done = v.len() >= received_n || n.tip() >= close + 2;
+            counted = Some(v);
+            if done {
+                break;
             }
-            keep
         }
-        None => reveals,
+        n.wait(Duration::from_secs(2), |_, _| None::<()>);
+    }
+    let Some(reveals) = counted else {
+        return StageRun::SeatingFailed("the case record would not replay; nothing recorded".into());
     };
+    let excluded: Vec<&String> = received.iter().map(|x| &x.0).filter(|w| !reveals.iter().any(|x| &x.0 == *w)).collect();
+    if !excluded.is_empty() {
+        n.log(&format!(
+            "review stage {st}: {} received reveal(s) not counted by replay (no valid commitment inside the stage window, or the reveal outside its window): {}",
+            excluded.len(),
+            excluded.iter().map(|w| crate::pre(w, 8)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let received = received_n;
     let cc = c.clone();
     let mut committed = n.wait(
         Duration::from_secs(crate::reply(if reveals.len() < size { 20 } else { 180 })),
@@ -9418,10 +9509,10 @@ fn review_stage(
     ));
     n.check(
         &format!(
-            "review stage {st} recorded on chain: of {size} seats, {received} revealed, {} valid, {} excluded as committed after the stage deadline, {} never revealed; panel summary (replay decides): {}",
+            "review stage {st} recorded on chain: of {size} seats, {received} revealed, {} valid, {} not counted (commitment or reveal outside the stage window), {} never revealed; panel summary (replay decides): {}",
             votes.len(),
-            received - votes.len(),
-            size.saturating_sub(received),
+            received.saturating_sub(votes.len()),
+            size.saturating_sub(received.max(votes.len())),
             match &v {
                 Some(v) => format!("two thirds found {}", verdict_classes(v)),
                 None => "no two-thirds finding".into(),
@@ -9669,10 +9760,27 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
                     .map_err(|e| format!("the {:?}-door move was signed but not relayed: {e}", signed.door))
             });
         let res = res.map(|(t, s, door)| {
+            // the door read back from the confirmed transaction's witness, never from this node's
+            // own note, with the bond's outpoint, so a test can check each bond moved once and how
+            n.rpc.confirm(&[t]);
+            let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
+            let tree = arb::holding_tree_with(&oxo, pref.as_ref(), &holders, &b.cold);
+            let onchain = n
+                .rpc
+                .raw_tx_and_block(&t.to_string())
+                .and_then(|(raw, _, h)| (h > 0).then_some(raw))
+                .and_then(|raw| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&raw).ok())
+                .and_then(|tx| tx.input.first().and_then(|i| tree.as_ref().and_then(|(t, _)| arb::holding_door_of(t, &i.witness))));
             n.check(
-                &format!("the move of {}'s seized entry bond confirmed through the {door:?} door", crate::pre(&w, 8)),
-                true,
-                "",
+                &format!(
+                    "the move of {}'s seized entry bond {} confirmed on chain in {} through the {:?} door",
+                    crate::pre(&w, 8),
+                    b.op,
+                    t,
+                    onchain.unwrap_or(door)
+                ),
+                onchain == Some(door),
+                &format!("signed through the {door:?} door; the chain shows {onchain:?}"),
             );
             (t, s)
         });
@@ -10191,7 +10299,16 @@ fn arbitrator(mut n: Node) -> i32 {
     // block heights: when a review seat that committed reveals, and when a dissenter challenges
     let mut reveal_due: HashMap<(String, u32), u32> = HashMap::new();
     let mut flag_at: HashMap<String, Instant> = HashMap::new();
-    let mut flagged: std::collections::HashSet<String> = Default::default();
+    // the cases this arbitrator flagged, restored from its own Flag messages on record, so a restart
+    // keeps it off its own reviews (Astra's review)
+    let mut flagged: std::collections::HashSet<String> = {
+        let me0 = n.me();
+        n.history
+            .iter()
+            .filter(|e| e.sender == me0 && matches!(e.msg, Msg::Flag { .. }))
+            .filter_map(|e| e.msg.case_id().map(str::to_string))
+            .collect()
+    };
     let mut review_offered: std::collections::HashSet<(String, u32, String)> = Default::default();
     let pool_ids: std::collections::HashSet<String> = view.ids.values().cloned().collect();
     // --challenge: tiers this arbitrator dissented on, and when it challenges if no party appeals
@@ -10861,6 +10978,32 @@ fn arbitrator(mut n: Node) -> i32 {
                     }
                     continue;
                 }
+                // a review seat votes on its stage's clock only (Astra's review): the notice is not a
+                // confirmation, so wait for the record to fix the start; never commit once the
+                // commit window has closed
+                let mut review_start: Option<u32> = None;
+                if arb::is_review(tier) {
+                    let start = arb::Replay::build_core(&n.history, &a, &r, &n.rpc)
+                        .and_then(|rp| rp.reviews.get(&tier).and_then(|t| t.stage_start));
+                    match start {
+                        None => {
+                            if tries < 240 {
+                                if let Some(e) = env_again {
+                                    fee_retry.push((Instant::now() + Duration::from_secs(5), e, tries + 1));
+                                }
+                                if tries == 0 {
+                                    n.log(&format!("review {} of {}: waiting for the stage clock (confirmed payment and final roster on record)", review_stage_label(tier), crate::pre(&case_id, 8)));
+                                }
+                            }
+                            continue;
+                        }
+                        Some(h) if n.tip() >= h + a.template.commit_blocks => {
+                            n.log(&format!("review {} of {}: the commit window closed at block {}; not voting", review_stage_label(tier), crate::pre(&case_id, 8), h + a.template.commit_blocks));
+                            continue;
+                        }
+                        Some(h) => review_start = Some(h),
+                    }
+                }
                 // review: fetch every recorder's evidence, decrypt it, read what the footage shows
                 let cc = case_id.clone();
                 for (who, blobs, arch) in n.collect(
@@ -11033,11 +11176,12 @@ fn arbitrator(mut n: Node) -> i32 {
                 // a review stage has no seat forfeiture to replace a seat that never commits: once the
                 // commit deadline has passed, the seats that committed reveal (§10.3)
                 if arb::is_review(tier) {
+                    // the stage's commit window closes at its start + commit_blocks, for every seat
                     let w = alerts
                         .get(&case_id)
                         .map(|a| a.template.commit_blocks)
                         .unwrap_or(6);
-                    let h = n.tip() + w;
+                    let h = review_start.map(|st| st + w).unwrap_or(n.tip() + w);
                     reveal_due.insert(key.clone(), h);
                 }
                 mine.insert(key, (verdict, salt));
@@ -11286,11 +11430,56 @@ fn arbitrator(mut n: Node) -> i32 {
                     .get(&case_id)
                     .map(|a| a.template.arb_fee)
                     .unwrap_or(0);
-                // each review stage is paid at most once (Astra's review): the wallet labels the
-                // payment, so a second convener, a repeated stage or a restart finds it and the
-                // receipt is sent again; only an archivist of the case may ask, only for a review
-                // stage, and only for the roster replay holds for that stage
-                let tag = format!("bitaid-review:{}:{tier}", case_id);
+                // each review stage of a funded attempt is paid at most once (Astra's review).
+                // Authority first, before any receipt: a review tier, asked by an archivist of the
+                // case, this node replay's flagger, and exactly the roster replay holds for the stage
+                // (a little time for the record to catch up). Authority comes from the record, so
+                // it survives a restart.
+                let lbl = review_stage_label(tier);
+                let convener = rosters.get(&case_id).is_some_and(|r| r.archivists.contains(&s));
+                let mut want = seats.clone();
+                want.sort();
+                let mut attempt: Option<String> = None;
+                let t_wait = Instant::now();
+                while arb::is_review(tier) && convener && want.len() == arb::panel_size(tier) && t_wait.elapsed() < secs(120) {
+                    let (Some(a), Some(r)) = (alerts.get(&case_id), rosters.get(&case_id)) else { break };
+                    let held = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| {
+                        (rp.flagger.as_deref() == Some(me.as_str())).then_some(())?;
+                        rp.reviews.get(&tier).map(|t| t.seats.clone())
+                    });
+                    if let Some(mut h) = held {
+                        h.sort();
+                        if h == want {
+                            // the funded attempt: this node's first flag of the case on record
+                            attempt = n.history.iter().find_map(|e| match &e.msg {
+                                Msg::Flag { .. } if e.sender == me && e.msg.case_id() == Some(case_id.as_str()) => {
+                                    let body = serde_json::to_vec(&e.msg).unwrap_or_default();
+                                    Some(format!("{}{}", e.height, { use bitcoin::hashes::Hash as _; crate::pre(&bitcoin::hashes::sha256::Hash::hash(&body).to_string(), 12) }))
+                                }
+                                _ => None,
+                            });
+                            break;
+                        }
+                    }
+                    n.wait(Duration::from_secs(2), |_, _| None::<()>);
+                }
+                let Some(attempt) = attempt else {
+                    n.log(&format!(
+                        "review {lbl} of {}: payment request refused ({})",
+                        crate::pre(&case_id, 8),
+                        if !arb::is_review(tier) { "not a review stage" } else if !convener { "not asked by an archivist of the case" } else { "not this node's flagged review, or not the roster the record holds for this stage" }
+                    ));
+                    continue;
+                };
+                let tag = format!("bitaid-review:{case_id}:{attempt}:{tier}");
+                let pay: Vec<(bitcoin::ScriptBuf, u64)> = seats
+                    .iter()
+                    .filter_map(|w| registry_payout(&n.history, w).map(|p| (p, fee)))
+                    .collect();
+                if pay.len() != seats.len() || fee == 0 {
+                    n.log(&format!("review {lbl}: a seat's payout unknown; not paying"));
+                    continue;
+                }
                 let receipt = |n: &mut Node, txid: &str| {
                     n.send_case(
                         &case_id,
@@ -11299,78 +11488,54 @@ fn arbitrator(mut n: Node) -> i32 {
                         false,
                     );
                 };
-                let pay: Vec<(bitcoin::ScriptBuf, u64)> = seats
-                    .iter()
-                    .filter_map(|w| registry_payout(&n.history, w).map(|p| (p, fee)))
-                    .collect();
-                if let Some(txid) = n.rpc.find_tagged(&tag) {
-                    if pay.len() == seats.len() && pay.iter().all(|(spk, f)| n.rpc.paid_to(&txid, spk) >= *f) {
-                        n.check(
-                            &format!(
-                                "review {} of the flagged case already paid; receipt sent again, nothing paid twice",
-                                review_stage_label(tier)
-                            ),
-                            true,
-                            &crate::pre(&txid, 16),
-                        );
+                // the durable intent: written before any spend, bound to this roster and these amounts
+                let mut book = review_payments(&me);
+                let prior = book.get(&tag).cloned();
+                if let Some(p) = &prior {
+                    if p["roster"] != serde_json::json!(want) {
+                        n.log(&format!("review {lbl}: refused a request for a different roster; this stage's payment is bound to another"));
+                        continue;
+                    }
+                    if let Some(txid) = p["txid"].as_str() {
+                        n.check(&format!("review {lbl} of the flagged case already paid; receipt sent again, nothing paid twice"), true, &crate::pre(txid, 16));
+                        receipt(&mut n, txid);
+                        continue;
+                    }
+                }
+                // no receipt on record (never tried, or a send whose outcome was not known): the
+                // wallet's label decides, and only a proven absence allows a payment
+                match n.rpc.find_tagged(&tag) {
+                    Ok(Some(txid)) => {
+                        book.insert(tag.clone(), serde_json::json!({ "roster": want, "txid": txid }));
+                        save_review_payments(&me, &book);
+                        n.check(&format!("review {lbl} of the flagged case already paid (found in the wallet); receipt sent again, nothing paid twice"), true, &crate::pre(&txid, 16));
                         receipt(&mut n, &txid);
-                    } else {
-                        n.log(&format!(
-                            "review {} of the flagged case: refused a request for a different roster; this stage was paid once already in {}",
-                            review_stage_label(tier),
-                            crate::pre(&txid, 16)
-                        ));
+                        continue;
                     }
+                    Err(e) => {
+                        n.log(&format!("review {lbl}: cannot tell whether this stage was paid ({e}); not paying until the wallet answers"));
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+                book.insert(tag.clone(), serde_json::json!({ "roster": want, "amounts": pay.iter().map(|(p, v)| (p.to_hex_string(), *v)).collect::<Vec<_>>(), "txid": null }));
+                if !save_review_payments(&me, &book) {
+                    n.log(&format!("review {lbl}: could not record the payment intent; not paying"));
                     continue;
                 }
-                let convener = rosters.get(&case_id).is_some_and(|r| r.archivists.contains(&s));
-                // the roster replay holds for the stage (its draw and replacements anchored); a
-                // little time for them to reach this node's record
-                let mut roster_ok = false;
-                let t_wait = Instant::now();
-                while arb::is_review(tier) && convener && t_wait.elapsed() < secs(120) {
-                    let (Some(a), Some(r)) = (alerts.get(&case_id), rosters.get(&case_id)) else { break };
-                    let held = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| {
-                        (rp.flagger.as_deref() == Some(me.as_str())).then_some(())?;
-                        rp.reviews.get(&tier).map(|t| t.seats.clone())
-                    });
-                    if let Some(mut h) = held {
-                        let mut want = seats.clone();
-                        h.sort();
-                        want.sort();
-                        if h == want {
-                            roster_ok = true;
-                            break;
-                        }
-                    }
-                    n.wait(Duration::from_secs(2), |_, _| None::<()>);
-                }
-                if !(convener && roster_ok) {
-                    n.log(&format!(
-                        "review {} of the flagged case: payment refused ({})",
-                        review_stage_label(tier),
-                        if !convener { "not asked by an archivist of the case" } else { "the roster is not the one the record holds for this stage" }
-                    ));
-                    continue;
-                }
-                let res = if pay.len() == seats.len() {
-                    n.rpc.pay_many_tagged(&pay, &tag)
-                } else {
-                    Err("a seat's payout unknown".into())
-                };
+                let res = n.rpc.pay_many_tagged(&pay, &tag);
                 if let Ok(txid) = &res {
+                    book.insert(tag.clone(), serde_json::json!({ "roster": want, "txid": txid.to_string() }));
+                    save_review_payments(&me, &book);
                     n.rpc.mine(1).ok();
                     receipt(&mut n, &txid.to_string());
                 }
+                // a failed send stays an intent with no receipt: the next request reconciles it
+                // through the wallet's label before anything is paid
                 n.check(
-                    &format!(
-                        "review {} of the flagged case: paid {} seats {fee} sats each",
-                        review_stage_label(tier),
-                        seats.len()
-                    ),
+                    &format!("review {lbl} of the flagged case: paid {} seats {fee} sats each", seats.len()),
                     res.is_ok(),
-                    &res.map(|t| t.to_string()[..16].to_string())
-                        .unwrap_or_else(|e| e),
+                    &res.map(|t| t.to_string()[..16].to_string()).unwrap_or_else(|e| e),
                 );
             }
             // the pool attested the final outcome: the case's units wait for its review draw

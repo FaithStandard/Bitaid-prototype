@@ -1019,14 +1019,29 @@ impl Rpc {
         Txid::from_str(txid.as_str().unwrap_or("")).map_err(|e| e.to_string())
     }
 
-    /// A payment this wallet made under `tag` (`pay_many_tagged`), not abandoned or conflicted.
-    pub fn find_tagged(&self, tag: &str) -> Option<String> {
-        let v = self.wcall("listtransactions", json!(["*", 100000, 0, true])).ok()?;
-        v.as_array()?
-            .iter()
-            .filter(|x| x["category"] == "send" && x["comment"] == tag && x["confirmations"].as_i64().unwrap_or(0) >= 0)
-            .filter(|x| x["abandoned"] != true)
-            .find_map(|x| x["txid"].as_str().map(str::to_string))
+    /// A payment this wallet made under `tag` (`pay_many_tagged`), not abandoned or conflicted:
+    /// `Ok(Some(txid))` found, `Ok(None)` proven absent (the whole wallet history read), `Err` unknown
+    /// (a wallet error or a malformed answer: never read as absent, so never a reason to pay again).
+    pub fn find_tagged(&self, tag: &str) -> Result<Option<String>, String> {
+        const PAGE: usize = 1000;
+        let mut skip = 0usize;
+        loop {
+            let v = self.wcall("listtransactions", json!(["*", PAGE, skip, true]))?;
+            let page = v.as_array().ok_or("malformed listtransactions answer")?;
+            for x in page {
+                if x["category"] == "send"
+                    && x["comment"] == tag
+                    && x["abandoned"] != true
+                    && x["confirmations"].as_i64().ok_or("malformed listtransactions entry")? >= 0
+                {
+                    return Ok(Some(x["txid"].as_str().ok_or("malformed listtransactions entry")?.to_string()));
+                }
+            }
+            if page.len() < PAGE {
+                return Ok(None);
+            }
+            skip += PAGE;
+        }
     }
 
     /// What `txid` paid to `spk` (0 if unknown).

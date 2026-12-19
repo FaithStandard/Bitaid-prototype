@@ -24,6 +24,30 @@ pub fn review_stage_start(roster: &[u32], paid: &[u32]) -> u32 {
     roster.iter().chain(paid.iter()).copied().max().unwrap_or(0)
 }
 
+/// A review stage's reveal window [open, close): open at start + commit window, or at the stage start
+/// once every seat has a valid commitment (early opening); close at start + commit + reveal windows.
+/// The early opening is not tied to the last commitment's height: anchoring lags delivery unevenly
+/// (a live run anchored a reveal one block before the commitments it followed), so the chain cannot
+/// order a reveal against commitments a block or two apart.
+pub fn review_reveal_window(
+    start: u32,
+    commit: u32,
+    reveal: u32,
+    seats: &[String],
+    commit_h: &HashMap<String, u32>,
+    valid: &HashMap<String, String>,
+) -> (u32, u32) {
+    let close = start.saturating_add(commit).saturating_add(reveal);
+    let all = !seats.is_empty() && seats.iter().all(|w| valid.contains_key(w));
+    let _ = commit_h;
+    let open = if all {
+        start
+    } else {
+        start.saturating_add(commit)
+    };
+    (open, close)
+}
+
 /// A commitment counts when anchored at or after the stage start and strictly before start + window.
 pub fn commit_in_window(start: u32, window: u32, anchored: u32) -> bool {
     anchored >= start && anchored < start.saturating_add(window)
@@ -1884,6 +1908,7 @@ impl Replay {
                 None,
                 None,
                 a.template.commit_blocks,
+                a.template.reveal_blocks,
                 &oracle,
                 anchor.or(first_h),
                 a.template.dispute_blocks,
@@ -1951,6 +1976,7 @@ impl Replay {
                 Some(&reg),
                 payer.as_deref(),
                 a.template.commit_blocks,
+                a.template.reveal_blocks,
                 &oracle,
                 None,
                 a.template.dispute_blocks,
@@ -3440,6 +3466,7 @@ fn read_tier(
     registry: Option<&HashMap<String, Bond>>,
     payer: Option<&str>,
     commit_blocks: u32,
+    reveal_blocks: u32,
     oracle: &XOnlyPublicKey,
     // tier 1: the height the chain gives its opening (the market took the case up), in place of the
     // height its escalator stated
@@ -3465,6 +3492,7 @@ fn read_tier(
     let mut vcommits: HashMap<String, String> = HashMap::new();
     let mut commit_h: HashMap<String, u32> = HashMap::new();
     let mut btc_msg_commits: HashMap<String, Vec<Envelope>> = HashMap::new();
+    let mut all_commits: HashMap<String, Vec<(u32, String)>> = HashMap::new();
     for e in mine {
         let s = &e.sender;
         match &e.msg {
@@ -3504,6 +3532,9 @@ fn read_tier(
                     } else {
                         vcommits.entry(s.clone()).or_insert(commitment.clone());
                         commit_h.entry(s.clone()).or_insert(e.height);
+                        // every commitment a seat stated, so an early (invalid) one cannot mask a
+                        // later valid one once the stage clock is known
+                        all_commits.entry(s.clone()).or_default().push((e.height, commitment.clone()));
                     }
                 }
             }
@@ -3628,13 +3659,25 @@ fn read_tier(
     let offers_now = t.offers.clone();
     let is_review = registry.is_some();
     // the earliest confirmed payment of a seat's fee, by the tier's payer (§10.4)
-    let paid_at = |w: &str| -> Option<u32> {
+    // the block by which a seat's payout script had received everything owed to it: one fee per
+    // seat paid there (two seats sharing a destination are owed two fees), summed over the payer's
+    // confirmed payments in block order (Astra's review)
+    let paid_at = |w: &str, seats: &[String]| -> Option<u32> {
         let o = offers_now.get(w)?;
-        fee_tx_list
+        let sharing = seats.iter().filter(|x| offers_now.get(*x).is_some_and(|b| b.payout == o.payout)).count().max(1);
+        let owed = fee_amt.saturating_mul(sharing as u64);
+        let mut paid: Vec<(u32, u64)> = fee_tx_list
             .iter()
-            .filter(|txid| rpc.paid_to(txid, &o.payout) >= fee_amt)
-            .filter_map(|txid| rpc.tx_height(txid))
-            .min()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|txid| Some((rpc.tx_height(txid)?, rpc.paid_to(txid, &o.payout))))
+            .collect();
+        paid.sort();
+        let mut sum = 0u64;
+        paid.into_iter().find_map(|(h, v)| {
+            sum += v;
+            (sum >= owed).then_some(h)
+        })
     };
     // an arbitration seat's forfeiture, if the chain has it: the transaction its stake pre-signed,
     // which only the pool's co-signature completes, and the block that confirmed it. That, and
@@ -3773,7 +3816,7 @@ fn read_tier(
     if is_review {
         let roster: Vec<u32> = t.seats.iter().filter_map(|w| t.seat_height.get(w).copied()).collect();
         let paid: Option<Vec<u32>> = if payer.is_some() {
-            t.seats.iter().map(|w| paid_at(w)).collect()
+            t.seats.iter().map(|w| paid_at(w, &t.seats)).collect()
         } else {
             Some(vec![])
         };
@@ -3781,6 +3824,17 @@ fn read_tier(
             .then(|| paid.map(|p| review_stage_start(&roster, &p)))
             .flatten();
         let start = t.stage_start;
+        // each seat's first commitment inside the window counts (an early one does not mask it)
+        if let Some(st) = start {
+            for (w, list) in &all_commits {
+                if let Some((h, c)) = list.iter().filter(|(h, _)| commit_in_window(st, commit_blocks, *h)).min_by_key(|x| x.0) {
+                    if !vcommits.iter().any(|(o, oc)| oc == c && o != w) {
+                        vcommits.insert(w.clone(), c.clone());
+                        commit_h.insert(w.clone(), *h);
+                    }
+                }
+            }
+        }
         vcommits.retain(|w, _| match (start, commit_h.get(w)) {
             (Some(st), Some(ch)) => commit_in_window(st, commit_blocks, *ch),
             _ => false,
@@ -3855,14 +3909,16 @@ fn read_tier(
             _ => None,
         })
         .collect();
+    // a seat with no offer on record (a review replacement from outside the registry) is unpaid,
+    // never a panic (review); seats sharing a payout script are owed a fee each (Astra's review)
+    let uniq_fee_txs: std::collections::BTreeSet<&String> = fee_txs.iter().copied().collect();
     t.fee_paid = !t.seats.is_empty()
         && (fee == 0
             || t.seats.iter().all(|x| {
-                fee_txs
-                    .iter()
-                    // a seat with no offer on record (a review replacement from outside the
-                    // registry) is unpaid, never a panic (review)
-                    .any(|txid| t.offers.get(x).is_some_and(|o| rpc.paid_to(txid, &o.payout) >= fee))
+                t.offers.get(x).is_some_and(|o| {
+                    let sharing = t.seats.iter().filter(|y| t.offers.get(*y).is_some_and(|b| b.payout == o.payout)).count() as u64;
+                    uniq_fee_txs.iter().map(|txid| rpc.paid_to(txid, &o.payout)).sum::<u64>() >= fee.saturating_mul(sharing)
+                })
             }));
     // a panel staked and never paid (its carrier withholding the fees) lapses too, once a further
     // stake window has passed after the last seat's stake deadline: it must not hold the case open
@@ -3875,6 +3931,14 @@ fn read_tier(
             }
         }
     }
+    // a review stage's reveal window, on its own clock: it opens when the commit window closes, or
+    // earlier once every seat has a valid commitment, and closes reveal_blocks after the commit
+    // window; a reveal anchored outside it does not count, live or in the replay (Astra's review)
+    let reveal_window: Option<(u32, u32)> = if is_review {
+        t.stage_start.map(|st| review_reveal_window(st, commit_blocks, reveal_blocks, &t.seats, &commit_h, &vcommits))
+    } else {
+        None
+    };
     for e in mine {
         if let Msg::VerdictReveal {
             tier,
@@ -3884,6 +3948,7 @@ fn read_tier(
         } = &e.msg
         {
             let ok = *tier == k
+                && (!is_review || reveal_window.is_some_and(|(open, close)| e.height >= open && e.height < close))
                 && t.seats.contains(&e.sender)
                 && !t.reveals.iter().any(|x| x.0 == e.sender)
                 && vcommits.get(&e.sender).map(|c| {
@@ -5562,5 +5627,25 @@ mod record_tests {
         // no payment due (an automatic draw): the roster alone sets the start
         assert_eq!(review_stage_start(&[100, 100, 120], &[]), 120);
         assert!(commit_in_window(120, 30, 149) && !commit_in_window(120, 30, 150));
+    }
+
+    #[test]
+    fn a_review_stage_reveal_window_follows_the_same_clock() {
+        let seats: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
+        let mut ch: HashMap<String, u32> = HashMap::new();
+        let mut valid: HashMap<String, String> = HashMap::new();
+        for (w, h) in [("a", 131), ("b", 159)] {
+            ch.insert(w.into(), h);
+            valid.insert(w.into(), format!("c{w}"));
+        }
+        // one seat never commits: reveals open at 130 + 30 and close before 130 + 30 + 6
+        let (open, close) = review_reveal_window(130, 30, 6, &seats, &ch, &valid);
+        assert_eq!((open, close), (160, 166));
+        assert!(165 >= open && 165 < close && !(166 < close) && !(159 >= open));
+        // every seat committed: the window opens early, from the stage start
+        ch.insert("b".into(), 135);
+        ch.insert("c".into(), 140);
+        valid.insert("c".into(), "cc".into());
+        assert_eq!(review_reveal_window(130, 30, 6, &seats, &ch, &valid), (130, 166));
     }
 }
