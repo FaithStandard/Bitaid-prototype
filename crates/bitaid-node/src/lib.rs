@@ -36,7 +36,11 @@ pub fn draw_blocks() -> u32 {
 /// How often, in blocks, the pool's members anchor a checkpoint of the timed messages they hold
 /// (§7; env BITAID_CHECKPOINT_BLOCKS, default 6).
 pub fn checkpoint_blocks() -> u32 {
-    crate::config::var("BITAID_CHECKPOINT_BLOCKS").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(6)
+    crate::config::var("BITAID_CHECKPOINT_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(6)
 }
 
 /// Blocks after a tier's draw block by which its opener must have published the draw before another
@@ -86,7 +90,10 @@ pub fn slow(secs: u64) -> u64 {
 /// `BITAID_REPLY_MIN` is that floor in seconds (0 on a local machine; 900 on runs over Tor): every
 /// wait on a reply is at least that long, whatever figure the code names.
 pub fn reply(secs: u64) -> u64 {
-    let floor: u64 = crate::config::var("BITAID_REPLY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let floor: u64 = crate::config::var("BITAID_REPLY_MIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     slow(secs).max(floor)
 }
 
@@ -144,7 +151,9 @@ pub struct Stop {
 /// `BITAID_ONION_ONLY=1`: nothing but onion addresses, ever (the app sets it, M4): a phone must
 /// never reach a chain node, a peer or a store from its own IP, whatever it was configured with.
 pub fn onion_only() -> bool {
-    crate::config::var("BITAID_ONION_ONLY").map(|v| v == "1").unwrap_or(false)
+    crate::config::var("BITAID_ONION_ONLY")
+        .map(|v| v == "1")
+        .unwrap_or(false)
 }
 
 pub fn stop(code: i32, why: String) -> ! {
@@ -159,48 +168,48 @@ pub fn stop(code: i32, why: String) -> ! {
 pub mod blossom;
 pub mod case;
 pub mod chain;
-/// The node's settings, from the environment or from an app (M4).
-pub mod config;
 /// What an app tells a running role (M4).
 pub mod commands;
+/// The node's settings, from the environment or from an app (M4).
+pub mod config;
+/// Bitaid Core app daemon and local browser dashboard (`design/core_app.md`).
+pub mod core_app;
+/// Tor-only Electrum Fallback 2 on pruned-block misses (`design/core_app.md`).
+pub mod electrum_fallback;
 /// What a running role reports to an app (M4).
 pub mod events;
+pub mod external_bond;
 /// Display-only BTC/fiat price fetcher over Tor (M4 Step 4).
 pub mod fiat;
-/// Offline regional OpenStreetMap (Mapsforge `.map`) manifest & Tor downloader.
-pub mod maps;
 pub mod gossip;
+pub mod home_policy;
 pub mod ledger;
 /// Phone-side light client (`ChainSource`, `CoreLight`, 2-source tip cross-check, sign gate; §7.2, M4).
 pub mod light_client;
 /// Core-side server answering link-local `LightAsk` requests from its own `bitcoind` (§7.2, M4).
 pub mod light_server;
-/// Persistent confirmation proof cache + `getblockfrompeer` fallback for pruned Cores (`design/core_app.md`).
-pub mod proof_cache;
-/// Tor-only Electrum Fallback 2 on pruned-block misses (`design/core_app.md`).
-pub mod electrum_fallback;
-/// Stateless Tier-2 `LightAsk` listener on a dedicated port off the 64-slot gossip port (`design/core_app.md`).
-pub mod tier2_server;
-/// Bitaid Core app daemon and local browser dashboard (`design/core_app.md`).
-pub mod core_app;
+/// Offline regional OpenStreetMap (Mapsforge `.map`) manifest & Tor downloader.
+pub mod maps;
 pub mod market;
 pub mod node;
 pub mod nostr;
 pub mod pool;
+/// Persistent confirmation proof cache + `getblockfrompeer` fallback for pruned Cores (`design/core_app.md`).
+pub mod proof_cache;
 pub mod relay;
+pub mod relock;
 /// Every role the node runs (caller, responder, pool member, archivist, arbitrator, audit), driven by
 /// its arguments: the binary's whole program, callable from an app (M4).
 pub mod roles;
-/// Deterministic seat ranking, timely release, and silent no-show standing tracker (§5.2, §11.5).
-pub mod seat_rank;
 /// Coordination room, tactical scene channel, unit sub-hires, and sourced-evidence provenance (§5.2, §11.5, PR #49).
 pub mod scene;
+/// Deterministic seat ranking, timely release, and silent no-show standing tracker (§5.2, §11.5).
+pub mod seat_rank;
 /// Where secrets made while running are kept: files, or an app's encrypted store (M4).
 pub mod secrets;
-pub mod external_bond;
-pub mod home_policy;
-pub mod relock;
 pub mod settle;
+/// Stateless Tier-2 `LightAsk` listener on a dedicated port off the 64-slot gossip port (`design/core_app.md`).
+pub mod tier2_server;
 pub mod twofa;
 pub mod twofa_signer;
 pub mod wire;
@@ -226,7 +235,8 @@ pub fn http_for(url: &str) -> ureq::Agent {
         (true, Ok(p)) => {
             let mut t = TOR.lock().unwrap_or_else(|e| e.into_inner());
             if t.as_ref().is_none_or(|x| x.0 != p) {
-                let proxy = ureq::Proxy::new(format!("socks5://{p}")).expect("BITAID_SOCKS host:port");
+                let proxy =
+                    ureq::Proxy::new(format!("socks5://{p}")).expect("BITAID_SOCKS host:port");
                 let agent = ureq::AgentBuilder::new()
                     .proxy(proxy)
                     .timeout(std::time::Duration::from_secs(120))
@@ -241,7 +251,10 @@ pub fn http_for(url: &str) -> ureq::Agent {
             NOWHERE
                 .get_or_init(|| {
                     ureq::AgentBuilder::new()
-                        .proxy(ureq::Proxy::new("socks5://127.0.0.1:1").expect("a fixed proxy address"))
+                        .proxy(
+                            ureq::Proxy::new("socks5://127.0.0.1:1")
+                                .expect("a fixed proxy address"),
+                        )
                         .timeout(std::time::Duration::from_secs(5))
                         .build()
                 })
@@ -256,9 +269,9 @@ pub fn http_for(url: &str) -> ureq::Agent {
             .clone(),
     }
 }
+pub mod anchor;
 pub mod arb;
 pub mod asset_registry;
-pub mod anchor;
 
 /// A node on the same machine as a service reaches it locally rather than through its own onion
 /// address: `BITAID_SELF_ONION` names this machine's onion, and URLs on it become 127.0.0.1.

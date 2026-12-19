@@ -15,9 +15,12 @@ fn main() {
     let mut data_dir = PathBuf::from(
         std::env::var("BITAID_CORE_DATA").unwrap_or_else(|_| "./bitaid-core-data".into()),
     );
-    let mut http_bind = std::env::var("BITAID_CORE_BIND").unwrap_or_else(|_| "127.0.0.1:7490".into());
+    let mut http_bind =
+        std::env::var("BITAID_CORE_BIND").unwrap_or_else(|_| "127.0.0.1:7490".into());
     let mut lan = false;
-    let mut rpc_url = std::env::var("BITAID_RPC").ok().filter(|s| !s.trim().is_empty());
+    let mut rpc_url = std::env::var("BITAID_RPC")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut wallet = std::env::var("BITAID_WALLET").unwrap_or_else(|_| "w".into());
     let mut onion_peer = std::env::var("BITAID_CORE_ONION").unwrap_or_default();
     let mut tip_sources = std::env::var("BITAID_TIP_SOURCES").unwrap_or_default();

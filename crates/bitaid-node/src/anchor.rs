@@ -71,7 +71,9 @@ impl DirectAnchorer for Rpc {
         self.tx_height(&txid.to_string())
     }
     fn direct_proof(&self, txid: &Txid, height: u32) -> Result<DirectProof, String> {
-        let bhash = self.block_hash_at(height).ok_or("no block at that height")?;
+        let bhash = self
+            .block_hash_at(height)
+            .ok_or("no block at that height")?;
         let blk = self.call("getblock", json!([bhash, 1]))?;
         let txids: Vec<[u8; 32]> = blk["tx"]
             .as_array()
@@ -137,7 +139,10 @@ impl Default for AnchorPolicy {
     /// Two independent calendars, six hours. Public calendars normally complete within a few
     /// hours; registration is slow-paced, so the fee is only paid when they fall behind.
     fn default() -> Self {
-        AnchorPolicy { min_calendars: 2, deadline_secs: 6 * 3600 }
+        AnchorPolicy {
+            min_calendars: 2,
+            deadline_secs: 6 * 3600,
+        }
     }
 }
 
@@ -173,7 +178,8 @@ pub struct PendingAnchor {
 }
 
 fn payload_of(v: &[u8]) -> Result<[u8; 37], String> {
-    v.try_into().map_err(|_| "BAAR payload must be 37 bytes".to_string())
+    v.try_into()
+        .map_err(|_| "BAAR payload must be 37 bytes".to_string())
 }
 
 fn collect_branch_uris(ts: &ots::Timestamp, out: &mut Vec<String>) {
@@ -229,7 +235,12 @@ fn has_six_confs(height: u32, header_at: &dyn Fn(u32) -> Option<[u8; 80]>) -> bo
 impl PendingAnchor {
     /// Submits to the calendars and records the result. Never fails: a calendar outage just means
     /// the first [`step`](Self::step) anchors directly.
-    pub fn submit(payload: &[u8; 37], now: u64, policy: AnchorPolicy, cal: &dyn CalendarClient) -> Self {
+    pub fn submit(
+        payload: &[u8; 37],
+        now: u64,
+        policy: AnchorPolicy,
+        cal: &dyn CalendarClient,
+    ) -> Self {
         let ots = cal.submit(payload).ok();
         let calendars_accepted = ots
             .as_deref()
@@ -310,7 +321,10 @@ impl PendingAnchor {
                     self.calendars_accepted, self.policy.min_calendars
                 ))
             } else if now.saturating_sub(self.submitted_at) >= self.policy.deadline_secs {
-                Some(format!("no verified calendar proof after {} s", self.policy.deadline_secs))
+                Some(format!(
+                    "no verified calendar proof after {} s",
+                    self.policy.deadline_secs
+                ))
             } else {
                 None
             };
@@ -381,7 +395,9 @@ mod tests {
                     let ts = ots::Timestamp {
                         items: vec![ots::NodeItem::Attestation {
                             digest: blinded.to_vec(),
-                            attestation: ots::RawAttestation::Pending { uri: uri.to_string() },
+                            attestation: ots::RawAttestation::Pending {
+                                uri: uri.to_string(),
+                            },
                         }],
                     };
                     (nonce, ts)
@@ -421,8 +437,14 @@ mod tests {
                 lock_time: absolute::LockTime::ZERO,
                 input: vec![],
                 output: vec![
-                    TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(payload) },
-                    TxOut { value: Amount::from_sat(1_000), script_pubkey: ScriptBuf::new() },
+                    TxOut {
+                        value: Amount::ZERO,
+                        script_pubkey: ScriptBuf::new_op_return(payload),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(1_000),
+                        script_pubkey: ScriptBuf::new(),
+                    },
                 ],
             };
             let id = tx.compute_txid();
@@ -447,7 +469,11 @@ mod tests {
     }
 
     fn mock_chain() -> MockChain {
-        MockChain { broadcasts: Cell::new(0), confirm_at: Cell::new(None), tx: RefCell::new(None) }
+        MockChain {
+            broadcasts: Cell::new(0),
+            confirm_at: Cell::new(None),
+            tx: RefCell::new(None),
+        }
     }
 
     /// Headers whose Merkle roots make the mock proofs verify, plus 5 more blocks so 6 confirmations settle.
@@ -484,41 +510,78 @@ mod tests {
         baar_payload(&[0x42; 32])
     }
 
-    fn step(a: &mut PendingAnchor, now: u64, cal: &MockCal, chain: &MockChain, hdrs: &BTreeMap<u32, [u8; 80]>) -> AnchorPhase {
-        a.step(now, cal, chain, &|h| hdrs.get(&h).copied()).unwrap().clone()
+    fn step(
+        a: &mut PendingAnchor,
+        now: u64,
+        cal: &MockCal,
+        chain: &MockChain,
+        hdrs: &BTreeMap<u32, [u8; 80]>,
+    ) -> AnchorPhase {
+        a.step(now, cal, chain, &|h| hdrs.get(&h).copied())
+            .unwrap()
+            .clone()
     }
 
     #[test]
     fn calendars_deliver_in_time_no_fee_paid() {
-        let cal = MockCal { up: vec!["https://a.cal", "https://b.cal"], ready: Cell::new(false) };
+        let cal = MockCal {
+            up: vec!["https://a.cal", "https://b.cal"],
+            ready: Cell::new(false),
+        };
         let chain = mock_chain();
         let mut a = PendingAnchor::submit(&payload(), 1_000, AnchorPolicy::default(), &cal);
         assert_eq!(a.calendars_accepted, 2);
         let hdrs = headers(&a, &chain);
-        assert_eq!(step(&mut a, 1_000 + 3_600, &cal, &chain, &hdrs), AnchorPhase::Calendar);
+        assert_eq!(
+            step(&mut a, 1_000 + 3_600, &cal, &chain, &hdrs),
+            AnchorPhase::Calendar
+        );
         cal.ready.set(true);
-        assert_eq!(step(&mut a, 1_000 + 7_200, &cal, &chain, &hdrs), AnchorPhase::Done);
+        assert_eq!(
+            step(&mut a, 1_000 + 7_200, &cal, &chain, &hdrs),
+            AnchorPhase::Done
+        );
         assert_eq!(a.ots_height, Some(H));
-        assert_eq!(chain.broadcasts.get(), 0, "no direct anchor when calendars deliver");
+        assert_eq!(
+            chain.broadcasts.get(),
+            0,
+            "no direct anchor when calendars deliver"
+        );
     }
 
     #[test]
     fn deadline_passes_anchor_directly_exactly_once() {
-        let cal = MockCal { up: vec!["https://a.cal", "https://b.cal"], ready: Cell::new(false) };
+        let cal = MockCal {
+            up: vec!["https://a.cal", "https://b.cal"],
+            ready: Cell::new(false),
+        };
         let chain = mock_chain();
         let p = AnchorPolicy::default();
         let mut a = PendingAnchor::submit(&payload(), 1_000, p, &cal);
         let hdrs = headers(&a, &chain);
-        assert_eq!(step(&mut a, 1_000 + p.deadline_secs - 1, &cal, &chain, &hdrs), AnchorPhase::Calendar);
-        assert!(matches!(step(&mut a, 1_000 + p.deadline_secs, &cal, &chain, &hdrs), AnchorPhase::Direct { .. }));
+        assert_eq!(
+            step(&mut a, 1_000 + p.deadline_secs - 1, &cal, &chain, &hdrs),
+            AnchorPhase::Calendar
+        );
+        assert!(matches!(
+            step(&mut a, 1_000 + p.deadline_secs, &cal, &chain, &hdrs),
+            AnchorPhase::Direct { .. }
+        ));
         // repeated steps (and a restart) never broadcast again
-        let mut a: PendingAnchor = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
-        assert!(matches!(step(&mut a, 1_000 + p.deadline_secs + 60, &cal, &chain, &hdrs), AnchorPhase::Direct { .. }));
+        let mut a: PendingAnchor =
+            serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert!(matches!(
+            step(&mut a, 1_000 + p.deadline_secs + 60, &cal, &chain, &hdrs),
+            AnchorPhase::Direct { .. }
+        ));
         assert_eq!(chain.broadcasts.get(), 1);
         // confirmed, verified against local headers
         chain.confirm_at.set(Some(H + 1));
         let hdrs = headers(&a, &chain);
-        assert_eq!(step(&mut a, 1_000 + p.deadline_secs + 600, &cal, &chain, &hdrs), AnchorPhase::Done);
+        assert_eq!(
+            step(&mut a, 1_000 + p.deadline_secs + 600, &cal, &chain, &hdrs),
+            AnchorPhase::Done
+        );
         assert_eq!(a.direct.as_ref().map(|d| d.height), Some(H + 1));
         assert_eq!(chain.broadcasts.get(), 1);
     }
@@ -526,11 +589,17 @@ mod tests {
     #[test]
     fn too_few_calendars_or_none_anchor_directly_at_once() {
         for up in [vec!["https://a.cal"], vec![]] {
-            let cal = MockCal { up, ready: Cell::new(false) };
+            let cal = MockCal {
+                up,
+                ready: Cell::new(false),
+            };
             let chain = mock_chain();
             let mut a = PendingAnchor::submit(&payload(), 1_000, AnchorPolicy::default(), &cal);
             let hdrs = headers(&a, &chain);
-            assert!(matches!(step(&mut a, 1_001, &cal, &chain, &hdrs), AnchorPhase::Direct { .. }));
+            assert!(matches!(
+                step(&mut a, 1_001, &cal, &chain, &hdrs),
+                AnchorPhase::Direct { .. }
+            ));
             assert_eq!(chain.broadcasts.get(), 1);
         }
     }
@@ -538,26 +607,44 @@ mod tests {
     #[test]
     fn unverifiable_calendar_proof_is_not_trusted() {
         // the calendar claims completion, but the wallet's own header at that height disagrees
-        let cal = MockCal { up: vec!["https://a.cal", "https://b.cal"], ready: Cell::new(true) };
+        let cal = MockCal {
+            up: vec!["https://a.cal", "https://b.cal"],
+            ready: Cell::new(true),
+        };
         let chain = mock_chain();
         let mut a = PendingAnchor::submit(&payload(), 1_000, AnchorPolicy::default(), &cal);
         let mut wrong = [0u8; 80];
         wrong[36] = 1;
         let hdrs: BTreeMap<u32, [u8; 80]> = [(H, wrong)].into();
-        assert_eq!(step(&mut a, 2_000, &cal, &chain, &hdrs), AnchorPhase::Calendar);
+        assert_eq!(
+            step(&mut a, 2_000, &cal, &chain, &hdrs),
+            AnchorPhase::Calendar
+        );
         assert_eq!(a.ots_height, None);
-        assert!(matches!(step(&mut a, 1_000 + 6 * 3600, &cal, &chain, &hdrs), AnchorPhase::Direct { .. }));
+        assert!(matches!(
+            step(&mut a, 1_000 + 6 * 3600, &cal, &chain, &hdrs),
+            AnchorPhase::Direct { .. }
+        ));
     }
 
     #[test]
     fn late_calendar_proof_after_direct_anchor_completes_and_is_kept() {
-        let cal = MockCal { up: vec!["https://a.cal", "https://b.cal"], ready: Cell::new(false) };
+        let cal = MockCal {
+            up: vec!["https://a.cal", "https://b.cal"],
+            ready: Cell::new(false),
+        };
         let chain = mock_chain();
         let mut a = PendingAnchor::submit(&payload(), 1_000, AnchorPolicy::default(), &cal);
         let hdrs = headers(&a, &chain);
-        assert!(matches!(step(&mut a, 1_000 + 6 * 3600, &cal, &chain, &hdrs), AnchorPhase::Direct { .. }));
+        assert!(matches!(
+            step(&mut a, 1_000 + 6 * 3600, &cal, &chain, &hdrs),
+            AnchorPhase::Direct { .. }
+        ));
         cal.ready.set(true);
-        assert_eq!(step(&mut a, 1_000 + 6 * 3600 + 60, &cal, &chain, &hdrs), AnchorPhase::Done);
+        assert_eq!(
+            step(&mut a, 1_000 + 6 * 3600 + 60, &cal, &chain, &hdrs),
+            AnchorPhase::Done
+        );
         assert_eq!(a.ots_height, Some(H));
         assert_eq!(chain.broadcasts.get(), 1);
     }
@@ -627,7 +714,10 @@ mod tests {
         };
         let chain = mock_chain();
         let mut a = PendingAnchor::submit(&payload(), 1_000, AnchorPolicy::default(), &cal);
-        assert_eq!(a.calendars_accepted, 1, "one blinding branch counts at most as 1");
+        assert_eq!(
+            a.calendars_accepted, 1,
+            "one blinding branch counts at most as 1"
+        );
         assert!(matches!(
             a.step(1_001, &cal, &chain, &|_| None).unwrap(),
             AnchorPhase::Direct { .. }
@@ -643,27 +733,45 @@ mod tests {
 
     #[test]
     fn in_flight_direct_txid_is_collected_even_after_ots_finishes_first() {
-        let cal = MockCal { up: vec!["https://a.cal", "https://b.cal"], ready: Cell::new(false) };
+        let cal = MockCal {
+            up: vec!["https://a.cal", "https://b.cal"],
+            ready: Cell::new(false),
+        };
         let chain = mock_chain();
         let mut a = PendingAnchor::submit(&payload(), 1_000, AnchorPolicy::default(), &cal);
         let hdrs = headers(&a, &chain);
         // Deadline hits -> direct tx broadcast, still unconfirmed
-        assert!(matches!(step(&mut a, 1_000 + 6 * 3600, &cal, &chain, &hdrs), AnchorPhase::Direct { .. }));
+        assert!(matches!(
+            step(&mut a, 1_000 + 6 * 3600, &cal, &chain, &hdrs),
+            AnchorPhase::Direct { .. }
+        ));
         assert!(a.direct_txid.is_some());
         // OTS delivers first with 6 confirmations -> phase moves to Done
         cal.ready.set(true);
-        assert_eq!(step(&mut a, 1_000 + 6 * 3600 + 10, &cal, &chain, &hdrs), AnchorPhase::Done);
+        assert_eq!(
+            step(&mut a, 1_000 + 6 * 3600 + 10, &cal, &chain, &hdrs),
+            AnchorPhase::Done
+        );
         assert!(a.direct.is_none());
         // Later, the in-flight direct tx confirms -> step() MUST still record its DirectProof
         chain.confirm_at.set(Some(H + 1));
         let hdrs = headers(&a, &chain);
-        assert_eq!(step(&mut a, 1_000 + 6 * 3600 + 20, &cal, &chain, &hdrs), AnchorPhase::Done);
-        assert!(a.direct.is_some(), "in-flight direct txid must not be forgotten after OTS completes");
+        assert_eq!(
+            step(&mut a, 1_000 + 6 * 3600 + 20, &cal, &chain, &hdrs),
+            AnchorPhase::Done
+        );
+        assert!(
+            a.direct.is_some(),
+            "in-flight direct txid must not be forgotten after OTS completes"
+        );
     }
 
     #[test]
     fn shallow_reorg_before_six_confirmations_clears_ots_and_falls_back() {
-        let cal = MockCal { up: vec!["https://a.cal", "https://b.cal"], ready: Cell::new(true) };
+        let cal = MockCal {
+            up: vec!["https://a.cal", "https://b.cal"],
+            ready: Cell::new(true),
+        };
         let chain = mock_chain();
         let p = AnchorPolicy::default();
         let mut a = PendingAnchor::submit(&payload(), 1_000, p, &cal);
@@ -671,17 +779,26 @@ mod tests {
         // Drop confirmations to 1 only (remove H + 5)
         hdrs.retain(|&h, _| h <= H);
         // Verified at H, but only 1 conf so NOT Done yet
-        assert_eq!(step(&mut a, 2_000, &cal, &chain, &hdrs), AnchorPhase::Calendar);
+        assert_eq!(
+            step(&mut a, 2_000, &cal, &chain, &hdrs),
+            AnchorPhase::Calendar
+        );
         assert_eq!(a.ots_height, Some(H));
 
         // Shallow reorg replaces block H with a different block -> OTS proof is invalidated!
         let mut reorged = [0u8; 80];
         reorged[36] = 0x99;
         hdrs.insert(H, reorged);
-        assert_eq!(step(&mut a, 2_500, &cal, &chain, &hdrs), AnchorPhase::Calendar);
+        assert_eq!(
+            step(&mut a, 2_500, &cal, &chain, &hdrs),
+            AnchorPhase::Calendar
+        );
         assert_eq!(a.ots_height, None, "reorged 1-conf proof must be cleared");
         // Now when the 6h deadline passes, direct fallback fires!
-        assert!(matches!(step(&mut a, 1_000 + p.deadline_secs, &cal, &chain, &hdrs), AnchorPhase::Direct { .. }));
+        assert!(matches!(
+            step(&mut a, 1_000 + p.deadline_secs, &cal, &chain, &hdrs),
+            AnchorPhase::Direct { .. }
+        ));
         assert_eq!(chain.broadcasts.get(), 1);
     }
 }

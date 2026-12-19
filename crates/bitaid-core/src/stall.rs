@@ -68,9 +68,15 @@ pub fn deadline_secs(joining_window_secs: u32) -> u32 {
 }
 
 /// Parse and check a committee: exactly five distinct canonical x-only keys, none of them a pool key.
-pub fn committee_keys(keys: &[String], pool: &HashSet<String>) -> Result<Vec<XOnlyPublicKey>, String> {
+pub fn committee_keys(
+    keys: &[String],
+    pool: &HashSet<String>,
+) -> Result<Vec<XOnlyPublicKey>, String> {
     if keys.len() != COMMITTEE_SIZE {
-        return Err(format!("stall committee has {} keys, {COMMITTEE_SIZE} required", keys.len()));
+        return Err(format!(
+            "stall committee has {} keys, {COMMITTEE_SIZE} required",
+            keys.len()
+        ));
     }
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(keys.len());
@@ -89,7 +95,8 @@ pub fn committee_keys(keys: &[String], pool: &HashSet<String>) -> Result<Vec<XOn
 
 fn canonical_key(k: &str) -> Result<XOnlyPublicKey, String> {
     let b = hex::decode(k).map_err(|_| format!("key {} is not hex", short(k)))?;
-    let x = XOnlyPublicKey::from_slice(&b).map_err(|_| format!("key {} is not an x-only key", short(k)))?;
+    let x = XOnlyPublicKey::from_slice(&b)
+        .map_err(|_| format!("key {} is not an x-only key", short(k)))?;
     if hex::encode(x.serialize()) != k {
         return Err(format!("key {} is not canonical lowercase hex", short(k)));
     }
@@ -108,8 +115,15 @@ pub fn funding_a<C: Verification>(
     fallback_height: u32,
     committee: &[XOnlyPublicKey],
 ) -> ScriptTree {
-    assert_ne!(oracle, preferred, "the preferred key is a separate group key");
-    assert_eq!(committee.len(), COMMITTEE_SIZE, "stall committee must have {COMMITTEE_SIZE} keys");
+    assert_ne!(
+        oracle, preferred,
+        "the preferred key is a separate group key"
+    );
+    assert_eq!(
+        committee.len(),
+        COMMITTEE_SIZE,
+        "stall committee must have {COMMITTEE_SIZE} keys"
+    );
     let committee_policy = KeyPolicy::of(THRESHOLD, committee.to_vec());
     ScriptTree::new(
         secp,
@@ -181,7 +195,8 @@ pub fn is_active(s: &ArchivistStatus, height: u32) -> bool {
         && !s.exited
         && !s.suspended
         && s.labor > 0
-        && s.last_available.is_some_and(|h| h <= height && height - h <= ACTIVITY_WINDOW)
+        && s.last_available
+            .is_some_and(|h| h <= height && height - h <= ACTIVITY_WINDOW)
 }
 
 /// An archivist eligible for the draw: its key (canonical hex x-only) and its labor (the weight).
@@ -194,12 +209,19 @@ pub struct Eligible {
 /// The eligible set frozen from the completed snapshot at `snapshot_height` (the request's anchor
 /// height H): archivists active at H, minus the pool, sorted by key. `statuses` must be the log's
 /// state as of H; later changes belong to the next request, and liveness is rechecked at alert time.
-pub fn eligible_at(statuses: &[ArchivistStatus], snapshot_height: u32, pool: &HashSet<String>) -> Vec<Eligible> {
+pub fn eligible_at(
+    statuses: &[ArchivistStatus],
+    snapshot_height: u32,
+    pool: &HashSet<String>,
+) -> Vec<Eligible> {
     let h = snapshot_height;
     let mut v: Vec<Eligible> = statuses
         .iter()
         .filter(|s| is_active(s, h) && !pool.contains(&s.key))
-        .map(|s| Eligible { key: s.key.clone(), labor: s.labor })
+        .map(|s| Eligible {
+            key: s.key.clone(),
+            labor: s.labor,
+        })
         .collect();
     v.sort_by(|a, b| a.key.cmp(&b.key));
     v.dedup_by(|a, b| a.key == b.key);
@@ -243,8 +265,13 @@ pub fn senior_eligible(
         .collect();
     let mut v: Vec<Eligible> = now
         .iter()
-        .filter(|s| qualified.contains(s.key.as_str()) && is_active(s, height) && !pool.contains(&s.key))
-        .map(|s| Eligible { key: s.key.clone(), labor: s.labor })
+        .filter(|s| {
+            qualified.contains(s.key.as_str()) && is_active(s, height) && !pool.contains(&s.key)
+        })
+        .map(|s| Eligible {
+            key: s.key.clone(),
+            labor: s.labor,
+        })
         .collect();
     v.sort_by(|a, b| a.key.cmp(&b.key));
     v.dedup_by(|a, b| a.key == b.key);
@@ -344,22 +371,41 @@ impl DrawLog {
         if r.seed_height != r.snapshot_height + 1 {
             return Err("the seed block must be the one after the anchor".into());
         }
-        if r.cohort_height != r.snapshot_height.saturating_sub(SENIOR_LAG) || r.snapshot_height < SENIOR_LAG {
-            return Err(format!("the senior cohort must be frozen {SENIOR_LAG} blocks before the anchor"));
+        if r.cohort_height != r.snapshot_height.saturating_sub(SENIOR_LAG)
+            || r.snapshot_height < SENIOR_LAG
+        {
+            return Err(format!(
+                "the senior cohort must be frozen {SENIOR_LAG} blocks before the anchor"
+            ));
         }
         let k = Self::key(&r.chain, &r.funding_identity);
         match self.by_identity.get(&k) {
             Some(prev) if prev == r => return Ok(()),
-            Some(_) => return Err("a draw request is already anchored for this funding identity".into()),
+            Some(_) => {
+                return Err("a draw request is already anchored for this funding identity".into())
+            }
             None => {}
         }
         let prior = self.bound.get(&k).copied();
         match (r.version, prior) {
             (0, None) => {}
-            (0, Some(_)) => return Err("version 0 cannot spend an existing A; a re-lock takes the next version".into()),
+            (0, Some(_)) => {
+                return Err(
+                    "version 0 cannot spend an existing A; a re-lock takes the next version".into(),
+                )
+            }
             (v, Some(p)) if v == p + 1 => {}
-            (v, Some(p)) => return Err(format!("re-lock of A version {p} must be version {}, not {v}", p + 1)),
-            (v, None) => return Err(format!("version {v} needs the preceding A as its funding identity")),
+            (v, Some(p)) => {
+                return Err(format!(
+                    "re-lock of A version {p} must be version {}, not {v}",
+                    p + 1
+                ))
+            }
+            (v, None) => {
+                return Err(format!(
+                    "version {v} needs the preceding A as its funding identity"
+                ))
+            }
         }
         self.by_identity.insert(k, r.clone());
         Ok(())
@@ -376,7 +422,11 @@ impl DrawLog {
 /// the request hash and the seed block, disjoint from the pool. `eligible` must match the request's
 /// root; its keys must be canonical, distinct and of positive labor. Fails (no stall backing) if
 /// fewer than five can be drawn.
-pub fn draw_committee(req: &DrawRequest, seed_block_hash: &[u8; 32], eligible: &[Eligible]) -> Result<Vec<String>, String> {
+pub fn draw_committee(
+    req: &DrawRequest,
+    seed_block_hash: &[u8; 32],
+    eligible: &[Eligible],
+) -> Result<Vec<String>, String> {
     if eligibility_root(eligible) != req.eligibility_root {
         return Err("eligible set does not match the request's eligibility root".into());
     }
@@ -389,14 +439,20 @@ pub fn draw_committee(req: &DrawRequest, seed_block_hash: &[u8; 32], eligible: &
             return Err(format!("archivist {} listed twice", short(&e.key)));
         }
         if e.labor == 0 {
-            return Err(format!("archivist {} has no labor and is not eligible", short(&e.key)));
+            return Err(format!(
+                "archivist {} has no labor and is not eligible",
+                short(&e.key)
+            ));
         }
         if !pool.contains(&e.key) {
             cands.push(e.clone());
         }
     }
     if cands.len() < COMMITTEE_SIZE {
-        return Err(format!("only {} eligible archivists outside the pool, {COMMITTEE_SIZE} needed", cands.len()));
+        return Err(format!(
+            "only {} eligible archivists outside the pool, {COMMITTEE_SIZE} needed",
+            cands.len()
+        ));
     }
     cands.sort_by(|a, b| a.key.cmp(&b.key));
     let rh = req.hash();
@@ -424,8 +480,17 @@ pub fn draw_committee(req: &DrawRequest, seed_block_hash: &[u8; 32], eligible: &
 /// Bind the actual new A to its anchored request: `tx` spends the funding identity, and its output
 /// at the request's index pays exactly `a_spk` (A rebuilt from the drawn committee). Returns A's
 /// actual outpoint, which downstream authorizations must use.
-pub fn bind_output(req: &DrawRequest, tx: &Transaction, a_spk: &ScriptBuf, a_value: u64) -> Result<OutPoint, String> {
-    if !tx.input.iter().any(|i| i.previous_output == req.funding_identity) {
+pub fn bind_output(
+    req: &DrawRequest,
+    tx: &Transaction,
+    a_spk: &ScriptBuf,
+    a_value: u64,
+) -> Result<OutPoint, String> {
+    if !tx
+        .input
+        .iter()
+        .any(|i| i.previous_output == req.funding_identity)
+    {
         return Err("A's transaction does not spend the request's funding identity".into());
     }
     let out = tx
@@ -436,9 +501,15 @@ pub fn bind_output(req: &DrawRequest, tx: &Transaction, a_spk: &ScriptBuf, a_val
         return Err("A's output script is not the one built from the drawn committee".into());
     }
     if out.value.to_sat() != a_value {
-        return Err(format!("A pays {} sats, the template requires {a_value}", out.value.to_sat()));
+        return Err(format!(
+            "A pays {} sats, the template requires {a_value}",
+            out.value.to_sat()
+        ));
     }
-    Ok(OutPoint { txid: tx.compute_txid(), vout: req.output_index })
+    Ok(OutPoint {
+        txid: tx.compute_txid(),
+        vout: req.output_index,
+    })
 }
 
 /// What [`verify_a`] checks a published A against: canonical sources, never the publisher's claims.
@@ -481,13 +552,24 @@ pub fn verify_a<C: Verification>(
     if a != b {
         return Err("draw request's pool is not the registry's pool".into());
     }
-    let seed = (canon.header)(req.seed_height).ok_or("seed block not yet in the canonical chain")?;
+    let seed =
+        (canon.header)(req.seed_height).ok_or("seed block not yet in the canonical chain")?;
     let pool: HashSet<String> = req.pool.iter().cloned().collect();
     let keys = committee_keys(published, &pool)?;
     if draw_committee(req, &seed, eligible)? != published {
-        return Err("stall committee is not the draw from its anchored request and seed block".into());
+        return Err(
+            "stall committee is not the draw from its anchored request and seed block".into(),
+        );
     }
-    let tree = funding_a(secp, wallet, scoped, oracle, preferred, fallback_height, &keys);
+    let tree = funding_a(
+        secp,
+        wallet,
+        scoped,
+        oracle,
+        preferred,
+        fallback_height,
+        &keys,
+    );
     let out = bind_output(req, tx, &tree.script_pubkey(), canon.a_value)?;
     log.record_bound(&req.chain, &out, req.version);
     Ok(out)
@@ -524,10 +606,17 @@ pub fn backing(
     }
     let active = committee
         .iter()
-        .filter(|k| statuses.iter().any(|s| &s.key == *k && is_active(s, height)))
+        .filter(|k| {
+            statuses
+                .iter()
+                .any(|s| &s.key == *k && is_active(s, height))
+        })
         .count();
     if active < THRESHOLD {
-        return Backing::CommitteeUnbacked { active, needed: THRESHOLD };
+        return Backing::CommitteeUnbacked {
+            active,
+            needed: THRESHOLD,
+        };
     }
     Backing::Backed
 }
@@ -537,19 +626,31 @@ pub fn backing(
 /// Refuse an uneconomic template up front: the commission is at most the bounty, a positive
 /// commission is itself at least `fee_dust` (its output's dust threshold; zero means no output),
 /// and with every seat filled each winner's share of the bounty after the commission is at least dust.
-pub fn check_economics(bounty: u64, commission: u64, max_seats: usize, dust: u64, fee_dust: u64) -> Result<(), String> {
+pub fn check_economics(
+    bounty: u64,
+    commission: u64,
+    max_seats: usize,
+    dust: u64,
+    fee_dust: u64,
+) -> Result<(), String> {
     if max_seats == 0 {
         return Err("no seats".into());
     }
     if commission > 0 && commission < fee_dust {
-        return Err(format!("signing commission {commission} is below its output's dust threshold {fee_dust}"));
+        return Err(format!(
+            "signing commission {commission} is below its output's dust threshold {fee_dust}"
+        ));
     }
     if commission > bounty {
-        return Err(format!("signing commission {commission} exceeds the bounty {bounty}"));
+        return Err(format!(
+            "signing commission {commission} exceeds the bounty {bounty}"
+        ));
     }
     let per = (bounty - commission) / max_seats as u64;
     if per < dust {
-        return Err(format!("with {max_seats} winners each gets {per} sats after the commission, below dust {dust}"));
+        return Err(format!(
+            "with {max_seats} winners each gets {per} sats after the commission, below dust {dust}"
+        ));
     }
     Ok(())
 }
@@ -617,7 +718,10 @@ impl StallPlan {
 impl StallPlan {
     /// The plan's identity, for the terminal log.
     pub fn digest(&self) -> [u8; 32] {
-        tagged("Bitaid/stall-plan/v1", &serde_json::to_vec(self).expect("plan serializes"))
+        tagged(
+            "Bitaid/stall-plan/v1",
+            &serde_json::to_vec(self).expect("plan serializes"),
+        )
     }
 }
 
@@ -646,13 +750,19 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
         return Err("a winner is listed twice".into());
     }
     if f.max_seats == 0 || f.winners.len() > f.max_seats {
-        return Err(format!("{} winners for {} seats", f.winners.len(), f.max_seats));
+        return Err(format!(
+            "{} winners for {} seats",
+            f.winners.len(),
+            f.max_seats
+        ));
     }
     if f.commission > f.bounty {
         return Err("signing commission exceeds the bounty".into());
     }
     if f.active_stall_proven && f.winners.is_empty() {
-        return Err("an active stall implies an eligible applicant, so winners cannot be empty".into());
+        return Err(
+            "an active stall implies an eligible applicant, so winners cannot be empty".into(),
+        );
     }
     let rows = f.deposit.checked_add(f.bounty).ok_or("amounts overflow")?;
     let total = rows.checked_add(f.reward).ok_or("amounts overflow")?;
@@ -713,11 +823,16 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
 /// The one terminal authorization per funding version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Terminal {
-    Incident { txid: String },
+    Incident {
+        txid: String,
+    },
     /// The stall distribution: its plan and the **unsigned** transaction (txid, which commits to
     /// inputs, outputs and amounts but not witnesses). A failed signing round may be retried through
     /// the other door only for this identical transaction; either witness is the same spend.
-    Stall { plan: String, unsigned_txid: String },
+    Stall {
+        plan: String,
+        unsigned_txid: String,
+    },
 }
 
 /// Durable record of terminal authorizations. Every authorization takes an OS-held exclusive lock on
@@ -763,8 +878,12 @@ impl TerminalLog {
         for _ in 0..500 {
             match f.try_lock() {
                 Ok(()) => return Ok(LockGuard(f)),
-                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(std::fs::TryLockError::Error(e)) => return Err(format!("terminal log lock: {e}")),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("terminal log lock: {e}"))
+                }
             }
         }
         // never break a live lock: report and let the caller retry later
@@ -784,7 +903,11 @@ impl TerminalLog {
         let k = Self::key(funding_a, version);
         match map.get(&k) {
             Some(prev) if *prev == t => return Ok(()),
-            Some(prev) => return Err(format!("funding version already terminally authorized: {prev:?}")),
+            Some(prev) => {
+                return Err(format!(
+                    "funding version already terminally authorized: {prev:?}"
+                ))
+            }
             None => {}
         }
         map.insert(k, t);
@@ -810,7 +933,9 @@ mod outpoint_text {
         s.serialize_str(&o.to_string())
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<OutPoint, D::Error> {
-        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -877,9 +1002,16 @@ pub fn pool_health(spends: &[DoorSpend]) -> Vec<Health> {
 
 /// Rolling fallback share over the last `window` epochs up to `epoch` (all purposes, one key
 /// generation): `None` with no observations in the window.
-pub fn rolling_fallback_share(h: &[Health], key_generation: u32, epoch: u32, window: u32) -> Option<f64> {
+pub fn rolling_fallback_share(
+    h: &[Health],
+    key_generation: u32,
+    epoch: u32,
+    window: u32,
+) -> Option<f64> {
     let (mut p, mut f) = (0usize, 0usize);
-    for x in h.iter().filter(|x| x.key_generation == key_generation && x.epoch <= epoch && x.epoch + window > epoch) {
+    for x in h.iter().filter(|x| {
+        x.key_generation == key_generation && x.epoch <= epoch && x.epoch + window > epoch
+    }) {
         p += x.preferred;
         f += x.fallback;
     }

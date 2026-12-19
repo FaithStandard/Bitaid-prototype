@@ -19,27 +19,62 @@ pub enum Command {
     /// the attendee's ballot: the class it gives each seat in order, its own included (`I` intervened,
     /// `D` documented, `N` neither), one per seat; whether the outcome was achieved; whether it saw
     /// force misused. A ballot with the wrong number of seats is refused, and no ballot is cast
-    Vote { case: String, classes: Vec<String>, achieved: bool, misuse: bool },
+    Vote {
+        case: String,
+        classes: Vec<String>,
+        achieved: bool,
+        misuse: bool,
+    },
     /// responder tapped "Release seat" before its deadline (§5.2), freeing the seat at 0 penalty
     ReleaseSeat { case: String, reason: String },
     /// stop listening for new alerts (a case already accepted runs to its end)
     OffDuty,
     /// live GPS position update while a responder is on duty (`at` is Unix epoch seconds)
-    Position { lat: f64, lon: f64, accuracy_m: f32, at: u64, stationary_since_fix: bool },
+    Position {
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        at: u64,
+        stationary_since_fix: bool,
+    },
     /// caller one-tap triage poll answer, text note, audio hash, or duress signal
     CallerUpdate { kind: String, body: String },
     /// text post to the coordination room (seated + standby responders; <= 280 B; §5.2, PR #49)
     CoordPost { case: String, text: String },
     /// tactical scene channel button call (`hold`/`clear`/`contact`/`bang`/`taser`/`shots`/`challenge`/`assign`)
-    SceneCall { case: String, call: String, detail: String },
+    SceneCall {
+        case: String,
+        call: String,
+        detail: String,
+    },
     /// downscaled camera still sent by caller on the tactical scene channel (`scene_key` only)
-    SceneStill { case: String, camera: String, sha256: String, at_secs: u64, jpeg_b64: String },
+    SceneStill {
+        case: String,
+        camera: String,
+        sha256: String,
+        at_secs: u64,
+        jpeg_b64: String,
+    },
     /// short PTT voice clip (<= 15 s, <= 60 KB) on the tactical scene channel (`scene_key` only)
-    SceneVoice { case: String, secs: u16, sha256: String, audio_b64: String },
+    SceneVoice {
+        case: String,
+        secs: u16,
+        sha256: String,
+        audio_b64: String,
+    },
     /// finalized local 60 s recording segment queued for encrypted chunked BCAEN upload (§8)
-    QueueEvidenceSegment { case: String, path: String, camera: String, sha256: String },
+    QueueEvidenceSegment {
+        case: String,
+        path: String,
+        camera: String,
+        sha256: String,
+    },
     /// seated unit adding a standby/recruit/drone device to its seat mid-case (§5.2, PR #49)
-    AddUnitMember { case: String, member_device_key: String, role: String },
+    AddUnitMember {
+        case: String,
+        member_device_key: String,
+        role: String,
+    },
     /// caller normal-PIN cancellation ("I'm safe", §5.1 / §11.5, PR #50; never emitted on duress PIN)
     CancelAlert { case: String, reason: String },
     /// live update of responder auto-accept policy while on duty
@@ -132,7 +167,10 @@ pub fn set_payout_address(case: String, address: String) {
 /// verifying it matches `expected_network` via `require_network` before converting to a Bitcoin
 /// `ScriptBuf`. Returns `None` if absent, unparseable, or wrong network so a mainnet address can
 /// never be pre-signed on signet/regtest (or vice versa) without ever blocking Accept.
-pub fn take_payout_spk(case: &str, expected_network: bitcoin::Network) -> Option<bitcoin::ScriptBuf> {
+pub fn take_payout_spk(
+    case: &str,
+    expected_network: bitcoin::Network,
+) -> Option<bitcoin::ScriptBuf> {
     let addr = {
         let mut map = payout_overrides();
         map.remove(case).or_else(|| map.remove(""))
@@ -160,7 +198,10 @@ pub fn take(timeout: Duration, want: impl Fn(&Command) -> bool) -> Option<Comman
             return Some(q.remove(i));
         }
         let left = until.checked_duration_since(Instant::now())?;
-        q = READY.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
+        q = READY
+            .wait_timeout(q, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
@@ -176,12 +217,26 @@ mod tests {
     #[test]
     fn take_waits_and_filters() {
         send(Command::Decline { case: "a".into() });
-        let t = std::thread::spawn(|| take(Duration::from_secs(5), |c| matches!(c, Command::Accept { case } if case == "b")));
+        let t = std::thread::spawn(|| {
+            take(
+                Duration::from_secs(5),
+                |c| matches!(c, Command::Accept { case } if case == "b"),
+            )
+        });
         std::thread::sleep(Duration::from_millis(100));
         send(Command::Accept { case: "b".into() });
-        assert_eq!(t.join().unwrap(), Some(Command::Accept { case: "b".into() }));
+        assert_eq!(
+            t.join().unwrap(),
+            Some(Command::Accept { case: "b".into() })
+        );
         assert!(pending(|c| matches!(c, Command::Decline { .. })));
-        assert_eq!(take(Duration::from_millis(10), |c| matches!(c, Command::RaiseAlert { .. })), None);
+        assert_eq!(
+            take(Duration::from_millis(10), |c| matches!(
+                c,
+                Command::RaiseAlert { .. }
+            )),
+            None
+        );
         clear();
         assert!(!pending(|_| true));
     }
@@ -219,11 +274,20 @@ mod tests {
         assert_ne!(spk1, spk_wild);
         // Mainnet address MUST be refused on Regtest and Signet
         set_payout_address("case-payout-wrong-net".into(), a_mainnet.clone());
-        assert_eq!(take_payout_spk("case-payout-wrong-net", bitcoin::Network::Regtest), None);
+        assert_eq!(
+            take_payout_spk("case-payout-wrong-net", bitcoin::Network::Regtest),
+            None
+        );
         set_payout_address("case-payout-wrong-net2".into(), a_mainnet);
-        assert_eq!(take_payout_spk("case-payout-wrong-net2", bitcoin::Network::Signet), None);
+        assert_eq!(
+            take_payout_spk("case-payout-wrong-net2", bitcoin::Network::Signet),
+            None
+        );
         // Invalid address returns None (never blocks Accept)
         set_payout_address("case-payout-bad".into(), "not-a-bitcoin-address".into());
-        assert_eq!(take_payout_spk("case-payout-bad", bitcoin::Network::Regtest), None);
+        assert_eq!(
+            take_payout_spk("case-payout-bad", bitcoin::Network::Regtest),
+            None
+        );
     }
 }

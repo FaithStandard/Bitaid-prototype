@@ -95,7 +95,9 @@ pub struct SignerResponse {
     pub sig_hex: String,
 }
 
-fn digest_bytes_and_summary(req: &SignerRequest) -> Result<([u8; 32], VerifiedSignerSummary), String> {
+fn digest_bytes_and_summary(
+    req: &SignerRequest,
+) -> Result<([u8; 32], VerifiedSignerSummary), String> {
     if req.v != 1 {
         return Err(format!("unsupported signer request version {}", req.v));
     }
@@ -222,8 +224,8 @@ fn digest_bytes_and_summary(req: &SignerRequest) -> Result<([u8; 32], VerifiedSi
             if vc.to_lowercase() != cid_norm {
                 return Err("verdict payload case_id mismatch".into());
             }
-            let salt_bytes = hex::decode(salt_hex.trim())
-                .map_err(|_| "invalid verdict salt hex".to_string())?;
+            let salt_bytes =
+                hex::decode(salt_hex.trim()).map_err(|_| "invalid verdict salt hex".to_string())?;
             let salt: [u8; 32] = salt_bytes
                 .try_into()
                 .map_err(|_| "verdict salt must be 32 bytes".to_string())?;
@@ -271,7 +273,11 @@ fn digest_bytes_and_summary(req: &SignerRequest) -> Result<([u8; 32], VerifiedSi
                 .ok_or_else(|| "invalid identity pubkey".to_string())?;
             let tf_pk = crate::wire::xonly(twofa_pubkey_hex)
                 .ok_or_else(|| "invalid 2FA pubkey".to_string())?;
-            let ck_pk = match cold_key_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let ck_pk = match cold_key_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(s) => Some(
                     crate::wire::xonly(s).ok_or_else(|| "invalid cold recovery key".to_string())?,
                 ),
@@ -290,7 +296,10 @@ fn digest_bytes_and_summary(req: &SignerRequest) -> Result<([u8; 32], VerifiedSi
                         format!("2FA key: {}", crate::pre(twofa_pubkey_hex, 16)),
                         format!(
                             "Cold recovery: {}",
-                            cold_key_hex.as_deref().filter(|s| !s.is_empty()).unwrap_or("none pinned")
+                            cold_key_hex
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("none pinned")
                         ),
                     ],
                     lat: None,
@@ -312,9 +321,14 @@ fn digest_bytes_and_summary(req: &SignerRequest) -> Result<([u8; 32], VerifiedSi
                 .ok_or_else(|| "invalid identity pubkey".to_string())?;
             let cur_pk = crate::wire::xonly(current_twofa_hex)
                 .ok_or_else(|| "invalid current 2FA pubkey".to_string())?;
-            let new_pk = match new_twofa_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let new_pk = match new_twofa_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(s) => Some(
-                    crate::wire::xonly(s).ok_or_else(|| "invalid replacement 2FA pubkey".to_string())?,
+                    crate::wire::xonly(s)
+                        .ok_or_else(|| "invalid replacement 2FA pubkey".to_string())?,
                 ),
                 None => None,
             };
@@ -326,15 +340,15 @@ fn digest_bytes_and_summary(req: &SignerRequest) -> Result<([u8; 32], VerifiedSi
                     kind: "remove".into(),
                     case_id: cid_norm,
                     digest_hex,
-                    headline: format!(
-                        "Remove/replace 2FA on {}",
-                        crate::pre(identity_hex, 12)
-                    ),
+                    headline: format!("Remove/replace 2FA on {}", crate::pre(identity_hex, 12)),
                     details: vec![
                         format!("Enrolment block: #{enrol_height}"),
                         format!(
                             "Replacement key: {}",
-                            new_twofa_hex.as_deref().filter(|s| !s.is_empty()).unwrap_or("remove completely")
+                            new_twofa_hex
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("remove completely")
                         ),
                     ],
                     lat: None,
@@ -488,7 +502,10 @@ impl QrReassembler {
     }
 }
 
-pub fn encode_request_qr(req: &SignerRequest, max_chunk_chars: usize) -> Result<Vec<String>, String> {
+pub fn encode_request_qr(
+    req: &SignerRequest,
+    max_chunk_chars: usize,
+) -> Result<Vec<String>, String> {
     let bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     Ok(encode_qr_frames(&bytes, max_chunk_chars))
 }
@@ -506,7 +523,10 @@ pub fn decode_request_qr(frames: &[String]) -> Result<SignerRequest, String> {
     serde_json::from_slice(&raw).map_err(|e| format!("invalid SignerRequest JSON: {e}"))
 }
 
-pub fn encode_response_qr(resp: &SignerResponse, max_chunk_chars: usize) -> Result<Vec<String>, String> {
+pub fn encode_response_qr(
+    resp: &SignerResponse,
+    max_chunk_chars: usize,
+) -> Result<Vec<String>, String> {
     let bytes = serde_json::to_vec(resp).map_err(|e| e.to_string())?;
     Ok(encode_qr_frames(&bytes, max_chunk_chars))
 }
@@ -534,7 +554,8 @@ pub fn generate_or_derive_key_json(secret_hex_or_empty: &str) -> String {
             return serde_json::json!({"ok": false, "error": "invalid secret hex"}).to_string();
         };
         let Ok(sk) = SecretKey::from_slice(&bytes) else {
-            return serde_json::json!({"ok": false, "error": "secret must be valid 32-byte key"}).to_string();
+            return serde_json::json!({"ok": false, "error": "secret must be valid 32-byte key"})
+                .to_string();
         };
         sk
     };
@@ -550,7 +571,10 @@ pub fn generate_or_derive_key_json(secret_hex_or_empty: &str) -> String {
 pub fn verify_request_json(request_json: &str) -> String {
     let req: SignerRequest = match serde_json::from_str(request_json.trim()) {
         Ok(r) => r,
-        Err(e) => return serde_json::json!({"ok": false, "error": format!("invalid request JSON: {e}")}).to_string(),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "error": format!("invalid request JSON: {e}")})
+                .to_string()
+        }
     };
     match verify_and_summarize_request(&req) {
         Ok(summary) => serde_json::json!({"ok": true, "summary": summary}).to_string(),
@@ -569,7 +593,10 @@ pub fn sign_request_json(secret_hex: &str, request_json: &str) -> String {
     let kp = Keypair::from_secret_key(&Secp256k1::new(), &sk);
     let req: SignerRequest = match serde_json::from_str(request_json.trim()) {
         Ok(r) => r,
-        Err(e) => return serde_json::json!({"ok": false, "error": format!("invalid request JSON: {e}")}).to_string(),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "error": format!("invalid request JSON: {e}")})
+                .to_string()
+        }
     };
     match sign_verified_request(&kp, &req) {
         Ok(resp) => {
@@ -599,7 +626,10 @@ pub fn encode_request_qr_json(request_json: &str, max_chunk_chars: usize) -> Str
 pub fn decode_request_qr_json(frames_json: &str) -> String {
     let frames: Vec<String> = match serde_json::from_str(frames_json.trim()) {
         Ok(f) => f,
-        Err(e) => return serde_json::json!({"ok": false, "error": format!("invalid frames JSON: {e}")}).to_string(),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "error": format!("invalid frames JSON: {e}")})
+                .to_string()
+        }
     };
     let req = match decode_request_qr(&frames) {
         Ok(r) => r,
@@ -619,7 +649,10 @@ pub fn decode_request_qr_json(frames_json: &str) -> String {
 pub fn decode_response_qr_json(frames_json: &str) -> String {
     let frames: Vec<String> = match serde_json::from_str(frames_json.trim()) {
         Ok(f) => f,
-        Err(e) => return serde_json::json!({"ok": false, "error": format!("invalid frames JSON: {e}")}).to_string(),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "error": format!("invalid frames JSON: {e}")})
+                .to_string()
+        }
     };
     match decode_response_qr(&frames) {
         Ok(resp) => serde_json::json!({"ok": true, "response": resp}).to_string(),
@@ -773,10 +806,7 @@ mod tests {
         assert!(twofa::verify_envelope(&hist, &vc_env, 12).is_ok());
 
         let mut tampered_v_req = v_req;
-        if let SignerPayload::Verdict {
-            ref mut ballot, ..
-        } = tampered_v_req.payload
-        {
+        if let SignerPayload::Verdict { ref mut ballot, .. } = tampered_v_req.payload {
             ballot.misuse = true;
         }
         assert!(sign_verified_request(&signer, &tampered_v_req).is_err());

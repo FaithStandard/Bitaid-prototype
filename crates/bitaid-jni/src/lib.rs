@@ -70,26 +70,29 @@ impl SecretStore for JniSecretStore {
             .vm
             .attach_current_thread()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        env.with_local_frame(16, |env| -> jni::errors::Result<std::io::Result<Option<Vec<u8>>>> {
-            let jname = env.new_string(name)?;
-            let res = env.call_method(
-                &self.obj,
-                "get",
-                "(Ljava/lang/String;)[B",
-                &[JValue::Object(&jname)],
-            );
-            if clear_exc(env) {
-                return Ok(Err(std::io::Error::other(format!(
-                    "SecretStore.get({name}) threw an exception"
-                ))));
-            }
-            let obj = res?.l()?;
-            if obj.is_null() {
-                return Ok(Ok(None));
-            }
-            let arr = JByteArray::from(obj);
-            Ok(Ok(Some(env.convert_byte_array(arr)?)))
-        })
+        env.with_local_frame(
+            16,
+            |env| -> jni::errors::Result<std::io::Result<Option<Vec<u8>>>> {
+                let jname = env.new_string(name)?;
+                let res = env.call_method(
+                    &self.obj,
+                    "get",
+                    "(Ljava/lang/String;)[B",
+                    &[JValue::Object(&jname)],
+                );
+                if clear_exc(env) {
+                    return Ok(Err(std::io::Error::other(format!(
+                        "SecretStore.get({name}) threw an exception"
+                    ))));
+                }
+                let obj = res?.l()?;
+                if obj.is_null() {
+                    return Ok(Ok(None));
+                }
+                let arr = JByteArray::from(obj);
+                Ok(Ok(Some(env.convert_byte_array(arr)?)))
+            },
+        )
         .map_err(|e| std::io::Error::other(e.to_string()))?
     }
 
@@ -461,7 +464,15 @@ impl From<Event> for WireEvent {
                 remaining_secs,
             },
             Event::BallotClosed { node, case } => WireEvent::BallotClosed { node, case },
-            Event::AlertPassed { node, case, timed_out } => WireEvent::AlertPassed { node, case, timed_out },
+            Event::AlertPassed {
+                node,
+                case,
+                timed_out,
+            } => WireEvent::AlertPassed {
+                node,
+                case,
+                timed_out,
+            },
             Event::ReadyToAlert { node } => WireEvent::ReadyToAlert { node },
             Event::CallerActive {
                 node,
@@ -484,28 +495,110 @@ impl From<Event> for WireEvent {
                 body,
             },
             Event::Listening { node, home, cells } => WireEvent::Listening { node, home, cells },
-            Event::ListeningCells { node, home, cells } => WireEvent::ListeningCells { node, home, cells },
-            Event::SeatStatus { node, case, status, detail } => WireEvent::SeatStatus { node, case, status, detail },
-            Event::CoordMessage { node, case, sender, text } => WireEvent::CoordMessage { node, case, sender, text },
-            Event::SceneMessage { node, case, sender, kind, body } => WireEvent::SceneMessage { node, case, sender, kind, body },
-            Event::UnitMemberAdded { node, case, seat, member_device_key, role } => {
-                WireEvent::UnitMemberAdded { node, case, seat, member_device_key, role }
+            Event::ListeningCells { node, home, cells } => {
+                WireEvent::ListeningCells { node, home, cells }
             }
-            Event::CloserStandby { node, case, standby_pubkey, eta_band, confirmed } => {
-                WireEvent::CloserStandby { node, case, standby_pubkey, eta_band, confirmed }
-            }
-            Event::CaseCancelled { node, case, at_height, reason } => {
-                WireEvent::CaseCancelled { node, case, at_height, reason }
-            }
-            Event::SeatOnScene { node, case, seat, on_scene_count } => {
-                WireEvent::SeatOnScene { node, case, seat, on_scene_count }
-            }
-            Event::SceneResolved { node, case, at_height } => {
-                WireEvent::SceneResolved { node, case, at_height }
-            }
-            Event::AutoAcceptPolicy { node, enabled, max_distance_m } => {
-                WireEvent::AutoAcceptPolicy { node, enabled, max_distance_m }
-            }
+            Event::SeatStatus {
+                node,
+                case,
+                status,
+                detail,
+            } => WireEvent::SeatStatus {
+                node,
+                case,
+                status,
+                detail,
+            },
+            Event::CoordMessage {
+                node,
+                case,
+                sender,
+                text,
+            } => WireEvent::CoordMessage {
+                node,
+                case,
+                sender,
+                text,
+            },
+            Event::SceneMessage {
+                node,
+                case,
+                sender,
+                kind,
+                body,
+            } => WireEvent::SceneMessage {
+                node,
+                case,
+                sender,
+                kind,
+                body,
+            },
+            Event::UnitMemberAdded {
+                node,
+                case,
+                seat,
+                member_device_key,
+                role,
+            } => WireEvent::UnitMemberAdded {
+                node,
+                case,
+                seat,
+                member_device_key,
+                role,
+            },
+            Event::CloserStandby {
+                node,
+                case,
+                standby_pubkey,
+                eta_band,
+                confirmed,
+            } => WireEvent::CloserStandby {
+                node,
+                case,
+                standby_pubkey,
+                eta_band,
+                confirmed,
+            },
+            Event::CaseCancelled {
+                node,
+                case,
+                at_height,
+                reason,
+            } => WireEvent::CaseCancelled {
+                node,
+                case,
+                at_height,
+                reason,
+            },
+            Event::SeatOnScene {
+                node,
+                case,
+                seat,
+                on_scene_count,
+            } => WireEvent::SeatOnScene {
+                node,
+                case,
+                seat,
+                on_scene_count,
+            },
+            Event::SceneResolved {
+                node,
+                case,
+                at_height,
+            } => WireEvent::SceneResolved {
+                node,
+                case,
+                at_height,
+            },
+            Event::AutoAcceptPolicy {
+                node,
+                enabled,
+                max_distance_m,
+            } => WireEvent::AutoAcceptPolicy {
+                node,
+                enabled,
+                max_distance_m,
+            },
             Event::EvidenceUploadStatus {
                 node,
                 case,
@@ -556,7 +649,10 @@ impl From<Event> for WireEvent {
                 signer_request_json,
             },
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
-            other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
+            other => WireEvent::Log {
+                node: String::new(),
+                text: format!("{other:?}"),
+            },
         }
     }
 }
@@ -828,7 +924,10 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_setPayoutAddress(
     address: JString,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let (Some(case), Some(addr)) = (get_string(&mut env, &case_id), get_string(&mut env, &address)) {
+        if let (Some(case), Some(addr)) = (
+            get_string(&mut env, &case_id),
+            get_string(&mut env, &address),
+        ) {
             commands::set_payout_address(case, addr);
         }
     }));
@@ -935,7 +1034,11 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneCall(
         if let (Some(case), Some(c)) = (get_string(&mut env, &case_id), get_string(&mut env, &call))
         {
             let d = get_string(&mut env, &detail).unwrap_or_default();
-            commands::send(Command::SceneCall { case, call: c, detail: d });
+            commands::send(Command::SceneCall {
+                case,
+                call: c,
+                detail: d,
+            });
         }
     }));
 }
@@ -1102,10 +1205,7 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendClaimOnScene(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendOffDuty(
-    _env: JNIEnv,
-    _class: JClass,
-) {
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendOffDuty(_env: JNIEnv, _class: JClass) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         commands::send(Command::OffDuty);
     }));
@@ -1234,11 +1334,11 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_removeTwoFa(
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Some(a) = get_string(&mut env, &auth) {
-            let opt_str = |s: Option<String>| {
-                s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
-            };
+            let opt_str =
+                |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
             commands::send(Command::RemoveTwoFa {
-                new_scheme: opt_str(get_string(&mut env, &new_scheme)).map(|v| v.to_ascii_lowercase()),
+                new_scheme: opt_str(get_string(&mut env, &new_scheme))
+                    .map(|v| v.to_ascii_lowercase()),
                 new_twofa_pubkey: opt_str(get_string(&mut env, &new_twofa_pubkey)),
                 new_credential_id: opt_str(get_string(&mut env, &new_credential_id)),
                 new_rp_id: opt_str(get_string(&mut env, &new_rp_id)),
@@ -1637,17 +1737,18 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_startCoreApp(
                     "127.0.0.1:7490".into()
                 }
             });
-        let lan_code = if lan || (!http_bind.starts_with("127.0.0.1:") && !http_bind.starts_with("[::1]:")) {
-            Some(
-                v["lan_code"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(bitaid_node::core_app::generate_lan_code),
-            )
-        } else {
-            None
-        };
+        let lan_code =
+            if lan || (!http_bind.starts_with("127.0.0.1:") && !http_bind.starts_with("[::1]:")) {
+                Some(
+                    v["lan_code"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(bitaid_node::core_app::generate_lan_code),
+                )
+            } else {
+                None
+            };
         let cfg = bitaid_node::core_app::CoreAppConfig {
             data_dir,
             http_bind,
@@ -1700,10 +1801,7 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_startCoreApp(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_bitaid_app_NativeBridge_stopCoreApp(
-    _env: JNIEnv,
-    _class: JClass,
-) {
+pub extern "system" fn Java_com_bitaid_app_NativeBridge_stopCoreApp(_env: JNIEnv, _class: JClass) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Some(handle) = CORE_APP.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.stop();
@@ -1717,7 +1815,9 @@ mod tests {
 
     #[test]
     fn onion_target_check() {
-        assert!(is_onion_target("http://user:pass@abc123.onion:38332/wallet/w"));
+        assert!(is_onion_target(
+            "http://user:pass@abc123.onion:38332/wallet/w"
+        ));
         assert!(is_onion_target("abc123.onion:7470"));
         assert!(!is_onion_target("http://user:pass@127.0.0.1:38332"));
         assert!(!is_onion_target("example.com:7470"));

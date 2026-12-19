@@ -299,12 +299,19 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
     let nonces = Pot::ALL.map(|p| oracle_obj.announce(&event_id(&cid_bytes, p)));
     let nonce_hex: Vec<String> = nonces.iter().map(|p| hex::encode(p.serialize())).collect();
     let cands_all = vec![h32(&r0), h32(&r1), h32(&r2)];
-    let mk_rostered = |ver: u32, seats: Vec<String>, rms: Vec<&Keypair>, rpks: Vec<&Keypair>, cands: Vec<String>| {
+    let mk_rostered = |ver: u32,
+                       seats: Vec<String>,
+                       rms: Vec<&Keypair>,
+                       rpks: Vec<&Keypair>,
+                       cands: Vec<String>| {
         let msg = Msg::Roster {
             case_id: cid.clone(),
             set_version: ver,
             seats,
-            musig_keys: rms.iter().map(|m| hex::encode(m.public_key().serialize())).collect(),
+            musig_keys: rms
+                .iter()
+                .map(|m| hex::encode(m.public_key().serialize()))
+                .collect(),
             payout_spks: rpks.iter().map(|k| p2tr_spk(k).to_hex_string()).collect(),
             oracle_nonces: nonce_hex.clone(),
             refund_height: h0 + tmpl.refund_delay,
@@ -340,7 +347,13 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
     let busy_none = |_: &str| false;
 
     // 1. Canonical ordinary roster [r0, r1] passes
-    let r_ok = mk_rostered(0, vec![h32(&r0), h32(&r1)], vec![&r0_m, &r1_m], vec![&r0, &r1], cands_all.clone());
+    let r_ok = mk_rostered(
+        0,
+        vec![h32(&r0), h32(&r1)],
+        vec![&r0_m, &r1_m],
+        vec![&r0, &r1],
+        cands_all.clone(),
+    );
     case::verify_roster_ranking(&case::RosterRankingCtx {
         alerted: &alerted,
         roster: &r_ok,
@@ -365,7 +378,13 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
     .expect("canonical ordinary roster passes");
 
     // 2. Accomplice swap [r0, r2] rejected
-    let r_bad = mk_rostered(0, vec![h32(&r0), h32(&r2)], vec![&r0_m, &r2_m], vec![&r0, &r2], cands_all);
+    let r_bad = mk_rostered(
+        0,
+        vec![h32(&r0), h32(&r2)],
+        vec![&r0_m, &r2_m],
+        vec![&r0, &r2],
+        cands_all,
+    );
     let bad_err = case::verify_roster_ranking(&case::RosterRankingCtx {
         alerted: &alerted,
         roster: &r_bad,
@@ -560,7 +579,12 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
     ];
     let w_m123: HashMap<String, HashSet<String>> = [1usize, 2, 3]
         .into_iter()
-        .map(|i| (pool_members[i].clone(), [h32(&r0), h32(&r1)].into_iter().collect()))
+        .map(|i| {
+            (
+                pool_members[i].clone(),
+                [h32(&r0), h32(&r1)].into_iter().collect(),
+            )
+        })
         .collect();
     let withhold_err = case::verify_roster_ranking(&case::RosterRankingCtx {
         alerted: &alerted,
@@ -584,11 +608,16 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         }),
     })
     .unwrap_err();
-    assert!(matches!(withhold_err, case::RankingError::Omission { ref missing, .. } if missing == &[h32(&r0)]));
+    assert!(
+        matches!(withhold_err, case::RankingError::Omission { ref missing, .. } if missing == &[h32(&r0)])
+    );
 
     // Duplicate/non-pool embedded witness list rejected as Invalid
     let mut r_dup_w = r_omit.clone();
-    r_dup_w.witness_lists = vec![sign_w(&pool_kps[0], vec![]), sign_w(&pool_kps[0], vec![h32(&r1)])];
+    r_dup_w.witness_lists = vec![
+        sign_w(&pool_kps[0], vec![]),
+        sign_w(&pool_kps[0], vec![h32(&r1)]),
+    ];
     assert!(matches!(
         case::verify_roster_ranking(&case::RosterRankingCtx {
             alerted: &alerted,
@@ -732,7 +761,9 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
             }),
         })
         .unwrap_err();
-        assert!(matches!(err, case::RankingError::Omission { ref missing, .. } if missing == &[h32(&r0)]));
+        assert!(
+            matches!(err, case::RankingError::Omission { ref missing, .. } if missing == &[h32(&r0)])
+        );
     }
     let mut r_re1 = r_ok.clone();
     r_re1.reissue = 1;
@@ -762,12 +793,17 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
 
     // 8. Provable BadPartial fault proof on live regtest bonds: real bad partial lets v1 drop saboteur,
     //    while forged proof against honest r0 is refused
-    let sc = |k: &Keypair| musig2::secp::Scalar::from_slice(&k.secret_key().secret_bytes()).unwrap();
+    let sc =
+        |k: &Keypair| musig2::secp::Scalar::from_slice(&k.secret_key().secret_bytes()).unwrap();
     let set = case::build_set(&alerted, &r_ok);
     let mut s0 = set.round1(&sc(&caller_m));
     let mut s1 = set.round1(&sc(&r0_m));
     let mut s2 = set.round1(&sc(&r1_m));
-    let all_n = vec![s0.pubnonces.clone(), s1.pubnonces.clone(), s2.pubnonces.clone()];
+    let all_n = vec![
+        s0.pubnonces.clone(),
+        s1.pubnonces.clone(),
+        s2.pubnonces.clone(),
+    ];
     let signers_kp = [&caller, &r0, &r1];
     let sig_nonces_b64: Vec<String> = (0..3)
         .map(|i| {
@@ -778,7 +814,10 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
                     case_id: cid.clone(),
                     set_version: 0,
                     signer: i as u8,
-                    nonces: all_n[i].iter().map(|p| hex::encode(p.serialize())).collect(),
+                    nonces: all_n[i]
+                        .iter()
+                        .map(|p| hex::encode(p.serialize()))
+                        .collect(),
                 },
             );
             wire::b64(&raw)

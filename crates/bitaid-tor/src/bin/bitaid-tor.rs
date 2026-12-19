@@ -12,13 +12,24 @@ fn main() {
         .iter()
         .position(|a| a == "--dir")
         .and_then(|i| args.get(i + 1).cloned())
-        .unwrap_or_else(|| format!("{}/bitaid-arti", std::env::var("HOME").unwrap_or(".".into())));
+        .unwrap_or_else(|| {
+            format!(
+                "{}/bitaid-arti",
+                std::env::var("HOME").unwrap_or(".".into())
+            )
+        });
     if args.iter().any(|a| a == "--debug") {
         bitaid_tor::set_debug(true);
         let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            tracing_subscriber::EnvFilter::new("info,arti_client=debug,tor_hsclient=debug,tor_dirmgr=info,tor_circmgr=info")
+            tracing_subscriber::EnvFilter::new(
+                "info,arti_client=debug,tor_hsclient=debug,tor_dirmgr=info,tor_circmgr=info",
+            )
         });
-        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).init();
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
     }
     let t0 = std::time::Instant::now();
     match bitaid_tor::Tor::start(&format!("{dir}/state"), &format!("{dir}/cache")) {

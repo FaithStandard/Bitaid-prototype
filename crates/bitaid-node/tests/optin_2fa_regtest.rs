@@ -104,7 +104,10 @@ impl RegtestNode {
             if rpc.call("getblockcount", json!([])).is_ok() {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "bitcoind did not start in 20s");
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "bitcoind did not start in 20s"
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
         let _ = rpc.call("createwallet", json!(["w"]));
@@ -215,17 +218,30 @@ fn setup_case_with_accepts(
     let caller_wallet_kp = kp(0x70);
     let caller_scoped_kp = kp(0x71);
 
-    let f_tree = funding(&secp, &xo(&caller_wallet_kp), &xo(&caller_scoped_kp), &xo(oracle), fb);
-    let reg_rec = bitaid_node::ledger::register_record(&xo(&caller_scoped_kp), &xo(&caller_wallet_kp), fb, 0);
+    let f_tree = funding(
+        &secp,
+        &xo(&caller_wallet_kp),
+        &xo(&caller_scoped_kp),
+        &xo(oracle),
+        fb,
+    );
+    let reg_rec =
+        bitaid_node::ledger::register_record(&xo(&caller_scoped_kp), &xo(&caller_wallet_kp), fb, 0);
     let f_op = rt
         .rpc
         .fund_with_record(&f_tree.script_pubkey(), 250_000, &reg_rec)
         .expect("fund caller");
 
     let r1_tree = bond(&secp, &xo(r1_bond_kp), &xo(r1_cold), &xo(oracle), fb);
-    let r1_op = rt.rpc.fund(&r1_tree.script_pubkey(), 1_000_000).expect("fund r1 bond");
+    let r1_op = rt
+        .rpc
+        .fund(&r1_tree.script_pubkey(), 1_000_000)
+        .expect("fund r1 bond");
     let r2_tree = bond(&secp, &xo(r2_bond_kp), &xo(r2_cold), &xo(oracle), fb);
-    let r2_op = rt.rpc.fund(&r2_tree.script_pubkey(), 1_000_000).expect("fund r2 bond");
+    let r2_op = rt
+        .rpc
+        .fund(&r2_tree.script_pubkey(), 1_000_000)
+        .expect("fund r2 bond");
     rt.mine(1);
 
     let mut history = Vec::new();
@@ -250,7 +266,10 @@ fn setup_case_with_accepts(
 
     let case_id = [0x62u8; 32];
     let case_hex = hex::encode(case_id);
-    let cell = LatLng::new(13.6929, -89.2182).unwrap().to_cell(Resolution::Eight).to_string();
+    let cell = LatLng::new(13.6929, -89.2182)
+        .unwrap()
+        .to_cell(Resolution::Eight)
+        .to_string();
     let tpl = test_template();
     let digest = case::registration_digest(&h32(&caller_scoped_kp), &tpl, &f_op.to_string());
     let reg_bytes = wire::sign(
@@ -280,7 +299,8 @@ fn setup_case_with_accepts(
     };
     let h_alert = rt.mine(1);
     history.push(env_at(caller, h_alert, alert_msg.clone()));
-    let alerted = Alerted::check(&h32(caller), &alert_msg, |op| rt.rpc.output(op), &oracle_id).unwrap();
+    let alerted =
+        Alerted::check(&h32(caller), &alert_msg, |op| rt.rpc.output(op), &oracle_id).unwrap();
 
     let (r1_mk, r2_mk, c_mk) = (kp(0x81), kp(0x82), kp(0x83));
     let p1 = p2tr_spk(resp1);
@@ -305,7 +325,10 @@ fn setup_case_with_accepts(
         twofa_sig: None,
     };
     let acc1 = match r1_twofa {
-        Some(tkp) => twofa::attach_sig(acc1_unsigned.clone(), twofa::sign_msg(tkp, &acc1_unsigned).unwrap()),
+        Some(tkp) => twofa::attach_sig(
+            acc1_unsigned.clone(),
+            twofa::sign_msg(tkp, &acc1_unsigned).unwrap(),
+        ),
         None => acc1_unsigned,
     };
     let acc2 = Msg::Accept {
@@ -392,18 +415,24 @@ fn setup_case_with_accepts(
     history.push(env_at(caller, h_acc, roster_final));
 
     let inc_tx = case::incident_tx(&alerted, &rostered);
-    let sig_c = schnorr_sign(&caller_scoped_kp, &txbuild::scriptspend_digest(
-        &inc_tx,
-        0,
-        &[txbuild::txout(250_000, f_tree.script_pubkey())],
-        &f_tree.scripts[funding_leaf::ACCEPT],
-    ));
-    let sig_o = schnorr_sign(oracle, &txbuild::scriptspend_digest(
-        &inc_tx,
-        0,
-        &[txbuild::txout(250_000, f_tree.script_pubkey())],
-        &f_tree.scripts[funding_leaf::ACCEPT],
-    ));
+    let sig_c = schnorr_sign(
+        &caller_scoped_kp,
+        &txbuild::scriptspend_digest(
+            &inc_tx,
+            0,
+            &[txbuild::txout(250_000, f_tree.script_pubkey())],
+            &f_tree.scripts[funding_leaf::ACCEPT],
+        ),
+    );
+    let sig_o = schnorr_sign(
+        oracle,
+        &txbuild::scriptspend_digest(
+            &inc_tx,
+            0,
+            &[txbuild::txout(250_000, f_tree.script_pubkey())],
+            &f_tree.scripts[funding_leaf::ACCEPT],
+        ),
+    );
     let mut signed_inc = inc_tx;
     let inc_script = &f_tree.scripts[funding_leaf::ACCEPT];
     let cb = f_tree.control(funding_leaf::ACCEPT);
@@ -439,10 +468,31 @@ fn setup_case_with_accepts(
 fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
     let rt = RegtestNode::start("t01");
     let (caller, r1, r1_b, r1_c, r1_2fa, r2, r2_b, r2_c, oracle, attest, arch) = (
-        kp(1), kp(2), kp(3), kp(4), kp(5), kp(6), kp(7), kp(8), kp(9), kp(10), kp(11),
+        kp(1),
+        kp(2),
+        kp(3),
+        kp(4),
+        kp(5),
+        kp(6),
+        kp(7),
+        kp(8),
+        kp(9),
+        kp(10),
+        kp(11),
     );
     let fx = setup_case_with_accepts(
-        &rt, &caller, &r1, &r1_b, &r1_c, Some(&r1_2fa), &r2, &r2_b, &r2_c, &oracle, &attest, &arch,
+        &rt,
+        &caller,
+        &r1,
+        &r1_b,
+        &r1_c,
+        Some(&r1_2fa),
+        &r2,
+        &r2_b,
+        &r2_c,
+        &oracle,
+        &attest,
+        &arch,
     );
     let tip = rt.rpc.height();
     let twofa_keys = twofa::active_keys_at(&fx.history, tip);
@@ -533,10 +583,16 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
         &twofa_keys,
     )
     .unwrap_err();
-    assert!(err_missing.contains("2FA signature"), "unexpected err: {err_missing}");
+    assert!(
+        err_missing.contains("2FA signature"),
+        "unexpected err: {err_missing}"
+    );
 
     // 2. Enrolled responder Accept WITH wrong-key twofa_sig -> refused!
-    let bad_sig_msg = twofa::attach_sig(unsigned_msg.clone(), twofa::sign_msg(&r2, &unsigned_msg).unwrap());
+    let bad_sig_msg = twofa::attach_sig(
+        unsigned_msg.clone(),
+        twofa::sign_msg(&r2, &unsigned_msg).unwrap(),
+    );
     let bad_env = env_at(&r1, tip, bad_sig_msg.clone());
     assert!(twofa::verify_envelope(&fx.history, &bad_env, tip).is_err());
     let mut bad_sig_accepts = valid_accepts.clone();
@@ -691,7 +747,16 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
 fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig() {
     let rt = RegtestNode::start("t02");
     let (caller, r1, r1_b, r1_c, r2, r2_b, r2_c, oracle, attest, arch) = (
-        kp(21), kp(22), kp(23), kp(24), kp(25), kp(26), kp(27), kp(28), kp(29), kp(30),
+        kp(21),
+        kp(22),
+        kp(23),
+        kp(24),
+        kp(25),
+        kp(26),
+        kp(27),
+        kp(28),
+        kp(29),
+        kp(30),
     );
     let mut fx = setup_case_with_accepts(
         &rt, &caller, &r1, &r1_b, &r1_c, None, &r2, &r2_b, &r2_c, &oracle, &attest, &arch,
@@ -742,7 +807,10 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         .tree(&xo(&oracle))
         .script_pubkey();
     let post_rec = bitaid_node::ledger::post_record(&fx.case_id, 1, fee as u32, &xo(&caller), lock);
-    let post_op = rt.rpc.fund_with_record(&esc_spk, esc_amt, &post_rec).unwrap();
+    let post_op = rt
+        .rpc
+        .fund_with_record(&esc_spk, esc_amt, &post_rec)
+        .unwrap();
     let h_open = rt.mine(1);
     fx.history.push(env_at(
         &caller,
@@ -766,7 +834,11 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         let reg_rec = bitaid_node::ledger::register_record(&xo(&ab), &xo(&ac), fb, 0);
         let b_op = rt
             .rpc
-            .fund_with_record(&desc.script_pubkey(), bitaid_node::sats(arb::ENTRY_BOND), &reg_rec)
+            .fund_with_record(
+                &desc.script_pubkey(),
+                bitaid_node::sats(arb::ENTRY_BOND),
+                &reg_rec,
+            )
             .unwrap();
         let h_off = rt.mine(1);
         let pspk = p2tr_spk(akp);
@@ -802,7 +874,8 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
 
     // 2. Enrolled btc-message arbitrator SeatOffer WITH signed text IS counted & seated!
     let d_off0 = twofa::action_digest(&off0_unsigned).unwrap();
-    let off0_text = twofa::btc_seat_text(&fx.case_hex, 1, bitaid_node::sats(arb::ENTRY_BOND), &d_off0);
+    let off0_text =
+        twofa::btc_seat_text(&fx.case_hex, 1, bitaid_node::sats(arb::ENTRY_BOND), &d_off0);
     let off0_sig = serde_json::to_string(&twofa::BtcMessagePayload {
         text: off0_text.clone(),
         sig: twofa::sign_btc_message(&hww_sk, &off0_text, twofa::BtcMsgAddrKind::P2wpkh),
@@ -847,16 +920,28 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
     //    VerdictCommit stays BLIND on wire (no ballot text), and reveal-time btc-message
     //    verification rejects the fake commit AND STILL lets the honest commit+reveal count!
     let fault_ballot = Ballot {
-        acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
+        acts: vec![Act {
+            seat: 0,
+            class: Class::Documentation,
+            footage: None,
+        }],
         outcome_achieved: false,
         misuse: false,
-        faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
+        faults: vec![Fault {
+            seat: 0,
+            severity: Severity::Lapse,
+            harmed: None,
+        }],
         q4_faults: vec![],
         package_ballots: vec![],
         disputed_items: vec![],
     };
     let clean_ballot = Ballot {
-        acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+        acts: vec![Act {
+            seat: 0,
+            class: Class::Intervention,
+            footage: None,
+        }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
@@ -882,7 +967,8 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         twofa::BtcMsgAddrKind::P2wpkh,
     );
     let bad_vc_signed = twofa::attach_sig(bad_vc_unsigned, fake_sig);
-    fx.history.push(env_at(&arb_enrolled, commit_h, bad_vc_signed));
+    fx.history
+        .push(env_at(&arb_enrolled, commit_h, bad_vc_signed));
     fx.history.push(env_at(
         &arb_enrolled,
         commit_h + 1,
@@ -921,9 +1007,15 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
         reveals_vec.push((h32(akp), fault_ballot.clone()));
     }
     let rp_before_signed = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
-    assert_eq!(rp_before_signed.tiers[&1].reveals.len(), 2, "forged btc-message VerdictCommit must NOT count");
+    assert_eq!(
+        rp_before_signed.tiers[&1].reveals.len(),
+        2,
+        "forged btc-message VerdictCommit must NOT count"
+    );
     assert!(
-        !rp_before_signed.tiers[&1].committers.contains(&h32(&arb_enrolled)),
+        !rp_before_signed.tiers[&1]
+            .committers
+            .contains(&h32(&arb_enrolled)),
         "forged btc-message VerdictCommit must NOT shadow or count"
     );
 
@@ -959,7 +1051,11 @@ fn t02_enrolled_arbitrator_seat_offer_and_verdict_commit_require_valid_2fa_sig()
     let comm_hash = arb::tier_commitment(&fx.case_hex, 1, &seats, &reveals_vec);
     let tc_op = rt
         .rpc
-        .fund_with_record(&p2tr_spk(&caller), 1_000, &bitaid_node::ledger::tier_record(&fx.case_hex, 1, &comm_hash))
+        .fund_with_record(
+            &p2tr_spk(&caller),
+            1_000,
+            &bitaid_node::ledger::tier_record(&fx.case_hex, 1, &comm_hash),
+        )
         .unwrap();
     let h_commit = rt.mine(1);
     fx.history.push(env_at(
@@ -1065,7 +1161,12 @@ fn t03_malware_cannot_remove_or_overwrite_2fa_key_cold_and_2fa_keys_can() {
             new_proof: None,
         },
     ));
-    assert_eq!(twofa::active_key_at(&history, &h32(&id), h1).unwrap().scheme, twofa::TwoFaScheme::Fido2Eddsa);
+    assert_eq!(
+        twofa::active_key_at(&history, &h32(&id), h1)
+            .unwrap()
+            .scheme,
+        twofa::TwoFaScheme::Fido2Eddsa
+    );
 
     // Removal signed by FIDO2 YubiKey works.
     let h2 = rt.mine(1);
@@ -1100,7 +1201,12 @@ fn t03_malware_cannot_remove_or_overwrite_2fa_key_cold_and_2fa_keys_can() {
         },
     ));
     history.push(env_at(&id, h3 + 1, rm1));
-    assert_eq!(twofa::active_key_at(&history, &h32(&id), h3 + 1).unwrap().enrol_height, h3);
+    assert_eq!(
+        twofa::active_key_at(&history, &h32(&id), h3 + 1)
+            .unwrap()
+            .enrol_height,
+        h3
+    );
 
     let h4 = rt.mine(2);
     let d_replace = twofa::remove_digest_key(&id_xo, &ed_key, Some(&btc_key), h3);

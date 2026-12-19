@@ -251,8 +251,10 @@ pub fn build_withdrawal_psbt(
         });
         inp.tap_internal_key = Some(nums());
         inp.tap_merkle_root = tree.info.merkle_root();
-        inp.tap_scripts
-            .insert(tree.control(leaf_idx), (leaf_script, LeafVersion::TapScript));
+        inp.tap_scripts.insert(
+            tree.control(leaf_idx),
+            (leaf_script, LeafVersion::TapScript),
+        );
         if let Some(orig) = desc.cold_origin.as_deref().filter(|s| !s.trim().is_empty()) {
             let (fp, path) = parse_key_origin(orig)?;
             let cold =
@@ -333,7 +335,10 @@ pub fn extract_cold_sig_from_psbt(
         *s
     } else if let Some(w) = inp.final_script_witness.as_ref() {
         if w.len() != 4 {
-            return Err(format!("final_script_witness has {} items (expected 4)", w.len()));
+            return Err(format!(
+                "final_script_witness has {} items (expected 4)",
+                w.len()
+            ));
         }
         bitcoin::taproot::Signature::from_slice(&w[1])
             .map_err(|e| format!("bad cold signature in final witness: {e}"))?
@@ -414,25 +419,14 @@ pub fn finalize_withdrawal_psbt(
         .map_err(|e| format!("cold signature invalid: {e}"))?;
 
     let mut tx = psbt.unsigned_tx.clone();
-    tx.input[0].witness = Witness::from_slice(&[
-        osig.to_vec(),
-        csig.to_vec(),
-        leaf_script.to_bytes(),
-        ctrl,
-    ]);
+    tx.input[0].witness =
+        Witness::from_slice(&[osig.to_vec(), csig.to_vec(), leaf_script.to_bytes(), ctrl]);
     Ok(tx)
 }
 
-fn find_funding_info(
-    hist: &[Envelope],
-    op: &OutPoint,
-) -> Option<(String, RelockBondDesc)> {
+fn find_funding_info(hist: &[Envelope], op: &OutPoint) -> Option<(String, RelockBondDesc)> {
     for e in hist {
-        if let Msg::Alert {
-            registration,
-            ..
-        } = &e.msg
-        {
+        if let Msg::Alert { registration, .. } = &e.msg {
             if let Some(raw) = wire::unb64(registration) {
                 if let Ok(reg) = wire::verify(&raw) {
                     if let Msg::Registration {
@@ -534,9 +528,8 @@ fn penalty_uncollected(
         }
         for (w, b, _, tx, _, _, _, _, _) in rp.entry_seizures(a, r) {
             let root = chain.root_of(&b.op);
-            let touches = anc_set.contains(&b.op)
-                || anc_set.contains(&root)
-                || owner.is_some_and(|o| o == w);
+            let touches =
+                anc_set.contains(&b.op) || anc_set.contains(&root) || owner.is_some_and(|o| o == w);
             if touches && rpc.tx_height(&tx.compute_txid().to_string()).is_none() {
                 return Err(format!(
                     "case {}: confirmed review entry-bond seizure is not yet settled on chain",
@@ -578,7 +571,10 @@ pub fn withdrawal_eligible_at(
                         }
                     }
                     Msg::Cancel { case_id, .. } => {
-                        cancels.entry(case_id.clone()).or_default().insert(e.sender.clone());
+                        cancels
+                            .entry(case_id.clone())
+                            .or_default()
+                            .insert(e.sender.clone());
                     }
                     Msg::Deadlock { case_id } => {
                         has_deadlock.insert(case_id.clone());
@@ -593,7 +589,10 @@ pub fn withdrawal_eligible_at(
             for (case_id, (alert_env, a)) in alerts {
                 let sub = by_case.get(&case_id).map(Vec::as_slice).unwrap_or(&[]);
                 if let Some(r) = arb::pinned_roster(sub, &a, rpc) {
-                    if rpc.tx_height(&r.incident_txid.to_string()).is_some_and(|h| h <= as_of) {
+                    if rpc
+                        .tx_height(&r.incident_txid.to_string())
+                        .is_some_and(|h| h <= as_of)
+                    {
                         continue; // Incident tx spent funding; only open if somehow unspent.
                     }
                 }
@@ -603,10 +602,14 @@ pub fn withdrawal_eligible_at(
                 let caller_cancelled = cancels
                     .get(&case_id)
                     .is_some_and(|senders| senders.contains(&a.caller));
-                if (caller_cancelled || has_deadlock.contains(&case_id)) && !has_accept.contains(&case_id) {
+                if (caller_cancelled || has_deadlock.contains(&case_id))
+                    && !has_accept.contains(&case_id)
+                {
                     continue;
                 }
-                if has_accept.contains(&case_id) || as_of < alert_env.height.saturating_add(ALERT_EXPIRY_BLOCKS) {
+                if has_accept.contains(&case_id)
+                    || as_of < alert_env.height.saturating_add(ALERT_EXPIRY_BLOCKS)
+                {
                     return Err(format!(
                         "funding output still backs an active alert ({})",
                         crate::pre(&case_id, 8)
@@ -628,7 +631,8 @@ pub fn withdrawal_eligible_at(
                 if !relock::case_touches_bond_or_owner(sub, &anc_set, owner) {
                     continue;
                 }
-                let Some(alert_env) = sub.iter().find(|x| matches!(&x.msg, Msg::Alert { .. })) else {
+                let Some(alert_env) = sub.iter().find(|x| matches!(&x.msg, Msg::Alert { .. }))
+                else {
                     continue;
                 };
                 let Some(a) = decode_alert(alert_env, rpc) else {
@@ -638,7 +642,8 @@ pub fn withdrawal_eligible_at(
                     continue;
                 };
                 // Always pass full history (`upto`) so Replay sizes the review pool accurately.
-                let Some(rp) = Replay::build_core_with_relock(&upto, &a, &r, rpc, Some(chain)) else {
+                let Some(rp) = Replay::build_core_with_relock(&upto, &a, &r, rpc, Some(chain))
+                else {
                     continue;
                 };
 
@@ -663,21 +668,30 @@ pub fn withdrawal_eligible_at(
                         .or_else(|| {
                             t.raw_forfeits
                                 .iter()
-                                .find(|(_, s, _, _)| parse_op(s).is_some_and(|bop| anc_set.contains(&bop)))
+                                .find(|(_, s, _, _)| {
+                                    parse_op(s).is_some_and(|bop| anc_set.contains(&bop))
+                                })
                                 .map(|(w, _, _, _)| w.clone())
                         })
                 });
-                let case_owner = responder_sender.as_deref().or(arb_sender.as_deref()).or(owner);
+                let case_owner = responder_sender
+                    .as_deref()
+                    .or(arb_sender.as_deref())
+                    .or(owner);
                 let backed_by_unit = responder_sender.is_some() || arb_sender.is_some();
-                let entry_overturned = owner.is_some_and(|ow| {
-                    rp.overturned_voters().iter().any(|(_, w)| w == ow)
-                });
+                let entry_overturned =
+                    owner.is_some_and(|ow| rp.overturned_voters().iter().any(|(_, w)| w == ow));
                 if !backed_by_unit && !entry_overturned {
                     continue;
                 }
 
-                let Some(close_h) = relock::case_close_height_with_replay(sub, &a, &r, &rp, rpc, as_of) else {
-                    return Err(format!("case {} backed by bond is not closed", crate::pre(c, 8)));
+                let Some(close_h) =
+                    relock::case_close_height_with_replay(sub, &a, &r, &rp, rpc, as_of)
+                else {
+                    return Err(format!(
+                        "case {} backed by bond is not closed",
+                        crate::pre(c, 8)
+                    ));
                 };
                 if backed_by_unit && as_of <= close_h.saturating_add(hold) {
                     return Err(format!(
@@ -688,8 +702,8 @@ pub fn withdrawal_eligible_at(
                 }
                 let review_st = rp.review_state(&a, rpc);
                 let review_active = matches!(review_st, arb::ReviewState::Pending(_));
-                let review_unsettled =
-                    review_active || (rp.final_ruling().is_some() && rp.review_draw(&a, rpc).is_none());
+                let review_unsettled = review_active
+                    || (rp.final_ruling().is_some() && rp.review_draw(&a, rpc).is_none());
                 if review_unsettled {
                     return Err(format!(
                         "case {}: a review is open or its draw is unsettled; withdraw after it ends",
@@ -735,8 +749,8 @@ fn verify_withdrawal_auth(
     let Some(sig_hex) = auth_sig else {
         return Err("withdrawal request sender not authorized for output".into());
     };
-    let sig_bytes = hex::decode(sig_hex.trim())
-        .map_err(|_| "invalid withdrawal auth_sig hex".to_string())?;
+    let sig_bytes =
+        hex::decode(sig_hex.trim()).map_err(|_| "invalid withdrawal auth_sig hex".to_string())?;
     let secp = Secp256k1::verification_only();
 
     // 1. Custom 64-byte Schnorr signature over withdraw_auth_digest(op, txid) by cold or scoped key.
@@ -839,7 +853,10 @@ pub(crate) fn validate_anchored_withdrawal_request(
 
     if let Some(seed) = seed_opt.as_ref() {
         if !desc_matches_historical(&seed.desc, desc) {
-            return Err((Some(op), "withdrawal descriptor mismatches historical record".into()));
+            return Err((
+                Some(op),
+                "withdrawal descriptor mismatches historical record".into(),
+            ));
         }
     }
 
@@ -854,7 +871,10 @@ pub(crate) fn validate_anchored_withdrawal_request(
         return Err((Some(op), "invalid withdrawal descriptor tree".into()));
     };
     if tree.script_pubkey() != op_spk {
-        return Err((Some(op), "on-chain scriptPubKey mismatches withdrawal descriptor".into()));
+        return Err((
+            Some(op),
+            "on-chain scriptPubKey mismatches withdrawal descriptor".into(),
+        ));
     }
 
     let owner_opt = seed_opt.as_ref().and_then(|s| s.owner.as_deref());
@@ -947,7 +967,9 @@ pub fn verify_withdrawal_cosign(
                 .rejected_requests
                 .get(&op)
                 .and_then(|v| v.last().cloned())
-                .unwrap_or_else(|| "no valid anchored WithdrawalRequest found for (op, txid)".into())
+                .unwrap_or_else(|| {
+                    "no valid anchored WithdrawalRequest found for (op, txid)".into()
+                })
         })?;
 
     let Msg::WithdrawalRequest { kind, desc, .. } = &req_env.msg else {
@@ -963,8 +985,9 @@ pub fn verify_withdrawal_cosign(
         Some(prev.owner.clone())
     } else {
         match kind {
-            WithdrawKind::Bond => find_seed_bond_info(hist, &op, &case_oracles, default_oracle)
-                .and_then(|s| s.owner),
+            WithdrawKind::Bond => {
+                find_seed_bond_info(hist, &op, &case_oracles, default_oracle).and_then(|s| s.owner)
+            }
             WithdrawKind::Funding => find_funding_info(hist, &op).map(|(ow, _)| ow),
         }
     };
@@ -1116,13 +1139,18 @@ mod tests {
             let psbt = build_withdrawal_psbt(kind, &desc, op, val, tx, Some(osig)).unwrap();
             assert!(!psbt.inputs[0].tap_key_origins.is_empty());
             assert_eq!(psbt.inputs[0].tap_scripts.len(), 1);
-            assert!(extract_cold_sig_from_psbt(&psbt, kind, &desc).unwrap().is_none());
+            assert!(extract_cold_sig_from_psbt(&psbt, kind, &desc)
+                .unwrap()
+                .is_none());
 
             // Serialize -> parse base64, add cold signature with SIGHASH_ALL, finalize.
             let b64 = psbt_to_base64(&psbt);
             let mut psbt2 = psbt_from_base64(&b64).unwrap();
-            sign_psbt_with_cold_key(&mut psbt2, kind, &desc, &cold_sk, TapSighashType::All).unwrap();
-            assert!(extract_cold_sig_from_psbt(&psbt2, kind, &desc).unwrap().is_some());
+            sign_psbt_with_cold_key(&mut psbt2, kind, &desc, &cold_sk, TapSighashType::All)
+                .unwrap();
+            assert!(extract_cold_sig_from_psbt(&psbt2, kind, &desc)
+                .unwrap()
+                .is_some());
 
             let finalized = finalize_withdrawal_psbt(&psbt2, kind, &desc).unwrap();
             assert_eq!(finalized.input[0].witness.len(), 4);
@@ -1173,7 +1201,21 @@ mod tests {
 
         // Non-All sighash refused
         let ok_tx = build_withdrawal_tx(op, 1_000_000, spk, 500).unwrap();
-        assert!(withdraw_tx_digest(WithdrawKind::Bond, &desc, 1_000_000, &ok_tx, TapSighashType::None).is_err());
-        assert!(withdraw_tx_digest(WithdrawKind::Bond, &desc, 1_000_000, &ok_tx, TapSighashType::SinglePlusAnyoneCanPay).is_err());
+        assert!(withdraw_tx_digest(
+            WithdrawKind::Bond,
+            &desc,
+            1_000_000,
+            &ok_tx,
+            TapSighashType::None
+        )
+        .is_err());
+        assert!(withdraw_tx_digest(
+            WithdrawKind::Bond,
+            &desc,
+            1_000_000,
+            &ok_tx,
+            TapSighashType::SinglePlusAnyoneCanPay
+        )
+        .is_err());
     }
 }

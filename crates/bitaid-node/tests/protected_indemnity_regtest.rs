@@ -17,13 +17,15 @@ use bitaid_core::indemnity::{
     LifeClaimDecision, PanelAuthorization, ResponderCoverPot, BTC,
 };
 use bitaid_core::oracle::{random_scalar, Oracle};
-use bitaid_core::outputs::{bond, buffer, buffer_leaf, bond_leaf, funding, funding_leaf, PROTECTED_COLD_DELAY};
+use bitaid_core::outputs::{
+    bond, bond_leaf, buffer, buffer_leaf, funding, funding_leaf, PROTECTED_COLD_DELAY,
+};
 use bitaid_core::payouts::caller_refund_spk;
 use bitaid_core::presign::event_id;
 use bitaid_core::protected::{
     attach_distribute_witness, attach_recovery_witness, build_cold_recovery_tx,
-    build_distribution_child, build_parent_tx, child_sighash,
-    verify_child_before_parent_release, ProtectedTemplate,
+    build_distribution_child, build_parent_tx, child_sighash, verify_child_before_parent_release,
+    ProtectedTemplate,
 };
 use bitaid_core::scripts::KeyPolicy;
 use bitaid_core::txbuild;
@@ -281,24 +283,22 @@ fn t01_protected_payout_end_to_end() {
         },
     );
     let alert_env = wire::verify(&alert_raw).unwrap();
-    let alerted =
-        Alerted::check(&alert_env.sender, &alert_env.msg, |op| rt.rpc.output(op), &oracle_id)
-            .unwrap();
+    let alerted = Alerted::check(
+        &alert_env.sender,
+        &alert_env.msg,
+        |op| rt.rpc.output(op),
+        &oracle_id,
+    )
+    .unwrap();
 
     let nonces = Pot::ALL.map(|p| oracle_obj.announce(&event_id(&cid_bytes, p)));
-    let nonce_hex: Vec<String> = nonces
-        .iter()
-        .map(|p| hex::encode(p.serialize()))
-        .collect();
+    let nonce_hex: Vec<String> = nonces.iter().map(|p| hex::encode(p.serialize())).collect();
     let seats: Vec<String> = r_ids.iter().map(h32).collect();
     let musig_keys: Vec<String> = r_musigs
         .iter()
         .map(|k| hex::encode(k.public_key().serialize()))
         .collect();
-    let payout_spks: Vec<String> = r_ids
-        .iter()
-        .map(|k| p2tr_spk(k).to_hex_string())
-        .collect();
+    let payout_spks: Vec<String> = r_ids.iter().map(|k| p2tr_spk(k).to_hex_string()).collect();
     let arch_hex: Vec<String> = archs.iter().map(h32).collect();
 
     let roster_prelim = Msg::Roster {
@@ -352,17 +352,39 @@ fn t01_protected_payout_end_to_end() {
         ftree.scripts[funding_leaf::ACCEPT].to_bytes(),
         ftree.control(funding_leaf::ACCEPT).serialize(),
     ]);
-    rt.rpc.package(&inc_signed).expect("broadcast 6-signer incident tx");
+    rt.rpc
+        .package(&inc_signed)
+        .expect("broadcast 6-signer incident tx");
     let h_inc = rt.mine(1);
 
     // Panel verdict: seat 0 Intervention (Q4), seat 1 Documentation, seats 2..4 Present.
     let verdict = Ballot {
         acts: vec![
-            Act { seat: 0, class: Class::Intervention, footage: None },
-            Act { seat: 1, class: Class::Documentation, footage: None },
-            Act { seat: 2, class: Class::Present, footage: None },
-            Act { seat: 3, class: Class::Present, footage: None },
-            Act { seat: 4, class: Class::Present, footage: None },
+            Act {
+                seat: 0,
+                class: Class::Intervention,
+                footage: None,
+            },
+            Act {
+                seat: 1,
+                class: Class::Documentation,
+                footage: None,
+            },
+            Act {
+                seat: 2,
+                class: Class::Present,
+                footage: None,
+            },
+            Act {
+                seat: 3,
+                class: Class::Present,
+                footage: None,
+            },
+            Act {
+                seat: 4,
+                class: Class::Present,
+                footage: None,
+            },
         ],
         outcome_achieved: true,
         misuse: false,
@@ -371,9 +393,7 @@ fn t01_protected_payout_end_to_end() {
         package_ballots: vec![],
         disputed_items: vec![],
     };
-    let Decision::Settled(ends) =
-        decide_panel_with_seed(5, pots, &tmpl, &verdict, None)
-    else {
+    let Decision::Settled(ends) = decide_panel_with_seed(5, pots, &tmpl, &verdict, None) else {
         panic!("expected protected settlement");
     };
     assert_eq!(ends[0].kind, EndingKind::ToCaller);
@@ -384,43 +404,54 @@ fn t01_protected_payout_end_to_end() {
     let exact = exact_panel_outputs(5, pots, &tmpl, &parties, &verdict).unwrap();
     let xpub = bitcoin::bip32::Xpub::from_str(&tmpl.refund_xpub).unwrap();
     let caller_ref = caller_refund_spk(&xpub, &cid_bytes);
-    assert_eq!(exact.reward, vec![(30_000, p2tr_spk(&r_ids[1])), (70_000, caller_ref.clone())]);
-    assert_eq!(exact.bounty, vec![(60_000, p2tr_spk(&r_ids[1])), (140_000, caller_ref.clone())]);
+    assert_eq!(
+        exact.reward,
+        vec![(30_000, p2tr_spk(&r_ids[1])), (70_000, caller_ref.clone())]
+    );
+    assert_eq!(
+        exact.bounty,
+        vec![(60_000, p2tr_spk(&r_ids[1])), (140_000, caller_ref.clone())]
+    );
 
     // Build and SIGN the distribution children FIRST (oracle checks each child before releasing parent attestation).
     let sorted_archs = sorted_archivist_pairs(&archs);
-    let sign_and_gate_child = |pot_val: u64, parent_txid: bitcoin::Txid, outs: &[(u64, ScriptBuf)]| {
-        let mut child = build_distribution_child(parent_txid, pot_val, outs).unwrap();
-        let digest = child_sighash(&tpl, &child, pot_val);
-        let osig = schnorr_sign(&oracle_kp, &digest);
-        // 2 of 3 archivists (sorted indices 0 and 2)
-        let asig0 = schnorr_sign(sorted_archs[0], &digest);
-        let asig2 = schnorr_sign(sorted_archs[2], &digest);
-        attach_distribute_witness(&tpl, &mut child, osig, &[Some(asig0), None, Some(asig2)])
-            .unwrap();
-        // Gate rejects un-replicated package, passes once replicated with 65,535 delay
-        assert!(verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            pot_val,
-            &child,
-            false,
-            PROTECTED_COLD_DELAY
-        )
-        .is_err());
-        verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            pot_val,
-            &child,
-            true,
-            PROTECTED_COLD_DELAY,
-        )
-        .expect("verified replicated child passes oracle release gate");
-        child
-    };
+    let sign_and_gate_child =
+        |pot_val: u64, parent_txid: bitcoin::Txid, outs: &[(u64, ScriptBuf)]| {
+            let mut child = build_distribution_child(parent_txid, pot_val, outs).unwrap();
+            let digest = child_sighash(&tpl, &child, pot_val);
+            let osig = schnorr_sign(&oracle_kp, &digest);
+            // 2 of 3 archivists (sorted indices 0 and 2)
+            let asig0 = schnorr_sign(sorted_archs[0], &digest);
+            let asig2 = schnorr_sign(sorted_archs[2], &digest);
+            attach_distribute_witness(&tpl, &mut child, osig, &[Some(asig0), None, Some(asig2)])
+                .unwrap();
+            // Gate rejects un-replicated package, passes once replicated with 65,535 delay
+            assert!(verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                pot_val,
+                &child,
+                false,
+                PROTECTED_COLD_DELAY
+            )
+            .is_err());
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                pot_val,
+                &child,
+                true,
+                PROTECTED_COLD_DELAY,
+            )
+            .expect("verified replicated child passes oracle release gate");
+            child
+        };
 
-    let dep_parent_id = set.find(Pot::Deposit, "returned").unwrap().tx.compute_txid();
+    let dep_parent_id = set
+        .find(Pot::Deposit, "returned")
+        .unwrap()
+        .tx
+        .compute_txid();
     let rew_parent_id = set
         .find(Pot::Reward, "protected distribution")
         .unwrap()
@@ -466,8 +497,12 @@ fn t01_protected_payout_end_to_end() {
 
     // Stage 1: Relay parent transactions and wait for parent confirmation (B.1 relay rule).
     rt.rpc.package(&dep_tx).expect("deposit returned parent");
-    rt.rpc.package(&rew_parent).expect("reward protected parent");
-    rt.rpc.package(&bou_parent).expect("bounty protected parent");
+    rt.rpc
+        .package(&rew_parent)
+        .expect("reward protected parent");
+    rt.rpc
+        .package(&bou_parent)
+        .expect("bounty protected parent");
     rt.mine(1);
 
     // Stage 2: Relay distribution children, each with its own independent P2A fee child.
@@ -481,7 +516,10 @@ fn t01_protected_payout_end_to_end() {
     assert_eq!(rt.rpc.paid_to(&bou_cid, &p2tr_spk(&r_ids[1])), 60_000);
     assert_eq!(rt.rpc.paid_to(&rew_cid, &caller_ref), 70_000);
     assert_eq!(rt.rpc.paid_to(&bou_cid, &caller_ref), 140_000);
-    assert_eq!(rt.rpc.paid_to(&dep_parent_id.to_string(), &caller_ref), 50_000);
+    assert_eq!(
+        rt.rpc.paid_to(&dep_parent_id.to_string(), &caller_ref),
+        50_000
+    );
     assert_eq!(rt.rpc.paid_to(&rew_cid, &p2tr_spk(&r_ids[0])), 0);
     assert_eq!(rt.rpc.paid_to(&bou_cid, &p2tr_spk(&r_ids[0])), 0);
 
@@ -545,8 +583,15 @@ fn t02_lost_parent_sig_never_times_out_protected_output() {
 
     // 1. Standard 65,535-block protected template: withholding oracle parent release when child is
     // unreplicated leaves parent unbroadcast, and once confirmed, the protected output NEVER times out early.
-    let tpl_prod = ProtectedTemplate::new(arch_pol.clone(), xo(&oracle_kp), xo(&source_cold)).unwrap();
-    let src_tree = buffer(&secp, &xo(&source_sc), &xo(&source_cold), &xo(&oracle_kp), rt.rpc.height() + 5_000);
+    let tpl_prod =
+        ProtectedTemplate::new(arch_pol.clone(), xo(&oracle_kp), xo(&source_cold)).unwrap();
+    let src_tree = buffer(
+        &secp,
+        &xo(&source_sc),
+        &xo(&source_cold),
+        &xo(&oracle_kp),
+        rt.rpc.height() + 5_000,
+    );
     let src_op = rt.rpc.fund(&src_tree.script_pubkey(), 200_000).unwrap();
     rt.mine(1);
 
@@ -559,13 +604,19 @@ fn t02_lost_parent_sig_never_times_out_protected_output() {
     )
     .unwrap();
     let ptxid = parent.compute_txid();
-    let mut child = build_distribution_child(ptxid, prot_val, &[(200_000, p2tr_spk(&payee))]).unwrap();
+    let mut child =
+        build_distribution_child(ptxid, prot_val, &[(200_000, p2tr_spk(&payee))]).unwrap();
     let cdig = child_sighash(&tpl_prod, &child, prot_val);
     let osig_child = schnorr_sign(&oracle_kp, &cdig);
     let asig0 = schnorr_sign(sorted_archs[0], &cdig);
     let asig1 = schnorr_sign(sorted_archs[1], &cdig);
-    attach_distribute_witness(&tpl_prod, &mut child, osig_child, &[Some(asig0), Some(asig1), None])
-        .unwrap();
+    attach_distribute_witness(
+        &tpl_prod,
+        &mut child,
+        osig_child,
+        &[Some(asig0), Some(asig1), None],
+    )
+    .unwrap();
 
     // Simulate lost/unreplicated child check -> oracle refuses to sign parent!
     assert!(verify_child_before_parent_release(
@@ -577,7 +628,10 @@ fn t02_lost_parent_sig_never_times_out_protected_output() {
         PROTECTED_COLD_DELAY
     )
     .is_err());
-    assert!(rt.rpc.confirmed_utxo(&src_op).is_some(), "source remains intact while parent is unsigned");
+    assert!(
+        rt.rpc.confirmed_utxo(&src_op).is_some(),
+        "source remains intact while parent is unsigned"
+    );
 
     // Now replicate & release parent onto chain -> protected output must NOT time out before 65,535 blocks.
     verify_child_before_parent_release(
@@ -609,12 +663,21 @@ fn t02_lost_parent_sig_never_times_out_protected_output() {
         build_cold_recovery_tx(&tpl_prod, ptxid, prot_val, &p2tr_spk(&source_cold));
     attach_recovery_witness(&tpl_prod, &mut early_rec, schnorr_sign(&source_cold, &rdig));
     let err = rt.rpc.package(&early_rec).unwrap_err();
-    assert!(err.contains("non-BIP68-final") || err.contains("bad-txns-nonfinal") || !err.is_empty(), "unexpected: {err}");
+    assert!(
+        err.contains("non-BIP68-final") || err.contains("bad-txns-nonfinal") || !err.is_empty(),
+        "unexpected: {err}"
+    );
 
     // Distribution child spends it cleanly anytime once parent confirmed!
-    rt.rpc.package(&child).expect("distribution child spends protected output");
+    rt.rpc
+        .package(&child)
+        .expect("distribution child spends protected output");
     rt.mine(1);
-    assert_eq!(rt.rpc.paid_to(&child.compute_txid().to_string(), &p2tr_spk(&payee)), 200_000);
+    assert_eq!(
+        rt.rpc
+            .paid_to(&child.compute_txid().to_string(), &p2tr_spk(&payee)),
+        200_000
+    );
 
     // 2. Exact BIP68 boundary check on regtest with cold_delay = 10 blocks:
     // +9 blocks fails non-BIP68-final; +10 blocks confirms recovery to cold key!
@@ -635,12 +698,18 @@ fn t02_lost_parent_sig_never_times_out_protected_output() {
     attach_recovery_witness(&tpl_10, &mut rec_10, schnorr_sign(&source_cold, &rdig_10));
 
     rt.mine(8); // total 9 confirmations (< 10)
-    assert!(rt.rpc.package(&rec_10).is_err(), "9 confirmations must fail BIP68 delay=10");
+    assert!(
+        rt.rpc.package(&rec_10).is_err(),
+        "9 confirmations must fail BIP68 delay=10"
+    );
     rt.mine(1); // total 10 confirmations (== 10)
-    rt.rpc.package(&rec_10).expect("10 confirmations meets BIP68 delay=10");
+    rt.rpc
+        .package(&rec_10)
+        .expect("10 confirmations meets BIP68 delay=10");
     rt.mine(1);
     assert_eq!(
-        rt.rpc.paid_to(&rec_10.compute_txid().to_string(), &p2tr_spk(&source_cold)),
+        rt.rpc
+            .paid_to(&rec_10.compute_txid().to_string(), &p2tr_spk(&source_cold)),
         150_000
     );
 }
@@ -658,7 +727,10 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
     let (lost_payee, victim1, victim2, ben_kp) = (kp(80), kp(81), kp(82), kp(83));
 
     // 1. Property median (4 integer estimates -> floored midpoint) + injury policy gate + shortfall report.
-    assert_eq!(property_median(&[40_000, 50_001, 60_000, 120_000]).unwrap(), 55_000);
+    assert_eq!(
+        property_median(&[40_000, 50_001, 60_000, 120_000]).unwrap(),
+        55_000
+    );
     assert!(assess_injury(InjuryClass::TemporaryIncapacity, None, 0).is_err());
     assert_eq!(assess_injury(InjuryClass::Minor, None, 0).unwrap(), BTC / 5);
 
@@ -701,7 +773,13 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
     let tip = rt.rpc.height();
     let fb = tip + 15_000;
     let buf_tree = buffer(&secp, &xo(&client_sc), &xo(&insurer), &xo(&oracle), fb);
-    let bond_tree = bond(&secp, &xo(&responder_sc), &xo(&responder_cold), &xo(&oracle), fb);
+    let bond_tree = bond(
+        &secp,
+        &xo(&responder_sc),
+        &xo(&responder_cold),
+        &xo(&oracle),
+        fb,
+    );
     let buf_op = rt.rpc.fund(&buf_tree.script_pubkey(), 250_000).unwrap();
     let bond_op = rt.rpc.fund(&bond_tree.script_pubkey(), 200_000).unwrap();
     rt.mine(1);
@@ -752,7 +830,10 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
     let mut buf_child = build_distribution_child(
         buf_parent.compute_txid(),
         buf_prot,
-        &[(80_000, p2tr_spk(&lost_payee)), (70_000, p2tr_spk(&victim1))],
+        &[
+            (80_000, p2tr_spk(&lost_payee)),
+            (70_000, p2tr_spk(&victim1)),
+        ],
     )
     .unwrap();
     let bc_dig = child_sighash(&tpl_buf, &buf_child, buf_prot);
@@ -760,10 +841,22 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
         &tpl_buf,
         &mut buf_child,
         schnorr_sign(&oracle, &bc_dig),
-        &[Some(schnorr_sign(sorted_archs[0], &bc_dig)), Some(schnorr_sign(sorted_archs[1], &bc_dig)), None],
+        &[
+            Some(schnorr_sign(sorted_archs[0], &bc_dig)),
+            Some(schnorr_sign(sorted_archs[1], &bc_dig)),
+            None,
+        ],
     )
     .unwrap();
-    verify_child_before_parent_release(&tpl_buf, buf_parent.compute_txid(), buf_prot, &buf_child, true, PROTECTED_COLD_DELAY).unwrap();
+    verify_child_before_parent_release(
+        &tpl_buf,
+        buf_parent.compute_txid(),
+        buf_prot,
+        &buf_child,
+        true,
+        PROTECTED_COLD_DELAY,
+    )
+    .unwrap();
     let bp_dig = txbuild::scriptspend_digest(
         &buf_parent,
         0,
@@ -778,7 +871,8 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
     ]);
 
     // Execute bond draw (200_000 protected) -> child pays remaining 20_000 to victim1 + 180_000 to victim2.
-    let tpl_bond = ProtectedTemplate::new(arch_pol.clone(), xo(&oracle), xo(&responder_cold)).unwrap();
+    let tpl_bond =
+        ProtectedTemplate::new(arch_pol.clone(), xo(&oracle), xo(&responder_cold)).unwrap();
     let (mut bond_parent, bond_prot) = build_parent_tx(
         bond_op,
         200_000,
@@ -798,10 +892,22 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
         &tpl_bond,
         &mut bond_child,
         schnorr_sign(&oracle, &bdc_dig),
-        &[None, Some(schnorr_sign(sorted_archs[1], &bdc_dig)), Some(schnorr_sign(sorted_archs[2], &bdc_dig))],
+        &[
+            None,
+            Some(schnorr_sign(sorted_archs[1], &bdc_dig)),
+            Some(schnorr_sign(sorted_archs[2], &bdc_dig)),
+        ],
     )
     .unwrap();
-    verify_child_before_parent_release(&tpl_bond, bond_parent.compute_txid(), bond_prot, &bond_child, true, PROTECTED_COLD_DELAY).unwrap();
+    verify_child_before_parent_release(
+        &tpl_bond,
+        bond_parent.compute_txid(),
+        bond_prot,
+        &bond_child,
+        true,
+        PROTECTED_COLD_DELAY,
+    )
+    .unwrap();
     let bdp_dig = txbuild::scriptspend_digest(
         &bond_parent,
         0,
@@ -825,7 +931,10 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
     let buf_p_id = buf_parent.compute_txid().to_string();
     let buf_c_id = buf_child.compute_txid().to_string();
     let bnd_c_id = bond_child.compute_txid().to_string();
-    assert_eq!(rt.rpc.paid_to(&buf_p_id, &buf_tree.script_pubkey()), 100_000);
+    assert_eq!(
+        rt.rpc.paid_to(&buf_p_id, &buf_tree.script_pubkey()),
+        100_000
+    );
     assert_eq!(rt.rpc.paid_to(&buf_c_id, &p2tr_spk(&lost_payee)), 80_000);
     assert_eq!(
         rt.rpc.paid_to(&buf_c_id, &p2tr_spk(&victim1))
@@ -850,7 +959,10 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
         expiry_height: life_h + 1,
     };
     rt.mine(5); // Policy has now expired, yet timely claim survives!
-    let LifeClaimDecision::PayBeneficiary { amount, beneficiary_spk } = evaluate_life_claim(
+    let LifeClaimDecision::PayBeneficiary {
+        amount,
+        beneficiary_spk,
+    } = evaluate_life_claim(
         &pot,
         "spouse",
         life_h,
@@ -863,7 +975,8 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
         &[600_000, 600_000, 600_000],
         10_000,
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected life claim payout");
     };
     let mut life_tx = txbuild::payout(life_op, &[(amount, beneficiary_spk)]);
@@ -877,12 +990,20 @@ fn t03_indemnity_cover_then_bond_with_shortfall_and_cover_pots() {
         &life_tpl,
         &mut life_tx,
         schnorr_sign(&oracle, &ld),
-        &[Some(schnorr_sign(sorted_archs[0], &ld)), Some(schnorr_sign(sorted_archs[1], &ld)), None],
+        &[
+            Some(schnorr_sign(sorted_archs[0], &ld)),
+            Some(schnorr_sign(sorted_archs[1], &ld)),
+            None,
+        ],
     )
     .unwrap();
     rt.rpc.package(&life_tx).expect("relay life cover payout");
     rt.mine(1);
-    assert_eq!(rt.rpc.paid_to(&life_tx.compute_txid().to_string(), &p2tr_spk(&ben_kp)), 300_000);
+    assert_eq!(
+        rt.rpc
+            .paid_to(&life_tx.compute_txid().to_string(), &p2tr_spk(&ben_kp)),
+        300_000
+    );
 }
 
 #[test]
@@ -921,7 +1042,9 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
         let _ = rt.rpc.call("createwallet", json!([wname]));
         let wrpc = Rpc::new(&rt.rpc_url, wname);
         for _ in 0..8 {
-            let addr = wrpc.wcall("getnewaddress", json!([])).expect("new wallet addr");
+            let addr = wrpc
+                .wcall("getnewaddress", json!([]))
+                .expect("new wallet addr");
             rt.rpc
                 .wcall("sendtoaddress", json!([addr.as_str().unwrap(), 1.0]))
                 .expect("fund role wallet");
@@ -996,7 +1119,14 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
         "core",
         "w",
         "",
-        &[s("--role"), s("core"), s("--name"), s("core"), s("--listen-gossip"), gossip_addr.clone()],
+        &[
+            s("--role"),
+            s("core"),
+            s("--name"),
+            s("core"),
+            s("--listen-gossip"),
+            gossip_addr.clone(),
+        ],
     ));
     let start_wait = Instant::now();
     loop {
@@ -1027,7 +1157,9 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
             s("300"),
         ];
         args.extend(pool_args.clone());
-        guard.children.push(spawn_logged(&format!("pool{i}"), "w", "", &args));
+        guard
+            .children
+            .push(spawn_logged(&format!("pool{i}"), "w", "", &args));
     }
 
     for (idx, adir) in arch_dirs.iter().enumerate() {
@@ -1046,7 +1178,9 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
             s("300"),
         ];
         args.extend(pool_args.clone());
-        guard.children.push(spawn_logged(&format!("arch{i}"), "w", "", &args));
+        guard
+            .children
+            .push(spawn_logged(&format!("arch{i}"), "w", "", &args));
     }
 
     let num_arbs = 5usize;
@@ -1066,7 +1200,9 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
             s("300"),
         ];
         args.extend(pool_args.clone());
-        guard.children.push(spawn_logged(&format!("arb{i}"), "w", &q4_spec, &args));
+        guard
+            .children
+            .push(spawn_logged(&format!("arb{i}"), "w", &q4_spec, &args));
     }
 
     let ready_deadline = Instant::now() + Duration::from_secs(90);
@@ -1144,7 +1280,6 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
     r1_args.extend(pool_args.clone());
     let mut r1 = spawn_logged("r1", "r1", "", &r1_args);
 
-
     std::thread::sleep(Duration::from_secs(2));
 
     let mut caller_args = vec![
@@ -1204,7 +1339,8 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
         eprintln!("=== caller.out ===\n{caller_out}");
         eprintln!("=== r3.out ===\n{r3_out}");
         eprintln!("=== r1.out ===\n{r1_out}");
-        eprintln!("=== r1.log ===\n{}", read_log("r1.log")); eprintln!("=== r3.log ===\n{}", read_log("r3.log"));
+        eprintln!("=== r1.log ===\n{}", read_log("r1.log"));
+        eprintln!("=== r3.log ===\n{}", read_log("r3.log"));
         for i in 1..=4 {
             eprintln!("=== pool{i}.log ===\n{}", read_log(&format!("pool{i}.log")));
         }
@@ -1238,7 +1374,9 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
         r3_out.contains("my shares arrived at my payout address") && r3_out.contains("0 sats"),
         "Q4 seat r3 should receive 0 sats:\n{r3_out}"
     );
-    if !r1_out.contains("270000 sats") { dump_diag(); }
+    if !r1_out.contains("270000 sats") {
+        dump_diag();
+    }
     assert!(
         r1_out.contains("my shares arrived at my payout address") && r1_out.contains("270000 sats"),
         "paid documenter r1 should receive exact 270000 sats:\n{r1_out}"
@@ -1294,8 +1432,14 @@ fn t04_live_m3_q4_protected_child_end_to_end() {
 
     let rew = rew_child.expect("persisted reward child");
     let bou = bou_child.expect("persisted bounty child");
-    assert!(rt.rpc.confirmations(&rew.compute_txid()) > 0, "reward child confirmed");
-    assert!(rt.rpc.confirmations(&bou.compute_txid()) > 0, "bounty child confirmed");
+    assert!(
+        rt.rpc.confirmations(&rew.compute_txid()) > 0,
+        "reward child confirmed"
+    );
+    assert!(
+        rt.rpc.confirmations(&bou.compute_txid()) > 0,
+        "bounty child confirmed"
+    );
 
     let rew_outs: Vec<(u64, ScriptBuf)> = rew
         .output

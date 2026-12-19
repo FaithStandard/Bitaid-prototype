@@ -22,7 +22,9 @@ use base64::Engine;
 use bitaid_core::hashes::tagged;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
-use bitcoin::secp256k1::{schnorr, Keypair, Message, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
+use bitcoin::secp256k1::{
+    schnorr, Keypair, Message, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey,
+};
 use bitcoin::sign_message::signed_msg_hash;
 use bitcoin::{Address, AddressType, CompressedPublicKey, Network, PublicKey as BtcPublicKey};
 use ciborium::Value as CborVal;
@@ -219,7 +221,11 @@ impl TwoFaKey {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_FIDO2_RP_ID);
-        if rp.len() > 128 || rp.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        if rp.len() > 128
+            || rp
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
             return None;
         }
         let rp = rp.to_string();
@@ -838,10 +844,7 @@ fn parse_btc_compact_sig(sig_str: &str) -> Option<(u8, RecoverableSignature)> {
     if t.is_empty() {
         return None;
     }
-    let bytes = B64_STD
-        .decode(t)
-        .ok()
-        .or_else(|| hex::decode(t).ok())?;
+    let bytes = B64_STD.decode(t).ok().or_else(|| hex::decode(t).ok())?;
     if bytes.len() != 65 {
         return None;
     }
@@ -880,8 +883,7 @@ pub fn verify_btc_message_sig(target: &BtcMessageTarget, text: &str, sig_b64: &s
             };
             match addr.address_type() {
                 Some(AddressType::P2pkh) => {
-                    header <= 34
-                        && Address::p2pkh(btc_pk, Network::Bitcoin).script_pubkey() == spk
+                    header <= 34 && Address::p2pkh(btc_pk, Network::Bitcoin).script_pubkey() == spk
                 }
                 Some(AddressType::P2wpkh) => {
                     compressed
@@ -1267,17 +1269,14 @@ pub fn verify_key_digest_for_msg(
         TwoFaKey::Fido2Es256 { .. } | TwoFaKey::Fido2Eddsa { .. } => {
             verify_fido2_assertion(key, digest, sig_str)
         }
-        TwoFaKey::BtcMessage { target, .. } => verify_btc_action_payload(target, msg, digest, sig_str),
+        TwoFaKey::BtcMessage { target, .. } => {
+            verify_btc_action_payload(target, msg, digest, sig_str)
+        }
     }
 }
 
 /// Verifies `Accept` 2FA signature in `case::check_roster` across all enrolled schemes.
-pub fn verify_accept_sig(
-    key: &TwoFaKey,
-    case_id: &str,
-    digest: &[u8; 32],
-    sig_str: &str,
-) -> bool {
+pub fn verify_accept_sig(key: &TwoFaKey, case_id: &str, digest: &[u8; 32], sig_str: &str) -> bool {
     match key {
         TwoFaKey::Bip340(pk) => verify_sig_with_pubkey(pk, digest, sig_str),
         TwoFaKey::Fido2Es256 { .. } | TwoFaKey::Fido2Eddsa { .. } => {
@@ -1432,7 +1431,11 @@ pub fn display_prompt_for_verdict(
 
 /// Finds a registered cold key (`W_op`) from anchored (timed) messages at or before `enrol_height`
 /// so a lost 2FA device can be recovered by `W_op`, while blocking post-enrolment `bond_cold` injection.
-fn pre_enrol_cold_key(hist: &[Envelope], identity: &str, enrol_height: u32) -> Option<XOnlyPublicKey> {
+fn pre_enrol_cold_key(
+    hist: &[Envelope],
+    identity: &str,
+    enrol_height: u32,
+) -> Option<XOnlyPublicKey> {
     let reg = crate::arb::registry_case();
     let mut best: Option<(u32, XOnlyPublicKey)> = None;
     for e in hist {
@@ -1440,7 +1443,9 @@ fn pre_enrol_cold_key(hist: &[Envelope], identity: &str, enrol_height: u32) -> O
             continue;
         }
         let cold_hex = match &e.msg {
-            Msg::SeatOffer { case_id, bond_cold, .. } if *case_id == reg => Some(bond_cold.as_str()),
+            Msg::SeatOffer {
+                case_id, bond_cold, ..
+            } if *case_id == reg => Some(bond_cold.as_str()),
             Msg::RelockRequest {
                 case_id, new_desc, ..
             } if *case_id == reg => Some(new_desc.cold_key.as_str()),
@@ -1557,7 +1562,11 @@ pub fn active_key_at(hist: &[Envelope], identity: &str, at_height: u32) -> Optio
                 if *enrol_height != cur.enrol_height {
                     continue;
                 }
-                let new_key_opt = match new_twofa_pubkey.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let new_key_opt = match new_twofa_pubkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(nk_raw) => {
                         let sc_str = new_scheme.as_deref().unwrap_or(cur.scheme.as_str());
                         let Some(nk) = TwoFaKey::from_wire(
@@ -1714,7 +1723,11 @@ pub fn verify_verdict_reveal_twofa(
     let TwoFaKey::BtcMessage { ref target, .. } = en.key else {
         return Ok(());
     };
-    let Some(sig_str) = twofa_sig.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(sig_str) = twofa_sig
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Err("missing btc-message 2FA signature on VerdictCommit".into());
     };
     let Some(digest) = action_digest(&commit_env.msg) else {
@@ -1807,7 +1820,12 @@ pub fn remove_digest_hex_wire(
         };
         Some(nk)
     };
-    hex::encode(remove_digest_key(&id_pk, &cur_key, new_opt.as_ref(), enrol_height))
+    hex::encode(remove_digest_key(
+        &id_pk,
+        &cur_key,
+        new_opt.as_ref(),
+        enrol_height,
+    ))
 }
 
 pub fn btc_enrol_text_wire(
@@ -2174,7 +2192,10 @@ mod tests {
             twofa_sig: None,
         };
         assert!(verify_envelope(&hist, &sign_env(&id, 10, seat_unsigned.clone()), 10).is_err());
-        let seat_good = attach_sig(seat_unsigned.clone(), sign_msg(&twofa, &seat_unsigned).unwrap());
+        let seat_good = attach_sig(
+            seat_unsigned.clone(),
+            sign_msg(&twofa, &seat_unsigned).unwrap(),
+        );
         assert!(verify_envelope(&hist, &sign_env(&id, 10, seat_good), 10).is_ok());
 
         let vc_unsigned = Msg::VerdictCommit {
@@ -2250,17 +2271,37 @@ mod tests {
 
         // Missing UP flag (0x00) MUST fail.
         let no_up = sign_fido2_es256_ctap(&p256_sk, "bitaid", &d_acc, 0x00);
-        assert!(verify_envelope(&hist, &sign_env(&id, 12, attach_sig(acc.clone(), no_up)), 12).is_err());
+        assert!(verify_envelope(
+            &hist,
+            &sign_env(&id, 12, attach_sig(acc.clone(), no_up)),
+            12
+        )
+        .is_err());
 
         // Wrong RP ID MUST fail.
         let wrong_rp = sign_fido2_es256_webauthn(&p256_sk, "evil.example", &d_acc, 0x01);
-        assert!(verify_envelope(&hist, &sign_env(&id, 12, attach_sig(acc.clone(), wrong_rp)), 12).is_err());
+        assert!(verify_envelope(
+            &hist,
+            &sign_env(&id, 12, attach_sig(acc.clone(), wrong_rp)),
+            12
+        )
+        .is_err());
 
         // Valid WebAuthn and direct CTAP2 assertions MUST pass.
         let ok_web = sign_fido2_es256_webauthn(&p256_sk, "bitaid", &d_acc, 0x05);
-        assert!(verify_envelope(&hist, &sign_env(&id, 12, attach_sig(acc.clone(), ok_web)), 12).is_ok());
+        assert!(verify_envelope(
+            &hist,
+            &sign_env(&id, 12, attach_sig(acc.clone(), ok_web)),
+            12
+        )
+        .is_ok());
         let ok_ctap = sign_fido2_es256_ctap(&p256_sk, "bitaid", &d_acc, 0x01);
-        assert!(verify_envelope(&hist, &sign_env(&id, 12, attach_sig(acc.clone(), ok_ctap)), 12).is_ok());
+        assert!(verify_envelope(
+            &hist,
+            &sign_env(&id, 12, attach_sig(acc.clone(), ok_ctap)),
+            12
+        )
+        .is_ok());
 
         // --- Fixture B: replace via cold key W_op into fido2-eddsa ---
         let ed_sk = EdSigningKey::from_bytes(&[9u8; 32]);
@@ -2298,9 +2339,19 @@ mod tests {
         );
 
         let ed_no_up = sign_fido2_eddsa_ctap(&ed_sk, "bitaid", &d_acc, 0x00);
-        assert!(verify_envelope(&hist, &sign_env(&id, 21, attach_sig(acc.clone(), ed_no_up)), 21).is_err());
+        assert!(verify_envelope(
+            &hist,
+            &sign_env(&id, 21, attach_sig(acc.clone(), ed_no_up)),
+            21
+        )
+        .is_err());
         let ed_wrong_rp = sign_fido2_eddsa_webauthn(&ed_sk, "other", &d_acc, 0x01);
-        assert!(verify_envelope(&hist, &sign_env(&id, 21, attach_sig(acc.clone(), ed_wrong_rp)), 21).is_err());
+        assert!(verify_envelope(
+            &hist,
+            &sign_env(&id, 21, attach_sig(acc.clone(), ed_wrong_rp)),
+            21
+        )
+        .is_err());
         let ed_ok = sign_fido2_eddsa_webauthn(&ed_sk, "bitaid", &d_acc, 0x01);
         assert!(verify_envelope(&hist, &sign_env(&id, 21, attach_sig(acc, ed_ok)), 21).is_ok());
     }
@@ -2372,7 +2423,12 @@ mod tests {
             sig: acc_sig,
         })
         .unwrap();
-        assert!(verify_envelope(&hist, &sign_env(&id, 10, attach_sig(acc.clone(), ok_payload)), 10).is_ok());
+        assert!(verify_envelope(
+            &hist,
+            &sign_env(&id, 10, attach_sig(acc.clone(), ok_payload)),
+            10
+        )
+        .is_ok());
 
         // Tampered digest in signed text fails even with valid HWW signature over wrong text.
         let mut wrong_d = d_acc;
@@ -2383,7 +2439,9 @@ mod tests {
             sig: sign_btc_message(&hww_sk, &acc_text, BtcMsgAddrKind::P2wpkh),
         })
         .unwrap();
-        assert!(verify_envelope(&hist, &sign_env(&id, 10, attach_sig(acc, bad_payload)), 10).is_err());
+        assert!(
+            verify_envelope(&hist, &sign_env(&id, 10, attach_sig(acc, bad_payload)), 10).is_err()
+        );
 
         // Blind VerdictCommit + reveal-time ballot-words verification.
         let ballot = Ballot {

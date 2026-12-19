@@ -92,7 +92,10 @@ impl SceneCall {
 
     /// Safety-critical calls delivered ahead of normal traffic (§5.2).
     pub fn is_priority(self) -> bool {
-        matches!(self, Self::Hold | Self::Challenge | Self::Shots | Self::Bang | Self::Taser)
+        matches!(
+            self,
+            Self::Hold | Self::Challenge | Self::Shots | Self::Bang | Self::Taser
+        )
     }
 }
 
@@ -229,7 +232,8 @@ impl UnitMemberRegistry {
             if let Some(list) = self.by_seat.get_mut(&prev) {
                 list.retain(|r| r.member_device_key != member_device_key);
             }
-            self.conflicted_devices.insert(member_device_key.to_string());
+            self.conflicted_devices
+                .insert(member_device_key.to_string());
             return RegisterMemberResult::SeatConflict;
         }
         let list = self.by_seat.entry(seat_key.to_string()).or_default();
@@ -329,8 +333,8 @@ impl SenderBucket {
             return false;
         }
         let elapsed = now_ts.saturating_sub(self.last_ts) as f64;
-        self.tokens = (self.tokens + elapsed / COORD_MIN_INTERVAL_SECS as f64)
-            .min(COORD_BURST as f64);
+        self.tokens =
+            (self.tokens + elapsed / COORD_MIN_INTERVAL_SECS as f64).min(COORD_BURST as f64);
         self.last_ts = now_ts;
         if self.tokens < 1.0 {
             return false;
@@ -534,8 +538,16 @@ pub fn verify_position_track(
         let (a, b) = (win[0], win[1]);
         let dt = b.at_secs.saturating_sub(a.at_secs).max(1) as f64;
         let dist = haversine_m(a.lat, a.lon, b.lat, b.lon);
-        let acc_a = if a.accuracy_m.is_finite() { a.accuracy_m.clamp(0.0, MAX_POS_ACCURACY_M) } else { MAX_POS_ACCURACY_M };
-        let acc_b = if b.accuracy_m.is_finite() { b.accuracy_m.clamp(0.0, MAX_POS_ACCURACY_M) } else { MAX_POS_ACCURACY_M };
+        let acc_a = if a.accuracy_m.is_finite() {
+            a.accuracy_m.clamp(0.0, MAX_POS_ACCURACY_M)
+        } else {
+            MAX_POS_ACCURACY_M
+        };
+        let acc_b = if b.accuracy_m.is_finite() {
+            b.accuracy_m.clamp(0.0, MAX_POS_ACCURACY_M)
+        } else {
+            MAX_POS_ACCURACY_M
+        };
         let tol = (acc_a + acc_b) as f64 + 25.0;
         let net_dist = (dist - tol).max(0.0);
         let speed = net_dist / dt;
@@ -766,7 +778,13 @@ mod tests {
         // Register up to 8 members for seat1; 9th rejected
         for i in 0..MAX_UNIT_MEMBERS_PER_SEAT {
             assert_eq!(
-                reg.register("seat1", &format!("dev{i}"), &format!("note{i}"), "drone", 10 + i as u64),
+                reg.register(
+                    "seat1",
+                    &format!("dev{i}"),
+                    &format!("note{i}"),
+                    "drone",
+                    10 + i as u64
+                ),
                 RegisterMemberResult::Registered
             );
         }
@@ -840,8 +858,18 @@ mod tests {
         let alert = (13.6920, -89.2170);
         // Walking responder moving ~40 m closer in 25 s (~1.6 m/s <= 2.5 m/s) -> EnRouteOrPresent
         let walk_ok = vec![
-            SignedPos { lat: 13.6960, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
-            SignedPos { lat: 13.6956, lon: -89.2170, accuracy_m: 10.0, at_secs: 1025 },
+            SignedPos {
+                lat: 13.6960,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1000,
+            },
+            SignedPos {
+                lat: 13.6956,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1025,
+            },
         ];
         assert_eq!(
             verify_position_track(TravelMode::Walk, alert.0, alert.1, &walk_ok),
@@ -850,8 +878,18 @@ mod tests {
 
         // Spoofed walker teleporting 300 m in 10 s (~25 m/s > 2.5 m/s) -> FalseLocation (Q5)
         let walk_spoof = vec![
-            SignedPos { lat: 13.6960, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
-            SignedPos { lat: 13.6933, lon: -89.2170, accuracy_m: 10.0, at_secs: 1010 },
+            SignedPos {
+                lat: 13.6960,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1000,
+            },
+            SignedPos {
+                lat: 13.6933,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1010,
+            },
         ];
         assert!(matches!(
             verify_position_track(TravelMode::Walk, alert.0, alert.1, &walk_spoof),
@@ -866,8 +904,18 @@ mod tests {
 
         // Stationary couch-sitter 500 m away -> NotMoving
         let couch = vec![
-            SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
-            SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1040 },
+            SignedPos {
+                lat: 13.6965,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1000,
+            },
+            SignedPos {
+                lat: 13.6965,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1040,
+            },
         ];
         assert_eq!(
             verify_position_track(TravelMode::Walk, alert.0, alert.1, &couch),
@@ -889,7 +937,12 @@ mod tests {
         rt.seed_accept("seat_bad_acc", TravelMode::Walk, None);
         assert!(!rt.record_position(
             "seat_bad_acc",
-            SignedPos { lat: alert.0, lon: alert.1, accuracy_m: 1_000_000.0, at_secs: 1000 },
+            SignedPos {
+                lat: alert.0,
+                lon: alert.1,
+                accuracy_m: 1_000_000.0,
+                at_secs: 1000
+            },
             1000,
             alert.0,
             alert.1,
@@ -899,7 +952,12 @@ mod tests {
         rt.seed_accept("seat_skew", TravelMode::Walk, None);
         assert!(!rt.record_position(
             "seat_skew",
-            SignedPos { lat: alert.0, lon: alert.1, accuracy_m: 10.0, at_secs: 1500 },
+            SignedPos {
+                lat: alert.0,
+                lon: alert.1,
+                accuracy_m: 10.0,
+                at_secs: 1500
+            },
             1000,
             alert.0,
             alert.1,
@@ -909,11 +967,21 @@ mod tests {
         rt.seed_accept(
             "seat_spoof",
             TravelMode::Walk,
-            Some(SignedPos { lat: 13.6965, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 }),
+            Some(SignedPos {
+                lat: 13.6965,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1000,
+            }),
         );
         assert!(!rt.record_position(
             "seat_spoof",
-            SignedPos { lat: alert.0, lon: alert.1, accuracy_m: 10.0, at_secs: 1005 },
+            SignedPos {
+                lat: alert.0,
+                lon: alert.1,
+                accuracy_m: 10.0,
+                at_secs: 1005
+            },
             1005,
             alert.0,
             alert.1,
@@ -924,7 +992,12 @@ mod tests {
         rt.seed_accept("seat1", TravelMode::Walk, None);
         assert!(rt.record_position(
             "seat1",
-            SignedPos { lat: 13.6921, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 },
+            SignedPos {
+                lat: 13.6921,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1000
+            },
             1000,
             alert.0,
             alert.1,
@@ -935,11 +1008,21 @@ mod tests {
         rt.seed_accept(
             "seat2",
             TravelMode::Car,
-            Some(SignedPos { lat: 13.6940, lon: -89.2170, accuracy_m: 10.0, at_secs: 1000 }),
+            Some(SignedPos {
+                lat: 13.6940,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1000,
+            }),
         );
         assert!(rt.record_position(
             "seat2",
-            SignedPos { lat: 13.6922, lon: -89.2170, accuracy_m: 10.0, at_secs: 1020 },
+            SignedPos {
+                lat: 13.6922,
+                lon: -89.2170,
+                accuracy_m: 10.0,
+                at_secs: 1020
+            },
             1020,
             alert.0,
             alert.1,

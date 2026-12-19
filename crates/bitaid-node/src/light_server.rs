@@ -116,7 +116,9 @@ impl AskScheduler {
 
     fn refresh_own_files(&mut self, now: Instant) {
         if self.own_files.is_empty()
-            || self.own_read.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+            || self
+                .own_read
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
         {
             return;
         }
@@ -181,7 +183,10 @@ impl AskScheduler {
 
     pub fn pop_next_at(&mut self, now: Instant) -> Option<(u64, wire::Envelope)> {
         loop {
-            let (link_id, env, at) = self.own_queue.pop_front().or_else(|| self.stranger_queue.pop_front())?;
+            let (link_id, env, at) = self
+                .own_queue
+                .pop_front()
+                .or_else(|| self.stranger_queue.pop_front())?;
             if now.saturating_duration_since(at) > STALE_ASK {
                 self.stats.stale += 1;
                 continue;
@@ -261,7 +266,11 @@ impl LightBackend for Rpc {
             }
             for post in &l.postings {
                 if post.case == case_id && post.at.height >= from_height {
-                    out.push((post.at.op.txid.to_string(), post.at.height, post.at.pos as u32));
+                    out.push((
+                        post.at.op.txid.to_string(),
+                        post.at.height,
+                        post.at.pos as u32,
+                    ));
                 }
             }
             for tier in &l.tiers {
@@ -341,9 +350,7 @@ pub fn answer_ask<B: LightBackend>(
             }
         }
     } else if !locator.is_empty() {
-        let common = locator
-            .iter()
-            .find_map(|h| backend.active_header_height(h));
+        let common = locator.iter().find_map(|h| backend.active_header_height(h));
         if let Some(common_h) = common {
             let start_h = common_h.saturating_add(1);
             if start_h <= tip_height {
@@ -615,7 +622,10 @@ pub fn handle_pair_request(
     // token. The envelope signature already proves the sender owns this key.
     if wire::unseal(keys, &sender_xo, b"bitaid/pair", &ct).is_some() {
         let existing = std::fs::read_to_string(own_keys_file).unwrap_or_default();
-        if existing.lines().any(|l| l.trim().eq_ignore_ascii_case(&phone_key)) {
+        if existing
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case(&phone_key))
+        {
             return Ok(());
         }
     }
@@ -626,11 +636,14 @@ pub fn handle_pair_request(
         .map_err(|_| "invalid pair token encoding".to_string())?
         .trim()
         .to_ascii_lowercase();
-    if submitted.len() < 16 || submitted.len() > 128 || !submitted.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if submitted.len() < 16
+        || submitted.len() > 128
+        || !submitted.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err("invalid pair token".into());
     }
-    let raw = std::fs::read_to_string(token_file)
-        .map_err(|_| "no pending pair token".to_string())?;
+    let raw =
+        std::fs::read_to_string(token_file).map_err(|_| "no pending pair token".to_string())?;
     let mut kept_lines: Vec<String> = Vec::new();
     let mut matched = false;
     let mut expired_match = false;
@@ -641,7 +654,10 @@ pub fn handle_pair_request(
         }
         let mut parts = trimmed.split_whitespace();
         let tok = parts.next().unwrap_or("").to_ascii_lowercase();
-        let created = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let created = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         let is_expired = created == 0 || now_secs.saturating_sub(created) > PAIR_TOKEN_TTL_SECS;
         if !matched && ct_eq_bytes(tok.as_bytes(), submitted.as_bytes()) {
             if is_expired {
@@ -679,7 +695,10 @@ pub fn handle_pair_request(
         let _ = std::fs::create_dir_all(parent);
     }
     let existing = std::fs::read_to_string(own_keys_file).unwrap_or_default();
-    if !existing.lines().any(|l| l.trim().eq_ignore_ascii_case(&phone_key)) {
+    if !existing
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case(&phone_key))
+    {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -783,9 +802,10 @@ pub fn handle_forfeit_cosign_request(
         return Err("Home Node key is not a signer in this bond policy".into());
     }
     let cold_xo = wire::xonly(bond_cold).ok_or_else(|| "invalid bond_cold".to_string())?;
-    let case_oracle = wire::xonly(&a.oracle_key).ok_or_else(|| "invalid case oracle_key".to_string())?;
-    let payout_spk =
-        bitcoin::ScriptBuf::from_hex(bond_payout_spk).map_err(|_| "invalid bond_payout_spk".to_string())?;
+    let case_oracle =
+        wire::xonly(&a.oracle_key).ok_or_else(|| "invalid case oracle_key".to_string())?;
+    let payout_spk = bitcoin::ScriptBuf::from_hex(bond_payout_spk)
+        .map_err(|_| "invalid bond_payout_spk".to_string())?;
     let op = OutPoint::from_str(bond_op).map_err(|_| "invalid bond_op".to_string())?;
     let u = rpc
         .utxo(&op)
@@ -823,7 +843,11 @@ pub fn handle_forfeit_cosign_request(
         "{}",
         decision.audit_line(
             &a.case_hex,
-            &format!("forfeit-cosign bond={} sats={}", crate::pre(bond_op, 12), u.value.to_sat())
+            &format!(
+                "forfeit-cosign bond={} sats={}",
+                crate::pre(bond_op, 12),
+                u.value.to_sat()
+            )
         )
     );
     if let crate::home_policy::CoSignDecision::Refused(why) = decision {
@@ -1222,7 +1246,8 @@ mod tests {
                 script_pubkey: ScriptBuf::new(),
             }],
         );
-        let (genesis, genesis_hash) = mine_block(BlockHash::all_zeros(), &[gen_tx.clone()], base_time);
+        let (genesis, genesis_hash) =
+            mine_block(BlockHash::all_zeros(), &[gen_tx.clone()], base_time);
         let chain = Arc::new(MemChain::new(genesis, gen_tx));
 
         let bond_spk = ScriptBuf::from_bytes(vec![0x51, 0x20, 0x42, 0x42]);
@@ -1321,7 +1346,10 @@ mod tests {
         let (_, ans_env) = phone_link
             .recv_answer(Duration::from_secs(5))
             .expect("phone receives LightAnswer");
-        assert_eq!(ans_env.sender, hex::encode(core_kp.x_only_public_key().0.serialize()));
+        assert_eq!(
+            ans_env.sender,
+            hex::encode(core_kp.x_only_public_key().0.serialize())
+        );
 
         let Msg::LightAnswer {
             ask_hash: got_ask_hash,
@@ -1470,7 +1498,11 @@ mod tests {
         let op = rpc
             // a tier commitment: the ledger reads it from any transaction (an incident counts only
             // when a Bitaid key signed it, which a wallet-funded test transaction never is)
-            .fund_with_record(&spk, 10_000, &crate::ledger::tier_record(&case_id, 1, &[0x77u8; 32]))
+            .fund_with_record(
+                &spk,
+                10_000,
+                &crate::ledger::tier_record(&case_id, 1, &[0x77u8; 32]),
+            )
             .unwrap();
         rpc.confirm(&[op.txid]);
 
@@ -1517,7 +1549,9 @@ mod tests {
         let (proven, _, _) = hc.verify_tx(&txs[0].raw, &pmt, hdr).unwrap();
         assert_eq!(proven.compute_txid(), op.txid);
         assert_eq!(proven.output[op.vout as usize].value.to_sat(), 10_000);
-        assert!(outputs.iter().any(|o| o.outpoint == op.to_string() && o.unspent));
+        assert!(outputs
+            .iter()
+            .any(|o| o.outpoint == op.to_string() && o.unspent));
         assert!(records.iter().any(|r| r.txid == op.txid.to_string()));
     }
 
@@ -1576,14 +1610,17 @@ mod tests {
         let mut q = AskScheduler::new(HashSet::new());
         assert!(q.enqueue_at(40, mk_env(&stranger_kp, 1), t0));
         assert!(q.enqueue_at(40, mk_env(&stranger_kp, 2), t0 + Duration::from_secs(25)));
-        let (_, e) = q.pop_next_at(t0 + Duration::from_secs(40)).expect("the fresh ask is served");
+        let (_, e) = q
+            .pop_next_at(t0 + Duration::from_secs(40))
+            .expect("the fresh ask is served");
         assert!(matches!(e.msg, Msg::LightAsk { .. }));
         assert_eq!(q.stats.stale, 1);
         assert!(q.pop_next_at(t0 + Duration::from_secs(40)).is_none());
 
         // A device whose key file appears after the Core started gets the owner's budget once
         // the file is re-read (at most once a second).
-        let dir = std::env::temp_dir().join(format!("own-{}", hex::encode(rand::random::<[u8; 6]>())));
+        let dir =
+            std::env::temp_dir().join(format!("own-{}", hex::encode(rand::random::<[u8; 6]>())));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("late.pub");
         let mut late = AskScheduler::new(HashSet::new());
@@ -1658,8 +1695,16 @@ mod tests {
             .expect("single LightAsk anchor bootstrap must succeed");
 
         assert_eq!(anchor_hdr.block_hash().to_string(), anchor_hash);
-        assert_eq!(ancestors.len(), 10, "must receive 10 hash-linked ancestors (heights 2..=11)");
-        assert_eq!(post_anchor.len(), 2, "must receive post-anchor headers (heights 13..=14)");
+        assert_eq!(
+            ancestors.len(),
+            10,
+            "must receive 10 hash-linked ancestors (heights 2..=11)"
+        );
+        assert_eq!(
+            post_anchor.len(),
+            2,
+            "must receive post-anchor headers (heights 13..=14)"
+        );
 
         let cl = crate::light_client::CoreLight::new_with_ancestors(
             Network::Regtest,
@@ -1699,20 +1744,45 @@ mod tests {
         let now = 1_800_000_000u64;
         std::fs::write(
             &tok_file,
-            format!("{tok_valid} {}\n{tok_expired} {}\n", now - 60, now - PAIR_TOKEN_TTL_SECS - 10),
+            format!(
+                "{tok_valid} {}\n{tok_expired} {}\n",
+                now - 60,
+                now - PAIR_TOKEN_TTL_SECS - 10
+            ),
         )
         .unwrap();
 
         // Wrong token refused
-        let bad_sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        assert!(handle_pair_request(&core_kp, &phone_hex, &bad_sealed, &tok_file, &own_file, now).is_err());
+        let bad_sealed = hex::encode(wire::seal(
+            &phone_kp,
+            &core_xo,
+            b"bitaid/pair",
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ));
+        assert!(
+            handle_pair_request(&core_kp, &phone_hex, &bad_sealed, &tok_file, &own_file, now)
+                .is_err()
+        );
 
         // Expired token refused
-        let exp_sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", tok_expired.as_bytes()));
-        assert!(handle_pair_request(&core_kp, &phone_hex, &exp_sealed, &tok_file, &own_file, now).is_err());
+        let exp_sealed = hex::encode(wire::seal(
+            &phone_kp,
+            &core_xo,
+            b"bitaid/pair",
+            tok_expired.as_bytes(),
+        ));
+        assert!(
+            handle_pair_request(&core_kp, &phone_hex, &exp_sealed, &tok_file, &own_file, now)
+                .is_err()
+        );
 
         // Valid token succeeds once and appends phone key to own.keys
-        let ok_sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", tok_valid.as_bytes()));
+        let ok_sealed = hex::encode(wire::seal(
+            &phone_kp,
+            &core_xo,
+            b"bitaid/pair",
+            tok_valid.as_bytes(),
+        ));
         handle_pair_request(&core_kp, &phone_hex, &ok_sealed, &tok_file, &own_file, now)
             .expect("valid one-time token must pair");
         let own_txt = std::fs::read_to_string(&own_file).unwrap();
@@ -1721,7 +1791,14 @@ mod tests {
         // A retry from the same phone (lost reply) is answered "paired" again, without a token
         handle_pair_request(&core_kp, &phone_hex, &ok_sealed, &tok_file, &own_file, now)
             .expect("retry from an already-paired phone must succeed");
-        assert_eq!(std::fs::read_to_string(&own_file).unwrap().lines().filter(|l| l.trim() == phone_hex).count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&own_file)
+                .unwrap()
+                .lines()
+                .filter(|l| l.trim() == phone_hex)
+                .count(),
+            1
+        );
 
         // The burnt token cannot pair a second, different phone
         let other_kp = Keypair::from_secret_key(
@@ -1729,9 +1806,24 @@ mod tests {
             &bitcoin::secp256k1::SecretKey::from_slice(&[0x55u8; 32]).unwrap(),
         );
         let other_hex = hex::encode(other_kp.x_only_public_key().0.serialize());
-        let other_sealed = hex::encode(wire::seal(&other_kp, &core_xo, b"bitaid/pair", tok_valid.as_bytes()));
-        assert!(handle_pair_request(&core_kp, &other_hex, &other_sealed, &tok_file, &own_file, now).is_err());
-        assert!(!std::fs::read_to_string(&own_file).unwrap().contains(&other_hex));
+        let other_sealed = hex::encode(wire::seal(
+            &other_kp,
+            &core_xo,
+            b"bitaid/pair",
+            tok_valid.as_bytes(),
+        ));
+        assert!(handle_pair_request(
+            &core_kp,
+            &other_hex,
+            &other_sealed,
+            &tok_file,
+            &own_file,
+            now
+        )
+        .is_err());
+        assert!(!std::fs::read_to_string(&own_file)
+            .unwrap()
+            .contains(&other_hex));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

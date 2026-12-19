@@ -199,8 +199,10 @@ pub fn rank_seats_with_classes(
             if filled == class.count || seated.len() == max_seats {
                 break;
             }
-            if !taken[i] && timely.contains(&c.accept_hash)
-                && c.bond_sats >= class.min_bond_sats && c.labor_score >= class.min_labor
+            if !taken[i]
+                && timely.contains(&c.accept_hash)
+                && c.bond_sats >= class.min_bond_sats
+                && c.labor_score >= class.min_labor
             {
                 taken[i] = true;
                 seated.push(c.clone());
@@ -369,7 +371,10 @@ const NOMINAL_BLOCK_SECS: u32 = 600;
 /// mine on demand (each responder confirms its bond with a block of its own), so several blocks can
 /// pass within seconds of an accept and a deadline sized for 10-minute blocks reads as long past.
 fn seat_grace_blocks() -> u32 {
-    crate::config::var("BITAID_SEAT_GRACE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    crate::config::var("BITAID_SEAT_GRACE_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 pub(crate) fn release_is_timely_at(
@@ -380,12 +385,14 @@ pub(crate) fn release_is_timely_at(
     match accept {
         Some((acc_h, eta)) => {
             // +2 nominal blocks of grace cuts Poisson false-late tail for short ETAs from 4.7% to <1% (§5.2)
-            let blocks = seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 2 + seat_grace_blocks();
+            let blocks =
+                seat_deadline_secs(eta).div_ceil(NOMINAL_BLOCK_SECS) + 2 + seat_grace_blocks();
             rel_h <= acc_h.saturating_add(blocks)
         }
         None => match roster_h {
             Some(rh) => {
-                let blocks = seat_deadline_secs(0).div_ceil(NOMINAL_BLOCK_SECS) + 2 + seat_grace_blocks();
+                let blocks =
+                    seat_deadline_secs(0).div_ceil(NOMINAL_BLOCK_SECS) + 2 + seat_grace_blocks();
                 rel_h <= rh.saturating_add(blocks)
             }
             None => true,
@@ -416,9 +423,7 @@ fn collect_ordered_cases(history: &[crate::wire::Envelope]) -> Vec<(u32, String,
                 acc.template.get_or_insert_with(|| template.clone());
             }
             Msg::Roster {
-                set_version,
-                seats,
-                ..
+                set_version, seats, ..
             } => {
                 if acc.caller.as_ref().is_some_and(|c| c != &env.sender) {
                     continue;
@@ -435,7 +440,9 @@ fn collect_ordered_cases(history: &[crate::wire::Envelope]) -> Vec<(u32, String,
                     acc.final_roster = Some((*set_version, seats.clone(), env.height));
                 }
             }
-            Msg::Accept { claimed_eta_secs, .. } => {
+            Msg::Accept {
+                claimed_eta_secs, ..
+            } => {
                 acc.accepts
                     .entry(env.sender.clone())
                     .or_insert((env.height, *claimed_eta_secs));
@@ -609,7 +616,11 @@ pub fn replay_responder_standings(
             // on the scene without a credited act (Class::Present): no labor, but not a no-show either
             let present_votes = ballots
                 .iter()
-                .filter(|b| b.acts.iter().any(|act| act.seat as usize == seat_idx && act.class == Class::Present))
+                .filter(|b| {
+                    b.acts
+                        .iter()
+                        .any(|act| act.seat as usize == seat_idx && act.class == Class::Present)
+                })
                 .count();
             let present = if is_panel {
                 2 * (attended_votes + present_votes) > ballots.len()
@@ -640,7 +651,9 @@ pub fn replay_responder_standings(
             let entry = out.entry(pk.clone()).or_default();
             if gross_q6 {
                 entry.0 = 0;
-                entry.1.record(settled_h, SettledSeatOutcome::AttendedOrExcused);
+                entry
+                    .1
+                    .record(settled_h, SettledSeatOutcome::AttendedOrExcused);
             } else if q4_at_fault {
                 // PR #68: honest Q4=False earns zero labor credit and enters the standing recurrence ladder.
                 entry.1.record(settled_h, SettledSeatOutcome::Q4Fault);
@@ -651,8 +664,14 @@ pub fn replay_responder_standings(
                     .1
                     .record(settled_h, SettledSeatOutcome::AttendedOrExcused);
             } else if present {
-                entry.1.record(settled_h, SettledSeatOutcome::AttendedOrExcused);
-            } else if let Some(&rel_h) = acc.releases.get(pk).filter(|&&h| release_is_timely(&acc, pk, h)) {
+                entry
+                    .1
+                    .record(settled_h, SettledSeatOutcome::AttendedOrExcused);
+            } else if let Some(&rel_h) = acc
+                .releases
+                .get(pk)
+                .filter(|&&h| release_is_timely(&acc, pk, h))
+            {
                 entry.1.record(rel_h, SettledSeatOutcome::TimelyRelease);
             } else {
                 // no release, or one logged after the seat's deadline, once the rescue it held
@@ -710,9 +729,7 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 /// - Counts genuine failed intervention attempts (`outcome_achieved == false`) while recording
 ///   `outcome_achieved` beside each entry.
 /// - Only seats excluded for `faults` are zeroed (`q4_faults` preserves labor credit).
-pub fn replay_exact_labor(
-    history: &[crate::wire::Envelope],
-) -> HashMap<String, ExactLaborSummary> {
+pub fn replay_exact_labor(history: &[crate::wire::Envelope]) -> HashMap<String, ExactLaborSummary> {
     use crate::wire::Class;
 
     let ordered = collect_ordered_cases(history);
@@ -870,29 +887,49 @@ mod tests {
             accept_hash: pk.into(),
         };
         // a, b, c are near veterans; w is a far veteran with a big bond; n is a newcomer
-        let cands = vec![c("a", 9, 60, 1_000), c("b", 8, 60, 1_000), c("c", 7, 60, 1_000), c("w", 6, 1_000, 50_000), c("n", 0, 60, 90_000)];
+        let cands = vec![
+            c("a", 9, 60, 1_000),
+            c("b", 8, 60, 1_000),
+            c("c", 7, 60, 1_000),
+            c("w", 6, 1_000, 50_000),
+            c("n", 0, 60, 90_000),
+        ];
         let names = |v: &[SeatCandidate]| v.iter().map(|x| x.pubkey.clone()).collect::<Vec<_>>();
         let timely = cands.iter().map(|c| c.accept_hash.clone()).collect();
         let (s, r) = rank_seats_with_classes(&cands, 3, &[], &timely);
         assert_eq!(names(&s), ["a", "b", "c"]);
         assert!(r.is_empty());
         // one seat needing a 40k bond: best qualifying by rank is w (veteran) ahead of n (newcomer)
-        let bar = ClassBar { count: 1, min_bond_sats: 40_000, min_labor: 0 };
+        let bar = ClassBar {
+            count: 1,
+            min_bond_sats: 40_000,
+            min_labor: 0,
+        };
         let (s, r) = rank_seats_with_classes(&cands, 3, &[bar], &timely);
         assert_eq!(names(&s), ["w", "a", "b"]);
         assert!(r.is_empty());
         // two such seats: w and n, one open seat to a
         let bar2 = ClassBar { count: 2, ..bar };
-        assert_eq!(names(&rank_seats_with_classes(&cands, 3, &[bar2], &timely).0), ["w", "n", "a"]);
+        assert_eq!(
+            names(&rank_seats_with_classes(&cands, 3, &[bar2], &timely).0),
+            ["w", "n", "a"]
+        );
         // a bar nobody meets relaxes: the seat joins the open ones
-        let none = ClassBar { count: 1, min_bond_sats: 1_000_000, min_labor: 0 };
+        let none = ClassBar {
+            count: 1,
+            min_bond_sats: 1_000_000,
+            min_labor: 0,
+        };
         let (s, r) = rank_seats_with_classes(&cands, 3, &[none], &timely);
         assert_eq!(names(&s), ["a", "b", "c"]);
         assert_eq!(r, vec![(0, 1)]);
         // independent of input order
         let mut rev = cands.clone();
         rev.reverse();
-        assert_eq!(rank_seats_with_classes(&rev, 3, &[bar2], &timely).0, rank_seats_with_classes(&cands, 3, &[bar2], &timely).0);
+        assert_eq!(
+            rank_seats_with_classes(&rev, 3, &[bar2], &timely).0,
+            rank_seats_with_classes(&cands, 3, &[bar2], &timely).0
+        );
         // fewer candidates than seats: restricted first, nobody invented
         let (s, _) = rank_seats_with_classes(&cands[..2], 3, &[bar], &timely);
         assert_eq!(names(&s), ["a", "b"]);
@@ -971,7 +1008,10 @@ mod tests {
 
         // 3rd release in 20 cases -> cooldown (anti-address-farming cap)
         st.record(120, SettledSeatOutcome::TimelyRelease);
-        assert_eq!(st.status_at(121), StandingStatus::CooldownUntil(120 + NOSHOW_COOLDOWN_BLOCKS));
+        assert_eq!(
+            st.status_at(121),
+            StandingStatus::CooldownUntil(120 + NOSHOW_COOLDOWN_BLOCKS)
+        );
         assert_eq!(st.status_at(300), StandingStatus::Clean);
 
         // Silent no-show ladder: 1st demotes, 2nd cooldown, 3rd suspends
@@ -979,14 +1019,17 @@ mod tests {
         st2.record(500, SettledSeatOutcome::SilentNoShow);
         assert_eq!(st2.status_at(501), StandingStatus::Demoted);
         st2.record(510, SettledSeatOutcome::SilentNoShow);
-        assert_eq!(st2.status_at(511), StandingStatus::CooldownUntil(510 + NOSHOW_COOLDOWN_BLOCKS));
+        assert_eq!(
+            st2.status_at(511),
+            StandingStatus::CooldownUntil(510 + NOSHOW_COOLDOWN_BLOCKS)
+        );
         st2.record(700, SettledSeatOutcome::SilentNoShow);
         assert_eq!(st2.status_at(701), StandingStatus::Suspended);
 
         // Timely vs late release deadline check
-        assert!(is_release_timely(200, 500, 0));   // 200 + max(300, 300) = 500s
+        assert!(is_release_timely(200, 500, 0)); // 200 + max(300, 300) = 500s
         assert!(!is_release_timely(200, 501, 0));
-        assert!(is_release_timely(200, 560, 60));  // within 60s block grace
+        assert!(is_release_timely(200, 560, 60)); // within 60s block grace
     }
 
     #[test]
@@ -1023,8 +1066,16 @@ mod tests {
         };
         let ballot_case1 = Ballot {
             acts: vec![
-                Act { seat: 0, class: Class::Intervention, footage: None },
-                Act { seat: 1, class: Class::None, footage: None },
+                Act {
+                    seat: 0,
+                    class: Class::Intervention,
+                    footage: None,
+                },
+                Act {
+                    seat: 1,
+                    class: Class::None,
+                    footage: None,
+                },
             ],
             outcome_achieved: true,
             misuse: false,
@@ -1035,27 +1086,47 @@ mod tests {
         };
         let history = vec![
             // Roster v0 had r_early seated; r_early sent Release and was replaced by r_noshow in v1
-            mk_env(100, "caller1", mk_roster("c1", 0, vec!["r_honest", "r_early"])),
-            mk_env(100, "r_early", Msg::Release {
-                case_id: "c1".into(),
-                reason: "flat tire".into(),
-                at_height: 100,
-                seq: 1,
-            }),
-            mk_env(101, "caller1", mk_roster("c1", 1, vec!["r_honest", "r_noshow"])),
+            mk_env(
+                100,
+                "caller1",
+                mk_roster("c1", 0, vec!["r_honest", "r_early"]),
+            ),
+            mk_env(
+                100,
+                "r_early",
+                Msg::Release {
+                    case_id: "c1".into(),
+                    reason: "flat tire".into(),
+                    at_height: 100,
+                    seq: 1,
+                },
+            ),
+            mk_env(
+                101,
+                "caller1",
+                mk_roster("c1", 1, vec!["r_honest", "r_noshow"]),
+            ),
             // Panel verdict settles c1: seat 0 (r_honest) attended, seat 1 (r_noshow) did not
-            mk_env(110, "arb1", Msg::VerdictReveal {
-                case_id: "c1".into(),
-                tier: 1,
-                verdict: ballot_case1.clone(),
-                salt: "00".repeat(32),
-            }),
-            mk_env(110, "arb2", Msg::VerdictReveal {
-                case_id: "c1".into(),
-                tier: 1,
-                verdict: ballot_case1,
-                salt: "11".repeat(32),
-            }),
+            mk_env(
+                110,
+                "arb1",
+                Msg::VerdictReveal {
+                    case_id: "c1".into(),
+                    tier: 1,
+                    verdict: ballot_case1.clone(),
+                    salt: "00".repeat(32),
+                },
+            ),
+            mk_env(
+                110,
+                "arb2",
+                Msg::VerdictReveal {
+                    case_id: "c1".into(),
+                    tier: 1,
+                    verdict: ballot_case1,
+                    salt: "11".repeat(32),
+                },
+            ),
         ];
 
         let standings = replay_responder_standings(&history);
@@ -1099,8 +1170,16 @@ mod tests {
         };
         let none_ballot = Ballot {
             acts: vec![
-                Act { seat: 0, class: Class::None, footage: None },
-                Act { seat: 1, class: Class::None, footage: None },
+                Act {
+                    seat: 0,
+                    class: Class::None,
+                    footage: None,
+                },
+                Act {
+                    seat: 1,
+                    class: Class::None,
+                    footage: None,
+                },
             ],
             outcome_achieved: false,
             misuse: false,
@@ -1116,12 +1195,38 @@ mod tests {
             mk_env(201, "caller2", mk_roster("c2", 0, vec!["r_late", "r_ok"])),
             mk_env(203, "r_ok", mk_release("c2", 203)),
             mk_env(230, "r_late", mk_release("c2", 230)),
-            mk_env(240, "arb1", Msg::VerdictReveal { case_id: "c2".into(), tier: 1, verdict: none_ballot.clone(), salt: "22".repeat(32) }),
-            mk_env(240, "arb2", Msg::VerdictReveal { case_id: "c2".into(), tier: 1, verdict: none_ballot, salt: "33".repeat(32) }),
+            mk_env(
+                240,
+                "arb1",
+                Msg::VerdictReveal {
+                    case_id: "c2".into(),
+                    tier: 1,
+                    verdict: none_ballot.clone(),
+                    salt: "22".repeat(32),
+                },
+            ),
+            mk_env(
+                240,
+                "arb2",
+                Msg::VerdictReveal {
+                    case_id: "c2".into(),
+                    tier: 1,
+                    verdict: none_ballot,
+                    salt: "33".repeat(32),
+                },
+            ),
         ];
         let standings = replay_responder_standings(&history);
-        assert_eq!(standings["r_ok"].1.status_at(250), StandingStatus::Clean, "a release inside the deadline is free");
-        assert_eq!(standings["r_late"].1.status_at(250), StandingStatus::Demoted, "a release after the deadline is a no-show");
+        assert_eq!(
+            standings["r_ok"].1.status_at(250),
+            StandingStatus::Clean,
+            "a release inside the deadline is free"
+        );
+        assert_eq!(
+            standings["r_late"].1.status_at(250),
+            StandingStatus::Demoted,
+            "a release after the deadline is a no-show"
+        );
 
         // Missing Accept falls back to roster height (min 5m margin = 1 block + 1 grace = +2 blocks)
         assert!(release_is_timely_at(None, Some(300), 302));
@@ -1193,9 +1298,21 @@ mod tests {
         // with genuine failed intervention attempt (outcome_achieved: false, Q4=True).
         let b_fail = Ballot {
             acts: vec![
-                Act { seat: 0, class: Class::Intervention, footage: None },
-                Act { seat: 1, class: Class::Documentation, footage: None },
-                Act { seat: 2, class: Class::Documentation, footage: None },
+                Act {
+                    seat: 0,
+                    class: Class::Intervention,
+                    footage: None,
+                },
+                Act {
+                    seat: 1,
+                    class: Class::Documentation,
+                    footage: None,
+                },
+                Act {
+                    seat: 2,
+                    class: Class::Documentation,
+                    footage: None,
+                },
             ],
             outcome_achieved: false,
             misuse: false,
@@ -1208,9 +1325,21 @@ mod tests {
         // Case 3: r1 takes Q4=False -> earns 0 labor share; r0 & r2 keep exact shares without gain.
         let b_q4 = Ballot {
             acts: vec![
-                Act { seat: 0, class: Class::Intervention, footage: None },
-                Act { seat: 1, class: Class::Documentation, footage: None },
-                Act { seat: 2, class: Class::Documentation, footage: None },
+                Act {
+                    seat: 0,
+                    class: Class::Intervention,
+                    footage: None,
+                },
+                Act {
+                    seat: 1,
+                    class: Class::Documentation,
+                    footage: None,
+                },
+                Act {
+                    seat: 2,
+                    class: Class::Documentation,
+                    footage: None,
+                },
             ],
             outcome_achieved: false,
             misuse: false,
@@ -1222,17 +1351,73 @@ mod tests {
         let history = vec![
             env(10, "caller", mk_alert("c1")),
             env(11, "caller", mk_roster("c1", vec!["r0", "r1", "r2"])),
-            env(20, "r0", Msg::BallotReveal { case_id: "c1".into(), ballot: b_fail.clone(), salt: "11".repeat(32) }),
-            env(20, "r1", Msg::BallotReveal { case_id: "c1".into(), ballot: b_fail.clone(), salt: "22".repeat(32) }),
-            env(20, "r2", Msg::BallotReveal { case_id: "c1".into(), ballot: b_fail, salt: "33".repeat(32) }),
+            env(
+                20,
+                "r0",
+                Msg::BallotReveal {
+                    case_id: "c1".into(),
+                    ballot: b_fail.clone(),
+                    salt: "11".repeat(32),
+                },
+            ),
+            env(
+                20,
+                "r1",
+                Msg::BallotReveal {
+                    case_id: "c1".into(),
+                    ballot: b_fail.clone(),
+                    salt: "22".repeat(32),
+                },
+            ),
+            env(
+                20,
+                "r2",
+                Msg::BallotReveal {
+                    case_id: "c1".into(),
+                    ballot: b_fail,
+                    salt: "33".repeat(32),
+                },
+            ),
             env(30, "caller", mk_alert("c_cancel")),
             env(31, "caller", mk_roster("c_cancel", vec!["r0"])),
-            env(32, "caller", Msg::Cancel { case_id: "c_cancel".into(), at_height: 32, reason: "ok".into() }),
+            env(
+                32,
+                "caller",
+                Msg::Cancel {
+                    case_id: "c_cancel".into(),
+                    at_height: 32,
+                    reason: "ok".into(),
+                },
+            ),
             env(40, "caller", mk_alert("c_q4")),
             env(41, "caller", mk_roster("c_q4", vec!["r0", "r1", "r2"])),
-            env(50, "r0", Msg::BallotReveal { case_id: "c_q4".into(), ballot: b_q4.clone(), salt: "44".repeat(32) }),
-            env(50, "r1", Msg::BallotReveal { case_id: "c_q4".into(), ballot: b_q4.clone(), salt: "55".repeat(32) }),
-            env(50, "r2", Msg::BallotReveal { case_id: "c_q4".into(), ballot: b_q4, salt: "66".repeat(32) }),
+            env(
+                50,
+                "r0",
+                Msg::BallotReveal {
+                    case_id: "c_q4".into(),
+                    ballot: b_q4.clone(),
+                    salt: "44".repeat(32),
+                },
+            ),
+            env(
+                50,
+                "r1",
+                Msg::BallotReveal {
+                    case_id: "c_q4".into(),
+                    ballot: b_q4.clone(),
+                    salt: "55".repeat(32),
+                },
+            ),
+            env(
+                50,
+                "r2",
+                Msg::BallotReveal {
+                    case_id: "c_q4".into(),
+                    ballot: b_q4,
+                    salt: "66".repeat(32),
+                },
+            ),
         ];
 
         let exact = replay_exact_labor(&history);
@@ -1270,12 +1455,21 @@ mod tests {
 
         // 3rd Q4=False: 1,008-block cooldown.
         st.record(150, SettledSeatOutcome::Q4Fault);
-        assert_eq!(st.status_at(150 + Q4_BASE_COOLDOWN_BLOCKS - 1), StandingStatus::CooldownUntil(150 + Q4_BASE_COOLDOWN_BLOCKS));
-        assert_eq!(st.status_at(150 + Q4_BASE_COOLDOWN_BLOCKS), StandingStatus::Demoted);
+        assert_eq!(
+            st.status_at(150 + Q4_BASE_COOLDOWN_BLOCKS - 1),
+            StandingStatus::CooldownUntil(150 + Q4_BASE_COOLDOWN_BLOCKS)
+        );
+        assert_eq!(
+            st.status_at(150 + Q4_BASE_COOLDOWN_BLOCKS),
+            StandingStatus::Demoted
+        );
 
         // 4th Q4=False: doubles to 2,016-block cooldown.
         st.record(1_300, SettledSeatOutcome::Q4Fault);
-        assert_eq!(st.status_at(1_300 + 2 * Q4_BASE_COOLDOWN_BLOCKS - 1), StandingStatus::CooldownUntil(1_300 + 2 * Q4_BASE_COOLDOWN_BLOCKS));
+        assert_eq!(
+            st.status_at(1_300 + 2 * Q4_BASE_COOLDOWN_BLOCKS - 1),
+            StandingStatus::CooldownUntil(1_300 + 2 * Q4_BASE_COOLDOWN_BLOCKS)
+        );
 
         // Panel Q6 GrossNegligence resets prior accumulated labor_score & exact labor to 0 without exclusion.
         use crate::wire::{Act, Ballot, Class, Envelope, Fault, Msg, Severity, Template};
@@ -1286,7 +1480,11 @@ mod tests {
             msg,
         };
         let b_clean = Ballot {
-            acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+            acts: vec![Act {
+                seat: 0,
+                class: Class::Intervention,
+                footage: None,
+            }],
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
@@ -1295,10 +1493,18 @@ mod tests {
             disputed_items: vec![],
         };
         let b_q6 = Ballot {
-            acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+            acts: vec![Act {
+                seat: 0,
+                class: Class::Intervention,
+                footage: None,
+            }],
             outcome_achieved: false,
             misuse: false,
-            faults: vec![Fault { seat: 0, severity: Severity::GrossNegligence, harmed: None }],
+            faults: vec![Fault {
+                seat: 0,
+                severity: Severity::GrossNegligence,
+                harmed: None,
+            }],
             q4_faults: vec![0],
             package_ballots: vec![],
             disputed_items: vec![],
@@ -1358,17 +1564,50 @@ mod tests {
         let h = vec![
             env(10, "c", mk_alert("win1")),
             env(11, "c", mk_roster("win1")),
-            env(20, "r0", Msg::BallotReveal { case_id: "win1".into(), ballot: b_clean, salt: "11".repeat(32) }),
+            env(
+                20,
+                "r0",
+                Msg::BallotReveal {
+                    case_id: "win1".into(),
+                    ballot: b_clean,
+                    salt: "11".repeat(32),
+                },
+            ),
             env(30, "c", mk_alert("bad_q6")),
             env(31, "c", mk_roster("bad_q6")),
-            env(40, "a1", Msg::VerdictReveal { case_id: "bad_q6".into(), tier: 1, verdict: b_q6.clone(), salt: "22".repeat(32) }),
-            env(40, "a2", Msg::VerdictReveal { case_id: "bad_q6".into(), tier: 1, verdict: b_q6, salt: "33".repeat(32) }),
+            env(
+                40,
+                "a1",
+                Msg::VerdictReveal {
+                    case_id: "bad_q6".into(),
+                    tier: 1,
+                    verdict: b_q6.clone(),
+                    salt: "22".repeat(32),
+                },
+            ),
+            env(
+                40,
+                "a2",
+                Msg::VerdictReveal {
+                    case_id: "bad_q6".into(),
+                    tier: 1,
+                    verdict: b_q6,
+                    salt: "33".repeat(32),
+                },
+            ),
         ];
         let standings = replay_responder_standings(&h);
         assert_eq!(standings["r0"].0, 0, "panel Q6 resets labor_score to 0");
-        assert_ne!(standings["r0"].1.status_at(50), StandingStatus::Suspended, "Q6 never excludes identity");
+        assert_ne!(
+            standings["r0"].1.status_at(50),
+            StandingStatus::Suspended,
+            "Q6 never excludes identity"
+        );
         let exact = replay_exact_labor(&h);
-        assert_eq!(exact["r0"].total_exact_share, 0.0, "panel Q6 resets exact labor share to 0");
+        assert_eq!(
+            exact["r0"].total_exact_share, 0.0,
+            "panel Q6 resets exact labor share to 0"
+        );
         assert!(exact["r0"].entries.is_empty());
     }
 }

@@ -170,11 +170,17 @@ impl Template {
     pub fn check(&self) -> Result<(), String> {
         if let Some(t) = &self.stall {
             if t.stall_corrections != bitaid_core::stall::CORRECTIONS {
-                return Err(format!("stall_corrections must be {}", bitaid_core::stall::CORRECTIONS));
+                return Err(format!(
+                    "stall_corrections must be {}",
+                    bitaid_core::stall::CORRECTIONS
+                ));
             }
             let want = bitaid_core::stall::deadline_secs(self.joining_window);
             if t.stall_deadline_secs != want {
-                return Err(format!("stall_deadline_secs must be {want} for a {} s joining window", self.joining_window));
+                return Err(format!(
+                    "stall_deadline_secs must be {want} for a {} s joining window",
+                    self.joining_window
+                ));
             }
         }
         let dust = bitaid_core::payouts::DUST;
@@ -200,13 +206,18 @@ impl Template {
             return Err("review rate above 100%".into());
         }
         if (self.refund_delay as u64)
-            <= 4 * (self.dispute_blocks as u64 + self.commit_blocks as u64 + self.reveal_blocks as u64)
+            <= 4 * (self.dispute_blocks as u64
+                + self.commit_blocks as u64
+                + self.reveal_blocks as u64)
                 + self.endpoint_blocks as u64
         {
             return Err("refund delay too short for a dispute to finish before it".into());
         }
         if self.min_labor_score != 0 {
-            return Err("min_labor_score customization is forbidden; pool enforces canonical ranking".into());
+            return Err(
+                "min_labor_score customization is forbidden; pool enforces canonical ranking"
+                    .into(),
+            );
         }
         if !self.seat_classes.is_empty() {
             for (i, c) in self.seat_classes.iter().enumerate() {
@@ -221,13 +232,20 @@ impl Template {
                     let code = c
                         .package
                         .and_then(bitaid_core::packages::PackageCode::from_u8)
-                        .ok_or_else(|| format!("seat class {i} on an SP1 offer must name a package"))?;
-                    pcs.push(bitaid_core::packages::PackageClass { package: code, count: c.count as usize });
+                        .ok_or_else(|| {
+                            format!("seat class {i} on an SP1 offer must name a package")
+                        })?;
+                    pcs.push(bitaid_core::packages::PackageClass {
+                        package: code,
+                        count: c.count as usize,
+                    });
                 }
                 bitaid_core::packages::check_package_classes(offer, &pcs)?;
             } else {
                 if self.seat_classes.iter().any(|c| c.package.is_some()) {
-                    return Err("a seat class names a package but the template has no service offer".into());
+                    return Err(
+                        "a seat class names a package but the template has no service offer".into(),
+                    );
                 }
                 let n = self.max_signers as usize;
                 let mut restricted = 0usize;
@@ -1727,7 +1745,22 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove"].contains(&t)
+    [
+        "seat-offer",
+        "verdict-commit",
+        "review-answer",
+        "flag",
+        "escalate",
+        "ballot-commit",
+        "ballot-reveal",
+        "forfeits",
+        "seated",
+        "reseated",
+        "relock-request",
+        "twofa-enrol",
+        "twofa-remove",
+    ]
+    .contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {
@@ -1967,10 +2000,30 @@ mod seat_class_tests {
     #[test]
     fn open_seat_cap_matches_spec_table() {
         // §5.2: 3, 5, 8, 12 seats keep at least 1, 1, 2, 3 open
-        for (n, open) in [(3usize, 1usize), (5, 1), (8, 2), (12, 3), (1, 1), (2, 1), (4, 1)] {
+        for (n, open) in [
+            (3usize, 1usize),
+            (5, 1),
+            (8, 2),
+            (12, 3),
+            (1, 1),
+            (2, 1),
+            (4, 1),
+        ] {
             assert_eq!(min_open_seats(n), open, "n = {n}");
         }
-        assert!(SeatClass { count: 1, min_bond_sats: 10, min_labor: 0, package: None }.admits(10, 0));
-        assert!(!SeatClass { count: 1, min_bond_sats: 10, min_labor: 3, package: None }.admits(10, 2));
+        assert!(SeatClass {
+            count: 1,
+            min_bond_sats: 10,
+            min_labor: 0,
+            package: None
+        }
+        .admits(10, 0));
+        assert!(!SeatClass {
+            count: 1,
+            min_bond_sats: 10,
+            min_labor: 3,
+            package: None
+        }
+        .admits(10, 2));
     }
 }

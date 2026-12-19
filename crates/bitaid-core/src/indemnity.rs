@@ -14,12 +14,12 @@ pub const BTC: u64 = 100_000_000;
 /// Default §11.7.1 personal injury schedule in satoshis:
 /// `0.2 / 1.5 / 5 / 20 / 60 / 100 BTC`.
 pub const DEFAULT_INJURY_SCHEDULE: [u64; 6] = [
-    BTC / 5,  // Minor injury: 0.2 BTC
+    BTC / 5,     // Minor injury: 0.2 BTC
     150_000_000, // Temporary incapacity: 1.5 BTC (policy-only)
-    5 * BTC,  // Serious injury: 5 BTC
-    20 * BTC, // Permanent partial disability: 20 BTC (policy-only)
-    60 * BTC, // Permanent severe disability: 60 BTC (policy-only)
-    100 * BTC, // Death: 100 BTC
+    5 * BTC,     // Serious injury: 5 BTC
+    20 * BTC,    // Permanent partial disability: 20 BTC (policy-only)
+    60 * BTC,    // Permanent severe disability: 60 BTC (policy-only)
+    100 * BTC,   // Death: 100 BTC
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -155,7 +155,10 @@ pub fn seat_capital_valid(
             let (Some(sp), Some(op)) = (&s.sponsor_group, &s.dedicated_outpoint) else {
                 return false;
             };
-            if sp.is_empty() || op.is_empty() || !groups.insert(sp.as_str()) || !used.insert(op.as_str())
+            if sp.is_empty()
+                || op.is_empty()
+                || !groups.insert(sp.as_str())
+                || !used.insert(op.as_str())
             {
                 return false;
             }
@@ -166,7 +169,9 @@ pub fn seat_capital_valid(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelAuthorization {
-    Authorized { cap: u64 },
+    Authorized {
+        cap: u64,
+    },
     EscalateDamagesPanel {
         ordinary_cap: u64,
         requested_exposure: u64,
@@ -566,16 +571,13 @@ mod tests {
             (50, 10, 15, 10, 0),
         ] {
             let mut layers = single_layer(buf, buf);
-            let r = settle_indemnity_and_forfeiture(
-                &mut layers,
-                bond,
-                &BTreeMap::new(),
-                &c35,
-                0,
-                0,
-            );
+            let r =
+                settle_indemnity_and_forfeiture(&mut layers, bond, &BTreeMap::new(), &c35, 0, 0);
             let buf_rem = layers.first().map(|l| l.balance).unwrap_or(0);
-            assert_eq!((buf_rem, r.bond_remaining, r.uncovered_indemnity), (exp_buf_rem, exp_bond_rem, exp_uncov));
+            assert_eq!(
+                (buf_rem, r.bond_remaining, r.uncovered_indemnity),
+                (exp_buf_rem, exp_bond_rem, exp_uncov)
+            );
         }
     }
 
@@ -679,7 +681,14 @@ mod tests {
         ];
         let mut claims = BTreeMap::new();
         claims.insert(1, 20_000);
-        let r2 = settle_indemnity_and_forfeiture(&mut layers2, 10_000, &BTreeMap::new(), &claims, 20_000, 0);
+        let r2 = settle_indemnity_and_forfeiture(
+            &mut layers2,
+            10_000,
+            &BTreeMap::new(),
+            &claims,
+            20_000,
+            0,
+        );
         assert_eq!(r2.indemnity_paid[&1], 20_000);
         assert_eq!(layers2[0].balance, 0);
         assert_eq!(layers2[1].balance, 0);
@@ -712,7 +721,10 @@ mod tests {
             retired: false,
             punitive_eligible: false,
         };
-        assert_eq!(eligible_layer_index(&[l0.clone(), l1.clone()], false), Some(1));
+        assert_eq!(
+            eligible_layer_index(&[l0.clone(), l1.clone()], false),
+            Some(1)
+        );
         assert_eq!(eligible_layer_index(&[l0, l1], true), None);
 
         // test_sponsors
@@ -739,12 +751,13 @@ mod tests {
         // Deterministic LCG matching indemnity_vectors.py::test_conservation invariants
         let mut s: u64 = 66_666_667;
         let mut next = || -> u64 {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 32) % 1_000_000_000
         };
         for _ in 0..1000 {
-            let (buf, cap, bond, seizure, fees) =
-                (next(), next(), next(), next(), next());
+            let (buf, cap, bond, seizure, fees) = (next(), next(), next(), next(), next());
             let mut claims = BTreeMap::new();
             for k in 0..5 {
                 claims.insert(k, next());
@@ -762,7 +775,10 @@ mod tests {
             let b_rem = layers.first().map(|l| l.balance).unwrap_or(0);
             let claim_sum: u64 = claims.values().sum();
             assert!(buf - b_rem <= paid_sum.max(seizure));
-            assert_eq!(paid_sum + r.seizure_residual + b_rem + r.bond_remaining, buf + bond);
+            assert_eq!(
+                paid_sum + r.seizure_residual + b_rem + r.bond_remaining,
+                buf + bond
+            );
             assert_eq!(paid_sum, claim_sum.min(buf.min(cap) + bond));
             assert_eq!(paid_sum + r.uncovered_indemnity, claim_sum);
             assert!(claims.iter().all(|(k, &req)| r.indemnity_paid[k] <= req));
@@ -778,7 +794,10 @@ mod tests {
 
         // Policy gate on temporary/permanent injury classes
         assert_eq!(assess_injury(InjuryClass::Minor, None, 0).unwrap(), BTC / 5);
-        assert_eq!(assess_injury(InjuryClass::Serious, None, BTC / 5).unwrap(), 5 * BTC - BTC / 5);
+        assert_eq!(
+            assess_injury(InjuryClass::Serious, None, BTC / 5).unwrap(),
+            5 * BTC - BTC / 5
+        );
         assert!(assess_injury(InjuryClass::TemporaryIncapacity, None, 0).is_err());
         let pol = InjuryPolicy {
             policy_hash: [7u8; 32],

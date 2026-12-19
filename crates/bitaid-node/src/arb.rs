@@ -133,8 +133,11 @@ pub fn draw(block_hash: &str, case: &str, tier: u32, offers: &[String], n: usize
 /// Whether a seat offer names a live output under the bond script its own keys and the case's oracle
 /// key give: a standing test, by the chain, for a message from a key not yet seen in a case.
 pub fn offer_backed(rpc: &Rpc, oracle: &XOnlyPublicKey, m: &Msg) -> bool {
-    let Some(b) = Bond::from_offer(m) else { return false };
-    rpc.utxo(&b.op).is_some_and(|o| o.script_pubkey == b.tree(oracle).script_pubkey())
+    let Some(b) = Bond::from_offer(m) else {
+        return false;
+    };
+    rpc.utxo(&b.op)
+        .is_some_and(|o| o.script_pubkey == b.tree(oracle).script_pubkey())
 }
 
 /// A ballot's fault findings in one form, whatever order or repetition they were written in: one per
@@ -142,7 +145,13 @@ pub fn offer_backed(rpc: &Rpc, oracle: &XOnlyPublicKey, m: &Msg) -> bool {
 pub fn canon_faults(v: &Ballot) -> Vec<wire::Fault> {
     let mut f = v.faults.clone();
     // by seat, then gravest first, then harmed (None before Some, low before high)
-    f.sort_by(|x, y| (x.seat, std::cmp::Reverse(x.severity), x.harmed).cmp(&(y.seat, std::cmp::Reverse(y.severity), y.harmed)));
+    f.sort_by(|x, y| {
+        (x.seat, std::cmp::Reverse(x.severity), x.harmed).cmp(&(
+            y.seat,
+            std::cmp::Reverse(y.severity),
+            y.harmed,
+        ))
+    });
     f.dedup_by(|x, y| x.seat == y.seat);
     f
 }
@@ -161,7 +170,9 @@ pub fn canon_acts(v: &Ballot) -> Vec<wire::Act> {
     for a in &mut acts {
         a.footage = None;
     }
-    acts.sort_by(|x, y| (x.seat, format!("{:?}", x.class)).cmp(&(y.seat, format!("{:?}", y.class))));
+    acts.sort_by(|x, y| {
+        (x.seat, format!("{:?}", x.class)).cmp(&(y.seat, format!("{:?}", y.class)))
+    });
     acts.dedup_by(|x, y| x.seat == y.seat && x.class == y.class);
     acts
 }
@@ -204,7 +215,11 @@ pub fn pay_key(v: &Ballot) -> Vec<u8> {
 }
 
 /// Combines `orig` with optional fault-tally and/or pay-tally overrides into the final effective Ballot.
-pub fn merge_review_ballot(orig: &Ballot, fault_ov: Option<&Ballot>, pay_ov: Option<&Ballot>) -> Ballot {
+pub fn merge_review_ballot(
+    orig: &Ballot,
+    fault_ov: Option<&Ballot>,
+    pay_ov: Option<&Ballot>,
+) -> Ballot {
     let f = fault_ov.unwrap_or(orig);
     let p = pay_ov.unwrap_or(orig);
     Ballot {
@@ -458,7 +473,10 @@ pub fn holding_tree_with(
         }
         leaves.push(bitaid_core::scripts::single_key(p));
     }
-    Some((ScriptTree::new(&secp, bitaid_core::scripts::nums(), leaves), pol))
+    Some((
+        ScriptTree::new(&secp, bitaid_core::scripts::nums(), leaves),
+        pol,
+    ))
 }
 
 /// The archivist committee for entry bonds joining at a block: up to 9 announced archivists, drawn by
@@ -498,7 +516,9 @@ pub fn holding_move(
         // taken (review finding: a sub-dust output made the move unrelayable, and the bond went
         // back to its owner when the hold ran out)
         Some((due, back)) if due < bitaid_core::payouts::DUST => vec![(value, back)],
-        Some((due, back)) if due + bitaid_core::payouts::DUST <= value => vec![(due, seizure.clone()), (value - due, back)],
+        Some((due, back)) if due + bitaid_core::payouts::DUST <= value => {
+            vec![(due, seizure.clone()), (value - due, back)]
+        }
         _ => vec![(value, seizure.clone())],
     };
     let tx = txbuild::payout(
@@ -587,7 +607,12 @@ pub fn holding_preferred_digest(
 ) -> Option<[u8; 32]> {
     let (t, _) = holding_tree_with(oracle, Some(preferred), holders, cold)?;
     let prev = [txbuild::txout(value, t.script_pubkey())];
-    Some(txbuild::scriptspend_digest(tx, 0, &prev, &t.scripts[HOLDING_PREFERRED_LEAF]))
+    Some(txbuild::scriptspend_digest(
+        tx,
+        0,
+        &prev,
+        &t.scripts[HOLDING_PREFERRED_LEAF],
+    ))
 }
 
 /// Completes a holding move on the preferred door: the pool's preferred key alone (B.1 two doors).
@@ -727,11 +752,8 @@ impl Bond {
         else {
             return None;
         };
-        let pol = wire::bond_policy_from_fields(
-            bond_scoped,
-            bond_scoped_keys,
-            *bond_scoped_threshold,
-        )?;
+        let pol =
+            wire::bond_policy_from_fields(bond_scoped, bond_scoped_keys, *bond_scoped_threshold)?;
         Some(Bond::with_policy(
             OutPoint::from_str(bond).ok()?,
             *bond_value,
@@ -779,7 +801,11 @@ impl Bond {
     }
     /// A spend of this output by its FORFEIT leaf (the scoped key and the oracle pool) to `outs`,
     /// and the digest both sign.
-    pub fn spend_to(&self, oracle: &XOnlyPublicKey, outs: &[(u64, ScriptBuf)]) -> (Transaction, [u8; 32]) {
+    pub fn spend_to(
+        &self,
+        oracle: &XOnlyPublicKey,
+        outs: &[(u64, ScriptBuf)],
+    ) -> (Transaction, [u8; 32]) {
         let t = self.tree(oracle);
         let tx = txbuild::payout(self.op, outs);
         let d = self.spend_digest(oracle, &tx);
@@ -1060,7 +1086,10 @@ pub fn stake_put_up(
     value >= 2 * case_value
         && STEP_SET.iter().any(|m| {
             steps_upto(*m).len() + 2 == sigs.len()
-                && verify_forfeits(bond, stake, value, sigs, oracle, fee, seizure, refund, *m, 0, rpc).is_some()
+                && verify_forfeits(
+                    bond, stake, value, sigs, oracle, fee, seizure, refund, *m, 0, rpc,
+                )
+                .is_some()
         })
 }
 
@@ -1178,8 +1207,11 @@ pub fn evaluate_staged_review(
     let pk0 = pay_key(fv);
     let mut paid_seats = 0usize;
 
+    // a pool too small to seat the next stage: an automatic draw lets the verdict stand (its units
+    // would otherwise be held forever); a flagged review is prepaid, so it stays pending and keeps
+    // drawing blind replacements, with no clearance from delay alone (§10.3 Funding)
     if sched.prelim > 0 && prelim.is_none() {
-        let state = if review_pool < sched.prelim {
+        let state = if review_pool < sched.prelim && !flagged {
             ReviewState::Cleared(0)
         } else {
             ReviewState::Pending(0)
@@ -1251,13 +1283,14 @@ pub fn evaluate_staged_review(
         sched.total_seats(),
     ];
 
-    let mut stage1_all: Vec<(String, Ballot)> = prelim.map(|p| p.reveals.clone()).unwrap_or_default();
+    let mut stage1_all: Vec<(String, Ballot)> =
+        prelim.map(|p| p.reveals.clone()).unwrap_or_default();
     let mut best_fault: Option<(Vec<u8>, Ballot)> = None;
     let mut best_pay: Option<(Vec<u8>, Ballot)> = None;
 
     for st in 1usize..=3 {
         let Some(t) = stages[st - 1] else {
-            if review_pool < cum_sizes[st - 1] {
+            if review_pool < cum_sizes[st - 1] && !flagged {
                 return StagedReviewOutcome {
                     state: ReviewState::Cleared((st - 1) as u32),
                     fault_overturn: None,
@@ -1306,7 +1339,12 @@ pub fn evaluate_staged_review(
 
         let fc = best_fault
             .as_ref()
-            .map(|(k, _)| all_reveals.iter().filter(|(_, b)| fault_key(b) == *k).count())
+            .map(|(k, _)| {
+                all_reveals
+                    .iter()
+                    .filter(|(_, b)| fault_key(b) == *k)
+                    .count()
+            })
             .unwrap_or(0);
         let pc = best_pay
             .as_ref()
@@ -1339,7 +1377,10 @@ pub fn evaluate_staged_review(
                     };
                 }
             }
-            let keep_cnt = all_reveals.iter().filter(|(_, b)| &key_fn(b) == orig_k).count();
+            let keep_cnt = all_reveals
+                .iter()
+                .filter(|(_, b)| &key_fn(b) == orig_k)
+                .count();
             QuestionResult {
                 winner_key: orig_k.clone(),
                 winner_votes: keep_cnt,
@@ -1567,7 +1608,11 @@ impl Replay {
                 }
             }
         }
-        let logs = ledger(hist, rpc, &crate::case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key));
+        let logs = ledger(
+            hist,
+            rpc,
+            &crate::case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key),
+        );
         for (w, cases) in overturned_votes(&logs) {
             let n = cases.iter().filter(|c| **c != rp.case).count();
             rp.prior_overturns.insert(w, n);
@@ -1684,7 +1729,9 @@ impl Replay {
             .collect();
         for e in &mine {
             match &e.msg {
-                Msg::Accept { claimed_eta_secs, .. } => {
+                Msg::Accept {
+                    claimed_eta_secs, ..
+                } => {
                     rp.seat_accepts
                         .entry(e.sender.clone())
                         .or_insert((e.height, *claimed_eta_secs));
@@ -1718,13 +1765,21 @@ impl Replay {
                     if rp.loser_pays.contains_key(&e.sender) {
                         continue;
                     }
-                    let Some(b) = accepted_bond(&mine, &e.sender, rpc) else { continue };
+                    let Some(b) = accepted_bond(&mine, &e.sender, rpc) else {
+                        continue;
+                    };
                     // only a complete set counts, every signature valid: the digests are fixed by the
                     // bond and the case, so any complete set is as good as any other.
                     let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
-                    if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg)) {
+                    if sigs.len() == ds.len()
+                        && ds
+                            .iter()
+                            .zip(sigs)
+                            .all(|(d, sg)| b.verify_forfeit_sig(d, sg))
+                    {
                         if let Some(relock) = rc {
-                            let cands = relock.active_forfeit_candidates(&b, oracle, sigs, &case, 0, rpc);
+                            let cands =
+                                relock.active_forfeit_candidates(&b, oracle, sigs, &case, 0, rpc);
                             for (cb, co, _) in &cands {
                                 rp.bond_oracles.insert(cb.op, *co);
                             }
@@ -1764,7 +1819,11 @@ impl Replay {
                     Some(h) => h + a.template.dispute_blocks,
                     // a tier below that lapsed decides nothing: like a hung one, a party may carry the
                     // case to this tier within the window counted from its lapse
-                    None => match prev.as_ref().filter(|t| t.lapse_carries).and_then(|t| t.lapsed_at) {
+                    None => match prev
+                        .as_ref()
+                        .filter(|t| t.lapse_carries)
+                        .and_then(|t| t.lapsed_at)
+                    {
                         Some(l) => l + a.template.dispute_blocks,
                         None => break,
                     },
@@ -1780,7 +1839,9 @@ impl Replay {
             let mut first_h: Option<u32> = None;
             let mut esc: Vec<&&Envelope> = mine
                 .iter()
-                .filter(|e| matches!(&e.msg, Msg::Escalate { tier, .. } if *tier == k) && e.height <= close)
+                .filter(|e| {
+                    matches!(&e.msg, Msg::Escalate { tier, .. } if *tier == k) && e.height <= close
+                })
                 .collect();
             esc.sort_by(|x, y| (x.height, &x.sender).cmp(&(y.height, &y.sender)));
             for e in esc {
@@ -1790,7 +1851,11 @@ impl Replay {
                 } else {
                     let dissent = prev.as_ref().and_then(|pt| {
                         let pv = pt.verdict()?;
-                        Some(pt.reveals.iter().any(|(x, v)| x == s && verdict_key(v) != verdict_key(&pv)))
+                        Some(
+                            pt.reveals
+                                .iter()
+                                .any(|(x, v)| x == s && verdict_key(v) != verdict_key(&pv)),
+                        )
                     });
                     if dissent != Some(true) {
                         continue;
@@ -1814,10 +1879,15 @@ impl Replay {
                 // the attending vote is disputed only within its escalation window: by a posting
                 // confirmed no later than `dispute_blocks` after the vote closed. A later one opens
                 // nothing: the pots are paid on the vote
-                let close = vote.as_ref().and_then(|v| v.close).map(|f| f + a.template.dispute_blocks);
+                let close = vote
+                    .as_ref()
+                    .and_then(|v| v.close)
+                    .map(|f| f + a.template.dispute_blocks);
                 match tier1_opening(rpc, &oracle, &case, &parties) {
                     Some((who, h))
-                        if close.is_none_or(|w| tier1_posted(rpc, &oracle, &case, &parties).is_some_and(|p| p <= w)) =>
+                        if close.is_none_or(|w| {
+                            tier1_posted(rpc, &oracle, &case, &parties).is_some_and(|p| p <= w)
+                        }) =>
                     {
                         opener = Some((who, false));
                         anchor = Some(h);
@@ -1834,7 +1904,10 @@ impl Replay {
                 // (Specification issue #39: an opener that disliked the panel drawn could otherwise
                 // withhold it and leave the other side unheard)
                 let parties: Vec<&str> = rp.parties.iter().map(|p| p.0.as_str()).collect();
-                let close = vote.as_ref().and_then(|v| v.close).map(|f| f + a.template.dispute_blocks);
+                let close = vote
+                    .as_ref()
+                    .and_then(|v| v.close)
+                    .map(|f| f + a.template.dispute_blocks);
                 carriers = vec![(escalator.clone(), challenger)];
                 for w in tier1_posters(rpc, &oracle, &case, &parties, close) {
                     if w != escalator {
@@ -1867,11 +1940,21 @@ impl Replay {
         rp.fallback_seed = fallback_draw_seed(hist, a, r, rpc, Some(&rp));
         // the staged review (§10.3): convened only on a case the draw selected, each stage only after
         // the one before found a different verdict at 80%
-        // a flag counts from a registered arbitrator, on a case the draw passed over
+        // a flag counts from a registered arbitrator independent of the case (§10.3): not seated on,
+        // or forfeited from, any of its panels, and not its caller or a responder; on a case the draw
+        // passed over
         let reg_all = registry(hist);
         if rp.review_draw(a, rpc).is_some_and(|d| !d.drawn) {
+            let involved = rp.review_excluded();
             rp.flagger = mine.iter().find_map(|e| match &e.msg {
-                Msg::Flag { .. } if reg_all.contains_key(&e.sender) => Some(e.sender.clone()),
+                Msg::Flag { .. }
+                    if reg_all.contains_key(&e.sender)
+                        && !involved.contains(&e.sender)
+                        && e.sender != a.caller
+                        && !r.seats.contains(&e.sender) =>
+                {
+                    Some(e.sender.clone())
+                }
                 _ => None,
             });
         }
@@ -1885,7 +1968,9 @@ impl Replay {
             // the stage's draw block is fixed by the chain, not by whoever convenes it (review): the
             // first valid seating by any of the case's archivists or any registered arbitrator counts,
             // so an opening never seated holds nothing back and no convener chooses a block
-            let Some(due) = rp.stage_draw_height(a, rpc, hist, st) else { break };
+            let Some(due) = rp.stage_draw_height(a, rpc, hist, st) else {
+                break;
+            };
             let mut convs: Vec<&String> = vec![];
             for e in &mine {
                 if matches!(&e.msg, Msg::Seated { tier, .. } if *tier == k)
@@ -1899,62 +1984,62 @@ impl Replay {
             let payer = rp.flagger.clone();
             let mut found = None;
             for conv in convs {
-            let mut t = read_tier(
-                hist,
-                &mine,
-                &case,
-                k,
-                conv,
-                false,
-                &[(conv.to_string(), false)],
-                rp.base_fee,
-                rpc,
-                Some(&reg),
-                payer.as_deref(),
-                a.template.commit_blocks,
-                &oracle,
-                None,
-                a.template.dispute_blocks,
-                None,
-                0,
-                &[],
-            );
-            t.review = true;
-            // each panel independent: drawn only from arbitrators who sat on neither the case nor an
-            // earlier stage of its review
-            let excluded = rp.review_excluded();
-            if t.listed.iter().any(|x| excluded.contains(x)) {
-                continue;
-            }
-            let h = t.seat_height.values().copied().min().unwrap_or(0);
-            let off = inactive(hist, h);
-            if t.listed.iter().any(|x| off.contains(x)) {
-                continue;
-            }
-            // the block is fixed by the opening (draw_blocks() after it), and the list is the whole
-            // eligible pool: everyone registered at least two blocks before the draw who sat on neither
-            // the case nor an earlier stage and is not suspended; one may be left out only if its bond
-            // is not a live entry bond
-            if t.seats.is_empty() {
-                continue;
-            }
-            {
-                let at = registry_at(hist, h.saturating_sub(2));
-                let listed: std::collections::HashSet<&String> = t.listed.iter().collect();
-                // (an entry bond is one the chain registers, unspent at the draw: read the same by
-                // every node, then and later)
-                let live = |b: &Bond| chain_registered(rpc, &oracle, b, h);
-                let complete = at
-                    .iter()
-                    .filter(|(w, _)| !excluded.contains(*w) && !off.contains(*w))
-                    .all(|(w, b)| listed.contains(w) || !live(b));
-                let inside = t.listed.iter().all(|w| at.contains_key(w));
-                if h != due || !complete || !inside {
+                let mut t = read_tier(
+                    hist,
+                    &mine,
+                    &case,
+                    k,
+                    conv,
+                    false,
+                    &[(conv.to_string(), false)],
+                    rp.base_fee,
+                    rpc,
+                    Some(&reg),
+                    payer.as_deref(),
+                    a.template.commit_blocks,
+                    &oracle,
+                    None,
+                    a.template.dispute_blocks,
+                    None,
+                    0,
+                    &[],
+                );
+                t.review = true;
+                // each panel independent: drawn only from arbitrators who sat on neither the case nor an
+                // earlier stage of its review
+                let excluded = rp.review_excluded();
+                if t.listed.iter().any(|x| excluded.contains(x)) {
                     continue;
                 }
-            }
-            found = Some(t);
-            break;
+                let h = t.seat_height.values().copied().min().unwrap_or(0);
+                let off = inactive(hist, h);
+                if t.listed.iter().any(|x| off.contains(x)) {
+                    continue;
+                }
+                // the block is fixed by the opening (draw_blocks() after it), and the list is the whole
+                // eligible pool: everyone registered at least two blocks before the draw who sat on neither
+                // the case nor an earlier stage and is not suspended; one may be left out only if its bond
+                // is not a live entry bond
+                if t.seats.is_empty() {
+                    continue;
+                }
+                {
+                    let at = registry_at(hist, h.saturating_sub(2));
+                    let listed: std::collections::HashSet<&String> = t.listed.iter().collect();
+                    // (an entry bond is one the chain registers, unspent at the draw: read the same by
+                    // every node, then and later)
+                    let live = |b: &Bond| chain_registered(rpc, &oracle, b, h);
+                    let complete = at
+                        .iter()
+                        .filter(|(w, _)| !excluded.contains(*w) && !off.contains(*w))
+                        .all(|(w, b)| listed.contains(w) || !live(b));
+                    let inside = t.listed.iter().all(|w| at.contains_key(w));
+                    if h != due || !complete || !inside {
+                        continue;
+                    }
+                }
+                found = Some(t);
+                break;
             }
             let Some(t) = found else { break };
             rp.reviews.insert(k, t);
@@ -1986,7 +2071,13 @@ impl Replay {
     }
 
     pub fn seizure_spk(&self) -> Option<ScriptBuf> {
-        seizure_tree(&self.archivists, &self.oracle, &self.parties_key, &self.party_keys).map(|t| t.0.script_pubkey())
+        seizure_tree(
+            &self.archivists,
+            &self.oracle,
+            &self.parties_key,
+            &self.party_keys,
+        )
+        .map(|t| t.0.script_pubkey())
     }
 
     /// The review draw of a closed case (§10.3): the block whose hash seeds it, and whether it selected
@@ -1994,7 +2085,13 @@ impl Replay {
     /// The block a review stage is drawn from, fixed by the chain: stage 1 draw_blocks() after the
     /// review draw (or after the flag, for a flagged case the draw passed over); each later stage
     /// draw_blocks() after the one before had its full commit and reveal windows.
-    pub fn stage_draw_height(&self, a: &Alerted, rpc: &Rpc, hist: &[Envelope], st: u32) -> Option<u32> {
+    pub fn stage_draw_height(
+        &self,
+        a: &Alerted,
+        rpc: &Rpc,
+        hist: &[Envelope],
+        st: u32,
+    ) -> Option<u32> {
         let base = if st == 0 || (st == 1 && !self.reviews.contains_key(&REVIEW_BASE)) {
             let d = self.review_draw(a, rpc)?;
             if d.drawn {
@@ -2008,10 +2105,14 @@ impl Replay {
             }
         } else if st == 1 {
             let prev = self.reviews.get(&REVIEW_BASE)?;
-            prev.seat_height.values().copied().min()? + a.template.commit_blocks + a.template.reveal_blocks
+            prev.seat_height.values().copied().min()?
+                + a.template.commit_blocks
+                + a.template.reveal_blocks
         } else {
             let prev = self.reviews.get(&(REVIEW_BASE + st - 1))?;
-            prev.seat_height.values().copied().min()? + a.template.commit_blocks + a.template.reveal_blocks
+            prev.seat_height.values().copied().min()?
+                + a.template.commit_blocks
+                + a.template.reveal_blocks
         };
         Some(base + crate::draw_blocks())
     }
@@ -2099,7 +2200,10 @@ impl Replay {
 
     /// The staged review's count (§10.3): the combined alternative (fault or pay) for legacy callers.
     pub fn review_tally(&self, fk: &[u8]) -> Option<(Vec<u8>, Ballot, [usize; 3])> {
-        let first = self.reviews.get(&(REVIEW_BASE + 1)).filter(|t| t.committed)?;
+        let first = self
+            .reviews
+            .get(&(REVIEW_BASE + 1))
+            .filter(|t| t.committed)?;
         let prelim = self.reviews.get(&REVIEW_BASE).filter(|t| t.committed);
         let mut count: std::collections::BTreeMap<Vec<u8>, (usize, Ballot)> = Default::default();
         for (_, b) in prelim
@@ -2119,7 +2223,11 @@ impl Replay {
             n[0] += p.reveals.iter().filter(|x| verdict_key(&x.1) == k).count();
         }
         for st in 1..=REVIEW_STAGES.min(3) {
-            if let Some(t) = self.reviews.get(&(REVIEW_BASE + st)).filter(|t| t.committed) {
+            if let Some(t) = self
+                .reviews
+                .get(&(REVIEW_BASE + st))
+                .filter(|t| t.committed)
+            {
                 n[st as usize - 1] += t.reveals.iter().filter(|x| verdict_key(&x.1) == k).count();
             }
         }
@@ -2180,7 +2288,11 @@ impl Replay {
     /// Every arbitrator seated on an arbitration tier of the case so far that put up no stake: no
     /// later tier of the case draws them (review of issue #1).
     pub fn nonstakers(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.tiers.values().flat_map(|t| t.nonstakers.iter().cloned()).collect();
+        let mut v: Vec<String> = self
+            .tiers
+            .values()
+            .flat_map(|t| t.nonstakers.iter().cloned())
+            .collect();
         v.sort();
         v.dedup();
         v
@@ -2283,11 +2395,17 @@ impl Replay {
         let mut owes_fee: Vec<&str> = vec![];
         let cf = canon_faults(&fv);
         for f in &cf {
-            let Some(w) = self.parties.get(f.seat as usize + 1).map(|p| p.0.as_str()) else { continue };
-            let Some((b, pre)) = self.loser_pays.get(w) else { continue };
+            let Some(w) = self.parties.get(f.seat as usize + 1).map(|p| p.0.as_str()) else {
+                continue;
+            };
+            let Some((b, pre)) = self.loser_pays.get(w) else {
+                continue;
+            };
             let i = fault_sig_index(f.severity);
             let (tx, digest) = fault_tx(b, &self.bond_oracle(&b.op), f.severity, &spk);
-            let Some(sig) = pre.get(i).filter(|sg| b.verify_forfeit_sig(&digest, sg)) else { continue };
+            let Some(sig) = pre.get(i).filter(|sg| b.verify_forfeit_sig(&digest, sg)) else {
+                continue;
+            };
             if faulted.iter().any(|x| x == w) {
                 continue;
             }
@@ -2343,8 +2461,10 @@ impl Replay {
                     let Some((b, pre)) = self.loser_pays.get(w) else {
                         continue;
                     };
-                    let (tx, digest) = no_show_forfeit_tx(b, &self.bond_oracle(&b.op), lf, caller_spk, &spk);
-                    let Some(sig) = pre.get(3).filter(|sg| b.verify_forfeit_sig(&digest, sg)) else {
+                    let (tx, digest) =
+                        no_show_forfeit_tx(b, &self.bond_oracle(&b.op), lf, caller_spk, &spk);
+                    let Some(sig) = pre.get(3).filter(|sg| b.verify_forfeit_sig(&digest, sg))
+                    else {
                         continue;
                     };
                     faulted.push(w.clone());
@@ -2533,11 +2653,21 @@ impl Replay {
         let mut repaid: u64 = 0;
         if let Some((_, fv)) = self.final_ruling() {
             for f in canon_faults(&fv) {
-                let Some(acc) = self.parties.get(f.seat as usize + 1) else { continue };
+                let Some(acc) = self.parties.get(f.seat as usize + 1) else {
+                    continue;
+                };
                 at_fault.push(acc.0.clone());
-                let Some(h) = f.harmed.filter(|h| *h != f.seat) else { continue };
-                let Some(p) = self.parties.get(h as usize + 1).and_then(|p| p.1.clone()) else { continue };
-                let forfeited: u64 = pens.iter().filter(|x| x.tier == 0 && x.arbitrator == acc.0).map(|x| x.amount).sum();
+                let Some(h) = f.harmed.filter(|h| *h != f.seat) else {
+                    continue;
+                };
+                let Some(p) = self.parties.get(h as usize + 1).and_then(|p| p.1.clone()) else {
+                    continue;
+                };
+                let forfeited: u64 = pens
+                    .iter()
+                    .filter(|x| x.tier == 0 && x.arbitrator == acc.0)
+                    .map(|x| x.amount)
+                    .sum();
                 let x = self.pot_share(&fv, h as usize).min(forfeited).min(left);
                 if x > 0 {
                     outs.push((x, p));
@@ -2548,7 +2678,11 @@ impl Replay {
         }
         // the loser pays (§9): what the losing attendees forfeited goes first to whoever paid the
         // tier-1 panel, up to what that panel cost it, unless the payer is among the losers (review N4)
-        let losers: Vec<&str> = pens.iter().filter(|p| p.tier == 0).map(|p| p.arbitrator.as_str()).collect();
+        let losers: Vec<&str> = pens
+            .iter()
+            .filter(|p| p.tier == 0)
+            .map(|p| p.arbitrator.as_str())
+            .collect();
         let lp: u64 = pens
             .iter()
             .filter(|p| p.tier == 0)
@@ -2707,7 +2841,10 @@ impl Replay {
                 true
             }
         });
-        if let Some(big) = merged.iter_mut().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))) {
+        if let Some(big) = merged
+            .iter_mut()
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+        {
             big.0 += spare;
         }
         let mut output: Vec<TxOut> = merged
@@ -2743,10 +2880,13 @@ impl Replay {
     /// Who may not sit on the next review stage: every seat of the case's tiers (replaced ones too)
     /// and of its earlier review stages.
     pub fn review_excluded(&self) -> std::collections::HashSet<String> {
+        // the case's panels and reviewers, and the flagger: an independent hunter never sits on, or
+        // replaces a seat in, the review it paid for (§10.3)
         self.tiers
             .values()
             .chain(self.reviews.values())
             .flat_map(|t| t.seats.iter().chain(t.forfeited.iter()).cloned())
+            .chain(self.flagger.iter().cloned())
             .collect()
     }
 
@@ -2793,8 +2933,7 @@ impl Replay {
                 t.reveals
                     .iter()
                     .filter(|x| {
-                        (fault_chg && fault_key(&x.1) == fk0)
-                            || (pay_chg && pay_key(&x.1) == pk0)
+                        (fault_chg && fault_key(&x.1) == fk0) || (pay_chg && pay_key(&x.1) == pk0)
                     })
                     .map(move |x| (*k, x.0.clone()))
             })
@@ -2860,11 +2999,17 @@ impl Replay {
     /// What the preferred door may co-sign after a confirmed review (B.1 two doors): the move of each
     /// seized entry bond whose holding output has the preferred door, the identical unsigned
     /// transaction the fallback would sign, with the preferred leaf's digest.
-    pub fn preferred_review_due(&self, a: &Alerted, r: &Rostered) -> Vec<(bitcoin::Txid, usize, [u8; 32], String)> {
+    pub fn preferred_review_due(
+        &self,
+        a: &Alerted,
+        r: &Rostered,
+    ) -> Vec<(bitcoin::Txid, usize, [u8; 32], String)> {
         let mut out = vec![];
         for (w, b, _, _, _, mv, _, paid, holders) in self.entry_seizures(a, r) {
             let bo = self.bond_oracle(&b.op);
-            let Some(p) = self.entry_preferred(a, &w, &b.op, &bo) else { continue };
+            let Some(p) = self.entry_preferred(a, &w, &b.op, &bo) else {
+                continue;
+            };
             if let Some(d) = holding_preferred_digest(&bo, &p, &holders, &b.cold, &mv, b.value) {
                 let _ = paid;
                 out.push((
@@ -2925,8 +3070,16 @@ impl Replay {
                 let pref = self.entry_preferred(a, &w, &b.op, &bo);
                 let (tx, d) = b.entry_seizure(&bo, pref.as_ref(), &holders)?;
                 let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
-                let (mv, d2) =
-                    holding_move(&bo, pref.as_ref(), &holders, &b.cold, &tx, b.value, &spk, keep)?;
+                let (mv, d2) = holding_move(
+                    &bo,
+                    pref.as_ref(),
+                    &holders,
+                    &b.cold,
+                    &tx,
+                    b.value,
+                    &spk,
+                    keep,
+                )?;
                 let paid = part.map(|p| p.min(b.value)).unwrap_or(b.value);
                 Some((w, b, pre, tx, d, mv, d2, paid, holders))
             })
@@ -3018,7 +3171,13 @@ impl Replay {
             return vec![];
         };
         let exact = if ends.iter().any(|e| e.kind == EndingKind::Protected) {
-            crate::settle::exact_panel_outputs(r.seats.len(), a.template.pots, &a.template, &parties, v)
+            crate::settle::exact_panel_outputs(
+                r.seats.len(),
+                a.template.pots,
+                &a.template,
+                &parties,
+                v,
+            )
         } else {
             None
         };
@@ -3254,10 +3413,17 @@ impl Replay {
                         tx.compute_txid(),
                         0,
                         d,
-                        format!("alternate re-locked tier-0 forfeiture of {}", crate::pre(&p.arbitrator, 8)),
+                        format!(
+                            "alternate re-locked tier-0 forfeiture of {}",
+                            crate::pre(&p.arbitrator, 8)
+                        ),
                     ));
                 }
-            } else if let Some(cands) = self.tiers.get(&p.tier).and_then(|t| t.forfeit_alts.get(&p.arbitrator)) {
+            } else if let Some(cands) = self
+                .tiers
+                .get(&p.tier)
+                .and_then(|t| t.forfeit_alts.get(&p.arbitrator))
+            {
                 for (cand_b, cand_oracle, _) in cands {
                     if cand_b.op == p.bond.op {
                         continue;
@@ -3294,7 +3460,11 @@ impl Replay {
                 continue;
             }
             if let Some(cands) = self.tiers.get(&k).and_then(|t| t.forfeit_alts.get(&w)) {
-                let primary_op = self.tiers.get(&k).and_then(|t| t.forfeits.get(&w)).map(|x| x.0.op);
+                let primary_op = self
+                    .tiers
+                    .get(&k)
+                    .and_then(|t| t.forfeits.get(&w))
+                    .map(|x| x.0.op);
                 for (cand_b, cand_oracle, _) in cands {
                     if Some(cand_b.op) == primary_op {
                         continue;
@@ -3304,7 +3474,10 @@ impl Replay {
                         tx.compute_txid(),
                         0,
                         d,
-                        format!("alternate re-locked review unit forfeiture of {}", crate::pre(&w, 8)),
+                        format!(
+                            "alternate re-locked review unit forfeiture of {}",
+                            crate::pre(&w, 8)
+                        ),
                     ));
                 }
             }
@@ -3315,7 +3488,9 @@ impl Replay {
                         continue;
                     }
                     let cpref = self.entry_preferred(_a, &w, &cand_b.op, cand_oracle);
-                    if let Some((tx, d)) = cand_b.entry_seizure(cand_oracle, cpref.as_ref(), cand_holders) {
+                    if let Some((tx, d)) =
+                        cand_b.entry_seizure(cand_oracle, cpref.as_ref(), cand_holders)
+                    {
                         out.push((
                             tx.compute_txid(),
                             0,
@@ -3336,7 +3511,12 @@ impl Replay {
         prev: &[TxOut],
         i: usize,
     ) -> Option<[u8; 32]> {
-        let (t, _) = seizure_tree(&self.archivists, &self.oracle, &self.parties_key, &self.party_keys)?;
+        let (t, _) = seizure_tree(
+            &self.archivists,
+            &self.oracle,
+            &self.parties_key,
+            &self.party_keys,
+        )?;
         Some(txbuild::scriptspend_digest(
             tx,
             i,
@@ -3353,7 +3533,12 @@ impl Replay {
         osig: &[u8; 64],
         arch: &HashMap<XOnlyPublicKey, Vec<u8>>,
     ) -> Option<()> {
-        let (t, pol) = seizure_tree(&self.archivists, &self.oracle, &self.parties_key, &self.party_keys)?;
+        let (t, pol) = seizure_tree(
+            &self.archivists,
+            &self.oracle,
+            &self.parties_key,
+            &self.party_keys,
+        )?;
         let mut items: Vec<Vec<u8>> = vec![osig.to_vec()];
         if pol.devices.len() == 1 {
             items.push(arch.get(&pol.devices[0])?.clone());
@@ -3483,7 +3668,8 @@ fn read_tier(
             let Some(cands) = btc_msg_commits.get(&e.sender) else {
                 continue;
             };
-            let want = hex::encode(verdict.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender));
+            let want =
+                hex::encode(verdict.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender));
             if vcommits.iter().any(|(w, c)| *c == want && w != &e.sender) {
                 continue;
             }
@@ -3504,7 +3690,10 @@ fn read_tier(
     // its publisher carries the tier, paying its seats and taking any refund
     let mut drawn: Vec<&&Envelope> = mine
         .iter()
-        .filter(|e| matches!(&e.msg, Msg::Seated { tier, .. } if *tier == k) && carriers.iter().any(|c| c.0 == e.sender))
+        .filter(|e| {
+            matches!(&e.msg, Msg::Seated { tier, .. } if *tier == k)
+                && carriers.iter().any(|c| c.0 == e.sender)
+        })
         .collect();
     drawn.sort_by(|x, y| (x.height, &x.sender).cmp(&(y.height, &y.sender)));
     let mut carrier: Option<(String, bool)> = None;
@@ -3525,21 +3714,30 @@ fn read_tier(
             // a review stage's is checked by the caller of this function (stage_draw_height)
             let h_esc = anchor.or_else(|| {
                 mine.iter().find_map(|x| match &x.msg {
-                    Msg::Escalate { tier: et, .. } if *et == k && x.sender == escalator => Some(x.height),
+                    Msg::Escalate { tier: et, .. } if *et == k && x.sender == escalator => {
+                        Some(x.height)
+                    }
                     _ => None,
                 })
             });
             // and nobody draws from a block until it is buried (a reorganisation would change it)
-            let block_ok = (registry.is_some() || h_esc.is_some_and(|h| *height == h + crate::draw_blocks()))
+            let block_ok = (registry.is_some()
+                || h_esc.is_some_and(|h| *height == h + crate::draw_blocks()))
                 && rpc.height() >= *height + crate::draw_depth();
             // an arbitration draw counts only if a block anchored it by the draw block plus the
             // stake deadline: after that the tier has lapsed (seats told later could not stake)
             let told_ok = registry.is_some() || e.height <= crate::draw_by(*height, commit_blocks);
             // and every listed offer was stated at least two blocks before the draw
-            let window_ok = offers.iter().all(|o| t.offer_height.get(o).is_none_or(|oh| oh + 2 <= *height));
+            let window_ok = offers
+                .iter()
+                .all(|o| t.offer_height.get(o).is_none_or(|oh| oh + 2 <= *height));
             // and every listed offer rests on an entry bond the chain registers, unspent at the draw
             let bonded = registry.is_some()
-                || offers.iter().all(|o| t.offers.get(o).is_some_and(|b| chain_registered(rpc, oracle, b, *height)));
+                || offers.iter().all(|o| {
+                    t.offers
+                        .get(o)
+                        .is_some_and(|b| chain_registered(rpc, oracle, b, *height))
+                });
             let fresh = offers.iter().all(|o| !excluded.contains(o));
             if block_ok
                 && told_ok
@@ -3555,7 +3753,11 @@ fn read_tier(
                 carrier = carriers.iter().find(|c| c.0 == e.sender).cloned();
                 // an arbitration seat's stake deadline runs from the block anchoring the draw (the
                 // seats learn of it then), never earlier than the draw block itself
-                let told = if registry.is_some() { *height } else { (*height).max(e.height) };
+                let told = if registry.is_some() {
+                    *height
+                } else {
+                    (*height).max(e.height)
+                };
                 for x in seats {
                     t.seat_height.insert(x.clone(), told);
                 }
@@ -3580,7 +3782,9 @@ fn read_tier(
     let fee_tx_list: Vec<String> = mine
         .iter()
         .filter_map(|e| match &e.msg {
-            Msg::FeePaid { tier, txid, .. } if *tier == k && e.sender == fee_payer => Some(txid.clone()),
+            Msg::FeePaid { tier, txid, .. } if *tier == k && e.sender == fee_payer => {
+                Some(txid.clone())
+            }
             _ => None,
         })
         .collect();
@@ -3626,7 +3830,9 @@ fn read_tier(
         let refund = t.refund.as_ref()?;
         let off = t.offers.get(w)?;
         mine.iter().find_map(|e| match &e.msg {
-            Msg::Forfeits { tier, stake, value, .. } if *tier == k && e.sender == w => {
+            Msg::Forfeits {
+                tier, stake, value, ..
+            } if *tier == k && e.sender == w => {
                 let st = off.stake(OutPoint::from_str(stake).ok()?, *value);
                 let (tx, _) = st.penalty_tx(oracle, seat_fee_k, refund);
                 rpc.tx_height(&tx.compute_txid().to_string())
@@ -3637,13 +3843,20 @@ fn read_tier(
     // a seat that put up its stake by its stake deadline: a Forfeits message, anchored on chain
     // before the deadline (the seat's draw block plus commit_blocks), whose stake is well formed
     let staked_by = |t: &Tier, w: &str, deadline: u32| -> bool {
-        let (Some(refund), Some(spk), Some(off)) = (t.refund.as_ref(), seizure, t.offers.get(w)) else {
+        let (Some(refund), Some(spk), Some(off)) = (t.refund.as_ref(), seizure, t.offers.get(w))
+        else {
             return false;
         };
         mine.iter().any(|e| match &e.msg {
-            Msg::Forfeits { tier, stake, value, sigs, .. } if *tier == k && e.sender == w && e.height < deadline => {
-                stake_put_up(off, stake, *value, sigs, oracle, seat_fee_k, spk, refund, case_value, rpc)
-            }
+            Msg::Forfeits {
+                tier,
+                stake,
+                value,
+                sigs,
+                ..
+            } if *tier == k && e.sender == w && e.height < deadline => stake_put_up(
+                off, stake, *value, sigs, oracle, seat_fee_k, spk, refund, case_value, rpc,
+            ),
             _ => false,
         })
     };
@@ -3678,7 +3891,9 @@ fn read_tier(
             let left: Vec<String> = if from.is_empty() {
                 t.listed
                     .iter()
-                    .filter(|o| !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o))
+                    .filter(|o| {
+                        !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o)
+                    })
                     .cloned()
                     .collect()
             } else {
@@ -3727,7 +3942,9 @@ fn read_tier(
                 }
             };
             let ok = if from.is_empty() && !is_review {
-                unstaked || forfeited_at(&t, replaced).is_some_and(|hf| *height == hf + crate::draw_blocks())
+                unstaked
+                    || forfeited_at(&t, replaced)
+                        .is_some_and(|hf| *height == hf + crate::draw_blocks())
             } else {
                 !vcommits.contains_key(replaced)
             };
@@ -3743,7 +3960,11 @@ fn read_tier(
                     t.forfeited.push(replaced.clone());
                 }
                 t.seats[pos] = seat.clone();
-                let told = if is_review { *height } else { (*height).max(e.height) };
+                let told = if is_review {
+                    *height
+                } else {
+                    (*height).max(e.height)
+                };
                 t.seat_height.insert(seat.clone(), told);
             }
         }
@@ -3753,7 +3974,9 @@ fn read_tier(
         let tip = rpc.height();
         let h_esc = anchor.or_else(|| {
             mine.iter().find_map(|x| match &x.msg {
-                Msg::Escalate { tier: et, .. } if *et == k && x.sender == escalator => Some(x.height),
+                Msg::Escalate { tier: et, .. } if *et == k && x.sender == escalator => {
+                    Some(x.height)
+                }
                 _ => None,
             })
         });
@@ -3771,7 +3994,9 @@ fn read_tier(
             let left = t
                 .listed
                 .iter()
-                .filter(|o| !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o))
+                .filter(|o| {
+                    !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o)
+                })
                 .count();
             let mut due: Vec<(u32, &String)> = t
                 .seats
@@ -3790,7 +4015,8 @@ fn read_tier(
                     if tip >= l + crate::draw_depth() {
                         t.lapsed_at = Some(l);
                         t.lapse_carries = true;
-                        t.nonstakers.extend(due.iter().filter(|x| x.0 <= *d).map(|x| x.1.clone()));
+                        t.nonstakers
+                            .extend(due.iter().filter(|x| x.0 <= *d).map(|x| x.1.clone()));
                     }
                     break;
                 }
@@ -3824,7 +4050,11 @@ fn read_tier(
                     .iter()
                     // a seat with no offer on record (a review replacement from outside the
                     // registry) is unpaid, never a panic (review)
-                    .any(|txid| t.offers.get(x).is_some_and(|o| rpc.paid_to(txid, &o.payout) >= fee))
+                    .any(|txid| {
+                        t.offers
+                            .get(x)
+                            .is_some_and(|o| rpc.paid_to(txid, &o.payout) >= fee)
+                    })
             }));
     // a panel staked and never paid (its carrier withholding the fees) lapses too, once a further
     // stake window has passed after the last seat's stake deadline: it must not hold the case open
@@ -3849,7 +4079,9 @@ fn read_tier(
                 && t.seats.contains(&e.sender)
                 && !t.reveals.iter().any(|x| x.0 == e.sender)
                 && vcommits.get(&e.sender).map(|c| {
-                    *c == hex::encode(verdict.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender))
+                    *c == hex::encode(
+                        verdict.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender),
+                    )
                 }) == Some(true);
             if ok {
                 t.reveals.push((e.sender.clone(), verdict.clone()));
@@ -3864,7 +4096,14 @@ fn read_tier(
     // commitment, still runs from the first.
     let mut cands: Vec<(u32, String, Vec<(String, Ballot)>)> = vec![];
     for e in mine {
-        if let Msg::TierCommitted { tier, txid, revealed, committed, .. } = &e.msg {
+        if let Msg::TierCommitted {
+            tier,
+            txid,
+            revealed,
+            committed,
+            ..
+        } = &e.msg
+        {
             if *tier != k || !t.fee_paid || cands.iter().any(|c| c.1 == *txid) {
                 continue;
             }
@@ -3873,14 +4112,29 @@ fn read_tier(
             let counted: Vec<(String, Ballot)> = if revealed.is_empty() {
                 t.reveals.clone()
             } else {
-                t.reveals.iter().filter(|x| revealed.contains(&x.0)).cloned().collect()
+                t.reveals
+                    .iter()
+                    .filter(|x| revealed.contains(&x.0))
+                    .cloned()
+                    .collect()
             };
             if !revealed.is_empty() && counted.len() != revealed.len() {
                 continue;
             }
-            if rpc.has_op_return(txid, &crate::ledger::tier_record(case, k, &tier_commitment_with(case, k, &t.seats, &counted, committed))) {
+            if rpc.has_op_return(
+                txid,
+                &crate::ledger::tier_record(
+                    case,
+                    k,
+                    &tier_commitment_with(case, k, &t.seats, &counted, committed),
+                ),
+            ) {
                 // one not yet in a block counts as later than any that is
-                cands.push((rpc.tx_height(txid).unwrap_or(u32::MAX), txid.clone(), counted));
+                cands.push((
+                    rpc.tx_height(txid).unwrap_or(u32::MAX),
+                    txid.clone(),
+                    counted,
+                ));
             }
         }
     }
@@ -3889,7 +4143,11 @@ fn read_tier(
         let best = cands
             .iter()
             .filter(|c| c.0 <= first_h.saturating_add(contest))
-            .max_by(|x, y| x.2.len().cmp(&y.2.len()).then((y.0, &y.1).cmp(&(x.0, &x.1))))
+            .max_by(|x, y| {
+                x.2.len()
+                    .cmp(&y.2.len())
+                    .then((y.0, &y.1).cmp(&(x.0, &x.1)))
+            })
             .cloned();
         if let Some((_, _, counted)) = best {
             t.committed = true;
@@ -4041,8 +4299,12 @@ pub fn stake_events<'a>(
 ) -> HashMap<String, Vec<(u32, bool)>> {
     let mut out: HashMap<String, Vec<(u32, bool)>> = HashMap::new();
     for a in alerts {
-        let Some(r) = pinned_roster(hist, a, rpc) else { continue };
-        let Some(rp) = Replay::build_core(hist, a, &r, rpc) else { continue };
+        let Some(r) = pinned_roster(hist, a, rpc) else {
+            continue;
+        };
+        let Some(rp) = Replay::build_core(hist, a, &r, rpc) else {
+            continue;
+        };
         for (k, t) in &rp.tiers {
             if is_review(*k) {
                 continue;
@@ -4063,10 +4325,17 @@ pub fn stake_events<'a>(
 /// The arbitrators barred from new offers at `at` for missed stakes (§10.3): suspended at four misses
 /// in the window, or three that are more than a quarter of its seatings; cooled for
 /// `STRIKE_COOLDOWN` blocks after a second. A first miss costs nothing beyond its own case.
-pub fn stake_barred(events: &HashMap<String, Vec<(u32, bool)>>, at: u32) -> std::collections::HashSet<String> {
+pub fn stake_barred(
+    events: &HashMap<String, Vec<(u32, bool)>>,
+    at: u32,
+) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     for (w, ev) in events {
-        let mut v: Vec<(u32, bool)> = ev.iter().copied().filter(|(d, _)| *d <= at && d + STRIKE_BLOCKS > at).collect();
+        let mut v: Vec<(u32, bool)> = ev
+            .iter()
+            .copied()
+            .filter(|(d, _)| *d <= at && d + STRIKE_BLOCKS > at)
+            .collect();
         v.sort();
         let v = &v[v.len().saturating_sub(STRIKE_SEATINGS)..];
         let misses: Vec<u32> = v.iter().filter(|x| x.1).map(|x| x.0).collect();
@@ -4146,7 +4415,9 @@ pub fn pinned_roster(hist: &[Envelope], a: &Alerted, rpc: &Rpc) -> Option<Roster
             if *case_id != a.case_hex || e.sender != a.caller {
                 continue;
             }
-            let Some(r) = Rostered::from_msg(&e.msg) else { continue };
+            let Some(r) = Rostered::from_msg(&e.msg) else {
+                continue;
+            };
             if rpc.tx_height(&r.incident_txid.to_string()).is_some() {
                 return Some(r);
             }
@@ -4163,7 +4434,12 @@ pub fn loser_fee(a: &Alerted) -> u64 {
 
 /// An attendee's loser-pays forfeiture: its bond pays `fee` into the case's seizure output, the rest
 /// re-bonded (the same forfeiture leaf as an arbitrator's penalties).
-pub fn loser_pays_tx(bond: &Bond, oracle: &XOnlyPublicKey, fee: u64, seizure: &ScriptBuf) -> (Transaction, [u8; 32]) {
+pub fn loser_pays_tx(
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    fee: u64,
+    seizure: &ScriptBuf,
+) -> (Transaction, [u8; 32]) {
     bond.penalty_tx(oracle, fee, seizure)
 }
 
@@ -4172,9 +4448,9 @@ pub fn loser_pays_tx(bond: &Bond, oracle: &XOnlyPublicKey, fee: u64, seizure: &S
 pub fn fault_amount(value: u64, s: wire::Severity) -> u64 {
     match s {
         wire::Severity::Lapse => value / 4,
-        wire::Severity::Misconduct
-        | wire::Severity::GrossNegligence
-        | wire::Severity::Bannable => value,
+        wire::Severity::Misconduct | wire::Severity::GrossNegligence | wire::Severity::Bannable => {
+            value
+        }
     }
 }
 
@@ -4187,7 +4463,12 @@ pub fn fault_sig_index(s: wire::Severity) -> usize {
 }
 
 /// The forfeiture of a responder's bond for a fault, into the case's seizure output.
-pub fn fault_tx(bond: &Bond, oracle: &XOnlyPublicKey, s: wire::Severity, seizure: &ScriptBuf) -> (Transaction, [u8; 32]) {
+pub fn fault_tx(
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    s: wire::Severity,
+    seizure: &ScriptBuf,
+) -> (Transaction, [u8; 32]) {
     bond.penalty_tx(oracle, fault_amount(bond.value, s), seizure)
 }
 
@@ -4227,7 +4508,12 @@ pub fn no_show_forfeit_tx(
 }
 
 /// The digests an attendee pre-signs at acceptance, in order: the loser-pays fee, a lapse, the whole.
-pub fn attendee_forfeit_digests(bond: &Bond, oracle: &XOnlyPublicKey, fee: u64, seizure: &ScriptBuf) -> Vec<[u8; 32]> {
+pub fn attendee_forfeit_digests(
+    bond: &Bond,
+    oracle: &XOnlyPublicKey,
+    fee: u64,
+    seizure: &ScriptBuf,
+) -> Vec<[u8; 32]> {
     vec![
         loser_pays_tx(bond, oracle, fee, seizure).1,
         fault_tx(bond, oracle, wire::Severity::Lapse, seizure).1,
@@ -4266,7 +4552,9 @@ pub fn attendee_forfeit_digests_for_case(
     seizure: &ScriptBuf,
 ) -> Vec<[u8; 32]> {
     match caller_restitution_spk(a) {
-        Some(caller_spk) => attendee_forfeit_digests_with_noshow(bond, oracle, fee, &caller_spk, seizure),
+        Some(caller_spk) => {
+            attendee_forfeit_digests_with_noshow(bond, oracle, fee, &caller_spk, seizure)
+        }
         None => attendee_forfeit_digests(bond, oracle, fee, seizure),
     }
 }
@@ -4342,7 +4630,11 @@ pub struct TierLog {
 pub fn may_appeal(rp: &Replay, k: u32, who: &str) -> bool {
     rp.parties.iter().any(|p| p.0 == who)
         || rp.tiers.get(&(k - 1)).is_some_and(|pt| {
-            pt.verdict().is_some_and(|pv| pt.reveals.iter().any(|(x, v)| x == who && verdict_key(v) != verdict_key(&pv)))
+            pt.verdict().is_some_and(|pv| {
+                pt.reveals
+                    .iter()
+                    .any(|(x, v)| x == who && verdict_key(v) != verdict_key(&pv))
+            })
         })
 }
 
@@ -4507,7 +4799,11 @@ pub fn momentum(logs: &[TierLog], arbitrator: &str, height: u32) -> f64 {
                             // (whether keeping or overturning). Below 2/3 -> 0 error.
                             let bad_f = fq.has_two_thirds() && fault_key(v) != fq.winner_key;
                             let bad_p = pq.has_two_thirds() && pay_key(v) != pq.winner_key;
-                            if bad_f || bad_p { 1.0 } else { 0.0 }
+                            if bad_f || bad_p {
+                                1.0
+                            } else {
+                                0.0
+                            }
                         } else if kept
                             .get(l.case.as_str())
                             .is_some_and(|ok| verdict_key(v) == *ok)
@@ -4581,7 +4877,9 @@ mod tests {
                 })
                 .collect(),
             outcome_achieved: true,
-            misuse: false, faults: vec![], q4_faults: vec![],
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
             package_ballots: vec![],
             disputed_items: vec![],
         }
@@ -4720,18 +5018,30 @@ pub const HEARINGS_PER_DAY: u64 = 1;
 /// Blocks a posting's escrow stays locked at the least (`BITAID_POST_LOCK`, a week by default): what
 /// a posting costs whoever makes it, real case or not.
 pub fn post_lock() -> u32 {
-    crate::config::var("BITAID_POST_LOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(4_320)
+    crate::config::var("BITAID_POST_LOCK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4_320)
 }
 
 /// The market's opening fee, in sats per seat (`BITAID_FEE0`): a constant of the network, like the
 /// height its ledger is read from.
 pub fn fee0() -> u64 {
-    crate::config::var("BITAID_FEE0").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::sats(1_000).max(1))
+    crate::config::var("BITAID_FEE0")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(crate::sats(1_000).max(1))
 }
 
 /// The escrow a posting holds its fees in: the bond script of the poster's key (spent with the
 /// pool's co-signature to pay the seats drawn, or by the poster alone from the lock height).
-pub fn escrow(poster: &XOnlyPublicKey, lock: u32, op: OutPoint, value: u64, payout: ScriptBuf) -> Bond {
+pub fn escrow(
+    poster: &XOnlyPublicKey,
+    lock: u32,
+    op: OutPoint,
+    value: u64,
+    payout: ScriptBuf,
+) -> Bond {
     Bond::single(op, value, *poster, *poster, lock, payout)
 }
 
@@ -4741,9 +5051,14 @@ pub fn escrow(poster: &XOnlyPublicKey, lock: u32, op: OutPoint, value: u64, payo
 /// Whether a posting counts on the market: valid in itself (`posting_valid`) and for a case that
 /// exists, shown by an incident transaction the pool co-signed, confirmed before the posting (§10.7).
 /// A posting for a case nobody attended costs its author the escrow's lock and moves nothing.
-pub fn posting_counts(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, oracle: &XOnlyPublicKey) -> bool {
+pub fn posting_counts(
+    l: &crate::ledger::Ledger,
+    p: &crate::ledger::Posting,
+    oracle: &XOnlyPublicKey,
+) -> bool {
     posting_valid(p, oracle)
-        && l.incident(&p.case, oracle).is_some_and(|i| (i.height, i.pos) < (p.at.height, p.at.pos))
+        && l.incident(&p.case, oracle)
+            .is_some_and(|i| (i.height, i.pos) < (p.at.height, p.at.pos))
 }
 
 pub fn posting_valid(p: &crate::ledger::Posting, oracle: &XOnlyPublicKey) -> bool {
@@ -4802,7 +5117,11 @@ pub fn chain_registered(rpc: &Rpc, oracle: &XOnlyPublicKey, b: &Bond, height: u3
 /// posted. It clears when its escrow is spent before the lock height, which only the pool's
 /// co-signature allows, and the pool gives it only to pay the seats drawn; spent from the lock
 /// height on, it was withdrawn. Capacity is the arbitrators registered on the ledger, in panels.
-pub fn market_at(l: &crate::ledger::Ledger, oracle: &XOnlyPublicKey, height: u32) -> crate::market::Market {
+pub fn market_at(
+    l: &crate::ledger::Ledger,
+    oracle: &XOnlyPublicKey,
+    height: u32,
+) -> crate::market::Market {
     use crate::market::{Bid, Market};
     // (height, place in the block, posting index, is a spend)
     let mut ev: Vec<(u32, usize, usize, bool)> = vec![];
@@ -4822,7 +5141,9 @@ pub fn market_at(l: &crate::ledger::Ledger, oracle: &XOnlyPublicKey, height: u32
         .or(ev.first().map(|x| x.0))
         .unwrap_or(height)
         .min(height);
-    let cap = |h: u32| (registered_at(l, oracle, h) as u64 / panel_size(1) as u64).max(1) * HEARINGS_PER_DAY;
+    let cap = |h: u32| {
+        (registered_at(l, oracle, h) as u64 / panel_size(1) as u64).max(1) * HEARINGS_PER_DAY
+    };
     let mut m = Market::new(fee0(), start);
     // each case's postings still standing, to know which one a spend takes away
     let mut held: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -4836,14 +5157,27 @@ pub fn market_at(l: &crate::ledger::Ledger, oracle: &XOnlyPublicKey, height: u32
             if heard.contains(c) {
                 continue;
             }
-            let best = held.get(c).into_iter().flatten().map(|j| l.postings[*j].fee).max();
+            let best = held
+                .get(c)
+                .into_iter()
+                .flatten()
+                .map(|j| l.postings[*j].fee)
+                .max();
             held.entry(c).or_default().push(i);
             if best.is_none_or(|b| p.fee > b) {
                 // a hearing must still fit before the escrow unlocks
-                let last = p.lock.saturating_sub(crate::draw_blocks() + crate::draw_depth());
+                let last = p
+                    .lock
+                    .saturating_sub(crate::draw_blocks() + crate::draw_depth());
                 match best {
                     None => {
-                        m.post(Bid { case: c.into(), fee: p.fee, weight: 1, posted_at: h, last_hearing: last });
+                        m.post(Bid {
+                            case: c.into(),
+                            fee: p.fee,
+                            weight: 1,
+                            posted_at: h,
+                            last_hearing: last,
+                        });
                     }
                     Some(_) => {
                         m.top_up(c, p.fee);
@@ -4860,8 +5194,16 @@ pub fn market_at(l: &crate::ledger::Ledger, oracle: &XOnlyPublicKey, height: u32
                     m.withdraw(c);
                     if let Some(j) = v.iter().copied().max_by_key(|j| l.postings[*j].fee) {
                         let q = &l.postings[j];
-                        let last = q.lock.saturating_sub(crate::draw_blocks() + crate::draw_depth());
-                        m.post(Bid { case: c.into(), fee: q.fee, weight: 1, posted_at: h, last_hearing: last });
+                        let last = q
+                            .lock
+                            .saturating_sub(crate::draw_blocks() + crate::draw_depth());
+                        m.post(Bid {
+                            case: c.into(),
+                            fee: q.fee,
+                            weight: 1,
+                            posted_at: h,
+                            last_hearing: last,
+                        });
                     }
                 }
             } else if h < p.lock {
@@ -4912,7 +5254,12 @@ pub struct Vote {
 ///
 /// Returns `(resolution_height, explicitly_resolved)` where `explicitly_resolved` is `true` if
 /// either the on-scene majority or the caller resolved the case before the template endpoint.
-pub fn resolution_height(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_h: u32) -> (u32, bool) {
+pub fn resolution_height(
+    mine: &[&Envelope],
+    a: &Alerted,
+    seats: &[String],
+    inc_h: u32,
+) -> (u32, bool) {
     let endpoint_h = inc_h.saturating_add(a.template.endpoint_blocks);
     let mut on_scene: HashMap<&str, u32> = HashMap::new();
     let mut seat_resolves: HashMap<&str, u32> = HashMap::new();
@@ -4946,9 +5293,7 @@ pub fn resolution_height(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_
                 }
             }
             Msg::Cancel {
-                case_id,
-                at_height,
-                ..
+                case_id, at_height, ..
             } if *case_id == a.case_hex && e.sender == a.caller => {
                 caller_cancels.push((*at_height).max(e.height));
             }
@@ -4983,7 +5328,10 @@ pub fn resolution_height(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_
         }
     };
 
-    let explicit = [on_scene_majority, caller_resolve].into_iter().flatten().min();
+    let explicit = [on_scene_majority, caller_resolve]
+        .into_iter()
+        .flatten()
+        .min();
     match explicit {
         Some(h) if h <= endpoint_h => (h, true),
         _ => (endpoint_h, false),
@@ -4996,7 +5344,11 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
     let max_commit_by = res_h.saturating_add(a.template.commit_blocks);
     let mut commits: HashMap<&str, (u32, &str)> = HashMap::new();
     for e in mine {
-        if let Msg::BallotCommit { case_id, commitment } = &e.msg {
+        if let Msg::BallotCommit {
+            case_id,
+            commitment,
+        } = &e.msg
+        {
             if *case_id != a.case_hex || !r.seats.contains(&e.sender) || e.height > max_commit_by {
                 continue;
             }
@@ -5013,20 +5365,35 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
     // Early close: once every seated attendee has committed, the commit window closes at the
     // last commitment's block; pre-resolution commits wait and count from resolution (§9, PR #52).
     let commit_by = if !r.seats.is_empty() && commits.len() == r.seats.len() {
-        commits.values().map(|(h, _)| *h).max().unwrap_or(max_commit_by)
+        commits
+            .values()
+            .map(|(h, _)| *h)
+            .max()
+            .unwrap_or(max_commit_by)
     } else {
         max_commit_by
     };
     let reveal_by = commit_by.saturating_add(a.template.reveal_blocks);
-    let mut v = Vote { commit_by, reveal_by, ..Default::default() };
+    let mut v = Vote {
+        commit_by,
+        reveal_by,
+        ..Default::default()
+    };
     let mut last = 0;
     for e in mine {
-        if let Msg::BallotReveal { case_id, ballot, salt } = &e.msg {
+        if let Msg::BallotReveal {
+            case_id,
+            ballot,
+            salt,
+        } = &e.msg
+        {
             if *case_id != a.case_hex || e.height > reveal_by || v.ballots.contains_key(&e.sender) {
                 continue;
             }
             let ok = commits.get(e.sender.as_str()).is_some_and(|c| {
-                c.1 == hex::encode(ballot.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender))
+                c.1 == hex::encode(
+                    ballot.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender),
+                )
             });
             if ok {
                 v.ballots.insert(e.sender.clone(), ballot.clone());
@@ -5034,7 +5401,12 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
             }
         }
     }
-    v.committed = r.seats.iter().filter(|s| commits.contains_key(s.as_str())).cloned().collect();
+    v.committed = r
+        .seats
+        .iter()
+        .filter(|s| commits.contains_key(s.as_str()))
+        .cloned()
+        .collect();
     v.close = if v.ballots.len() == r.seats.len() {
         Some(last)
     } else {
@@ -5044,7 +5416,12 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
 }
 
 /// The block of the first valid posting for a case by one of its parties.
-pub fn tier1_posted(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&str]) -> Option<u32> {
+pub fn tier1_posted(
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    case: &str,
+    parties: &[&str],
+) -> Option<u32> {
     rpc.ledger(|l| {
         l.postings
             .iter()
@@ -5057,7 +5434,13 @@ pub fn tier1_posted(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&
 
 /// Every party with a valid posting for the case confirmed by `close` (any height if None), in the
 /// chain's order: each may carry tier 1 (§10.5).
-pub fn tier1_posters(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&str], close: Option<u32>) -> Vec<String> {
+pub fn tier1_posters(
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    case: &str,
+    parties: &[&str],
+    close: Option<u32>,
+) -> Vec<String> {
     rpc.ledger(|l| {
         let mut ps: Vec<&crate::ledger::Posting> = l
             .postings
@@ -5082,7 +5465,12 @@ pub fn tier1_posters(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[
 /// for the case comes first in the chain's order, and the height at which the market took the case
 /// up (the posting's own block if its fee met the market's, else the step that brought the fee down
 /// to it). None while the case has no posting by a party, or still waits as a standing bid.
-pub fn tier1_opening(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&str]) -> Option<(String, u32)> {
+pub fn tier1_opening(
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    case: &str,
+    parties: &[&str],
+) -> Option<(String, u32)> {
     let tip = rpc.height();
     rpc.ledger(|l| {
         let mut ps: Vec<&crate::ledger::Posting> = l
@@ -5104,10 +5492,16 @@ mod record_tests {
     use crate::ledger::{Anchor, Ledger, Posting, Registration};
 
     fn key(b: u8) -> XOnlyPublicKey {
-        bitcoin::secp256k1::Keypair::from_seckey_slice(&Secp256k1::new(), &[b; 32]).unwrap().x_only_public_key().0
+        bitcoin::secp256k1::Keypair::from_seckey_slice(&Secp256k1::new(), &[b; 32])
+            .unwrap()
+            .x_only_public_key()
+            .0
     }
     fn op(n: u8) -> OutPoint {
-        OutPoint { txid: bitcoin::Txid::from_str(&hex::encode([n; 32])).unwrap(), vout: 0 }
+        OutPoint {
+            txid: bitcoin::Txid::from_str(&hex::encode([n; 32])).unwrap(),
+            vout: 0,
+        }
     }
 
     /// A record alone moves nothing: anyone can write one, so each counts only with the output the
@@ -5117,14 +5511,24 @@ mod record_tests {
         let (oracle, poster) = (key(9), key(1));
         let fee = 20_000u64;
         let lock = 1_000 + post_lock();
-        let spk = escrow(&poster, lock, op(1), 0, ScriptBuf::new()).tree(&oracle).script_pubkey();
+        let spk = escrow(&poster, lock, op(1), 0, ScriptBuf::new())
+            .tree(&oracle)
+            .script_pubkey();
         let good = Posting {
             case: hex::encode([7u8; 32]),
             tier: 1,
             fee,
             poster,
             lock,
-            at: Anchor { op: op(1), value: fee * panel_size(1) as u64, spk: spk.clone(), height: 1_000, pos: 0, spent: None, released: false },
+            at: Anchor {
+                op: op(1),
+                value: fee * panel_size(1) as u64,
+                spk: spk.clone(),
+                height: 1_000,
+                pos: 0,
+                spent: None,
+                released: false,
+            },
         };
         assert!(posting_valid(&good, &oracle));
         // the record names a fee its escrow does not hold
@@ -5133,15 +5537,21 @@ mod record_tests {
         assert!(!posting_valid(&p, &oracle));
         // the output beside it is not the escrow of the key, lock and oracle the record names
         let mut p = good.clone();
-        p.at.spk = escrow(&key(2), lock, op(1), 0, ScriptBuf::new()).tree(&oracle).script_pubkey();
+        p.at.spk = escrow(&key(2), lock, op(1), 0, ScriptBuf::new())
+            .tree(&oracle)
+            .script_pubkey();
         assert!(!posting_valid(&p, &oracle));
         let mut p = good.clone();
-        p.at.spk = escrow(&poster, lock, op(1), 0, ScriptBuf::new()).tree(&key(8)).script_pubkey();
+        p.at.spk = escrow(&poster, lock, op(1), 0, ScriptBuf::new())
+            .tree(&key(8))
+            .script_pubkey();
         assert!(!posting_valid(&p, &oracle));
         // an escrow its poster could take back at once holds nothing
         let mut p = good.clone();
         p.lock = 1_001;
-        p.at.spk = escrow(&poster, 1_001, op(1), 0, ScriptBuf::new()).tree(&oracle).script_pubkey();
+        p.at.spk = escrow(&poster, 1_001, op(1), 0, ScriptBuf::new())
+            .tree(&oracle)
+            .script_pubkey();
         assert!(!posting_valid(&p, &oracle));
 
         // a posting in good order still holds no place in the queue unless the pool co-signed an
@@ -5165,12 +5575,27 @@ mod record_tests {
         assert!(!queue(Some(inc(1_001, oracle))));
 
         // a registration counts as capacity only with a whole entry bond under its own keys' script
-        let bond = Bond::single(op(2), crate::sats(ENTRY_BOND), key(3), key(4), 9_000, ScriptBuf::new());
+        let bond = Bond::single(
+            op(2),
+            crate::sats(ENTRY_BOND),
+            key(3),
+            key(4),
+            9_000,
+            ScriptBuf::new(),
+        );
         let reg = |value: u64, spk: ScriptBuf| Registration {
             scoped: bond.scoped,
             cold: bond.cold,
             fallback: bond.fallback,
-            at: Anchor { op: bond.op, value, spk, height: 1_000, pos: 0, spent: None, released: false },
+            at: Anchor {
+                op: bond.op,
+                value,
+                spk,
+                height: 1_000,
+                pos: 0,
+                spent: None,
+                released: false,
+            },
         };
         let real = bond.tree(&oracle).script_pubkey();
         let count = |r: Registration| {
@@ -5195,14 +5620,7 @@ mod record_tests {
         let seizure_spk = ScriptBuf::new_p2tr_tweaked(
             bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(key(3)),
         );
-        let bond = Bond::single(
-            op(10),
-            100_000,
-            key(4),
-            key(5),
-            9_000,
-            ScriptBuf::new(),
-        );
+        let bond = Bond::single(op(10), 100_000, key(4), key(5), 9_000, ScriptBuf::new());
 
         // Normal split: capped restitution to caller + remainder to seizure (+ P2A anchor)
         let (tx, d_ns) = no_show_forfeit_tx(&bond, &oracle, 10_000, &caller_spk, &seizure_spk);
@@ -5220,7 +5638,8 @@ mod record_tests {
         assert_eq!(tx_small.output[0].script_pubkey, seizure_spk);
 
         // attendee_forfeit_digests_with_noshow appends the 4th digest at index 3
-        let ds = attendee_forfeit_digests_with_noshow(&bond, &oracle, 10_000, &caller_spk, &seizure_spk);
+        let ds =
+            attendee_forfeit_digests_with_noshow(&bond, &oracle, 10_000, &caller_spk, &seizure_spk);
         assert_eq!(ds.len(), 4);
         assert_eq!(ds[3], d_ns);
     }
@@ -5280,32 +5699,93 @@ mod record_tests {
         assert_eq!(resolution_height(&[], &a, &r_one, 100), (160, false));
 
         // 2. Caller Cancel BEFORE any seat OnScene does NOT resolve
-        let e_cancel_early = env(&caller, 110, Msg::Cancel { case_id: case_hex.clone(), at_height: 110, reason: "safe".into() });
-        assert_eq!(resolution_height(&[&e_cancel_early], &a, &r_one, 100), (160, false));
+        let e_cancel_early = env(
+            &caller,
+            110,
+            Msg::Cancel {
+                case_id: case_hex.clone(),
+                at_height: 110,
+                reason: "safe".into(),
+            },
+        );
+        assert_eq!(
+            resolution_height(&[&e_cancel_early], &a, &r_one, 100),
+            (160, false)
+        );
 
         // 3. Seat OnScene at 105 + Caller Cancel at 110 -> treated as caller resolution at 110 (§11.5)
-        let e_on1 = env(&s1, 105, Msg::OnScene { case_id: case_hex.clone(), lat: 40.0, lon: -3.0, accuracy_m: 15.0, at_secs: 1000 });
-        assert_eq!(resolution_height(&[&e_on1, &e_cancel_early], &a, &r_one, 100), (110, true));
+        let e_on1 = env(
+            &s1,
+            105,
+            Msg::OnScene {
+                case_id: case_hex.clone(),
+                lat: 40.0,
+                lon: -3.0,
+                accuracy_m: 15.0,
+                at_secs: 1000,
+            },
+        );
+        assert_eq!(
+            resolution_height(&[&e_on1, &e_cancel_early], &a, &r_one, 100),
+            (110, true)
+        );
 
         // 4. 1-seat responder Resolve at 115 resolves immediately
-        let e_res1 = env(&s1, 115, Msg::Resolve { case_id: case_hex.clone(), reason: "resolved".into() });
+        let e_res1 = env(
+            &s1,
+            115,
+            Msg::Resolve {
+                case_id: case_hex.clone(),
+                reason: "resolved".into(),
+            },
+        );
         assert_eq!(resolution_height(&[&e_res1], &a, &r_one, 100), (115, true));
 
         // 5. 2-seat case: 1 seat on scene + Resolve is NOT a majority (needs >= 2 seats)
-        assert_eq!(resolution_height(&[&e_on1, &e_res1], &a, &r_two, 100), (160, false));
+        assert_eq!(
+            resolution_height(&[&e_on1, &e_res1], &a, &r_two, 100),
+            (160, false)
+        );
 
         // 6. 2-seat case: both seats on scene + both Resolve -> resolves at second seat's height (120)
-        let e_on2 = env(&s2, 108, Msg::OnScene { case_id: case_hex.clone(), lat: 40.0, lon: -3.0, accuracy_m: 12.0, at_secs: 1010 });
-        let e_res2 = env(&s2, 120, Msg::Resolve { case_id: case_hex.clone(), reason: "resolved".into() });
-        assert_eq!(resolution_height(&[&e_on1, &e_on2, &e_res1, &e_res2], &a, &r_two, 100), (120, true));
+        let e_on2 = env(
+            &s2,
+            108,
+            Msg::OnScene {
+                case_id: case_hex.clone(),
+                lat: 40.0,
+                lon: -3.0,
+                accuracy_m: 12.0,
+                at_secs: 1010,
+            },
+        );
+        let e_res2 = env(
+            &s2,
+            120,
+            Msg::Resolve {
+                case_id: case_hex.clone(),
+                reason: "resolved".into(),
+            },
+        );
+        assert_eq!(
+            resolution_height(&[&e_on1, &e_on2, &e_res1, &e_res2], &a, &r_two, 100),
+            (120, true)
+        );
     }
 
     #[test]
     fn gross_negligence_takes_full_bond_and_q4_moves_with_pay_key() {
-        assert_eq!(fault_amount(1_000_000, wire::Severity::GrossNegligence), 1_000_000);
+        assert_eq!(
+            fault_amount(1_000_000, wire::Severity::GrossNegligence),
+            1_000_000
+        );
         assert_eq!(fault_sig_index(wire::Severity::GrossNegligence), 2);
         let orig = Ballot {
-            acts: vec![crate::wire::Act { seat: 0, class: crate::wire::Class::Intervention, footage: None }],
+            acts: vec![crate::wire::Act {
+                seat: 0,
+                class: crate::wire::Class::Intervention,
+                footage: None,
+            }],
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
@@ -5328,7 +5808,11 @@ mod record_tests {
     fn staged_review_two_key_and_astra_prelim_checks() {
         use crate::wire::{Act, Class};
         let orig = Ballot {
-            acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
+            acts: vec![Act {
+                seat: 0,
+                class: Class::Documentation,
+                footage: None,
+            }],
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
@@ -5340,13 +5824,21 @@ mod record_tests {
             acts: orig.acts.clone(),
             outcome_achieved: true,
             misuse: false,
-            faults: vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: None }],
+            faults: vec![wire::Fault {
+                seat: 0,
+                severity: wire::Severity::Misconduct,
+                harmed: None,
+            }],
             q4_faults: vec![],
             package_ballots: vec![],
             disputed_items: vec![],
         };
         let alt_pay = Ballot {
-            acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
+            acts: vec![Act {
+                seat: 0,
+                class: Class::Intervention,
+                footage: None,
+            }],
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
@@ -5355,28 +5847,63 @@ mod record_tests {
             disputed_items: vec![],
         };
         let votes = |prefix: &str, count: usize, b: &Ballot| -> Vec<(String, Ballot)> {
-            (0..count).map(|i| (format!("{prefix}-{i}"), b.clone())).collect()
+            (0..count)
+                .map(|i| (format!("{prefix}-{i}"), b.clone()))
+                .collect()
         };
 
         // Check 1: Unanimous 3/3 keep -> prelim_clear, 3 paid seats, no stage 1 needed.
-        let p3_keep = StageVotes { fee_paid: true, committed: true, reveals: votes("p", 3, &orig) };
-        let o1 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_keep), [&None, &None, &None], true, 120);
+        let p3_keep = StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: votes("p", 3, &orig),
+        };
+        let o1 = evaluate_staged_review(
+            &orig,
+            ReviewSchedule::PROD,
+            Some(&p3_keep),
+            [&None, &None, &None],
+            true,
+            120,
+        );
         assert_eq!(o1.state, ReviewState::Cleared(0));
         assert!(o1.prelim_clear);
         assert_eq!(o1.paid_seats, 3);
         assert!(!o1.fault_strong);
 
         // Check 2: 2/3 valid + 1 abstention -> incomplete, falls through to stage 1 (Pending).
-        let p2_inc = StageVotes { fee_paid: true, committed: true, reveals: votes("p", 2, &orig) };
-        let o2 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p2_inc), [&None, &None, &None], true, 120);
+        let p2_inc = StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: votes("p", 2, &orig),
+        };
+        let o2 = evaluate_staged_review(
+            &orig,
+            ReviewSchedule::PROD,
+            Some(&p2_inc),
+            [&None, &None, &None],
+            true,
+            120,
+        );
         assert_eq!(o2.state, ReviewState::Pending(1));
         assert!(!o2.prelim_clear);
 
         // Check 3: 2 keep + 1 overturn in 3-seat opening -> does NOT clear; advances to stage 1 (27 seats).
         let mut p_split = votes("pk", 2, &orig);
         p_split.push(("po-0".into(), alt_fault.clone()));
-        let p3_split = StageVotes { fee_paid: true, committed: true, reveals: p_split };
-        let o3 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_split), [&None, &None, &None], true, 120);
+        let p3_split = StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: p_split,
+        };
+        let o3 = evaluate_staged_review(
+            &orig,
+            ReviewSchedule::PROD,
+            Some(&p3_split),
+            [&None, &None, &None],
+            true,
+            120,
+        );
         assert_eq!(o3.state, ReviewState::Pending(1));
         assert!(!o3.prelim_clear);
 
@@ -5384,17 +5911,40 @@ mod record_tests {
         // Confirmed(pay_only), fault_strong == false (NO expulsion!).
         let mut s1_pay = p3_split.reveals.clone();
         s1_pay[2].1 = alt_pay.clone(); // prelim had 1 pay dissent (not fault)
-        let p3_pay = StageVotes { fee_paid: true, committed: true, reveals: s1_pay };
+        let p3_pay = StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: s1_pay,
+        };
         let mut st1 = votes("s1o", 19, &alt_pay);
         st1.extend(votes("s1k", 8, &orig));
         let mut st2 = votes("s2o", 20, &alt_pay);
         st2.extend(votes("s2k", 10, &orig));
         let mut st3 = votes("s3o", 20, &alt_pay);
         st3.extend(votes("s3k", 10, &orig));
-        let s1v = Some(StageVotes { fee_paid: true, committed: true, reveals: st1 });
-        let s2v = Some(StageVotes { fee_paid: true, committed: true, reveals: st2 });
-        let s3v = Some(StageVotes { fee_paid: true, committed: true, reveals: st3 });
-        let o4 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_pay), [&s1v, &s2v, &s3v], true, 120);
+        let s1v = Some(StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: st1,
+        });
+        let s2v = Some(StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: st2,
+        });
+        let s3v = Some(StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: st3,
+        });
+        let o4 = evaluate_staged_review(
+            &orig,
+            ReviewSchedule::PROD,
+            Some(&p3_pay),
+            [&s1v, &s2v, &s3v],
+            true,
+            120,
+        );
         match &o4.state {
             ReviewState::Confirmed(cv) => {
                 assert_eq!(fault_key(cv), fault_key(&orig));
@@ -5402,7 +5952,10 @@ mod record_tests {
             }
             other => panic!("expected pay-only confirmed overturn, got {other:?}"),
         }
-        assert!(!o4.fault_strong, "pay-only overturn must never expel / reach fault_strong");
+        assert!(
+            !o4.fault_strong,
+            "pay-only overturn must never expel / reach fault_strong"
+        );
         assert_eq!(o4.paid_seats, 90);
 
         // Check 5: Fault overturn reaching 72/90 -> fault_strong == true (expulsion gate met).
@@ -5412,19 +5965,45 @@ mod record_tests {
         f2.extend(votes("k2", 5, &orig));
         let mut f3 = votes("f3", 25, &alt_fault);
         f3.extend(votes("k3", 5, &orig));
-        let f_s1 = Some(StageVotes { fee_paid: true, committed: true, reveals: f1 });
-        let f_s2 = Some(StageVotes { fee_paid: true, committed: true, reveals: f2 });
-        let f_s3 = Some(StageVotes { fee_paid: true, committed: true, reveals: f3 });
-        let o5 = evaluate_staged_review(&orig, ReviewSchedule::PROD, Some(&p3_split), [&f_s1, &f_s2, &f_s3], true, 120);
+        let f_s1 = Some(StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: f1,
+        });
+        let f_s2 = Some(StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: f2,
+        });
+        let f_s3 = Some(StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: f3,
+        });
+        let o5 = evaluate_staged_review(
+            &orig,
+            ReviewSchedule::PROD,
+            Some(&p3_split),
+            [&f_s1, &f_s2, &f_s3],
+            true,
+            120,
+        );
         assert!(matches!(o5.state, ReviewState::Confirmed(_)));
-        assert!(o5.fault_strong, "73/90 fault overturn must set fault_strong");
+        assert!(
+            o5.fault_strong,
+            "73/90 fault overturn must set fault_strong"
+        );
     }
 
     #[test]
     fn symmetric_review_momentum_and_unpaid_duty() {
         use crate::wire::{Act, Class};
         let orig = Ballot {
-            acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
+            acts: vec![Act {
+                seat: 0,
+                class: Class::Documentation,
+                footage: None,
+            }],
             outcome_achieved: true,
             misuse: false,
             faults: vec![],
@@ -5444,7 +6023,12 @@ mod record_tests {
         let fk_orig = fault_key(&orig);
         let pk_orig = pay_key(&orig);
         let pk_over = pay_key(&over);
-        let make_log = |case: &str, h: u32, keeps: usize, overs: usize, q: Option<(QuestionResult, QuestionResult)>, rev_over: Option<Ballot>| {
+        let make_log = |case: &str,
+                        h: u32,
+                        keeps: usize,
+                        overs: usize,
+                        q: Option<(QuestionResult, QuestionResult)>,
+                        rev_over: Option<Ballot>| {
             let mut seats = vec![];
             let mut reveals = vec![];
             for i in 0..keeps {
@@ -5472,8 +6056,16 @@ mod record_tests {
 
         // 1. 59/90 (cleared, neither side >= 2/3) -> error 0 for everyone!
         let q59 = Some((
-            QuestionResult { winner_key: fk_orig.clone(), winner_votes: 90, total_cast: 90 },
-            QuestionResult { winner_key: pk_orig.clone(), winner_votes: 31, total_cast: 90 }, // < 2/3 (also overturn got 59/90 < 60)
+            QuestionResult {
+                winner_key: fk_orig.clone(),
+                winner_votes: 90,
+                total_cast: 90,
+            },
+            QuestionResult {
+                winner_key: pk_orig.clone(),
+                winner_votes: 31,
+                total_cast: 90,
+            }, // < 2/3 (also overturn got 59/90 < 60)
         ));
         let l59 = make_log("c1", 10, 31, 59, q59, None);
         assert_eq!(momentum(&[l59.clone()], "k0", 20), 0.0);
@@ -5481,8 +6073,16 @@ mod record_tests {
 
         // 2. 61/90 overturn (Confirmed, >= 2/3) -> keep voters charged!
         let q61_over = Some((
-            QuestionResult { winner_key: fk_orig.clone(), winner_votes: 90, total_cast: 90 },
-            QuestionResult { winner_key: pk_over.clone(), winner_votes: 61, total_cast: 90 },
+            QuestionResult {
+                winner_key: fk_orig.clone(),
+                winner_votes: 90,
+                total_cast: 90,
+            },
+            QuestionResult {
+                winner_key: pk_over.clone(),
+                winner_votes: 61,
+                total_cast: 90,
+            },
         ));
         let l61o = make_log("c2", 10, 29, 61, q61_over, Some(over.clone()));
         assert!(momentum(&[l61o.clone()], "k0", 20) > 0.0);
@@ -5490,8 +6090,16 @@ mod record_tests {
 
         // 3. 61/90 keep (Cleared, >= 2/3) -> overturn voters charged symmetrically!
         let q61_keep = Some((
-            QuestionResult { winner_key: fk_orig.clone(), winner_votes: 90, total_cast: 90 },
-            QuestionResult { winner_key: pk_orig.clone(), winner_votes: 61, total_cast: 90 },
+            QuestionResult {
+                winner_key: fk_orig.clone(),
+                winner_votes: 90,
+                total_cast: 90,
+            },
+            QuestionResult {
+                winner_key: pk_orig.clone(),
+                winner_votes: 61,
+                total_cast: 90,
+            },
         ));
         let l61k = make_log("c3", 10, 61, 29, q61_keep, None);
         assert_eq!(momentum(&[l61k.clone()], "k0", 20), 0.0);
@@ -5501,5 +6109,26 @@ mod record_tests {
         let l_lapsed = make_log("c4", 10, 1, 2, None, None);
         assert_eq!(momentum(&[l_lapsed.clone()], "k0", 20), 0.0);
         assert_eq!(momentum(&[l_lapsed], "o0", 20), 0.0);
+    }
+
+    #[test]
+    fn a_flagged_review_too_short_to_seat_stays_pending() {
+        let fv = Ballot::default();
+        let sched = ReviewSchedule {
+            prelim: REVIEW_PRELIM,
+            stage1_full: REVIEW_PANEL,
+            stage2: REVIEW_PANEL,
+            stage3: REVIEW_PANEL,
+        };
+        // an automatic draw with two eligible reviewers left: the verdict stands
+        assert_eq!(
+            evaluate_staged_review(&fv, sched, None, [&None, &None, &None], false, 2).state,
+            ReviewState::Cleared(0)
+        );
+        // the same pool on a flagged, prepaid review: pending, never cleared by the shortfall
+        assert_eq!(
+            evaluate_staged_review(&fv, sched, None, [&None, &None, &None], true, 2).state,
+            ReviewState::Pending(0)
+        );
     }
 }

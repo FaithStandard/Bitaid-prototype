@@ -25,7 +25,9 @@ use bitcoin::secp256k1::{schnorr, Keypair, Message, Secp256k1, XOnlyPublicKey};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{
+    channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,7 +37,10 @@ pub const KEEP_SECS: u64 = 86_400;
 /// How long this Core holds messages: KEEP_SECS, or less for local tests (BITAID_STORE_SECS) that
 /// need a relay to have forgotten old messages, as a busy or day-old one has.
 fn store_secs() -> u64 {
-    crate::config::var("BITAID_STORE_SECS").ok().and_then(|v| v.parse().ok()).map_or(KEEP_SECS, |v: u64| v.min(KEEP_SECS))
+    crate::config::var("BITAID_STORE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(KEEP_SECS, |v: u64| v.min(KEEP_SECS))
 }
 
 // Limits against a hostile peer. Anyone who knows a Core's onion address can connect and send
@@ -141,7 +146,10 @@ fn boot_of(line: &[u8]) -> u64 {
 #[test]
 fn proof_line_opens_with_the_proof() {
     // the listener tells a proof from other lines by how the line opens
-    let c = Credential { keys: Keypair::new(&Secp256k1::new(), &mut rand::thread_rng()), stake: String::new() };
+    let c = Credential {
+        keys: Keypair::new(&Secp256k1::new(), &mut rand::thread_rng()),
+        stake: String::new(),
+    };
     let l = proof_line(&c, &[7; 32], "x");
     assert!(l.starts_with("{\"proof\""));
     assert_eq!(boot_of(l.as_bytes()), boot());
@@ -156,7 +164,11 @@ pub struct Bounded {
 
 impl Bounded {
     pub fn new(cap: usize) -> Bounded {
-        Bounded { set: HashSet::new(), order: VecDeque::new(), cap }
+        Bounded {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
     }
     pub fn contains(&self, k: &str) -> bool {
         self.set.contains(k)
@@ -225,17 +237,23 @@ impl Store {
     }
     /// The kept messages, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = (&Event, &Arc<str>)> {
-        self.order.iter().filter_map(|id| self.items.get(id).map(|x| (&x.0, &x.1)))
+        self.order
+            .iter()
+            .filter_map(|id| self.items.get(id).map(|x| (&x.0, &x.1)))
     }
     /// The kept messages in the order they arrived, each with its arrival time here.
     pub fn iter_arrived(&self) -> impl Iterator<Item = (&Event, &Arc<str>, u64)> {
-        self.order
-            .iter()
-            .filter_map(|id| self.items.get(id).map(|x| (&x.0, &x.1, self.arrived.get(id).copied().unwrap_or(0))))
+        self.order.iter().filter_map(|id| {
+            self.items
+                .get(id)
+                .map(|x| (&x.0, &x.1, self.arrived.get(id).copied().unwrap_or(0)))
+        })
     }
     /// Whether `src` holds message `id`.
     pub fn holds(&self, id: &str, src: &str) -> bool {
-        self.items.get(id).is_some_and(|x| x.2.iter().any(|o| o == src))
+        self.items
+            .get(id)
+            .is_some_and(|x| x.2.iter().any(|o| o == src))
     }
     fn uncharge(&mut self, src: &str, n: usize) {
         if let Some(b) = self.src_bytes.get_mut(src) {
@@ -255,7 +273,10 @@ impl Store {
         }
     }
     fn charge(&mut self, id: &str, src: &str, n: usize) {
-        self.by_src.entry(src.into()).or_default().push_back(id.into());
+        self.by_src
+            .entry(src.into())
+            .or_default()
+            .push_back(id.into());
         *self.src_bytes.entry(src.into()).or_default() += n;
         *self.src_count.entry(src.into()).or_default() += 1;
     }
@@ -272,8 +293,12 @@ impl Store {
     /// `src` lets go of its oldest message; the message itself goes only if no one else holds it.
     fn drop_oldest(&mut self, src: &str) {
         while let Some(id) = self.by_src.get_mut(src).and_then(|q| q.pop_front()) {
-            let Some(x) = self.items.get_mut(&id) else { continue };
-            let Some(i) = x.2.iter().position(|o| o == src) else { continue };
+            let Some(x) = self.items.get_mut(&id) else {
+                continue;
+            };
+            let Some(i) = x.2.iter().position(|o| o == src) else {
+                continue;
+            };
             x.2.swap_remove(i);
             let (n, last) = (x.1.len(), x.2.is_empty());
             if last {
@@ -290,7 +315,9 @@ impl Store {
     }
     /// Records that `src` also brought message `id`, already kept: it now shares holding it.
     pub fn also_from(&mut self, id: &str, src: &str) {
-        let Some(x) = self.items.get_mut(id) else { return };
+        let Some(x) = self.items.get_mut(id) else {
+            return;
+        };
         if x.2.iter().any(|o| o == src) {
             return;
         }
@@ -320,13 +347,23 @@ impl Store {
         // over the byte budget: the source holding the most bytes lets go of its oldest; over the
         // count: the source holding the most messages (small messages cannot push out others by count)
         while self.bytes > MAX_STORE_BYTES {
-            let Some(big) = self.src_bytes.iter().max_by_key(|x| *x.1).map(|x| x.0.clone()) else {
+            let Some(big) = self
+                .src_bytes
+                .iter()
+                .max_by_key(|x| *x.1)
+                .map(|x| x.0.clone())
+            else {
                 break;
             };
             self.drop_oldest(&big);
         }
         while self.items.len() > MAX_STORE {
-            let Some(big) = self.src_count.iter().max_by_key(|x| *x.1).map(|x| x.0.clone()) else {
+            let Some(big) = self
+                .src_count
+                .iter()
+                .max_by_key(|x| *x.1)
+                .map(|x| x.0.clone())
+            else {
                 break;
             };
             self.drop_oldest(&big);
@@ -465,7 +502,10 @@ impl LocalLink {
         }
         let line = Self::encode_local(raw_envelope)?;
         let g = self.shared.lock().unwrap();
-        let l = g.links.get(&link_id).ok_or_else(|| format!("link {link_id} not connected"))?;
+        let l = g
+            .links
+            .get(&link_id)
+            .ok_or_else(|| format!("link {link_id} not connected"))?;
         l.out
             .try_send(line)
             .map_err(|_| format!("link {link_id} queue full or closed"))
@@ -530,7 +570,11 @@ impl LocalLink {
     /// Waits for the `LightAnswer` whose `id` is `req_id`. Answers for other requests are kept in a
     /// shared stash for their own waiters instead of being dropped; the channel is read in short
     /// slices so concurrent waiters each get a turn.
-    pub fn recv_answer_for(&self, req_id: &str, timeout: Duration) -> Option<(u64, crate::wire::Envelope)> {
+    pub fn recv_answer_for(
+        &self,
+        req_id: &str,
+        timeout: Duration,
+    ) -> Option<(u64, crate::wire::Envelope)> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             {
@@ -569,7 +613,11 @@ impl LocalLink {
     }
 
     /// Waits for a `ForfeitCosignReply` matching `req_id` up to `timeout`.
-    pub fn recv_cosign_reply_for(&self, req_id: &str, timeout: Duration) -> Option<(u64, crate::wire::Envelope)> {
+    pub fn recv_cosign_reply_for(
+        &self,
+        req_id: &str,
+        timeout: Duration,
+    ) -> Option<(u64, crate::wire::Envelope)> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -640,7 +688,11 @@ pub struct Gossip {
 /// (`bitaid-tor`) refuses any client without its secret, and isolates circuits by the username.
 pub fn socks5_connect(proxy: &str, host: &str, port: u16) -> std::io::Result<TcpStream> {
     let (cred, addr) = match proxy.rsplit_once('@') {
-        Some((c, a)) => (c.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())), a),
+        Some((c, a)) => (
+            c.split_once(':')
+                .map(|(u, p)| (u.to_string(), p.to_string())),
+            a,
+        ),
         None => (None, proxy),
     };
     let mut s = TcpStream::connect(addr)?;
@@ -719,7 +771,10 @@ fn dial_as(addr: &str, socks: Option<&str>, onion_only: bool) -> std::io::Result
     // onion addresses go through Tor; anything else (a Core on the same machine, a LAN test) directly,
     // since Tor refuses to connect to local addresses
     if onion_only && !host.ends_with(".onion") {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{host}: not an onion address, refused (BITAID_ONION_ONLY)")));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{host}: not an onion address, refused (BITAID_ONION_ONLY)"),
+        ));
     }
     match socks {
         Some(p) if host.ends_with(".onion") => socks5_connect(p, &host, port),
@@ -752,8 +807,14 @@ fn admit(shared: &Arc<Mutex<Shared>>, e: &Event, src: &str) -> Admit {
     // a message older than the replay window, or dated in the future, is a replay or a forgery
     // of time: refused before the signature is even checked
     // just past the window is not junk: an honest peer's replay can cross the edge in transit
-    if e.created_at.saturating_add(KEEP_SECS) < t && e.created_at.saturating_add(KEEP_SECS + 600) >= t {
-        return if e.verify() { Admit::Seen } else { Admit::Invalid };
+    if e.created_at.saturating_add(KEEP_SECS) < t
+        && e.created_at.saturating_add(KEEP_SECS + 600) >= t
+    {
+        return if e.verify() {
+            Admit::Seen
+        } else {
+            Admit::Invalid
+        };
     }
     if e.created_at.saturating_add(KEEP_SECS) < t || e.created_at > t + FUTURE_SECS || !e.verify() {
         return Admit::Invalid;
@@ -767,7 +828,10 @@ fn admit(shared: &Arc<Mutex<Shared>>, e: &Event, src: &str) -> Admit {
 /// Reads one line of at most MAX_LINE bytes: Ok(None) at the end of the stream, Err if too long.
 fn read_line(r: &mut BufReader<TcpStream>, buf: &mut Vec<u8>) -> std::io::Result<Option<()>> {
     buf.clear();
-    let n = r.by_ref().take(MAX_LINE as u64 + 1).read_until(b'\n', buf)?;
+    let n = r
+        .by_ref()
+        .take(MAX_LINE as u64 + 1)
+        .read_until(b'\n', buf)?;
     if n == 0 {
         return Ok(None);
     }
@@ -800,7 +864,10 @@ fn make_room(shared: &Arc<Mutex<Shared>>) -> bool {
     match victim.and_then(|l| l.stream.as_ref()) {
         Some(s) => {
             // the victim's slot passes to the newcomer (its own count is given back when it ends)
-            crate::say!("gossip: making room: closing {:?}, still without a proof", s.peer_addr().ok());
+            crate::say!(
+                "gossip: making room: closing {:?}, still without a proof",
+                s.peer_addr().ok()
+            );
             let _ = s.shutdown(std::net::Shutdown::Both);
             g.incoming += 1;
             true
@@ -816,7 +883,10 @@ fn recheck(shared: &Arc<Mutex<Shared>>, verify: &Verify) {
         let mut g = shared.lock().unwrap();
         let live: std::collections::HashSet<u64> = g.links.keys().copied().collect();
         g.stakes.retain(|id, _| live.contains(id));
-        g.stakes.iter().map(|(id, (k, s))| (*id, *k, s.clone())).collect()
+        g.stakes
+            .iter()
+            .map(|(id, (k, s))| (*id, *k, s.clone()))
+            .collect()
     };
     let mut verdict: HashMap<String, Result<(), String>> = HashMap::new();
     for (id, xk, stake) in todo {
@@ -881,7 +951,8 @@ fn check_proof(
     challenge: &[u8; 32],
     line: &[u8],
 ) -> Result<(String, XOnlyPublicKey, String), String> {
-    let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| "not a proof".to_string())?;
+    let v: serde_json::Value =
+        serde_json::from_slice(line).map_err(|_| "not a proof".to_string())?;
     let p = v.get("proof").ok_or("not a proof")?;
     let field = |k: &str| p.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let (key, stake, to, sig) = (field("key"), field("stake"), field("to"), field("sig"));
@@ -908,7 +979,10 @@ fn check_proof(
             }
         }
         if g.per_key.get(&key).copied().unwrap_or(0) >= PER_KEY {
-            return Err(format!("key {} already holds {PER_KEY} links", crate::pre(&key, 8)));
+            return Err(format!(
+                "key {} already holds {PER_KEY} links",
+                crate::pre(&key, 8)
+            ));
         }
     }
     (d.verify)(&xk, &stake).map_err(|e| format!("stake {stake}: {e}"))?;
@@ -916,7 +990,10 @@ fn check_proof(
     // checked again under the lock: two links of one key proving at once
     let n = g.per_key.entry(key.clone()).or_insert(0);
     if *n >= PER_KEY {
-        return Err(format!("key {} already holds {PER_KEY} links", crate::pre(&key, 8)));
+        return Err(format!(
+            "key {} already holds {PER_KEY} links",
+            crate::pre(&key, 8)
+        ));
     }
     *n += 1;
     Ok((key, xk, stake))
@@ -971,7 +1048,11 @@ fn run_link(
     // the peer's process number (see `boot`), part of the name its replay mark is kept under
     let mut peer_boot = 0u64;
     if incoming {
-        let l = format!("{{\"challenge\":\"{}\",\"run\":{}}}\n", hex::encode(challenge), boot());
+        let l = format!(
+            "{{\"challenge\":\"{}\",\"run\":{}}}\n",
+            hex::encode(challenge),
+            boot()
+        );
         if w.write_all(l.as_bytes()).is_err() {
             return;
         }
@@ -988,7 +1069,11 @@ fn run_link(
             let v = serde_json::from_slice::<serde_json::Value>(&buf).ok();
             let ch = v
                 .as_ref()
-                .and_then(|v| v.get("challenge").and_then(|c| c.as_str()).map(String::from))
+                .and_then(|v| {
+                    v.get("challenge")
+                        .and_then(|c| c.as_str())
+                        .map(String::from)
+                })
                 .and_then(|h| hex::decode(h).ok())
                 .and_then(|b| <[u8; 32]>::try_from(b).ok());
             match (ch, &cred) {
@@ -998,7 +1083,9 @@ fn run_link(
                         return;
                     }
                 }
-                (Some(_), None) => crate::say!("gossip: {label}: the Core asks for a link stake and this node has none"),
+                (Some(_), None) => crate::say!(
+                    "gossip: {label}: the Core asks for a link stake and this node has none"
+                ),
                 // a Core that opens with a message, not a challenge: keep it
                 (None, _) => first = Some(buf.clone()),
             }
@@ -1017,7 +1104,12 @@ fn run_link(
         // within a minute of leaving the window is sent (the peer would count it as stale junk),
         // and nothing that arrived here before the mark earlier links to this peer reached
         let fresh = now().saturating_sub(KEEP_SECS) + 60;
-        let from = g.caught.get(peer).copied().unwrap_or(0).saturating_sub(SINCE_MARGIN);
+        let from = g
+            .caught
+            .get(peer)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(SINCE_MARGIN);
         let mut times = rp.lock().unwrap();
         for (e, l, at) in g.store.iter_arrived() {
             if e.created_at >= fresh && at >= from && tx.try_send(l.clone()).is_ok() {
@@ -1057,7 +1149,10 @@ fn run_link(
         loop {
             match orx.recv_timeout(Duration::from_secs(KEEPALIVE_SECS)) {
                 Ok(line) => {
-                    if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")) {
+                    if let Err(e) = w
+                        .write_all(line.as_bytes())
+                        .and_then(|_| w.write_all(b"\n"))
+                    {
                         crate::say!("gossip: write to {wl} failed ({e}); closing the link");
                         // the reader side ends with it, so the peer redials and catches up from the replay
                         let _ = w.shutdown(std::net::Shutdown::Both);
@@ -1090,7 +1185,12 @@ fn run_link(
             match read_line(&mut r, &mut buf) {
                 Ok(Some(())) => {}
                 Ok(None) => break String::new(),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
                     break ": no proof of stake in time".into()
                 }
                 Err(e) => break format!(": {e}"),
@@ -1141,13 +1241,20 @@ fn run_link(
             why = None;
             let _ = s.set_read_timeout(None);
             let mut g = shared.lock().unwrap();
-            replay(&g, &otx, &format!("{}#{peer_boot}", key.as_deref().unwrap_or("")));
+            replay(
+                &g,
+                &otx,
+                &format!("{}#{peer_boot}", key.as_deref().unwrap_or("")),
+            );
             if let Some(l) = g.links.get_mut(&id) {
                 l.authed = true;
                 l.src_label = key.clone().unwrap_or_else(|| label.clone());
             }
             drop(g);
-            crate::say!("gossip: link up ({label}), key {}", crate::pre(key.as_deref().unwrap_or(""), 16));
+            crate::say!(
+                "gossip: link up ({label}), key {}",
+                crate::pre(key.as_deref().unwrap_or(""), 16)
+            );
         }
     } else {
         crate::say!("gossip: link up ({label})");
@@ -1292,8 +1399,14 @@ fn run_link(
     // (taken as lost in transit). The next link to it starts its replay there, so a link that
     // keeps dropping still gets the whole log across, a piece at a time.
     {
-        let peer = if incoming { key.clone().unwrap_or_default() } else { to.clone() };
-        let done = written.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(UNACKED_LINES);
+        let peer = if incoming {
+            key.clone().unwrap_or_default()
+        } else {
+            to.clone()
+        };
+        let done = written
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(UNACKED_LINES);
         let times = replayed.lock().unwrap();
         let mark = match times.get(done) {
             Some(at) => Some(*at),
@@ -1312,7 +1425,11 @@ fn run_link(
         }
     }
     let banned = match (&key, abuse) {
-        (Some(k), true) => format!("; key {} banned for {} min", crate::pre(&k, 16), BAN_SECS / 60),
+        (Some(k), true) => format!(
+            "; key {} banned for {} min",
+            crate::pre(&k, 16),
+            BAN_SECS / 60
+        ),
         _ => String::new(),
     };
     crate::say!("gossip: link down ({label}){why}{banned}");
@@ -1382,8 +1499,14 @@ impl Gossip {
                         let _ = s.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
-                    let (sh, t, atx, ntx, ctx, d) =
-                        (sh.clone(), t.clone(), atx.clone(), ntx.clone(), ctx.clone(), demand.clone());
+                    let (sh, t, atx, ntx, ctx, d) = (
+                        sh.clone(),
+                        t.clone(),
+                        atx.clone(),
+                        ntx.clone(),
+                        ctx.clone(),
+                        demand.clone(),
+                    );
                     let label = s
                         .peer_addr()
                         .map(|a| format!("incoming {a}"))
@@ -1500,7 +1623,14 @@ impl Gossip {
 
     /// Adds a local subscription and delivers matching messages already in the log.
     pub fn subscribe(&mut self, id: &str, filters: Vec<Filter>) {
-        let stored: Vec<Event> = self.shared.lock().unwrap().store.iter().map(|x| x.0.clone()).collect();
+        let stored: Vec<Event> = self
+            .shared
+            .lock()
+            .unwrap()
+            .store
+            .iter()
+            .map(|x| x.0.clone())
+            .collect();
         for e in stored {
             if !self.delivered.contains(&e.id) && filters.iter().any(|f| f.matches(&e)) {
                 self.delivered.insert(e.id.clone());
@@ -1588,7 +1718,10 @@ mod tests {
         }
         assert!(s.bytes <= MAX_STORE_BYTES);
         assert!(s.src_bytes["flooder"] <= MAX_SOURCE_BYTES);
-        assert_eq!(s.src_bytes["honest"], s.by_src["honest"].len() * s.iter().next().unwrap().1.len());
+        assert_eq!(
+            s.src_bytes["honest"],
+            s.by_src["honest"].len() * s.iter().next().unwrap().1.len()
+        );
         assert_eq!(s.by_src["honest"].len(), 100, "the honest history stays");
         // many sources at once: the log stays within budget and the honest one still keeps its own
         for k in 0..20 {
@@ -1620,7 +1753,10 @@ mod tests {
         assert!(s.bytes <= MAX_STORE_BYTES);
         assert!(s.src_bytes["racer"] <= MAX_SOURCE_BYTES);
         for i in 0..100 {
-            assert!(s.holds(&format!("{i:064x}"), "honest"), "honest case {i} kept");
+            assert!(
+                s.holds(&format!("{i:064x}"), "honest"),
+                "honest case {i} kept"
+            );
         }
         // and the count limit: tiny messages from many fresh sources still leave the honest ones
         for k in 0..60 {
@@ -1635,7 +1771,13 @@ mod tests {
         }
         // a message held by one source alone does go when that source lets go
         let held: usize = s.src_count.values().sum();
-        assert_eq!(held, s.by_src.values().map(|q| q.iter().filter(|id| s.items.contains_key(*id)).count()).sum::<usize>());
+        assert_eq!(
+            held,
+            s.by_src
+                .values()
+                .map(|q| q.iter().filter(|id| s.items.contains_key(*id)).count())
+                .sum::<usize>()
+        );
     }
 
     #[test]
@@ -1645,18 +1787,34 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let sh = Arc::new(Mutex::new(Shared::default()));
         let mut far = vec![];
-        let k = bitcoin::secp256k1::Keypair::from_seckey_slice(&bitcoin::secp256k1::Secp256k1::new(), &[7u8; 32])
-            .unwrap()
-            .x_only_public_key()
-            .0;
+        let k = bitcoin::secp256k1::Keypair::from_seckey_slice(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &[7u8; 32],
+        )
+        .unwrap()
+        .x_only_public_key()
+        .0;
         for (id, stake) in [(1u64, "ok"), (2, "spent"), (3, "down")] {
             let near = TcpStream::connect(addr).unwrap();
             let (f, _) = l.accept().unwrap();
-            f.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            f.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
             far.push(f);
             let (out, _rx) = std::sync::mpsc::sync_channel(1);
             let mut g = sh.lock().unwrap();
-            g.links.insert(id, Link { out, incoming: true, peer: String::new(), since: Instant::now(), useful: 0, stream: Some(near), authed: true, src_label: String::new() });
+            g.links.insert(
+                id,
+                Link {
+                    out,
+                    incoming: true,
+                    peer: String::new(),
+                    since: Instant::now(),
+                    useful: 0,
+                    stream: Some(near),
+                    authed: true,
+                    src_label: String::new(),
+                },
+            );
             g.stakes.insert(id, (k, stake.into()));
             std::mem::forget(_rx);
         }
@@ -1667,7 +1825,10 @@ mod tests {
         });
         recheck(&sh, &v);
         let mut b = [0u8; 1];
-        let closed: Vec<bool> = far.iter_mut().map(|f| matches!(f.read(&mut b), Ok(0))).collect();
+        let closed: Vec<bool> = far
+            .iter_mut()
+            .map(|f| matches!(f.read(&mut b), Ok(0)))
+            .collect();
         assert_eq!(closed, vec![false, true, false]);
     }
 
@@ -1744,12 +1905,21 @@ mod tests {
         assert_eq!(core.store_len(), 0);
         assert_eq!(phone.store_len(), 0);
         assert_eq!(bystander.store_len(), 0);
-        assert!(bystander_local.recv_ask(Duration::from_millis(200)).is_none());
-        assert!(bystander_local.recv_answer(Duration::from_millis(200)).is_none());
+        assert!(bystander_local
+            .recv_ask(Duration::from_millis(200))
+            .is_none());
+        assert!(bystander_local
+            .recv_answer(Duration::from_millis(200))
+            .is_none());
         assert!(bystander.next_event(Duration::from_millis(200)).is_none());
 
         // Attempting to smuggle a LightAsk inside a regular flooded gossip Event is dropped by admit().
-        let smuggled = Event::new(&phone_kp, crate::nostr::kind::CASE, vec![], crate::wire::b64(&ask_raw));
+        let smuggled = Event::new(
+            &phone_kp,
+            crate::nostr::kind::CASE,
+            vec![],
+            crate::wire::b64(&ask_raw),
+        );
         phone.publish(&smuggled);
         assert_eq!(phone.store_len(), 0);
         assert_eq!(core.store_len(), 0);
@@ -1759,14 +1929,24 @@ mod tests {
         // and accepts once an independent peer (bystander) delivers the same signed envelope.
         let dummy_raw = b"signed-alert-payload-bytes";
         let phone_id = hex::encode(phone_kp.x_only_public_key().0.serialize());
-        let ev = Event::new(&phone_kp, crate::nostr::kind::CASE, vec![], crate::wire::b64(dummy_raw));
+        let ev = Event::new(
+            &phone_kp,
+            crate::nostr::kind::CASE,
+            vec![],
+            crate::wire::b64(dummy_raw),
+        );
         phone.publish(&ev);
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             !core_local.has_logged_envelope_except(dummy_raw, link_id, &phone_id),
             "envelope seen only from phone must not pass require_log_match"
         );
-        let ev2 = Event::new(&core_kp, crate::nostr::kind::CASE, vec![], crate::wire::b64(dummy_raw));
+        let ev2 = Event::new(
+            &core_kp,
+            crate::nostr::kind::CASE,
+            vec![],
+            crate::wire::b64(dummy_raw),
+        );
         bystander.publish(&ev2);
         std::thread::sleep(Duration::from_millis(200));
         assert!(

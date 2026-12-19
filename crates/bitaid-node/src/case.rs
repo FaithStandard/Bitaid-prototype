@@ -61,7 +61,10 @@ pub fn pool_id_full(cosign: &str, attest: &str, preferred: &str) -> String {
 /// The commitment an alert makes to its exact location: coordinates to six decimals (about 0.1 m)
 /// with a random salt, so the cell's few million possible points cannot be tried against it.
 pub fn place_commitment(case: &str, lat: f64, lon: f64, salt: &str) -> String {
-    hex::encode(tagged("Bitaid/place", format!("{case}|{lat:.6}|{lon:.6}|{salt}").as_bytes()))
+    hex::encode(tagged(
+        "Bitaid/place",
+        format!("{case}|{lat:.6}|{lon:.6}|{salt}").as_bytes(),
+    ))
 }
 
 impl Alerted {
@@ -111,7 +114,8 @@ impl Alerted {
         // co-signing-key-only allowance; every caller passes the full id)
         if pool_id_full(&oracle_key, &attest_key, &preferred_key) != oracle_expected
             || oracle_key == attest_key
-            || (!preferred_key.is_empty() && (preferred_key == oracle_key || preferred_key == attest_key))
+            || (!preferred_key.is_empty()
+                && (preferred_key == oracle_key || preferred_key == attest_key))
         {
             return Err("registration names another oracle".into());
         }
@@ -371,11 +375,14 @@ pub fn check_roster(
             r.refund_height
         ));
     }
-    let funded_sp1_pkgs: Option<Vec<bitaid_core::packages::PackageCode>> = a
-        .template
-        .service_offer
-        .as_ref()
-        .map(|o| o.packages.iter().filter(|p| p.split_bps > 0).map(|p| p.code).collect());
+    let funded_sp1_pkgs: Option<Vec<bitaid_core::packages::PackageCode>> =
+        a.template.service_offer.as_ref().map(|o| {
+            o.packages
+                .iter()
+                .filter(|p| p.split_bps > 0)
+                .map(|p| p.code)
+                .collect()
+        });
     let secp = Secp256k1::verification_only();
     let oracle = wire::xonly(&a.oracle_key).ok_or("oracle key")?;
     let mut seen_bonds: HashSet<OutPoint> = HashSet::new();
@@ -385,7 +392,9 @@ pub fn check_roster(
             .ok_or_else(|| format!("seat {} never accepted this case", &who[..8.min(who.len())]))?;
         if let Some(ref funded) = funded_sp1_pkgs {
             if !acc.offered_packages.iter().any(|c| funded.contains(c)) {
-                return Err(format!("seat {i}: offered_packages has no overlap with funded SP1 packages"));
+                return Err(format!(
+                    "seat {i}: offered_packages has no overlap with funded SP1 packages"
+                ));
             }
         }
         if point_hex(&r.musig_keys[i]) != acc.musig_key {
@@ -395,13 +404,22 @@ pub fn check_roster(
             return Err(format!("seat {i}: not the payout script it accepted with"));
         }
         if acc.bond_fallback < tip + fallback_margin {
-            return Err(format!("seat {i}: its bond's fallback (block {}) is too near", acc.bond_fallback));
+            return Err(format!(
+                "seat {i}: its bond's fallback (block {}) is too near",
+                acc.bond_fallback
+            ));
         }
-        let op: OutPoint = acc.bond.parse().map_err(|_| format!("seat {i}: bond outpoint"))?;
+        let op: OutPoint = acc
+            .bond
+            .parse()
+            .map_err(|_| format!("seat {i}: bond outpoint"))?;
         if !seen_bonds.insert(op) {
-            return Err(format!("seat {i}: duplicate bond outpoint across roster seats"));
+            return Err(format!(
+                "seat {i}: duplicate bond outpoint across roster seats"
+            ));
         }
-        let out = utxo(&op).ok_or_else(|| format!("seat {i}: its bond is not an unspent output"))?;
+        let out =
+            utxo(&op).ok_or_else(|| format!("seat {i}: its bond is not an unspent output"))?;
         let pol = wire::bond_policy_from_fields(
             &acc.bond_scoped,
             &acc.bond_scoped_keys,
@@ -423,7 +441,9 @@ pub fn check_roster(
                 .twofa_sig
                 .as_deref()
                 .zip(acc.twofa_digest)
-                .is_some_and(|(sig, d)| crate::twofa::verify_accept_sig(twofa_key, &a.case_hex, &d, sig));
+                .is_some_and(|(sig, d)| {
+                    crate::twofa::verify_accept_sig(twofa_key, &a.case_hex, &d, sig)
+                });
             if !valid {
                 return Err(format!("seat {i}: missing or invalid 2FA signature"));
             }
@@ -433,7 +453,9 @@ pub fn check_roster(
         || !r.slice_nonces_reward.is_empty()
         || !r.slice_nonces_bounty.is_empty()
     {
-        let slices = r.pot_slices.ok_or("slice nonces provided without pot_slices")?;
+        let slices = r
+            .pot_slices
+            .ok_or("slice nonces provided without pot_slices")?;
         if slices != 10 && slices != 20 {
             return Err(format!("invalid pot_slices {slices}; must be 10 or 20"));
         }
@@ -482,7 +504,11 @@ pub fn funded_sp1_packages(
     offer: &bitaid_core::packages::ServiceOffer,
 ) -> Result<Vec<bitaid_core::packages::PackageCode>, String> {
     let pots = bitaid_core::packages::allocate_all_source_pots(offer)?;
-    Ok(pots.into_values().filter(|p| p.funded).map(|p| p.code).collect())
+    Ok(pots
+        .into_values()
+        .filter(|p| p.funded)
+        .map(|p| p.code)
+        .collect())
 }
 
 fn verify_accept_bond_and_2fa(
@@ -499,9 +525,15 @@ fn verify_accept_bond_and_2fa(
     twofa_keys: &std::collections::HashMap<String, crate::twofa::TwoFaKey>,
 ) -> Result<(OutPoint, u64), String> {
     if acc.bond_fallback < tip + fallback_margin {
-        return Err(format!("{label}: its bond's fallback (block {}) is too near", acc.bond_fallback));
+        return Err(format!(
+            "{label}: its bond's fallback (block {}) is too near",
+            acc.bond_fallback
+        ));
     }
-    let op: OutPoint = acc.bond.parse().map_err(|_| format!("{label}: bond outpoint"))?;
+    let op: OutPoint = acc
+        .bond
+        .parse()
+        .map_err(|_| format!("{label}: bond outpoint"))?;
     let out = utxo(&op).ok_or_else(|| format!("{label}: its bond is not an unspent output"))?;
     let pol = wire::bond_policy_from_fields(
         &acc.bond_scoped,
@@ -543,7 +575,8 @@ pub fn dedup_bond_candidates(
         return cands;
     }
     let (ranked, _) = crate::seat_rank::rank_seats(&cands, cands.len(), 0, true);
-    let mut seen_bonds: std::collections::HashSet<&str> = excluded_bonds.iter().map(String::as_str).collect();
+    let mut seen_bonds: std::collections::HashSet<&str> =
+        excluded_bonds.iter().map(String::as_str).collect();
     ranked
         .into_iter()
         .filter(|rc| match accept_bonds.get(&rc.pubkey) {
@@ -582,10 +615,19 @@ pub fn select_sp1_seats(
         // per-service seat classes (§3.6 Seats): a unit meets class k when its bond and labor meet
         // the bars and a pool majority witnessed its accept within the five-second cut
         let pcs = package_classes(classes)?;
-        let by_bond: std::collections::HashMap<String, &crate::seat_rank::SeatCandidate> = ranked_all
-            .iter()
-            .map(|rc| (accept_bonds.get(&rc.pubkey).cloned().unwrap_or_else(|| rc.pubkey.clone()), rc))
-            .collect();
+        let by_bond: std::collections::HashMap<String, &crate::seat_rank::SeatCandidate> =
+            ranked_all
+                .iter()
+                .map(|rc| {
+                    (
+                        accept_bonds
+                            .get(&rc.pubkey)
+                            .cloned()
+                            .unwrap_or_else(|| rc.pubkey.clone()),
+                        rc,
+                    )
+                })
+                .collect();
         let meets = |bond: &str, k: usize| {
             by_bond.get(bond).is_some_and(|rc| {
                 classes[k].admits(rc.bond_sats, rc.labor_score) && timely.contains(&rc.accept_hash)
@@ -673,11 +715,17 @@ pub fn can_close_class_window(
     classes: &[wire::SeatClass],
     elapsed: std::time::Duration,
 ) -> bool {
-    if nearby.len() < seats { return false; }
-    if classes.is_empty() || elapsed >= BAR_HOLD { return true; }
+    if nearby.len() < seats {
+        return false;
+    }
+    if classes.is_empty() || elapsed >= BAR_HOLD {
+        return true;
+    }
     // per-service (SP1) classes: no early close inside the hold, so a qualifier accepting within
     // the five seconds is never cut off by a local estimate that ignores services
-    if classes.iter().any(|c| c.package.is_some()) { return false; }
+    if classes.iter().any(|c| c.package.is_some()) {
+        return false;
+    }
     let ids = nearby.iter().map(|c| c.accept_hash.clone()).collect();
     relaxed_seat_classes(nearby, seats, classes, &ids).is_empty()
 }
@@ -694,12 +742,19 @@ pub fn select_ordinary_seats(
         let (seated, _) = crate::seat_rank::rank_seats(rank_cands, max_signers, 0, true);
         return seated.into_iter().map(|rc| rc.pubkey).collect();
     }
-    let (seated, _) = crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes), timely);
+    let (seated, _) = crate::seat_rank::rank_seats_with_classes(
+        rank_cands,
+        max_signers,
+        &class_bars(classes),
+        timely,
+    );
     seated.into_iter().map(|rc| rc.pubkey).collect()
 }
 
 /// SP1 seat classes as core per-service classes, in committed order (indices match `classes`).
-pub fn package_classes(classes: &[wire::SeatClass]) -> Result<Vec<bitaid_core::packages::PackageClass>, String> {
+pub fn package_classes(
+    classes: &[wire::SeatClass],
+) -> Result<Vec<bitaid_core::packages::PackageClass>, String> {
     classes
         .iter()
         .map(|c| {
@@ -707,7 +762,10 @@ pub fn package_classes(classes: &[wire::SeatClass]) -> Result<Vec<bitaid_core::p
                 .package
                 .and_then(bitaid_core::packages::PackageCode::from_u8)
                 .ok_or("SP1 seat class without a package")?;
-            Ok(bitaid_core::packages::PackageClass { package, count: c.count as usize })
+            Ok(bitaid_core::packages::PackageClass {
+                package,
+                count: c.count as usize,
+            })
         })
         .collect()
 }
@@ -736,7 +794,8 @@ pub fn relaxed_seat_classes(
     if classes.is_empty() {
         return Vec::new();
     }
-    crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes), timely).1
+    crate::seat_rank::rank_seats_with_classes(rank_cands, max_signers, &class_bars(classes), timely)
+        .1
 }
 
 /// Deterministic ordinary (non-SP1) replacement seating preserving non-released `pinned`
@@ -814,12 +873,19 @@ pub fn bar_cut(
     close: std::time::Instant,
     released: &std::collections::HashSet<String>,
 ) -> Vec<String> {
-    let Some(first) = seen.values().min() else { return vec![] };
+    let Some(first) = seen.values().min() else {
+        return vec![];
+    };
     let cutoff = (*first + BAR_HOLD).min(close);
-    let mut ids: Vec<_> = seen.iter().filter_map(|(pk, at)| {
-        if *at > cutoff || released.contains(pk) { return None; }
-        Some(accepts.get(pk)?.accept_hash.clone())
-    }).collect();
+    let mut ids: Vec<_> = seen
+        .iter()
+        .filter_map(|(pk, at)| {
+            if *at > cutoff || released.contains(pk) {
+                return None;
+            }
+            Some(accepts.get(pk)?.accept_hash.clone())
+        })
+        .collect();
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -832,14 +898,21 @@ pub fn bar_majority(
     pool: &[String],
     lists: &[String],
 ) -> Result<std::collections::HashSet<String>, String> {
-    use std::collections::{HashSet, HashMap};
+    use std::collections::{HashMap, HashSet};
     let mut voters = HashSet::new();
     let mut counts = HashMap::<String, usize>::new();
     for list in lists {
         let bytes = wire::unb64(list).ok_or("invalid bar witness encoding")?;
         let env = wire::verify(&bytes).map_err(|_| "invalid bar witness signature")?;
-        let Msg::AcceptWitness { case_id: cid, set_version: 0, bar_hashes: Some(ids), .. } = env.msg
-            else { return Err("missing initial bar cut".into()) };
+        let Msg::AcceptWitness {
+            case_id: cid,
+            set_version: 0,
+            bar_hashes: Some(ids),
+            ..
+        } = env.msg
+        else {
+            return Err("missing initial bar cut".into());
+        };
         if cid != case_id || !pool.contains(&env.sender) || !voters.insert(env.sender) {
             return Err("wrong case, foreign or duplicate bar witness".into());
         }
@@ -851,7 +924,10 @@ pub fn bar_majority(
     if voters.len() < majority {
         return Err("insufficient signed bar cuts".into());
     }
-    Ok(counts.into_iter().filter_map(|(id, count)| (count >= majority).then_some(id)).collect())
+    Ok(counts
+        .into_iter()
+        .filter_map(|(id, count)| (count >= majority).then_some(id))
+        .collect())
 }
 
 /// Parses and verifies base64-encoded BIP340-signed `Msg::AcceptWitness` envelopes from
@@ -865,8 +941,10 @@ pub fn parse_embedded_witness_lists(
 ) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>, String> {
     let mut out = std::collections::HashMap::new();
     for b64 in raw_b64s {
-        let raw = wire::unb64(b64).ok_or_else(|| "embedded witness list: invalid base64".to_string())?;
-        let env = wire::verify(&raw).map_err(|_| "embedded witness list: bad signature".to_string())?;
+        let raw =
+            wire::unb64(b64).ok_or_else(|| "embedded witness list: invalid base64".to_string())?;
+        let env =
+            wire::verify(&raw).map_err(|_| "embedded witness list: bad signature".to_string())?;
         let Msg::AcceptWitness {
             case_id: cid,
             set_version: sv,
@@ -1019,7 +1097,11 @@ pub fn verify_signing_fault_proof(
     }
     let seat = proof.seat();
     let Some(seat_pos) = prev.seats.iter().position(|s| s == seat) else {
-        return Err(format!("faulted responder {} was not seated in v{}", &seat[..8.min(seat.len())], prev.set_version));
+        return Err(format!(
+            "faulted responder {} was not seated in v{}",
+            &seat[..8.min(seat.len())],
+            prev.set_version
+        ));
     };
     let signer_idx = seat_pos + 1;
     let parties: Vec<String> = std::iter::once(a.caller.clone())
@@ -1034,17 +1116,29 @@ pub fn verify_signing_fault_proof(
             ..
         } => {
             if sig_nonces.len() != nsig {
-                return Err(format!("bad-partial proof: expected {nsig} SigNonces envelopes, got {}", sig_nonces.len()));
+                return Err(format!(
+                    "bad-partial proof: expected {nsig} SigNonces envelopes, got {}",
+                    sig_nonces.len()
+                ));
             }
             let mut all_nonces: Vec<Option<Vec<musig2::PubNonce>>> = vec![None; nsig];
             for b64 in sig_nonces {
                 let raw = wire::unb64(b64).ok_or("bad-partial proof: invalid base64 SigNonces")?;
-                let env = wire::verify(&raw).map_err(|_| "bad-partial proof: bad SigNonces signature".to_string())?;
-                let Msg::SigNonces { case_id, set_version, signer, nonces } = env.msg else {
+                let env = wire::verify(&raw)
+                    .map_err(|_| "bad-partial proof: bad SigNonces signature".to_string())?;
+                let Msg::SigNonces {
+                    case_id,
+                    set_version,
+                    signer,
+                    nonces,
+                } = env.msg
+                else {
                     return Err("bad-partial proof: envelope is not SigNonces".into());
                 };
                 if case_id != a.case_hex || set_version != prev.set_version {
-                    return Err("bad-partial proof: SigNonces bound to wrong case or version".into());
+                    return Err(
+                        "bad-partial proof: SigNonces bound to wrong case or version".into(),
+                    );
                 }
                 let s_idx = signer as usize;
                 if parties.get(s_idx) != Some(&env.sender) {
@@ -1078,16 +1172,35 @@ pub fn verify_signing_fault_proof(
                 hex::encode(bitcoin::hashes::sha256::Hash::hash(&view_bytes).to_byte_array())
             };
 
-            let p_raw = wire::unb64(sig_partial).ok_or("bad-partial proof: invalid base64 SigPartials")?;
-            let p_env = wire::verify(&p_raw).map_err(|_| "bad-partial proof: bad SigPartials signature".to_string())?;
-            let Msg::SigPartials { case_id, set_version, signer, partials, seen } = p_env.msg else {
+            let p_raw =
+                wire::unb64(sig_partial).ok_or("bad-partial proof: invalid base64 SigPartials")?;
+            let p_env = wire::verify(&p_raw)
+                .map_err(|_| "bad-partial proof: bad SigPartials signature".to_string())?;
+            let Msg::SigPartials {
+                case_id,
+                set_version,
+                signer,
+                partials,
+                seen,
+            } = p_env.msg
+            else {
                 return Err("bad-partial proof: envelope is not SigPartials".into());
             };
-            if case_id != a.case_hex || set_version != prev.set_version || p_env.sender != seat || signer as usize != signer_idx {
-                return Err("bad-partial proof: SigPartials sender, case, version, or signer mismatch".into());
+            if case_id != a.case_hex
+                || set_version != prev.set_version
+                || p_env.sender != seat
+                || signer as usize != signer_idx
+            {
+                return Err(
+                    "bad-partial proof: SigPartials sender, case, version, or signer mismatch"
+                        .into(),
+                );
             }
             if !seen.is_empty() && seen != expected_view {
-                return Err("bad-partial proof rejected: signer signed against a different nonce view".into());
+                return Err(
+                    "bad-partial proof rejected: signer signed against a different nonce view"
+                        .into(),
+                );
             }
             let ps_opt: Option<Vec<musig2::PartialSignature>> = partials
                 .iter()
@@ -1103,17 +1216,30 @@ pub fn verify_signing_fault_proof(
             let set = build_set(a, prev);
             match set.verify_signer_partials(signer_idx, &all_nonces, &ps) {
                 Err(_) => Ok(seat.to_string()),
-                Ok(()) => Err("forged bad-partial proof: signer's partial signatures are valid".into()),
+                Ok(()) => {
+                    Err("forged bad-partial proof: signer's partial signatures are valid".into())
+                }
             }
         }
         wire::SigningFaultProof::NonceEquivocation { first, second, .. } => {
             let parse_n = |b64: &str| -> Result<Vec<String>, String> {
                 let raw = wire::unb64(b64).ok_or("equivocation proof: invalid base64")?;
-                let env = wire::verify(&raw).map_err(|_| "equivocation proof: bad signature".to_string())?;
-                let Msg::SigNonces { case_id, set_version, signer, nonces } = env.msg else {
+                let env = wire::verify(&raw)
+                    .map_err(|_| "equivocation proof: bad signature".to_string())?;
+                let Msg::SigNonces {
+                    case_id,
+                    set_version,
+                    signer,
+                    nonces,
+                } = env.msg
+                else {
                     return Err("equivocation proof: expected SigNonces".into());
                 };
-                if case_id != a.case_hex || set_version != prev.set_version || env.sender != seat || signer as usize != signer_idx {
+                if case_id != a.case_hex
+                    || set_version != prev.set_version
+                    || env.sender != seat
+                    || signer as usize != signer_idx
+                {
                     return Err("equivocation proof: sender/case/version/signer mismatch".into());
                 }
                 Ok(nonces)
@@ -1126,11 +1252,23 @@ pub fn verify_signing_fault_proof(
         wire::SigningFaultProof::PartialEquivocation { first, second, .. } => {
             let parse_p = |b64: &str| -> Result<Vec<String>, String> {
                 let raw = wire::unb64(b64).ok_or("equivocation proof: invalid base64")?;
-                let env = wire::verify(&raw).map_err(|_| "equivocation proof: bad signature".to_string())?;
-                let Msg::SigPartials { case_id, set_version, signer, partials, .. } = env.msg else {
+                let env = wire::verify(&raw)
+                    .map_err(|_| "equivocation proof: bad signature".to_string())?;
+                let Msg::SigPartials {
+                    case_id,
+                    set_version,
+                    signer,
+                    partials,
+                    ..
+                } = env.msg
+                else {
                     return Err("equivocation proof: expected SigPartials".into());
                 };
-                if case_id != a.case_hex || set_version != prev.set_version || env.sender != seat || signer as usize != signer_idx {
+                if case_id != a.case_hex
+                    || set_version != prev.set_version
+                    || env.sender != seat
+                    || signer as usize != signer_idx
+                {
                     return Err("equivocation proof: sender/case/version/signer mismatch".into());
                 }
                 Ok(partials)
@@ -1165,7 +1303,10 @@ pub struct RankingOk {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RankingError {
     Invalid(String),
-    Omission { missing: Vec<String>, detail: String },
+    Omission {
+        missing: Vec<String>,
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for RankingError {
@@ -1243,11 +1384,19 @@ pub struct StallDecision {
 impl StallDecision {
     pub fn digest(&self) -> [u8; 32] {
         let mut c = self.clone();
-        for v in [&mut c.accept_hashes, &mut c.witness_records, &mut c.releases, &mut c.corrections_bound] {
+        for v in [
+            &mut c.accept_hashes,
+            &mut c.witness_records,
+            &mut c.releases,
+            &mut c.corrections_bound,
+        ] {
             v.sort();
             v.dedup();
         }
-        bitaid_core::hashes::tagged("Bitaid/stall-decision/v1", &serde_json::to_vec(&c).expect("decision serializes"))
+        bitaid_core::hashes::tagged(
+            "Bitaid/stall-decision/v1",
+            &serde_json::to_vec(&c).expect("decision serializes"),
+        )
     }
 }
 
@@ -1270,31 +1419,41 @@ pub struct PersistedExpiryTimer {
 impl ExpiryTimer {
     /// Start on the first verified acceptance. Later acceptances do not move the start.
     pub fn start(start_accept: &str, now: std::time::Instant) -> Self {
-        Self { start_accept: start_accept.to_string(), started: now }
+        Self {
+            start_accept: start_accept.to_string(),
+            started: now,
+        }
     }
     pub fn persist(&self) -> PersistedExpiryTimer {
-        PersistedExpiryTimer { start_accept: self.start_accept.clone() }
+        PersistedExpiryTimer {
+            start_accept: self.start_accept.clone(),
+        }
     }
     /// After a restart: the full interval runs again from recovery.
     pub fn recover(p: &PersistedExpiryTimer, now: std::time::Instant) -> Self {
-        Self { start_accept: p.start_accept.clone(), started: now }
+        Self {
+            start_accept: p.start_accept.clone(),
+            started: now,
+        }
     }
     pub fn start_accept(&self) -> &str {
         &self.start_accept
     }
     pub fn elapsed(&self, now: std::time::Instant, deadline_secs: u32) -> bool {
-        now.saturating_duration_since(self.started) > std::time::Duration::from_secs(deadline_secs as u64)
+        now.saturating_duration_since(self.started)
+            > std::time::Duration::from_secs(deadline_secs as u64)
     }
     /// The vote this member may sign now, or `None` while its own interval has not elapsed.
     pub fn vote(&self, now: std::time::Instant, d: &StallDecision) -> Option<Msg> {
-        self.elapsed(now, d.deadline_secs).then(|| Msg::StallExpiry {
-            case_id: d.case_hex.clone(),
-            funding_a: d.funding_a.clone(),
-            version: d.version,
-            start_accept: self.start_accept.clone(),
-            deadline_secs: d.deadline_secs,
-            decision: hex::encode(d.digest()),
-        })
+        self.elapsed(now, d.deadline_secs)
+            .then(|| Msg::StallExpiry {
+                case_id: d.case_hex.clone(),
+                funding_a: d.funding_a.clone(),
+                version: d.version,
+                start_accept: self.start_accept.clone(),
+                deadline_secs: d.deadline_secs,
+                decision: hex::encode(d.digest()),
+            })
     }
 }
 
@@ -1327,7 +1486,9 @@ pub fn verify_stall_expiry(
         return Err(ExpiryError::Pending("empty pool".into()));
     }
     if d.case_hex != a.case_hex {
-        return Err(ExpiryError::Pending("decision record is for another case".into()));
+        return Err(ExpiryError::Pending(
+            "decision record is for another case".into(),
+        ));
     }
     let want = hex::encode(d.digest());
     let in_record: HashSet<&str> = d.accept_hashes.iter().map(String::as_str).collect();
@@ -1338,7 +1499,15 @@ pub fn verify_stall_expiry(
         if !pool.contains(e.sender.as_str()) {
             continue;
         }
-        let Msg::StallExpiry { case_id, funding_a, version, start_accept, deadline_secs, decision } = &e.msg else {
+        let Msg::StallExpiry {
+            case_id,
+            funding_a,
+            version,
+            start_accept,
+            deadline_secs,
+            decision,
+        } = &e.msg
+        else {
             continue;
         };
         if *case_id != a.case_hex
@@ -1370,7 +1539,9 @@ pub fn verify_stall_expiry(
         return Ok(members.len());
     }
     if !fetch.is_empty() {
-        return Err(ExpiryError::Incomplete { fetch: fetch.into_iter().collect() });
+        return Err(ExpiryError::Incomplete {
+            fetch: fetch.into_iter().collect(),
+        });
     }
     Err(ExpiryError::Pending(format!(
         "expiry voted by {} of {} pool members on this record, {majority} needed",
@@ -1388,13 +1559,29 @@ pub fn direct_witness_votes(
     pool_members: &[String],
 ) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-    let embedded = parse_embedded_witness_lists(&a.case_hex, roster.set_version, pool_members, &roster.witness_lists)
-        .unwrap_or_default();
+    let embedded = parse_embedded_witness_lists(
+        &a.case_hex,
+        roster.set_version,
+        pool_members,
+        &roster.witness_lists,
+    )
+    .unwrap_or_default();
     let mut records: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
     for raw in raws {
         let Ok(w) = wire::verify(raw) else { continue };
-        let Msg::AcceptWitness { case_id, set_version, witnessed, .. } = w.msg else { continue };
-        if case_id != a.case_hex || set_version != roster.set_version || !pool_members.contains(&w.sender) {
+        let Msg::AcceptWitness {
+            case_id,
+            set_version,
+            witnessed,
+            ..
+        } = w.msg
+        else {
+            continue;
+        };
+        if case_id != a.case_hex
+            || set_version != roster.set_version
+            || !pool_members.contains(&w.sender)
+        {
             continue;
         }
         let mut list = witnessed;
@@ -1422,7 +1609,8 @@ pub fn direct_witness_votes(
 pub struct StallReplay<'a> {
     /// Responder key -> its raw signed accept, as ingested.
     pub accepts_raw: &'a std::collections::HashMap<String, Vec<u8>>,
-    pub standings: &'a std::collections::HashMap<String, (u32, crate::seat_rank::ResponderStanding)>,
+    pub standings:
+        &'a std::collections::HashMap<String, (u32, crate::seat_rank::ResponderStanding)>,
     pub released: &'a std::collections::HashSet<String>,
     pub twofa_keys: &'a std::collections::HashMap<String, crate::twofa::TwoFaKey>,
     pub utxo: &'a dyn Fn(&OutPoint) -> Option<bitcoin::TxOut>,
@@ -1450,7 +1638,9 @@ impl std::fmt::Display for StallProofError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StallProofError::Refused(s) => f.write_str(s),
-            StallProofError::Incomplete { fetch } => write!(f, "fetch {} bound notice(s) and retry", fetch.len()),
+            StallProofError::Incomplete { fetch } => {
+                write!(f, "fetch {} bound notice(s) and retry", fetch.len())
+            }
         }
     }
 }
@@ -1496,8 +1686,11 @@ pub fn verify_active_stall(
     let refuse = |s: &str| StallProofError::Refused(s.to_string());
     let prev = open_caller_roster(a, prev_raw).map_err(|e| refuse(&format!("predecessor: {e}")))?;
     let succ = open_caller_roster(a, succ_raw).map_err(|e| refuse(&format!("successor: {e}")))?;
-    if succ.set_version != prev.set_version || succ.reissue == 0 || succ.reissue != prev.reissue + 1 {
-        return Err(refuse("successor is not the next reissue of the preceding roster"));
+    if succ.set_version != prev.set_version || succ.reissue == 0 || succ.reissue != prev.reissue + 1
+    {
+        return Err(refuse(
+            "successor is not the next reissue of the preceding roster",
+        ));
     }
     let pool: HashSet<&str> = env.pool_members.iter().map(String::as_str).collect();
     if pool.is_empty() {
@@ -1536,10 +1729,23 @@ pub fn verify_active_stall(
         if !pool.contains(e.sender.as_str()) {
             continue;
         }
-        let Msg::RosterOmission { case_id, set_version, reissue, roster_digest: rd, missing, missing_accepts, .. } = &e.msg else {
+        let Msg::RosterOmission {
+            case_id,
+            set_version,
+            reissue,
+            roster_digest: rd,
+            missing,
+            missing_accepts,
+            ..
+        } = &e.msg
+        else {
             continue;
         };
-        if *case_id != a.case_hex || *set_version != prev.set_version || *reissue != prev.reissue || *rd != prev_dig {
+        if *case_id != a.case_hex
+            || *set_version != prev.set_version
+            || *reissue != prev.reissue
+            || *rd != prev_dig
+        {
             continue; // not a delivery record against exactly this predecessor
         }
         for x in missing {
@@ -1557,15 +1763,25 @@ pub fn verify_active_stall(
                     .is_some_and(|carried| carried.accept_hash == info.accept_hash)
             });
             if carries_exact {
-                delivered.entry(x.clone()).or_default().insert(e.sender.clone());
+                delivered
+                    .entry(x.clone())
+                    .or_default()
+                    .insert(e.sender.clone());
             }
         }
     }
-    let proven: Vec<String> =
-        delivered.into_iter().filter(|(_, m)| m.len() >= majority).map(|(k, _)| k).collect();
+    let proven: Vec<String> = delivered
+        .into_iter()
+        .filter(|(_, m)| m.len() >= majority)
+        .map(|(k, _)| k)
+        .collect();
     if proven.is_empty() {
-        let mut fetch: Vec<String> =
-            succ.answered_omissions.iter().filter(|d| !supplied.contains(*d)).cloned().collect();
+        let mut fetch: Vec<String> = succ
+            .answered_omissions
+            .iter()
+            .filter(|d| !supplied.contains(*d))
+            .cloned()
+            .collect();
         fetch.sort();
         fetch.dedup();
         return Err(if fetch.is_empty() {
@@ -1601,12 +1817,16 @@ pub fn verify_active_stall(
         Err(RankingError::Omission { missing, .. }) => {
             let still: Vec<String> = proven.into_iter().filter(|k| missing.contains(k)).collect();
             if still.is_empty() {
-                Err(refuse("the replay does not find the noticed keys eligible and majority-witnessed"))
+                Err(refuse(
+                    "the replay does not find the noticed keys eligible and majority-witnessed",
+                ))
             } else {
                 Ok(still)
             }
         }
-        Err(RankingError::Invalid(e)) => Err(refuse(&format!("successor fails replay for another reason: {e}"))),
+        Err(RankingError::Invalid(e)) => Err(refuse(&format!(
+            "successor fails replay for another reason: {e}"
+        ))),
         Ok(_) => Err(refuse("the replay accepts the successor")),
     }
 }
@@ -1616,7 +1836,8 @@ pub struct RosterRankingCtx<'a> {
     pub roster: &'a Rostered,
     pub prev_roster: Option<&'a Rostered>,
     pub accepts: &'a std::collections::HashMap<String, AcceptInfo>,
-    pub standings: &'a std::collections::HashMap<String, (u32, crate::seat_rank::ResponderStanding)>,
+    pub standings:
+        &'a std::collections::HashMap<String, (u32, crate::seat_rank::ResponderStanding)>,
     pub released: &'a std::collections::HashSet<String>,
     pub twofa_keys: &'a std::collections::HashMap<String, crate::twofa::TwoFaKey>,
     pub utxo: &'a dyn Fn(&OutPoint) -> Option<bitcoin::TxOut>,
@@ -1654,7 +1875,8 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
         for d in &ctx.roster.answered_omissions {
             if wire::h32(d).is_none() {
                 return Err(RankingError::Invalid(
-                    "re-issued roster answered_omissions contains invalid 32-byte hex digest".into(),
+                    "re-issued roster answered_omissions contains invalid 32-byte hex digest"
+                        .into(),
                 ));
             }
             if !seen_digs.insert(d.as_str()) {
@@ -1678,7 +1900,9 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
         }
     }
     if ctx.roster.candidates.is_empty() {
-        return Err(RankingError::Invalid("roster missing committed candidate list".into()));
+        return Err(RankingError::Invalid(
+            "roster missing committed candidate list".into(),
+        ));
     }
     let funded_sp1 = match offer_opt {
         Some(offer) => Some(funded_sp1_packages(offer).map_err(RankingError::Invalid)?),
@@ -1686,7 +1910,8 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
     };
 
     let secp = Secp256k1::verification_only();
-    let oracle = wire::xonly(&ctx.alerted.oracle_key).ok_or_else(|| RankingError::Invalid("oracle key".into()))?;
+    let oracle = wire::xonly(&ctx.alerted.oracle_key)
+        .ok_or_else(|| RankingError::Invalid("oracle key".into()))?;
     let mut seen_cands: HashSet<&str> = HashSet::new();
     let mut seen_bonds: HashSet<OutPoint> = HashSet::new();
     let mut rank_cands = Vec::with_capacity(ctx.roster.candidates.len());
@@ -1695,34 +1920,47 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
 
     for (idx, who) in ctx.roster.candidates.iter().enumerate() {
         if !seen_cands.insert(who.as_str()) {
-            return Err(RankingError::Invalid("duplicate responder in roster candidates".into()));
+            return Err(RankingError::Invalid(
+                "duplicate responder in roster candidates".into(),
+            ));
         }
         if ctx.released.contains(who) {
-            return Err(RankingError::Invalid(format!("candidate {idx} already released this case")));
+            return Err(RankingError::Invalid(format!(
+                "candidate {idx} already released this case"
+            )));
         }
-        let acc = ctx
-            .accepts
-            .get(who)
-            .ok_or_else(|| RankingError::Invalid(format!("candidate {idx} never accepted this case")))?;
+        let acc = ctx.accepts.get(who).ok_or_else(|| {
+            RankingError::Invalid(format!("candidate {idx} never accepted this case"))
+        })?;
         if (ctx.is_bond_busy)(&acc.bond) {
-            return Err(RankingError::Invalid(format!("candidate {idx} has a busy bond on another open case")));
+            return Err(RankingError::Invalid(format!(
+                "candidate {idx} has a busy bond on another open case"
+            )));
         }
         if let Some(ref funded) = funded_sp1 {
             if !acc.offered_packages.iter().any(|c| funded.contains(c)) {
-                return Err(RankingError::Invalid(format!("candidate {idx} has no overlap with funded SP1 packages")));
+                return Err(RankingError::Invalid(format!(
+                    "candidate {idx} has no overlap with funded SP1 packages"
+                )));
             }
         }
         let (ls, clean) = match ctx.standings.get(who) {
             Some((ls, st)) => match st.status_at(ctx.check_height) {
                 crate::seat_rank::StandingStatus::Suspended
                 | crate::seat_rank::StandingStatus::CooldownUntil(_) => {
-                    return Err(RankingError::Invalid(format!("candidate {idx} is suspended or in cooldown")));
+                    return Err(RankingError::Invalid(format!(
+                        "candidate {idx} is suspended or in cooldown"
+                    )));
                 }
                 _ => (*ls, st.is_clean_at(ctx.check_height)),
             },
             None => (0, true),
         };
-        let ls = ls.max(if ctx.test_labor_pk == Some(who.as_str()) { 5 } else { 0 });
+        let ls = ls.max(if ctx.test_labor_pk == Some(who.as_str()) {
+            5
+        } else {
+            0
+        });
         let (op, bond_sats) = verify_accept_bond_and_2fa(
             &format!("candidate {idx}"),
             who,
@@ -1738,7 +1976,9 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
         )
         .map_err(RankingError::Invalid)?;
         if !seen_bonds.insert(op) {
-            return Err(RankingError::Invalid(format!("candidate {idx} shares a duplicate bond outpoint")));
+            return Err(RankingError::Invalid(format!(
+                "candidate {idx} shares a duplicate bond outpoint"
+            )));
         }
         rank_cands.push(crate::seat_rank::SeatCandidate {
             pubkey: who.clone(),
@@ -1824,7 +2064,9 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
                 if seen_bonds.contains(&op) {
                     continue;
                 }
-                if ctx.roster.reissue < MAX_OMISSION_REISSUES || ow.previously_flagged.contains(cand_pk) {
+                if ctx.roster.reissue < MAX_OMISSION_REISSUES
+                    || ow.previously_flagged.contains(cand_pk)
+                {
                     must_refuse.push(cand_pk.to_string());
                 } else {
                     waived_omissions.push(cand_pk.to_string());
@@ -1850,18 +2092,32 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
             let timely = if classes.is_empty() {
                 HashSet::new()
             } else {
-                let ow = ctx.omission_witness.as_ref()
-                    .ok_or_else(|| RankingError::Invalid("bar cut requires pool identities".into()))?;
-                bar_majority(&ctx.alerted.case_hex, ow.pool_members, &ctx.roster.witness_lists)
-                    .map_err(RankingError::Invalid)?
-            };
-            select_sp1_seats(offer, &rank_cands, &accept_bonds, &accept_packages, classes, &timely)
+                let ow = ctx.omission_witness.as_ref().ok_or_else(|| {
+                    RankingError::Invalid("bar cut requires pool identities".into())
+                })?;
+                bar_majority(
+                    &ctx.alerted.case_hex,
+                    ow.pool_members,
+                    &ctx.roster.witness_lists,
+                )
                 .map_err(RankingError::Invalid)?
-                .0
+            };
+            select_sp1_seats(
+                offer,
+                &rank_cands,
+                &accept_bonds,
+                &accept_packages,
+                classes,
+                &timely,
+            )
+            .map_err(RankingError::Invalid)?
+            .0
         } else {
-            let prev = ctx
-                .prev_roster
-                .ok_or_else(|| RankingError::Invalid("missing previous roster for replacement ranking verification".into()))?;
+            let prev = ctx.prev_roster.ok_or_else(|| {
+                RankingError::Invalid(
+                    "missing previous roster for replacement ranking verification".into(),
+                )
+            })?;
             let pinned: Vec<String> = prev
                 .seats
                 .iter()
@@ -1894,16 +2150,23 @@ pub fn verify_roster_ranking(ctx: &RosterRankingCtx<'_>) -> Result<RankingOk, Ra
             let timely = if classes.is_empty() {
                 HashSet::new()
             } else {
-                let ow = ctx.omission_witness.as_ref()
-                    .ok_or_else(|| RankingError::Invalid("bar cut requires pool identities".into()))?;
-                bar_majority(&ctx.alerted.case_hex, ow.pool_members, &ctx.roster.witness_lists)
-                    .map_err(RankingError::Invalid)?
+                let ow = ctx.omission_witness.as_ref().ok_or_else(|| {
+                    RankingError::Invalid("bar cut requires pool identities".into())
+                })?;
+                bar_majority(
+                    &ctx.alerted.case_hex,
+                    ow.pool_members,
+                    &ctx.roster.witness_lists,
+                )
+                .map_err(RankingError::Invalid)?
             };
             select_ordinary_seats(&rank_cands, max_signers, classes, &timely)
         } else {
-            let prev = ctx
-                .prev_roster
-                .ok_or_else(|| RankingError::Invalid("missing previous roster for replacement ranking verification".into()))?;
+            let prev = ctx.prev_roster.ok_or_else(|| {
+                RankingError::Invalid(
+                    "missing previous roster for replacement ranking verification".into(),
+                )
+            })?;
             let pinned: Vec<String> = prev
                 .seats
                 .iter()
@@ -1964,8 +2227,12 @@ pub fn pot_spk(a: &Alerted, r: &Rostered) -> ScriptBuf {
 /// what shows every node, from the chain alone, that the case exists.
 pub fn incident_tx(a: &Alerted, r: &Rostered) -> Transaction {
     let mut t = txbuild::incident(a.funding, &a.template.pots, &pot_spk(a, r));
-    let rec = bitcoin::script::PushBytesBuf::try_from(crate::ledger::incident_record(&a.case_id)).expect("37 bytes");
-    t.output.push(bitcoin::TxOut { value: bitcoin::Amount::ZERO, script_pubkey: ScriptBuf::new_op_return(&rec) });
+    let rec = bitcoin::script::PushBytesBuf::try_from(crate::ledger::incident_record(&a.case_id))
+        .expect("37 bytes");
+    t.output.push(bitcoin::TxOut {
+        value: bitcoin::Amount::ZERO,
+        script_pubkey: ScriptBuf::new_op_return(&rec),
+    });
     t
 }
 
@@ -1975,11 +2242,8 @@ pub fn protected_template(
     a: &Alerted,
     r: &Rostered,
 ) -> Option<bitaid_core::protected::ProtectedTemplate> {
-    let mut ks: Vec<bitcoin::XOnlyPublicKey> = r
-        .archivists
-        .iter()
-        .filter_map(|x| wire::xonly(x))
-        .collect();
+    let mut ks: Vec<bitcoin::XOnlyPublicKey> =
+        r.archivists.iter().filter_map(|x| wire::xonly(x)).collect();
     ks.sort();
     ks.dedup();
     if ks.is_empty() {
@@ -1996,7 +2260,10 @@ pub fn protected_template(
 pub fn protected_tree(
     a: &Alerted,
     r: &Rostered,
-) -> Option<(bitaid_core::tree::ScriptTree, bitaid_core::scripts::KeyPolicy)> {
+) -> Option<(
+    bitaid_core::tree::ScriptTree,
+    bitaid_core::scripts::KeyPolicy,
+)> {
     protected_template(a, r).map(|t| (t.tree, t.archivists))
 }
 
@@ -2364,10 +2631,21 @@ mod tests {
         let base = t.check();
         // off by default, and an old template without the field reads the same
         let json = serde_json::to_string(&t).unwrap();
-        assert!(!json.contains("stall"), "absent field stays absent on the wire");
-        let terms = |d: u32, c: u8, fee: u64| wire::StallTerms { stall_deadline_secs: d, stall_corrections: c, stall_commission_sats: fee };
+        assert!(
+            !json.contains("stall"),
+            "absent field stays absent on the wire"
+        );
+        let terms = |d: u32, c: u8, fee: u64| wire::StallTerms {
+            stall_deadline_secs: d,
+            stall_corrections: c,
+            stall_commission_sats: fee,
+        };
         t.stall = Some(terms(180, 2, 0));
-        assert_eq!(t.check(), base, "180 s for a 20 s window, two corrections, zero dev commission");
+        assert_eq!(
+            t.check(),
+            base,
+            "180 s for a 20 s window, two corrections, zero dev commission"
+        );
         t.stall = Some(terms(180, 2, 2_000));
         assert_eq!(t.check(), base, "an explicit 2,000 sat quote");
         t.stall = Some(terms(120, 2, 0));
@@ -2385,8 +2663,16 @@ mod tests {
         let offer = ServiceOffer {
             catalogue_version: SP1_CATALOGUE_VERSION,
             packages: vec![
-                PackageSpec { code: PackageCode::Medical, endpoint: "med".into(), split_bps: 6_000 },
-                PackageSpec { code: PackageCode::RescueAndTransport, endpoint: "tr".into(), split_bps: 4_000 },
+                PackageSpec {
+                    code: PackageCode::Medical,
+                    endpoint: "med".into(),
+                    split_bps: 6_000,
+                },
+                PackageSpec {
+                    code: PackageCode::RescueAndTransport,
+                    endpoint: "tr".into(),
+                    split_bps: 4_000,
+                },
             ],
             caller_bounty: 100_000,
             caller_reward: 400_000,
@@ -2406,44 +2692,89 @@ mod tests {
             accept_hash: format!("h-{pk}"),
         };
         // m1 outranks m2 for Medical; only m2 carries a 2M bond
-        let cands = vec![rc("m1", 9, 1_000_000), rc("m2", 8, 2_000_000), rc("t1", 7, 1_000_000), rc("x", 1, 1_000_000)];
-        let bonds: HashMap<String, String> = cands.iter().map(|c| (c.pubkey.clone(), format!("bond-{}", c.pubkey))).collect();
+        let cands = vec![
+            rc("m1", 9, 1_000_000),
+            rc("m2", 8, 2_000_000),
+            rc("t1", 7, 1_000_000),
+            rc("x", 1, 1_000_000),
+        ];
+        let bonds: HashMap<String, String> = cands
+            .iter()
+            .map(|c| (c.pubkey.clone(), format!("bond-{}", c.pubkey)))
+            .collect();
         let pk = |v: &[PackageCode]| v.to_vec();
         let pkgs: HashMap<String, Vec<PackageCode>> = [
             ("m1".to_string(), pk(&[PackageCode::Medical])),
             ("m2".to_string(), pk(&[PackageCode::Medical])),
             ("t1".to_string(), pk(&[PackageCode::RescueAndTransport])),
-            ("x".to_string(), pk(&[PackageCode::Medical, PackageCode::RescueAndTransport])),
+            (
+                "x".to_string(),
+                pk(&[PackageCode::Medical, PackageCode::RescueAndTransport]),
+            ),
         ]
         .into();
-        let class = vec![wire::SeatClass { count: 1, min_bond_sats: 2_000_000, min_labor: 0, package: Some(med) }];
+        let class = vec![wire::SeatClass {
+            count: 1,
+            min_bond_sats: 2_000_000,
+            min_labor: 0,
+            package: Some(med),
+        }];
         let all: HashSet<String> = cands.iter().map(|c| c.accept_hash.clone()).collect();
         // no classes: plain rank puts m1 on Medical
-        let (plain, _) = select_sp1_seats(&offer, &cands, &bonds, &pkgs, &[], &HashSet::new()).unwrap();
+        let (plain, _) =
+            select_sp1_seats(&offer, &cands, &bonds, &pkgs, &[], &HashSet::new()).unwrap();
         assert!(plain.contains(&"m1".to_string()) && plain.contains(&"t1".to_string()));
         // timely and qualifying: m2 takes the restricted Medical primary
-        let (seated, uncovered) = select_sp1_seats(&offer, &cands, &bonds, &pkgs, &class, &all).unwrap();
+        let (seated, uncovered) =
+            select_sp1_seats(&offer, &cands, &bonds, &pkgs, &class, &all).unwrap();
         assert!(uncovered.is_empty());
-        assert!(seated.contains(&"m2".to_string()) && seated.contains(&"t1".to_string()), "{seated:?}");
+        assert!(
+            seated.contains(&"m2".to_string()) && seated.contains(&"t1".to_string()),
+            "{seated:?}"
+        );
         // m2 qualified by bond but the pool did not witness it within the cut: no priority
         let late: HashSet<String> = all.iter().filter(|h| *h != "h-m2").cloned().collect();
-        let (seated_late, _) = select_sp1_seats(&offer, &cands, &bonds, &pkgs, &class, &late).unwrap();
+        let (seated_late, _) =
+            select_sp1_seats(&offer, &cands, &bonds, &pkgs, &class, &late).unwrap();
         assert!(seated_late.contains(&"m1".to_string()), "{seated_late:?}");
 
         // template checks for SP1 classes
         let mut t = mk_template_for_classes(offer.clone());
         t.seat_classes = class.clone();
         assert!(t.check().is_ok(), "{:?}", t.check());
-        t.seat_classes = vec![wire::SeatClass { count: 1, min_bond_sats: 1, min_labor: 0, package: None }];
+        t.seat_classes = vec![wire::SeatClass {
+            count: 1,
+            min_bond_sats: 1,
+            min_labor: 0,
+            package: None,
+        }];
         assert!(t.check().unwrap_err().contains("must name a package"));
-        t.seat_classes = vec![wire::SeatClass { count: 1, min_bond_sats: 1, min_labor: 0, package: Some(1) }];
+        t.seat_classes = vec![wire::SeatClass {
+            count: 1,
+            min_bond_sats: 1,
+            min_labor: 0,
+            package: Some(1),
+        }];
         assert!(t.check().is_err(), "a package the offer does not fund");
-        t.seat_classes = vec![wire::SeatClass { count: 3, min_bond_sats: 1, min_labor: 0, package: Some(med) }];
-        assert!(t.check().is_err(), "more restricted seats than the package or the cap allows");
+        t.seat_classes = vec![wire::SeatClass {
+            count: 3,
+            min_bond_sats: 1,
+            min_labor: 0,
+            package: Some(med),
+        }];
+        assert!(
+            t.check().is_err(),
+            "more restricted seats than the package or the cap allows"
+        );
         // an ordinary template may not name a package
         let mut o = mk_template_for_classes(offer);
         o.service_offer = None;
-        o.seat_classes = vec![wire::SeatClass { count: 1, min_bond_sats: 1, min_labor: 0, package: Some(med) }];
+        o.seat_classes = vec![wire::SeatClass {
+            count: 1,
+            min_bond_sats: 1,
+            min_labor: 0,
+            package: Some(med),
+        }];
         assert!(o.check().unwrap_err().contains("no service offer"));
     }
 
@@ -2466,7 +2797,13 @@ mod tests {
                 vout: 0,
             };
             let pol = bitaid_core::scripts::KeyPolicy::single(sc.x_only_public_key().0);
-            let t = bitaid_core::outputs::bond_with(&secp, &pol, &c.x_only_public_key().0, &oracle_xo, bf);
+            let t = bitaid_core::outputs::bond_with(
+                &secp,
+                &pol,
+                &c.x_only_public_key().0,
+                &oracle_xo,
+                bf,
+            );
             (
                 op,
                 TxOut {
@@ -2478,7 +2815,8 @@ mod tests {
         let (b0_op, b0_out) = mk_bond(0, &r0_sc, &r0_c);
         let (b1_op, b1_out) = mk_bond(1, &r1_sc, &r1_c);
         let (b2_op, b2_out) = mk_bond(2, &r2_sc, &r2_c);
-        let utxos: HashMap<OutPoint, TxOut> = [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
+        let utxos: HashMap<OutPoint, TxOut> =
+            [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
 
         let offer = ServiceOffer {
             catalogue_version: SP1_CATALOGUE_VERSION,
@@ -2543,7 +2881,11 @@ mod tests {
             fallback_height: bf + 500,
         };
 
-        let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>| AcceptInfo {
+        let mk_acc = |mk: &Keypair,
+                      sc: &Keypair,
+                      c: &Keypair,
+                      op: OutPoint,
+                      pkgs: Vec<PackageCode>| AcceptInfo {
             musig_key: hex::encode(mk.public_key().serialize()),
             payout_spk: ScriptBuf::new_p2tr(&secp, c.x_only_public_key().0, None).to_hex_string(),
             bond: op.to_string(),
@@ -2559,16 +2901,40 @@ mod tests {
             twofa_digest: None,
         };
         let acc0 = mk_acc(&r0_mk, &r0_sc, &r0_c, b0_op, vec![PackageCode::Medical]);
-        let acc1 = mk_acc(&r1_mk, &r1_sc, &r1_c, b1_op, vec![PackageCode::RescueAndTransport]);
-        let acc2_bad_pkg = mk_acc(&r2_mk, &r2_sc, &r2_c, b2_op, vec![PackageCode::PersonalSecurity]);
-        let acc2_dup_bond = mk_acc(&r2_mk, &r0_sc, &r0_c, b0_op, vec![PackageCode::RescueAndTransport]);
+        let acc1 = mk_acc(
+            &r1_mk,
+            &r1_sc,
+            &r1_c,
+            b1_op,
+            vec![PackageCode::RescueAndTransport],
+        );
+        let acc2_bad_pkg = mk_acc(
+            &r2_mk,
+            &r2_sc,
+            &r2_c,
+            b2_op,
+            vec![PackageCode::PersonalSecurity],
+        );
+        let acc2_dup_bond = mk_acc(
+            &r2_mk,
+            &r0_sc,
+            &r0_c,
+            b0_op,
+            vec![PackageCode::RescueAndTransport],
+        );
 
         let mk_roster = |seats: Vec<String>, mks: Vec<&Keypair>, accs: &[&AcceptInfo]| {
             let mut r = Rostered {
                 set_version: 0,
                 seats,
-                musig_keys: mks.iter().map(|k| point_from(&hex::encode(k.public_key().serialize())).unwrap()).collect(),
-                payout_spks: accs.iter().map(|a| ScriptBuf::from_hex(&a.payout_spk).unwrap()).collect(),
+                musig_keys: mks
+                    .iter()
+                    .map(|k| point_from(&hex::encode(k.public_key().serialize())).unwrap())
+                    .collect(),
+                payout_spks: accs
+                    .iter()
+                    .map(|a| ScriptBuf::from_hex(&a.payout_spk).unwrap())
+                    .collect(),
                 oracle_nonces: [
                     point_from(&hex::encode(kp(60).public_key().serialize())).unwrap(),
                     point_from(&hex::encode(kp(61).public_key().serialize())).unwrap(),
@@ -2593,23 +2959,74 @@ mod tests {
         };
 
         // 1. Valid 2-seat SP1 roster passes.
-        let r_ok = mk_roster(vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![&r0_mk, &r1_mk], &[&acc0, &acc1]);
-        let map_ok: HashMap<String, AcceptInfo> =
-            [(xo_hex(&r0_id), acc0.clone()), (xo_hex(&r1_id), acc1.clone())].into();
-        assert!(check_roster(&alerted, &r_ok, &map_ok, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).is_ok());
+        let r_ok = mk_roster(
+            vec![xo_hex(&r0_id), xo_hex(&r1_id)],
+            vec![&r0_mk, &r1_mk],
+            &[&acc0, &acc1],
+        );
+        let map_ok: HashMap<String, AcceptInfo> = [
+            (xo_hex(&r0_id), acc0.clone()),
+            (xo_hex(&r1_id), acc1.clone()),
+        ]
+        .into();
+        assert!(check_roster(
+            &alerted,
+            &r_ok,
+            &map_ok,
+            |op| utxos.get(op).cloned(),
+            tip,
+            1_000_000,
+            100,
+            &HashMap::new()
+        )
+        .is_ok());
 
         // 2. Seat with incompatible offered_packages is refused.
-        let r_bad_pkg = mk_roster(vec![xo_hex(&r0_id), xo_hex(&r2_id)], vec![&r0_mk, &r2_mk], &[&acc0, &acc2_bad_pkg]);
-        let map_bad_pkg: HashMap<String, AcceptInfo> =
-            [(xo_hex(&r0_id), acc0.clone()), (xo_hex(&r2_id), acc2_bad_pkg)].into();
-        let err = check_roster(&alerted, &r_bad_pkg, &map_bad_pkg, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).unwrap_err();
+        let r_bad_pkg = mk_roster(
+            vec![xo_hex(&r0_id), xo_hex(&r2_id)],
+            vec![&r0_mk, &r2_mk],
+            &[&acc0, &acc2_bad_pkg],
+        );
+        let map_bad_pkg: HashMap<String, AcceptInfo> = [
+            (xo_hex(&r0_id), acc0.clone()),
+            (xo_hex(&r2_id), acc2_bad_pkg),
+        ]
+        .into();
+        let err = check_roster(
+            &alerted,
+            &r_bad_pkg,
+            &map_bad_pkg,
+            |op| utxos.get(op).cloned(),
+            tip,
+            1_000_000,
+            100,
+            &HashMap::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("offered_packages"), "unexpected error: {err}");
 
         // 3. Duplicate bond across two seats is refused.
-        let r_dup = mk_roster(vec![xo_hex(&r0_id), xo_hex(&r2_id)], vec![&r0_mk, &r2_mk], &[&acc0, &acc2_dup_bond]);
-        let map_dup: HashMap<String, AcceptInfo> =
-            [(xo_hex(&r0_id), acc0.clone()), (xo_hex(&r2_id), acc2_dup_bond)].into();
-        let err = check_roster(&alerted, &r_dup, &map_dup, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).unwrap_err();
+        let r_dup = mk_roster(
+            vec![xo_hex(&r0_id), xo_hex(&r2_id)],
+            vec![&r0_mk, &r2_mk],
+            &[&acc0, &acc2_dup_bond],
+        );
+        let map_dup: HashMap<String, AcceptInfo> = [
+            (xo_hex(&r0_id), acc0.clone()),
+            (xo_hex(&r2_id), acc2_dup_bond),
+        ]
+        .into();
+        let err = check_roster(
+            &alerted,
+            &r_dup,
+            &map_dup,
+            |op| utxos.get(op).cloned(),
+            tip,
+            1_000_000,
+            100,
+            &HashMap::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("duplicate bond"), "unexpected error: {err}");
 
         // 4. Roster exceeding offer.max_seats (3 > 2, even though Template.max_signers == 4) is refused.
@@ -2619,15 +3036,31 @@ mod tests {
             vec![&r0_mk, &r1_mk, &r2_mk],
             &[&acc0, &acc1, &acc2_ok],
         );
-        let map_too_many: HashMap<String, AcceptInfo> =
-            [(xo_hex(&r0_id), acc0), (xo_hex(&r1_id), acc1), (xo_hex(&r2_id), acc2_ok)].into();
-        let err = check_roster(&alerted, &r_too_many, &map_too_many, |op| utxos.get(op).cloned(), tip, 1_000_000, 100, &HashMap::new()).unwrap_err();
+        let map_too_many: HashMap<String, AcceptInfo> = [
+            (xo_hex(&r0_id), acc0),
+            (xo_hex(&r1_id), acc1),
+            (xo_hex(&r2_id), acc2_ok),
+        ]
+        .into();
+        let err = check_roster(
+            &alerted,
+            &r_too_many,
+            &map_too_many,
+            |op| utxos.get(op).cloned(),
+            tip,
+            1_000_000,
+            100,
+            &HashMap::new(),
+        )
+        .unwrap_err();
         assert!(err.contains("max 2"), "unexpected error: {err}");
     }
 
     #[test]
     fn sp1_verify_roster_ranking_rejects_accomplice_and_omission_and_accepts_release() {
-        use bitaid_core::packages::{PackageCode, PackageSpec, ServiceOffer, SP1_CATALOGUE_VERSION};
+        use bitaid_core::packages::{
+            PackageCode, PackageSpec, ServiceOffer, SP1_CATALOGUE_VERSION,
+        };
         use std::collections::{HashMap, HashSet};
 
         let secp = Secp256k1::new();
@@ -2649,19 +3082,37 @@ mod tests {
                 bf,
             )
             .script_pubkey();
-            let op = OutPoint { txid: Txid::from_str(&"33".repeat(32)).unwrap(), vout };
-            (op, bitcoin::TxOut { value: bitcoin::Amount::from_sat(sats), script_pubkey: spk })
+            let op = OutPoint {
+                txid: Txid::from_str(&"33".repeat(32)).unwrap(),
+                vout,
+            };
+            (
+                op,
+                bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(sats),
+                    script_pubkey: spk,
+                },
+            )
         };
         let (b0_op, b0_out) = mk_bond(&r0_sc, &r0_c, 3_000_000, 0);
         let (b1_op, b1_out) = mk_bond(&r1_sc, &r1_c, 2_000_000, 1);
         let (b2_op, b2_out) = mk_bond(&r2_sc, &r2_c, 1_500_000, 2);
-        let utxos: HashMap<OutPoint, bitcoin::TxOut> = [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
+        let utxos: HashMap<OutPoint, bitcoin::TxOut> =
+            [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
 
         let offer = ServiceOffer {
             catalogue_version: SP1_CATALOGUE_VERSION,
             packages: vec![
-                PackageSpec { code: PackageCode::Medical, endpoint: "m".into(), split_bps: 6_000 },
-                PackageSpec { code: PackageCode::RescueAndTransport, endpoint: "t".into(), split_bps: 4_000 },
+                PackageSpec {
+                    code: PackageCode::Medical,
+                    endpoint: "m".into(),
+                    split_bps: 6_000,
+                },
+                PackageSpec {
+                    code: PackageCode::RescueAndTransport,
+                    endpoint: "t".into(),
+                    split_bps: 4_000,
+                },
             ],
             caller_bounty: 100_000,
             caller_reward: 400_000,
@@ -2699,7 +3150,10 @@ mod tests {
             cell: "8866441103fffff".into(),
             place: String::new(),
             template: tmpl,
-            funding: OutPoint { txid: Txid::from_str(&"11".repeat(32)).unwrap(), vout: 0 },
+            funding: OutPoint {
+                txid: Txid::from_str(&"11".repeat(32)).unwrap(),
+                vout: 0,
+            },
             funding_value: 550_000,
             wallet_key: xo_hex(&caller_w),
             scoped_key: xo_hex(&caller),
@@ -2708,7 +3162,12 @@ mod tests {
             preferred_key: String::new(),
             fallback_height: bf + 500,
         };
-        let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>, ah: &str| AcceptInfo {
+        let mk_acc = |mk: &Keypair,
+                      sc: &Keypair,
+                      c: &Keypair,
+                      op: OutPoint,
+                      pkgs: Vec<PackageCode>,
+                      ah: &str| AcceptInfo {
             musig_key: hex::encode(mk.public_key().serialize()),
             payout_spk: ScriptBuf::new_p2tr(&secp, c.x_only_public_key().0, None).to_hex_string(),
             bond: op.to_string(),
@@ -2725,14 +3184,47 @@ mod tests {
         };
         // r0 (Medical, 3M bond), r1 (Transport, 2M bond), r2 (Medical, 1.5M bond - lower ranked!)
         let accs: HashMap<String, AcceptInfo> = [
-            (xo_hex(&r0_id), mk_acc(&r0_mk, &r0_sc, &r0_c, b0_op, vec![PackageCode::Medical], "a0")),
-            (xo_hex(&r1_id), mk_acc(&r1_mk, &r1_sc, &r1_c, b1_op, vec![PackageCode::RescueAndTransport], "a1")),
-            (xo_hex(&r2_id), mk_acc(&r2_mk, &r2_sc, &r2_c, b2_op, vec![PackageCode::Medical], "a2")),
+            (
+                xo_hex(&r0_id),
+                mk_acc(
+                    &r0_mk,
+                    &r0_sc,
+                    &r0_c,
+                    b0_op,
+                    vec![PackageCode::Medical],
+                    "a0",
+                ),
+            ),
+            (
+                xo_hex(&r1_id),
+                mk_acc(
+                    &r1_mk,
+                    &r1_sc,
+                    &r1_c,
+                    b1_op,
+                    vec![PackageCode::RescueAndTransport],
+                    "a1",
+                ),
+            ),
+            (
+                xo_hex(&r2_id),
+                mk_acc(
+                    &r2_mk,
+                    &r2_sc,
+                    &r2_c,
+                    b2_op,
+                    vec![PackageCode::Medical],
+                    "a2",
+                ),
+            ),
         ]
         .into();
 
         let all_cands = vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)];
-        let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"].into_iter().map(String::from).collect();
+        let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let member_witnesses: HashMap<String, HashSet<String>> = ["m0", "m1", "m2"]
             .into_iter()
             .map(|m| (m.to_string(), all_cands.iter().cloned().collect()))
@@ -2821,7 +3313,11 @@ mod tests {
         .is_err());
 
         // 3. Omitting majority-witnessed r0 from candidates so r2 looks best is rejected
-        let r_omit = mk_roster(0, vec![xo_hex(&r2_id), xo_hex(&r1_id)], vec![xo_hex(&r2_id), xo_hex(&r1_id)]);
+        let r_omit = mk_roster(
+            0,
+            vec![xo_hex(&r2_id), xo_hex(&r1_id)],
+            vec![xo_hex(&r2_id), xo_hex(&r1_id)],
+        );
         let omit_err = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_omit,
@@ -2850,7 +3346,11 @@ mod tests {
         // 4. Replacement after r0 sends Msg::Release seats [r1, r2] preserving pinned r1
         let mut rel_after = HashSet::new();
         rel_after.insert(xo_hex(&r0_id));
-        let r_repl = mk_roster(1, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)]);
+        let r_repl = mk_roster(
+            1,
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+        );
         verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_repl,
@@ -2898,13 +3398,23 @@ mod tests {
                 bf,
             )
             .script_pubkey();
-            let op = OutPoint { txid: Txid::from_str(&"44".repeat(32)).unwrap(), vout };
-            (op, bitcoin::TxOut { value: bitcoin::Amount::from_sat(sats), script_pubkey: spk })
+            let op = OutPoint {
+                txid: Txid::from_str(&"44".repeat(32)).unwrap(),
+                vout,
+            };
+            (
+                op,
+                bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(sats),
+                    script_pubkey: spk,
+                },
+            )
         };
         let (b0_op, b0_out) = mk_bond(&r0_sc, &r0_c, 3_000_000, 0);
         let (b1_op, b1_out) = mk_bond(&r1_sc, &r1_c, 2_000_000, 1);
         let (b2_op, b2_out) = mk_bond(&r2_sc, &r2_c, 1_500_000, 2);
-        let utxos: HashMap<OutPoint, bitcoin::TxOut> = [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
+        let utxos: HashMap<OutPoint, bitcoin::TxOut> =
+            [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out)].into();
 
         let tmpl = wire::Template {
             pots: [50_000, 200_000, 100_000],
@@ -2934,7 +3444,10 @@ mod tests {
             cell: "881f1d4887fffff".into(),
             place: "Town".into(),
             template: tmpl,
-            funding: OutPoint { txid: Txid::from_str(&"45".repeat(32)).unwrap(), vout: 0 },
+            funding: OutPoint {
+                txid: Txid::from_str(&"45".repeat(32)).unwrap(),
+                vout: 0,
+            },
             funding_value: 350_000,
             wallet_key: xo_hex(&caller_w),
             scoped_key: xo_hex(&caller),
@@ -2965,7 +3478,10 @@ mod tests {
         ]
         .into();
         let all_cands = vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)];
-        let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"].into_iter().map(String::from).collect();
+        let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let member_witnesses: HashMap<String, HashSet<String>> = ["m0", "m1", "m2"]
             .into_iter()
             .map(|m| (m.to_string(), all_cands.iter().cloned().collect()))
@@ -3054,7 +3570,11 @@ mod tests {
         .is_err());
 
         // 3. Omitting majority-witnessed r0 from candidates is rejected
-        let r_omit = mk_roster(0, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)]);
+        let r_omit = mk_roster(
+            0,
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+        );
         let omit_err = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_omit,
@@ -3108,7 +3628,11 @@ mod tests {
         // 5. Replacement after r0 releases preserves pinned r1 and promotes r2
         let mut rel_after = HashSet::new();
         rel_after.insert(xo_hex(&r0_id));
-        let r_repl = mk_roster(1, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)]);
+        let r_repl = mk_roster(
+            1,
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+        );
         verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_repl,
@@ -3138,7 +3662,12 @@ mod tests {
         //    the open seat; a roster ignoring the class is refused; a bar nobody meets relaxes.
         let vet: HashMap<String, (u32, crate::seat_rank::ResponderStanding)> = all_cands
             .iter()
-            .map(|pk| (pk.clone(), (5u32, crate::seat_rank::ResponderStanding::default())))
+            .map(|pk| {
+                (
+                    pk.clone(),
+                    (5u32, crate::seat_rank::ResponderStanding::default()),
+                )
+            })
             .collect();
         let mut accs_far = accs.clone();
         accs_far.get_mut(&xo_hex(&r0_id)).unwrap().claimed_eta_secs = 1_000;
@@ -3150,16 +3679,32 @@ mod tests {
         let members = [kp(70), kp(71), kp(72), kp(73)];
         let pool_members: Vec<_> = members.iter().map(xo_hex).collect();
         let cuts = |votes: usize| -> Vec<String> {
-            members.iter().enumerate().map(|(i, k)| wire::b64(&wire::sign(k, tip,
-                Msg::AcceptWitness {
-                    case_id: alerted.case_hex.clone(), set_version: 0,
-                    witnessed: all_cands.clone(),
-                    bar_hashes: Some(if i < votes { vec!["h0".into(), "h0".into()] } else { vec![] }),
-                }))).collect()
+            members
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    wire::b64(&wire::sign(
+                        k,
+                        tip,
+                        Msg::AcceptWitness {
+                            case_id: alerted.case_hex.clone(),
+                            set_version: 0,
+                            witnessed: all_cands.clone(),
+                            bar_hashes: Some(if i < votes {
+                                vec!["h0".into(), "h0".into()]
+                            } else {
+                                vec![]
+                            }),
+                        },
+                    ))
+                })
+                .collect()
         };
         let check = |a: &Alerted, seats: Vec<String>, votes: usize| {
             let mut r = mk_roster(0, seats, all_cands.clone());
-            if !a.template.seat_classes.is_empty() { r.witness_lists = cuts(votes); }
+            if !a.template.seat_classes.is_empty() {
+                r.witness_lists = cuts(votes);
+            }
             verify_roster_ranking(&RosterRankingCtx {
                 alerted: a,
                 roster: &r,
@@ -3184,28 +3729,71 @@ mod tests {
         };
         let (r0, r1, r2) = (xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id));
         let plain = with_classes(vec![]);
-        check(&plain, vec![r1.clone(), r2.clone()], 3).expect("plain ranking seats the two nearest");
-        let classed = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 2_500_000, min_labor: 0, package: None }]);
-        assert!(classed.template.check().is_ok(), "one restricted seat of two is within the cap");
-        check(&classed, vec![r0.clone(), r1.clone()], 3).expect("restricted seat to the qualifying unit, open seat by rank");
-        assert!(check(&classed, vec![r1.clone(), r2.clone()], 3).is_err(), "a roster ignoring the class is refused");
-        let unmet = with_classes(vec![wire::SeatClass { count: 1, min_bond_sats: 9_000_000, min_labor: 0, package: None }]);
-        check(&unmet, vec![r1.clone(), r2.clone()], 3).expect("an unmet bar relaxes to ordinary ranking");
-        let cands_rc: Vec<crate::seat_rank::SeatCandidate> = [(&r0, 3_000_000u64, 1_000u32), (&r1, 2_000_000, 100), (&r2, 1_500_000, 100)]
-            .iter()
-            .map(|(pk, b, eta)| crate::seat_rank::SeatCandidate {
-                pubkey: (*pk).clone(),
-                labor_score: 5,
-                clean_no_show: true,
-                claimed_eta_secs: *eta,
-                bond_sats: *b,
-                accept_hash: (*pk).clone(),
-            })
-            .collect();
-        assert!(!can_close_class_window(&cands_rc, 2, &unmet.template.seat_classes, BAR_HOLD - std::time::Duration::from_millis(1)));
-        assert!(can_close_class_window(&cands_rc, 2, &unmet.template.seat_classes, BAR_HOLD));
-        assert!(can_close_class_window(&cands_rc, 2, &classed.template.seat_classes, std::time::Duration::ZERO));
-        assert!(!can_close_class_window(&cands_rc[..1], 2, &unmet.template.seat_classes, BAR_HOLD));
+        check(&plain, vec![r1.clone(), r2.clone()], 3)
+            .expect("plain ranking seats the two nearest");
+        let classed = with_classes(vec![wire::SeatClass {
+            count: 1,
+            min_bond_sats: 2_500_000,
+            min_labor: 0,
+            package: None,
+        }]);
+        assert!(
+            classed.template.check().is_ok(),
+            "one restricted seat of two is within the cap"
+        );
+        check(&classed, vec![r0.clone(), r1.clone()], 3)
+            .expect("restricted seat to the qualifying unit, open seat by rank");
+        assert!(
+            check(&classed, vec![r1.clone(), r2.clone()], 3).is_err(),
+            "a roster ignoring the class is refused"
+        );
+        let unmet = with_classes(vec![wire::SeatClass {
+            count: 1,
+            min_bond_sats: 9_000_000,
+            min_labor: 0,
+            package: None,
+        }]);
+        check(&unmet, vec![r1.clone(), r2.clone()], 3)
+            .expect("an unmet bar relaxes to ordinary ranking");
+        let cands_rc: Vec<crate::seat_rank::SeatCandidate> = [
+            (&r0, 3_000_000u64, 1_000u32),
+            (&r1, 2_000_000, 100),
+            (&r2, 1_500_000, 100),
+        ]
+        .iter()
+        .map(|(pk, b, eta)| crate::seat_rank::SeatCandidate {
+            pubkey: (*pk).clone(),
+            labor_score: 5,
+            clean_no_show: true,
+            claimed_eta_secs: *eta,
+            bond_sats: *b,
+            accept_hash: (*pk).clone(),
+        })
+        .collect();
+        assert!(!can_close_class_window(
+            &cands_rc,
+            2,
+            &unmet.template.seat_classes,
+            BAR_HOLD - std::time::Duration::from_millis(1)
+        ));
+        assert!(can_close_class_window(
+            &cands_rc,
+            2,
+            &unmet.template.seat_classes,
+            BAR_HOLD
+        ));
+        assert!(can_close_class_window(
+            &cands_rc,
+            2,
+            &classed.template.seat_classes,
+            std::time::Duration::ZERO
+        ));
+        assert!(!can_close_class_window(
+            &cands_rc[..1],
+            2,
+            &unmet.template.seat_classes,
+            BAR_HOLD
+        ));
         check(&classed, vec![r1.clone(), r2.clone()], 2).expect("half the pool cannot keep a bar");
         assert!(check(&classed, vec![r0.clone(), r1.clone()], 2).is_err());
         let signed = cuts(3);
@@ -3214,15 +3802,33 @@ mod tests {
         let duplicate = vec![signed[0].clone(); 3];
         assert!(bar_majority(&alerted.case_hex, &pool_members, &duplicate).is_err());
         let now = std::time::Instant::now();
-        let arrivals = [(r0.clone(), now), (r1.clone(), now + BAR_HOLD),
-            (r2.clone(), now + BAR_HOLD + std::time::Duration::from_millis(1))].into();
-        assert_eq!(bar_cut(&arrivals, &accs, now + BAR_HOLD * 2, &rel), vec!["h0", "h1"]);
+        let arrivals = [
+            (r0.clone(), now),
+            (r1.clone(), now + BAR_HOLD),
+            (
+                r2.clone(),
+                now + BAR_HOLD + std::time::Duration::from_millis(1),
+            ),
+        ]
+        .into();
+        assert_eq!(
+            bar_cut(&arrivals, &accs, now + BAR_HOLD * 2, &rel),
+            vec!["h0", "h1"]
+        );
         assert_eq!(bar_cut(&arrivals, &accs, now, &rel), vec!["h0"]);
         let withdrew = [r0.clone()].into_iter().collect();
-        assert_eq!(bar_cut(&arrivals, &accs, now + BAR_HOLD * 2, &withdrew), vec!["h1"]);
+        assert_eq!(
+            bar_cut(&arrivals, &accs, now + BAR_HOLD * 2, &withdrew),
+            vec!["h1"]
+        );
         let early = [r0.clone()].into_iter().collect();
-        assert_eq!(relaxed_seat_classes(&cands_rc, 2, &unmet.template.seat_classes, &early), vec![(0, 1)]);
-        assert!(relaxed_seat_classes(&cands_rc, 2, &classed.template.seat_classes, &early).is_empty());
+        assert_eq!(
+            relaxed_seat_classes(&cands_rc, 2, &unmet.template.seat_classes, &early),
+            vec![(0, 1)]
+        );
+        assert!(
+            relaxed_seat_classes(&cands_rc, 2, &classed.template.seat_classes, &early).is_empty()
+        );
     }
 
     #[test]
@@ -3250,14 +3856,29 @@ mod tests {
                 bf,
             )
             .script_pubkey();
-            let op = OutPoint { txid: Txid::from_str(&"66".repeat(32)).unwrap(), vout };
-            (op, bitcoin::TxOut { value: bitcoin::Amount::from_sat(sats), script_pubkey: spk })
+            let op = OutPoint {
+                txid: Txid::from_str(&"66".repeat(32)).unwrap(),
+                vout,
+            };
+            (
+                op,
+                bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(sats),
+                    script_pubkey: spk,
+                },
+            )
         };
         let (b0_op, b0_out) = mk_bond(&r0_sc, &r0_c, 4_000_000, 0);
         let (b1_op, b1_out) = mk_bond(&r1_sc, &r1_c, 3_000_000, 1);
         let (b2_op, b2_out) = mk_bond(&r2_sc, &r2_c, 2_000_000, 2);
         let (b3_op, b3_out) = mk_bond(&r3_sc, &r3_c, 1_000_000, 3);
-        let utxos: HashMap<OutPoint, bitcoin::TxOut> = [(b0_op, b0_out), (b1_op, b1_out), (b2_op, b2_out), (b3_op, b3_out)].into();
+        let utxos: HashMap<OutPoint, bitcoin::TxOut> = [
+            (b0_op, b0_out),
+            (b1_op, b1_out),
+            (b2_op, b2_out),
+            (b3_op, b3_out),
+        ]
+        .into();
 
         let tmpl = wire::Template {
             pots: [50_000, 200_000, 100_000],
@@ -3287,7 +3908,10 @@ mod tests {
             cell: "881f1d4887fffff".into(),
             place: "Town".into(),
             template: tmpl,
-            funding: OutPoint { txid: Txid::from_str(&"77".repeat(32)).unwrap(), vout: 0 },
+            funding: OutPoint {
+                txid: Txid::from_str(&"77".repeat(32)).unwrap(),
+                vout: 0,
+            },
             funding_value: 350_000,
             wallet_key: xo_hex(&caller_w),
             scoped_key: xo_hex(&caller),
@@ -3328,11 +3952,8 @@ mod tests {
         let t_roster = Instant::now();
         let t_r0 = t_roster - Duration::from_secs(16);
         let t_r1 = t_roster - Duration::from_secs(6);
-        let seen_times: HashMap<String, Instant> = [
-            (xo_hex(&r0_id), t_r0),
-            (xo_hex(&r1_id), t_r1),
-        ]
-        .into();
+        let seen_times: HashMap<String, Instant> =
+            [(xo_hex(&r0_id), t_r0), (xo_hex(&r1_id), t_r1)].into();
         let local_w = locally_witnessed_accepts(
             &alerted,
             &accs,
@@ -3354,36 +3975,39 @@ mod tests {
         let mut oracle_obj = Oracle::new();
         let nonces = bitaid_core::endings::Pot::ALL
             .map(|p| oracle_obj.announce(&bitaid_core::presign::event_id(&alerted.case_id, p)));
-        let mk_roster = |ver: u32, reissue: u8, seats: Vec<String>, cands: Vec<String>, mks: Vec<&Keypair>| {
-            let mut r = Rostered {
-                set_version: ver,
-                seats,
-                musig_keys: mks
-                    .iter()
-                    .map(|k| point_from(&hex::encode(k.public_key().serialize())).unwrap())
-                    .collect(),
-                payout_spks: mks
-                    .iter()
-                    .map(|k| ScriptBuf::new_p2tr(&secp, k.x_only_public_key().0, None))
-                    .collect(),
-                oracle_nonces: nonces,
-                refund_height: tip + alerted.template.refund_delay,
-                incident_txid: Txid::from_str(&"00".repeat(32)).unwrap(),
-                sealed_keys: vec![],
-                archivists: vec![],
-                caller_musig: Some(point_from(&hex::encode(kp(99).public_key().serialize())).unwrap()),
-                pot_slices: None,
-                slice_nonces_reward: vec![],
-                slice_nonces_bounty: vec![],
-                candidates: cands,
-                reissue,
-                dropped_faults: vec![],
-                witness_lists: vec![],
-                answered_omissions: vec![],
+        let mk_roster =
+            |ver: u32, reissue: u8, seats: Vec<String>, cands: Vec<String>, mks: Vec<&Keypair>| {
+                let mut r = Rostered {
+                    set_version: ver,
+                    seats,
+                    musig_keys: mks
+                        .iter()
+                        .map(|k| point_from(&hex::encode(k.public_key().serialize())).unwrap())
+                        .collect(),
+                    payout_spks: mks
+                        .iter()
+                        .map(|k| ScriptBuf::new_p2tr(&secp, k.x_only_public_key().0, None))
+                        .collect(),
+                    oracle_nonces: nonces,
+                    refund_height: tip + alerted.template.refund_delay,
+                    incident_txid: Txid::from_str(&"00".repeat(32)).unwrap(),
+                    sealed_keys: vec![],
+                    archivists: vec![],
+                    caller_musig: Some(
+                        point_from(&hex::encode(kp(99).public_key().serialize())).unwrap(),
+                    ),
+                    pot_slices: None,
+                    slice_nonces_reward: vec![],
+                    slice_nonces_bounty: vec![],
+                    candidates: cands,
+                    reissue,
+                    dropped_faults: vec![],
+                    witness_lists: vec![],
+                    answered_omissions: vec![],
+                };
+                r.incident_txid = incident_tx(&alerted, &r).compute_txid();
+                r
             };
-            r.incident_txid = incident_tx(&alerted, &r).compute_txid();
-            r
-        };
 
         let m_kps = [kp(70), kp(71), kp(72), kp(73)];
         let pool_members: Vec<String> = m_kps.iter().map(xo_hex).collect();
@@ -3405,11 +4029,19 @@ mod tests {
         // 2. Single-member witness (1 of 4) never refuses a roster omitting r0
         let w_single: HashMap<String, HashSet<String>> = [(
             pool_members[0].clone(),
-            [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)].into_iter().collect(),
+            [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)]
+                .into_iter()
+                .collect(),
         )]
         .into();
         let no_flagged = HashSet::new();
-        let r_omit_v0 = mk_roster(0, 0, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk]);
+        let r_omit_v0 = mk_roster(
+            0,
+            0,
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![&r1_mk, &r2_mk],
+        );
         verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
             roster: &r_omit_v0,
@@ -3462,7 +4094,9 @@ mod tests {
             }),
         })
         .unwrap_err();
-        assert!(matches!(err_emb, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
+        assert!(
+            matches!(err_emb, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)])
+        );
 
         // 2c. Union rule anti-withholding: caller embeds only m0 & m1 WITHOUT r0, while direct_witnesses
         //     holds m1, m2, m3 WITH r0 -> union gives 3 of 4 -> STILL refused for omission
@@ -3473,7 +4107,12 @@ mod tests {
         ];
         let w_maj_m123: HashMap<String, HashSet<String>> = [1usize, 2, 3]
             .into_iter()
-            .map(|i| (pool_members[i].clone(), [xo_hex(&r0_id), xo_hex(&r1_id)].into_iter().collect()))
+            .map(|i| {
+                (
+                    pool_members[i].clone(),
+                    [xo_hex(&r0_id), xo_hex(&r1_id)].into_iter().collect(),
+                )
+            })
             .collect();
         let err_union = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
@@ -3497,21 +4136,42 @@ mod tests {
             }),
         })
         .unwrap_err();
-        assert!(matches!(err_union, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
+        assert!(
+            matches!(err_union, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)])
+        );
 
         // 2d. Invalid embedded witness lists (non-pool signer, duplicate member, bad set_version) -> Invalid
         let non_pool_w = sign_w(&kp(88), vec![xo_hex(&r1_id)]);
-        assert!(parse_embedded_witness_lists(&alerted.case_hex, 0, &pool_members, &[non_pool_w]).is_err());
-        let dup_w = vec![sign_w(&m_kps[0], vec![]), sign_w(&m_kps[0], vec![xo_hex(&r1_id)])];
+        assert!(
+            parse_embedded_witness_lists(&alerted.case_hex, 0, &pool_members, &[non_pool_w])
+                .is_err()
+        );
+        let dup_w = vec![
+            sign_w(&m_kps[0], vec![]),
+            sign_w(&m_kps[0], vec![xo_hex(&r1_id)]),
+        ];
         assert!(parse_embedded_witness_lists(&alerted.case_hex, 0, &pool_members, &dup_w).is_err());
-        assert!(parse_embedded_witness_lists(&alerted.case_hex, 1, &pool_members, &[sign_w(&m_kps[0], vec![])]).is_err());
+        assert!(parse_embedded_witness_lists(
+            &alerted.case_hex,
+            1,
+            &pool_members,
+            &[sign_w(&m_kps[0], vec![])]
+        )
+        .is_err());
 
         // 3. Majority witness (3 of 4) refuses omission; reissue digest binding enforced;
         //    dummy reissues (1, 2) with valid RosterOmission digest STILL refuse flagged r0;
         //    reissue 1 including r0 passes; unflagged late omit r3 at reissue 2 is waived
         let w_maj: HashMap<String, HashSet<String>> = [0usize, 1, 2]
             .into_iter()
-            .map(|i| (pool_members[i].clone(), [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)].into_iter().collect()))
+            .map(|i| {
+                (
+                    pool_members[i].clone(),
+                    [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)]
+                        .into_iter()
+                        .collect(),
+                )
+            })
             .collect();
         let raw_om_v0 = wire::sign(
             &m_kps[0],
@@ -3574,11 +4234,19 @@ mod tests {
             }),
         })
         .unwrap_err();
-        assert!(matches!(err0, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
+        assert!(
+            matches!(err0, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)])
+        );
 
         let flagged_r0: HashSet<String> = [xo_hex(&r0_id)].into_iter().collect();
         // reissue 1 with missing answered_omissions or wrong digest -> Invalid
-        let r_no_dig = mk_roster(0, 1, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        let r_no_dig = mk_roster(
+            0,
+            1,
+            vec![xo_hex(&r0_id), xo_hex(&r1_id)],
+            vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![&r0_mk, &r1_mk],
+        );
         assert!(matches!(
             verify_roster_ranking(&RosterRankingCtx {
                 alerted: &alerted,
@@ -3630,7 +4298,13 @@ mod tests {
             Err(RankingError::Invalid(_))
         ));
 
-        let mut r_dummy_re2 = mk_roster(0, MAX_OMISSION_REISSUES, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk]);
+        let mut r_dummy_re2 = mk_roster(
+            0,
+            MAX_OMISSION_REISSUES,
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![&r1_mk, &r2_mk],
+        );
         r_dummy_re2.answered_omissions = vec![om_v0_dig.clone()];
         let err2 = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
@@ -3654,9 +4328,17 @@ mod tests {
             }),
         })
         .unwrap_err();
-        assert!(matches!(err2, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)]));
+        assert!(
+            matches!(err2, RankingError::Omission { ref missing, .. } if missing == &[xo_hex(&r0_id)])
+        );
 
-        let mut r_re1_ok = mk_roster(0, 1, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        let mut r_re1_ok = mk_roster(
+            0,
+            1,
+            vec![xo_hex(&r0_id), xo_hex(&r1_id)],
+            vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![&r0_mk, &r1_mk],
+        );
         r_re1_ok.answered_omissions = vec![om_v0_dig.clone()];
         verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
@@ -3684,9 +4366,27 @@ mod tests {
         // Unflagged r3 added to majority witnesses at reissue 2 is waived without blocking
         let w_maj_r3: HashMap<String, HashSet<String>> = [0usize, 1, 2]
             .into_iter()
-            .map(|i| (pool_members[i].clone(), [xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id), xo_hex(&r3_id)].into_iter().collect()))
+            .map(|i| {
+                (
+                    pool_members[i].clone(),
+                    [
+                        xo_hex(&r0_id),
+                        xo_hex(&r1_id),
+                        xo_hex(&r2_id),
+                        xo_hex(&r3_id),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+            })
             .collect();
-        let mut r_re2_ok = mk_roster(0, MAX_OMISSION_REISSUES, vec![xo_hex(&r0_id), xo_hex(&r1_id)], vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r0_mk, &r1_mk]);
+        let mut r_re2_ok = mk_roster(
+            0,
+            MAX_OMISSION_REISSUES,
+            vec![xo_hex(&r0_id), xo_hex(&r1_id)],
+            vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![&r0_mk, &r1_mk],
+        );
         r_re2_ok.answered_omissions = vec![om_v0_dig];
         let ok2 = verify_roster_ranking(&RosterRankingCtx {
             alerted: &alerted,
@@ -3742,7 +4442,13 @@ mod tests {
                 },
             )
         };
-        let accept_bytes = |id: &Keypair, mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>| -> Vec<u8> {
+        let accept_bytes = |id: &Keypair,
+                            mk: &Keypair,
+                            sc: &Keypair,
+                            c: &Keypair,
+                            op: OutPoint,
+                            pkgs: Vec<PackageCode>|
+         -> Vec<u8> {
             wire::sign(
                 id,
                 tip,
@@ -3755,7 +4461,8 @@ mod tests {
                     bond_fallback: bf,
                     bond_scoped_keys: vec![],
                     bond_scoped_threshold: None,
-                    payout_spk: ScriptBuf::new_p2tr(&secp, c.x_only_public_key().0, None).to_hex_string(),
+                    payout_spk: ScriptBuf::new_p2tr(&secp, c.x_only_public_key().0, None)
+                        .to_hex_string(),
                     mode: String::new(),
                     claimed_eta_secs: 100,
                     lat: None,
@@ -3812,7 +4519,11 @@ mod tests {
             .collect();
         let prev_raw = roster_raw(&caller, &r_omit_v0);
         let prev_open = open_caller_roster(&alerted, &prev_raw).unwrap();
-        let notice_raw = |k: &Keypair, against: &Rostered, missing: Vec<String>, accepts: Vec<String>| -> Vec<u8> {
+        let notice_raw = |k: &Keypair,
+                          against: &Rostered,
+                          missing: Vec<String>,
+                          accepts: Vec<String>|
+         -> Vec<u8> {
             wire::sign(
                 k,
                 tip,
@@ -3829,15 +4540,31 @@ mod tests {
         };
         let dig = |raw: &Vec<u8>| hex::encode(roster_omission_digest(raw));
         let n3: Vec<Vec<u8>> = (0..3)
-            .map(|i| notice_raw(&m_kps[i], &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept.clone()]))
+            .map(|i| {
+                notice_raw(
+                    &m_kps[i],
+                    &prev_open,
+                    vec![xo_hex(&r0_id)],
+                    vec![r0_accept.clone()],
+                )
+            })
             .collect();
-        let succ_with = |answered: Vec<String>, seats: Vec<String>, cands: Vec<String>, mks: Vec<&Keypair>| -> Vec<u8> {
+        let succ_with = |answered: Vec<String>,
+                         seats: Vec<String>,
+                         cands: Vec<String>,
+                         mks: Vec<&Keypair>|
+         -> Vec<u8> {
             let mut r = mk_roster(0, 1, seats, cands, mks);
             r.answered_omissions = answered;
             roster_raw(&caller, &r)
         };
         let omit_r0 = |answered: Vec<String>| {
-            succ_with(answered, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk])
+            succ_with(
+                answered,
+                vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+                vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+                vec![&r1_mk, &r2_mk],
+            )
         };
         let env = StallReplay {
             accepts_raw: &accepts_a,
@@ -3855,7 +4582,10 @@ mod tests {
         };
         let refused_for = |r: Result<Vec<String>, StallProofError>, why: &str| match r {
             Err(StallProofError::Refused(e)) => {
-                assert!(e.contains(why), "refused for the wrong reason: {e} (expected {why})");
+                assert!(
+                    e.contains(why),
+                    "refused for the wrong reason: {e} (expected {why})"
+                );
                 true
             }
             other => panic!("expected a refusal ({why}), got {other:?}"),
@@ -3864,36 +4594,90 @@ mod tests {
 
         // valid: three members' notices, each bound in the successor, r0 still omitted
         let succ_ok = omit_r0(n3.iter().map(dig).collect());
-        assert_eq!(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env).unwrap(), vec![xo_hex(&r0_id)]);
+        assert_eq!(
+            verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env).unwrap(),
+            vec![xo_hex(&r0_id)]
+        );
         // a duplicate relay counts once and invalidates nothing
         let mut relayed = n3.clone();
         relayed.push(n3[0].clone());
-        assert_eq!(verify_active_stall(&alerted, &prev_raw, &succ_ok, &relayed, &env).unwrap(), vec![xo_hex(&r0_id)]);
+        assert_eq!(
+            verify_active_stall(&alerted, &prev_raw, &succ_ok, &relayed, &env).unwrap(),
+            vec![xo_hex(&r0_id)]
+        );
         // partial replay of a bound quorum: incomplete (fetch the rest), never a refusal
         assert_eq!(
             verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3[..2], &env),
-            Err(StallProofError::Incomplete { fetch: vec![dig(&n3[2])] })
+            Err(StallProofError::Incomplete {
+                fetch: vec![dig(&n3[2])]
+            })
         );
 
         // the exact accept: two notices carry accept A and one carries accept B (same identity, case,
         // bond and MuSig key, different packages). Neither accept has a quorum.
         let n_mixed: Vec<Vec<u8>> = vec![
-            notice_raw(&m_kps[0], &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept.clone()]),
-            notice_raw(&m_kps[1], &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept.clone()]),
-            notice_raw(&m_kps[2], &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept_b.clone()]),
+            notice_raw(
+                &m_kps[0],
+                &prev_open,
+                vec![xo_hex(&r0_id)],
+                vec![r0_accept.clone()],
+            ),
+            notice_raw(
+                &m_kps[1],
+                &prev_open,
+                vec![xo_hex(&r0_id)],
+                vec![r0_accept.clone()],
+            ),
+            notice_raw(
+                &m_kps[2],
+                &prev_open,
+                vec![xo_hex(&r0_id)],
+                vec![r0_accept_b.clone()],
+            ),
         ];
         let succ_mixed = omit_r0(n_mixed.iter().map(dig).collect());
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_mixed, &n_mixed, &env), NO_DELIVERY), "2 A + 1 B, replay A");
-        let env_b = StallReplay { accepts_raw: &accepts_b, ..env };
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_mixed, &n_mixed, &env_b), NO_DELIVERY), "2 A + 1 B, replay B");
+        assert!(
+            refused_for(
+                verify_active_stall(&alerted, &prev_raw, &succ_mixed, &n_mixed, &env),
+                NO_DELIVERY
+            ),
+            "2 A + 1 B, replay A"
+        );
+        let env_b = StallReplay {
+            accepts_raw: &accepts_b,
+            ..env
+        };
+        assert!(
+            refused_for(
+                verify_active_stall(&alerted, &prev_raw, &succ_mixed, &n_mixed, &env_b),
+                NO_DELIVERY
+            ),
+            "2 A + 1 B, replay B"
+        );
         // three A notices with replay B: no proof; with replay A: proven
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_b), NO_DELIVERY), "3 A, replay B");
-        assert_eq!(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env).unwrap(), vec![xo_hex(&r0_id)], "3 A, replay A");
+        assert!(
+            refused_for(
+                verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_b),
+                NO_DELIVERY
+            ),
+            "3 A, replay B"
+        );
+        assert_eq!(
+            verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env).unwrap(),
+            vec![xo_hex(&r0_id)],
+            "3 A, replay A"
+        );
         // no ingested raw accept for r0: no hash, no proof
         let mut no_raw = accepts_a.clone();
         no_raw.remove(&xo_hex(&r0_id));
-        let env_none = StallReplay { accepts_raw: &no_raw, ..env };
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_none), NO_DELIVERY));
+        let env_none = StallReplay {
+            accepts_raw: &no_raw,
+            ..env
+        };
+        assert!(refused_for(
+            verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_none),
+            NO_DELIVERY
+        ));
         // witness evidence is rebuilt from the signed envelopes: forged or outsider witness lists count for nothing
         let forged: Vec<Vec<u8>> = (0..3)
             .map(|i| {
@@ -3909,36 +4693,127 @@ mod tests {
                 )
             })
             .collect();
-        let env_forged = StallReplay { witnesses_raw: &forged, ..env };
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_forged), "replay accepts the successor"));
+        let env_forged = StallReplay {
+            witnesses_raw: &forged,
+            ..env
+        };
+        assert!(refused_for(
+            verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_forged),
+            "replay accepts the successor"
+        ));
 
         // one early (bound) plus two late (unbound) notices: no forfeiture
         let succ_one = omit_r0(vec![dig(&n3[0])]);
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_one, &n3, &env), NO_DELIVERY), "one early + two late");
+        assert!(
+            refused_for(
+                verify_active_stall(&alerted, &prev_raw, &succ_one, &n3, &env),
+                NO_DELIVERY
+            ),
+            "one early + two late"
+        );
 
         // notices against a different predecessor do not count
         let wrong_prev: Vec<Vec<u8>> = (0..3)
-            .map(|i| notice_raw(&m_kps[i], &r_re1_ok, vec![xo_hex(&r0_id)], vec![r0_accept.clone()]))
+            .map(|i| {
+                notice_raw(
+                    &m_kps[i],
+                    &r_re1_ok,
+                    vec![xo_hex(&r0_id)],
+                    vec![r0_accept.clone()],
+                )
+            })
             .collect();
         let succ_wrong = omit_r0(wrong_prev.iter().map(dig).collect());
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_wrong, &wrong_prev, &env), NO_DELIVERY), "wrong predecessor");
+        assert!(
+            refused_for(
+                verify_active_stall(&alerted, &prev_raw, &succ_wrong, &wrong_prev, &env),
+                NO_DELIVERY
+            ),
+            "wrong predecessor"
+        );
         // the successor must be the next reissue of the predecessor
-        let mut r_skip = mk_roster(0, 2, vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![xo_hex(&r1_id), xo_hex(&r2_id)], vec![&r1_mk, &r2_mk]);
+        let mut r_skip = mk_roster(
+            0,
+            2,
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![xo_hex(&r1_id), xo_hex(&r2_id)],
+            vec![&r1_mk, &r2_mk],
+        );
         r_skip.answered_omissions = n3.iter().map(dig).collect();
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &roster_raw(&caller, &r_skip), &n3, &env), "next reissue"));
+        assert!(refused_for(
+            verify_active_stall(
+                &alerted,
+                &prev_raw,
+                &roster_raw(&caller, &r_skip),
+                &n3,
+                &env
+            ),
+            "next reissue"
+        ));
         // rosters must be signed by the caller
-        assert!(refused_for(verify_active_stall(&alerted, &roster_raw(&kp(88), &r_omit_v0), &succ_ok, &n3, &env), "not signed by the caller"));
+        assert!(refused_for(
+            verify_active_stall(
+                &alerted,
+                &roster_raw(&kp(88), &r_omit_v0),
+                &succ_ok,
+                &n3,
+                &env
+            ),
+            "not signed by the caller"
+        ));
 
         // a notice without X's exact signed accept, or with another accept, counts for nothing
-        let no_acc: Vec<Vec<u8>> = (0..3).map(|i| notice_raw(&m_kps[i], &prev_open, vec![xo_hex(&r0_id)], vec![])).collect();
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &omit_r0(no_acc.iter().map(dig).collect()), &no_acc, &env), NO_DELIVERY));
-        let other_acc: Vec<Vec<u8>> =
-            (0..3).map(|i| notice_raw(&m_kps[i], &prev_open, vec![xo_hex(&r0_id)], vec![r3_accept.clone()])).collect();
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &omit_r0(other_acc.iter().map(dig).collect()), &other_acc, &env), NO_DELIVERY));
+        let no_acc: Vec<Vec<u8>> = (0..3)
+            .map(|i| notice_raw(&m_kps[i], &prev_open, vec![xo_hex(&r0_id)], vec![]))
+            .collect();
+        assert!(refused_for(
+            verify_active_stall(
+                &alerted,
+                &prev_raw,
+                &omit_r0(no_acc.iter().map(dig).collect()),
+                &no_acc,
+                &env
+            ),
+            NO_DELIVERY
+        ));
+        let other_acc: Vec<Vec<u8>> = (0..3)
+            .map(|i| {
+                notice_raw(
+                    &m_kps[i],
+                    &prev_open,
+                    vec![xo_hex(&r0_id)],
+                    vec![r3_accept.clone()],
+                )
+            })
+            .collect();
+        assert!(refused_for(
+            verify_active_stall(
+                &alerted,
+                &prev_raw,
+                &omit_r0(other_acc.iter().map(dig).collect()),
+                &other_acc,
+                &env
+            ),
+            NO_DELIVERY
+        ));
         // an outsider's notice does not make a majority
         let mut outsider = n3[..2].to_vec();
-        outsider.push(notice_raw(&kp(88), &prev_open, vec![xo_hex(&r0_id)], vec![r0_accept.clone()]));
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &omit_r0(outsider.iter().map(dig).collect()), &outsider, &env), NO_DELIVERY));
+        outsider.push(notice_raw(
+            &kp(88),
+            &prev_open,
+            vec![xo_hex(&r0_id)],
+            vec![r0_accept.clone()],
+        ));
+        assert!(refused_for(
+            verify_active_stall(
+                &alerted,
+                &prev_raw,
+                &omit_r0(outsider.iter().map(dig).collect()),
+                &outsider,
+                &env
+            ),
+            NO_DELIVERY
+        ));
 
         // an honest correction (r0 back in the successor) proves nothing
         let fixed = succ_with(
@@ -3947,10 +4822,20 @@ mod tests {
             vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
             vec![&r0_mk, &r1_mk],
         );
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &fixed, &n3, &env), NO_DELIVERY));
+        assert!(refused_for(
+            verify_active_stall(&alerted, &prev_raw, &fixed, &n3, &env),
+            NO_DELIVERY
+        ));
         // a key the replay does not find majority-witnessed (r3) is not a stall: pool members cannot fabricate one
         let n_r3: Vec<Vec<u8>> = (0..3)
-            .map(|i| notice_raw(&m_kps[i], &prev_open, vec![xo_hex(&r3_id)], vec![r3_accept.clone()]))
+            .map(|i| {
+                notice_raw(
+                    &m_kps[i],
+                    &prev_open,
+                    vec![xo_hex(&r3_id)],
+                    vec![r3_accept.clone()],
+                )
+            })
             .collect();
         let succ_r3 = succ_with(
             n_r3.iter().map(dig).collect(),
@@ -3958,22 +4843,50 @@ mod tests {
             vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)],
             vec![&r0_mk, &r1_mk],
         );
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &succ_r3, &n_r3, &env), "replay accepts the successor"), "unwitnessed key");
+        assert!(
+            refused_for(
+                verify_active_stall(&alerted, &prev_raw, &succ_r3, &n_r3, &env),
+                "replay accepts the successor"
+            ),
+            "unwitnessed key"
+        );
         // a disputed priority for a key already listed in the predecessor is not a missing accept
         let listed: Vec<Vec<u8>> = (0..3)
             .map(|i| notice_raw(&m_kps[i], &prev_open, vec![xo_hex(&r1_id)], vec![]))
             .collect();
-        assert!(refused_for(verify_active_stall(&alerted, &prev_raw, &omit_r0(listed.iter().map(dig).collect()), &listed, &env), NO_DELIVERY));
+        assert!(refused_for(
+            verify_active_stall(
+                &alerted,
+                &prev_raw,
+                &omit_r0(listed.iter().map(dig).collect()),
+                &listed,
+                &env
+            ),
+            NO_DELIVERY
+        ));
 
         // 3c. Witness records are order-free: identical records count once, conflicting ones are excluded.
         let wsign = |k: &Keypair, list: Vec<String>| {
-            wire::sign(k, tip, Msg::AcceptWitness { case_id: alerted.case_hex.clone(), set_version: 0, witnessed: list, bar_hashes: None })
+            wire::sign(
+                k,
+                tip,
+                Msg::AcceptWitness {
+                    case_id: alerted.case_hex.clone(),
+                    set_version: 0,
+                    witnessed: list,
+                    bar_hashes: None,
+                },
+            )
         };
         let full = vec![xo_hex(&r0_id), xo_hex(&r1_id), xo_hex(&r2_id)];
         let r_any = open_caller_roster(&alerted, &succ_ok).unwrap();
         let mut dupes = witness_raw.clone();
         dupes.push(witness_raw[1].clone());
-        assert_eq!(direct_witness_votes(&alerted, &r_any, &dupes, &pool_members).len(), 3, "identical relays count once");
+        assert_eq!(
+            direct_witness_votes(&alerted, &r_any, &dupes, &pool_members).len(),
+            3,
+            "identical relays count once"
+        );
         // member 2 also signed a list without r0: conflicting, excluded whatever the order
         let mut conflicted = witness_raw.clone();
         conflicted.push(wsign(&m_kps[2], vec![xo_hex(&r1_id), xo_hex(&r2_id)]));
@@ -3982,20 +4895,44 @@ mod tests {
         rev_in.reverse();
         let rev = direct_witness_votes(&alerted, &r_any, &rev_in, &pool_members);
         assert_eq!(fwd, rev, "arrival order does not matter");
-        assert!(!fwd.contains_key(&pool_members[2]) && fwd.len() == 2, "conflicting member excluded");
-        let env_conf = StallReplay { witnesses_raw: &conflicted, ..env };
-        let env_conf_rev = StallReplay { witnesses_raw: &rev_in, ..env };
+        assert!(
+            !fwd.contains_key(&pool_members[2]) && fwd.len() == 2,
+            "conflicting member excluded"
+        );
+        let env_conf = StallReplay {
+            witnesses_raw: &conflicted,
+            ..env
+        };
+        let env_conf_rev = StallReplay {
+            witnesses_raw: &rev_in,
+            ..env
+        };
         let p1 = verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_conf);
-        assert_eq!(p1, verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_conf_rev), "same proof result either order");
-        assert!(refused_for(p1, "replay accepts the successor"), "2 of 4 remaining witnesses: no majority, full denominator kept");
+        assert_eq!(
+            p1,
+            verify_active_stall(&alerted, &prev_raw, &succ_ok, &n3, &env_conf_rev),
+            "same proof result either order"
+        );
+        assert!(
+            refused_for(p1, "replay accepts the successor"),
+            "2 of 4 remaining witnesses: no majority, full denominator kept"
+        );
         let _ = full;
 
         // 3d. Expiry (§3.6): independent monotonic timers, per-member starts, one reconciled record.
         let epool: Vec<Keypair> = (60..65).map(kp).collect();
         let emembers: Vec<String> = epool.iter().map(xo_hex).collect();
-        let (ha, hb, hc) = (signed_accept_hash(&r0_a), signed_accept_hash(&r1_raw), signed_accept_hash(&r2_raw));
-        let by_hash: HashMap<String, Vec<u8>> =
-            [(ha.clone(), r0_a.clone()), (hb.clone(), r1_raw.clone()), (hc.clone(), r2_raw.clone())].into();
+        let (ha, hb, hc) = (
+            signed_accept_hash(&r0_a),
+            signed_accept_hash(&r1_raw),
+            signed_accept_hash(&r2_raw),
+        );
+        let by_hash: HashMap<String, Vec<u8>> = [
+            (ha.clone(), r0_a.clone()),
+            (hb.clone(), r1_raw.clone()),
+            (hc.clone(), r2_raw.clone()),
+        ]
+        .into();
         let decision = |winners: Vec<(String, String)>, roster_chain: Vec<String>| StallDecision {
             case_hex: alerted.case_hex.clone(),
             funding_a: format!("{}:0", "ab".repeat(32)),
@@ -4014,17 +4951,41 @@ mod tests {
             winners,
             plan: "11".repeat(32),
         };
-        let w_ab = vec![(xo_hex(&r0_id), "5120aa".to_string()), (xo_hex(&r1_id), "5120bb".to_string())];
+        let w_ab = vec![
+            (xo_hex(&r0_id), "5120aa".to_string()),
+            (xo_hex(&r1_id), "5120bb".to_string()),
+        ];
         let d = decision(w_ab.clone(), vec![]);
         // no roster at all, but different winners or destinations: different records
-        assert_ne!(d.digest(), decision(vec![(xo_hex(&r0_id), "5120aa".into())], vec![]).digest());
-        assert_ne!(d.digest(), decision(vec![(xo_hex(&r0_id), "5120aa".into()), (xo_hex(&r1_id), "5120cc".into())], vec![]).digest());
+        assert_ne!(
+            d.digest(),
+            decision(vec![(xo_hex(&r0_id), "5120aa".into())], vec![]).digest()
+        );
+        assert_ne!(
+            d.digest(),
+            decision(
+                vec![
+                    (xo_hex(&r0_id), "5120aa".into()),
+                    (xo_hex(&r1_id), "5120cc".into())
+                ],
+                vec![]
+            )
+            .digest()
+        );
         let mut d_other_acc = d.clone();
         d_other_acc.accept_hashes = vec![ha.clone(), hb.clone()];
-        assert_ne!(d.digest(), d_other_acc.digest(), "a different accept set is a different record");
+        assert_ne!(
+            d.digest(),
+            d_other_acc.digest(),
+            "a different accept set is a different record"
+        );
         let mut d_reward = d.clone();
         d_reward.reward_sats = 0;
-        assert_ne!(d.digest(), d_reward.digest(), "a different reward is a different record");
+        assert_ne!(
+            d.digest(),
+            d_reward.digest(),
+            "a different reward is a different record"
+        );
         let mut reordered = d.clone();
         reordered.accept_hashes.reverse();
         assert_eq!(d.digest(), reordered.digest(), "set fields are order-free");
@@ -4036,68 +4997,117 @@ mod tests {
             .map(|i| ExpiryTimer::start(starts[i], t0 + std::time::Duration::from_secs(i as u64)))
             .collect();
         let at = |secs: u64| t0 + std::time::Duration::from_secs(secs);
-        let vote = |i: usize, now: std::time::Instant, d: &StallDecision| timers[i].vote(now, d).map(|m| wire::sign(&epool[i], tip, m));
+        let vote = |i: usize, now: std::time::Instant, d: &StallDecision| {
+            timers[i]
+                .vote(now, d)
+                .map(|m| wire::sign(&epool[i], tip, m))
+        };
         // three elapsed votes on the shared record suffice, though their starts differ
         let three: Vec<Vec<u8>> = (0..3).map(|i| vote(i, at(183), &d).unwrap()).collect();
-        assert_eq!(verify_stall_expiry(&alerted, &d, &three, &emembers, &by_hash), Ok(3));
+        assert_eq!(
+            verify_stall_expiry(&alerted, &d, &three, &emembers, &by_hash),
+            Ok(3)
+        );
         // two elapsed plus an early one: the honest gate refuses to sign the third, so it stays pending
-        assert!(vote(4, at(183), &d).is_none(), "member 4 started at t0+4s: not elapsed at t0+183s");
+        assert!(
+            vote(4, at(183), &d).is_none(),
+            "member 4 started at t0+4s: not elapsed at t0+183s"
+        );
         let two = three[..2].to_vec();
-        assert!(matches!(verify_stall_expiry(&alerted, &d, &two, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        assert!(matches!(
+            verify_stall_expiry(&alerted, &d, &two, &emembers, &by_hash),
+            Err(ExpiryError::Pending(_))
+        ));
         // votes on a different record do not combine with these
         let d2 = decision(vec![(xo_hex(&r0_id), "5120aa".into())], vec![]);
         let mut mixed = two.clone();
         mixed.push(vote(2, at(183), &d2).unwrap());
-        assert!(matches!(verify_stall_expiry(&alerted, &d, &mixed, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        assert!(matches!(
+            verify_stall_expiry(&alerted, &d, &mixed, &emembers, &by_hash),
+            Err(ExpiryError::Pending(_))
+        ));
         // a member counts once; an outsider never
         let mut again = two.clone();
         again.push(vote(0, at(190), &d).unwrap());
-        again.push(wire::sign(&kp(99), tip, timers[2].vote(at(190), &d).unwrap()));
-        assert!(matches!(verify_stall_expiry(&alerted, &d, &again, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        again.push(wire::sign(
+            &kp(99),
+            tip,
+            timers[2].vote(at(190), &d).unwrap(),
+        ));
+        assert!(matches!(
+            verify_stall_expiry(&alerted, &d, &again, &emembers, &by_hash),
+            Err(ExpiryError::Pending(_))
+        ));
         // missing start evidence: fetch before counting
         let mut partial = by_hash.clone();
         partial.remove(&hc);
         assert_eq!(
             verify_stall_expiry(&alerted, &d, &three, &emembers, &partial),
-            Err(ExpiryError::Incomplete { fetch: vec![hc.clone()] })
+            Err(ExpiryError::Incomplete {
+                fetch: vec![hc.clone()]
+            })
         );
         // a start that is not a verified accept of this record does not count
         let stray = ExpiryTimer::start(&"ee".repeat(32), t0);
         let mut strays = two.clone();
         strays.push(wire::sign(&epool[2], tip, stray.vote(at(183), &d).unwrap()));
-        assert!(matches!(verify_stall_expiry(&alerted, &d, &strays, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        assert!(matches!(
+            verify_stall_expiry(&alerted, &d, &strays, &emembers, &by_hash),
+            Err(ExpiryError::Pending(_))
+        ));
         // another funding version is another vote
         let mut d_v1 = d.clone();
         d_v1.version = 1;
         let mut wrong_v = two.clone();
         wrong_v.push(vote(2, at(183), &d_v1).unwrap());
-        assert!(matches!(verify_stall_expiry(&alerted, &d, &wrong_v, &emembers, &by_hash), Err(ExpiryError::Pending(_))));
+        assert!(matches!(
+            verify_stall_expiry(&alerted, &d, &wrong_v, &emembers, &by_hash),
+            Err(ExpiryError::Pending(_))
+        ));
         // the gate is monotonic only (Instant): no wall-clock input exists to jump forward, and an
         // Instant earlier than the start never counts as elapsed
         assert!(!timers[0].elapsed(t0, 180) && !timers[1].elapsed(t0, 180));
-        assert!(!timers[0].elapsed(at(180), 180) && timers[0].elapsed(at(181), 180), "strictly after the full interval");
+        assert!(
+            !timers[0].elapsed(at(180), 180) && timers[0].elapsed(at(181), 180),
+            "strictly after the full interval"
+        );
         // restart: only the start evidence survives; the full interval runs again from recovery
         let saved = serde_json::to_string(&timers[0].persist()).unwrap();
         let back: PersistedExpiryTimer = serde_json::from_str(&saved).unwrap();
         let recovered = ExpiryTimer::recover(&back, at(500));
         assert_eq!(recovered.start_accept(), ha.as_str());
-        assert!(recovered.vote(at(600), &d).is_none(), "100 s after recovery: wait");
-        assert!(recovered.vote(at(681), &d).is_some(), "full interval after recovery");
+        assert!(
+            recovered.vote(at(600), &d).is_none(),
+            "100 s after recovery: wait"
+        );
+        assert!(
+            recovered.vote(at(681), &d).is_some(),
+            "full interval after recovery"
+        );
         // the record is for this case only
         let mut d_case = d.clone();
         d_case.case_hex = "12".repeat(32);
         assert_ne!(d_case.case_hex, alerted.case_hex);
         let r_case = verify_stall_expiry(&alerted, &d_case, &three, &emembers, &by_hash);
-        assert!(matches!(r_case, Err(ExpiryError::Pending(_))), "{r_case:?} case {}", alerted.case_hex);
+        assert!(
+            matches!(r_case, Err(ExpiryError::Pending(_))),
+            "{r_case:?} case {}",
+            alerted.case_hex
+        );
 
         // 4. Provable signing fault proof: real bad partial passes, forged or mismatched view fails, SilentTimeout obeys silent_ok
-        let sc = |k: &Keypair| musig2::secp::Scalar::from_slice(&k.secret_key().secret_bytes()).unwrap();
+        let sc =
+            |k: &Keypair| musig2::secp::Scalar::from_slice(&k.secret_key().secret_bytes()).unwrap();
         let secrets = [sc(&kp(99)), sc(&r0_mk), sc(&r1_mk)];
         let set = build_set(&alerted, &r_re1_ok);
         let mut s0 = set.round1(&secrets[0]);
         let mut s1 = set.round1(&secrets[1]);
         let mut s2 = set.round1(&secrets[2]);
-        let all_n = vec![s0.pubnonces.clone(), s1.pubnonces.clone(), s2.pubnonces.clone()];
+        let all_n = vec![
+            s0.pubnonces.clone(),
+            s1.pubnonces.clone(),
+            s2.pubnonces.clone(),
+        ];
         let signers_kp = [&caller, &r0_id, &r1_id];
         let sig_nonces_b64: Vec<String> = (0..3)
             .map(|i| {
@@ -4108,7 +5118,10 @@ mod tests {
                         case_id: alerted.case_hex.clone(),
                         set_version: 0,
                         signer: i as u8,
-                        nonces: all_n[i].iter().map(|p| hex::encode(p.serialize())).collect(),
+                        nonces: all_n[i]
+                            .iter()
+                            .map(|p| hex::encode(p.serialize()))
+                            .collect(),
                     },
                 );
                 wire::b64(&raw)
@@ -4166,10 +5179,18 @@ mod tests {
             sig_nonces: sig_nonces_b64,
             sig_partial: p1_honest_b64,
         };
-        assert!(verify_signing_fault_proof(&alerted, &r_re1_ok, &forged_proof, &|_| false).is_err());
+        assert!(
+            verify_signing_fault_proof(&alerted, &r_re1_ok, &forged_proof, &|_| false).is_err()
+        );
 
-        let silent_r1 = wire::SigningFaultProof::SilentTimeout { seat: xo_hex(&r1_id), set_version: 0 };
-        assert!(verify_signing_fault_proof(&alerted, &r_re1_ok, &silent_r1, &|s| s == xo_hex(&r1_id)).is_ok());
+        let silent_r1 = wire::SigningFaultProof::SilentTimeout {
+            seat: xo_hex(&r1_id),
+            set_version: 0,
+        };
+        assert!(
+            verify_signing_fault_proof(&alerted, &r_re1_ok, &silent_r1, &|s| s == xo_hex(&r1_id))
+                .is_ok()
+        );
         assert!(verify_signing_fault_proof(&alerted, &r_re1_ok, &silent_r1, &|_| false).is_err());
     }
 }

@@ -36,13 +36,21 @@ pub enum LightError {
     /// Retarget boundary reached without the window-start header (`height - 2016`).
     MissingRetargetWindow { height: u32 },
     /// Header `bits` does not match the expected difficulty for this height and network.
-    InvalidBits { height: u32, expected: u32, got: u32 },
+    InvalidBits {
+        height: u32,
+        expected: u32,
+        got: u32,
+    },
     /// Fewer than 11 ancestor headers were available for the BIP113 MTP check at `height >= 11`.
     MissingMtpWindow { height: u32, have: usize },
     /// Header timestamp is not strictly greater than the median time of the prior 11 blocks.
     TimestampTooOld { height: u32, time: u32, mtp: u32 },
     /// Header timestamp is more than 2 hours ahead of the node's current time.
-    TimestampTooFarInFuture { height: u32, time: u32, max_time: u32 },
+    TimestampTooFarInFuture {
+        height: u32,
+        time: u32,
+        max_time: u32,
+    },
     /// Header is not part of the verified `HeaderChain`.
     HeaderNotInChain(BlockHash),
     /// Raw transaction is 64 bytes (rejected to prevent SPV Merkle leaf/inner-node confusion)
@@ -62,7 +70,10 @@ impl fmt::Display for LightError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LightError::InvalidAnchorHeight { height } => {
-                write!(f, "anchor height {height} is not on a 2016-block retarget boundary")
+                write!(
+                    f,
+                    "anchor height {height} is not on a 2016-block retarget boundary"
+                )
             }
             LightError::InvalidAncestors(s) => write!(f, "invalid anchor ancestors: {s}"),
             LightError::BrokenLink { height } => write!(f, "broken header link at height {height}"),
@@ -667,7 +678,10 @@ mod tests {
         assert_eq!(confs, 2);
 
         // Also via MerkleBlock.
-        let mb = MerkleBlock { header: h1, txn: pmt };
+        let mb = MerkleBlock {
+            header: h1,
+            txn: pmt,
+        };
         let (decoded2, h2_res, confs2) = chain.verify_merkle_block(&raw, &mb).unwrap();
         assert_eq!(decoded2.compute_txid(), txids[3]);
         assert_eq!(h2_res, 1);
@@ -700,7 +714,10 @@ mod tests {
 
         // Broken prev_blockhash
         let bad_link = mine_header(BlockHash::all_zeros(), root, 1_700_000_110, REGTEST_BITS);
-        assert!(matches!(chain.append(bad_link), Err(LightError::BrokenLink { height: 1 })));
+        assert!(matches!(
+            chain.append(bad_link),
+            Err(LightError::BrokenLink { height: 1 })
+        ));
 
         // Insufficient PoW
         let mut bad_pow = Header {
@@ -767,7 +784,10 @@ mod tests {
 
         // Equal-work competing fork of length 1 is rejected as ForkNotHeavier
         let h1b = mine_header(h0.block_hash(), root, 1_700_000_011, REGTEST_BITS);
-        assert!(matches!(chain.apply_fork(&[h1b]), Err(LightError::ForkNotHeavier)));
+        assert!(matches!(
+            chain.apply_fork(&[h1b]),
+            Err(LightError::ForkNotHeavier)
+        ));
         assert_eq!(chain.tip(), (1, h1a.block_hash()));
 
         // Strictly longer (more work) fork succeeds
@@ -803,7 +823,10 @@ mod tests {
         // Direct verify_next_header at a retarget boundary with window_start = None must fail closed.
         // Use Bitcoin genesis header (valid PoW at height 0) as a valid-PoW stand-in for `next`
         // linked onto a synthetic `prev` at height 2015.
-        let signet_max = Params::from(Network::Signet).max_attainable_target.to_compact_lossy().to_consensus();
+        let signet_max = Params::from(Network::Signet)
+            .max_attainable_target
+            .to_compact_lossy()
+            .to_consensus();
         let mut next = Header {
             version: Version::TWO,
             prev_blockhash: h0.block_hash(),
@@ -837,7 +860,7 @@ mod tests {
         }
         let anchor = chain_hdrs[14];
         let ancestors = &chain_hdrs[4..14]; // 10 ancestors: heights 4..=13, times t0+40..=t0+130
-        // True 11-block MTP at height 14 is median of [40,50,60,70,80,90,100,110,120,130,140] = t0 + 90.
+                                            // True 11-block MTP at height 14 is median of [40,50,60,70,80,90,100,110,120,130,140] = t0 + 90.
         let true_mtp = t0 + 90;
 
         // 1. Anchor without ancestors at height >= 11 must fail closed (MissingMtpWindow).
@@ -845,7 +868,10 @@ mod tests {
         let child_tie = mine_header(anchor.block_hash(), root, anchor.time, REGTEST_BITS);
         assert!(matches!(
             no_anc.append(child_tie),
-            Err(LightError::MissingMtpWindow { height: 15, have: 1 })
+            Err(LightError::MissingMtpWindow {
+                height: 15,
+                have: 1
+            })
         ));
 
         // 2. Tampered ancestor hash-link must be rejected at construction.

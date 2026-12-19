@@ -223,7 +223,12 @@ impl MarkType {
 /// `SHA256("bitaid-asset-file-v1" || file_id || role || salt || SHA256(original bytes))`, with the
 /// variable fields length-delimited. Salt and raw digest stay outside the manifest and are released
 /// only with the file key.
-pub fn file_commitment(file_id: &[u8], role: &str, salt: &[u8; 32], file_digest: &[u8; 32]) -> [u8; 32] {
+pub fn file_commitment(
+    file_id: &[u8],
+    role: &str,
+    salt: &[u8; 32],
+    file_digest: &[u8; 32],
+) -> [u8; 32] {
     let body = Fields::new()
         .bytes(file_id)
         .bytes(role.as_bytes())
@@ -268,7 +273,10 @@ impl Manifest {
             .u8(self.mark as u8)
             .u32(atts.len() as u32);
         for a in &atts {
-            f = f.bytes(&a.file_id).bytes(a.role.as_bytes()).bytes(&a.commitment);
+            f = f
+                .bytes(&a.file_id)
+                .bytes(a.role.as_bytes())
+                .bytes(&a.commitment);
         }
         Some(f.into_vec())
     }
@@ -296,7 +304,8 @@ impl Manifest {
         if version != 1 {
             return Err(RegistryError::WrongType);
         }
-        let item_key = XOnlyPublicKey::from_slice(fields[1]).map_err(|_| RegistryError::WrongType)?;
+        let item_key =
+            XOnlyPublicKey::from_slice(fields[1]).map_err(|_| RegistryError::WrongType)?;
         let salt: [u8; 32] = fields[2].try_into().map_err(|_| RegistryError::WrongType)?;
         let acquisition = Acquisition::from_u8(fields[3][0]).ok_or(RegistryError::WrongType)?;
         let mark = MarkType::from_u8(fields[4][0]).ok_or(RegistryError::WrongType)?;
@@ -307,7 +316,10 @@ impl Manifest {
         let mut attachments = Vec::with_capacity(count);
         for chunk in fields[6..].chunks_exact(3) {
             let file_id = chunk[0].to_vec();
-            if attachments.last().is_some_and(|prev: &Attachment| prev.file_id >= file_id) {
+            if attachments
+                .last()
+                .is_some_and(|prev: &Attachment| prev.file_id >= file_id)
+            {
                 return Err(RegistryError::WrongType);
             }
             let role = std::str::from_utf8(chunk[1])
@@ -386,7 +398,13 @@ pub fn batch_root(leaves: &[[u8; 32]]) -> Option<[u8; 32]> {
     while level.len() > 1 {
         level = level
             .chunks(2)
-            .map(|c| if c.len() == 2 { node(&c[0], &c[1]) } else { c[0] })
+            .map(|c| {
+                if c.len() == 2 {
+                    node(&c[0], &c[1])
+                } else {
+                    c[0]
+                }
+            })
             .collect();
     }
     Some(level[0])
@@ -415,11 +433,21 @@ pub fn batch_path(leaves: &[[u8; 32]], index: usize) -> Option<BatchPath> {
         }
         level = level
             .chunks(2)
-            .map(|c| if c.len() == 2 { node(&c[0], &c[1]) } else { c[0] })
+            .map(|c| {
+                if c.len() == 2 {
+                    node(&c[0], &c[1])
+                } else {
+                    c[0]
+                }
+            })
             .collect();
         i /= 2;
     }
-    Some(BatchPath { index: index as u32, size: leaves.len() as u32, siblings })
+    Some(BatchPath {
+        index: index as u32,
+        size: leaves.len() as u32,
+        siblings,
+    })
 }
 
 /// Rebuilds the root from a leaf and its path. The batch size fixes where promotions happen, so a
@@ -552,8 +580,7 @@ pub fn prior_credit(inclusion_height: u32, tip_height: u32) -> bool {
 pub mod ots {
     use super::*;
 
-    pub const MAGIC: &[u8] =
-        b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94";
+    pub const MAGIC: &[u8] = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94";
     pub const BITCOIN_TAG: [u8; 8] = [0x05, 0x88, 0x96, 0x0d, 0x73, 0xd7, 0x19, 0x01];
     pub const PENDING_TAG: [u8; 8] = [0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9, 0x0c, 0x8e];
 
@@ -596,7 +623,10 @@ pub mod ots {
 
     impl Reader<'_> {
         fn byte(&mut self) -> Result<u8, RegistryError> {
-            let v = *self.b.get(self.pos).ok_or(RegistryError::Ots("truncated".into()))?;
+            let v = *self
+                .b
+                .get(self.pos)
+                .ok_or(RegistryError::Ots("truncated".into()))?;
             self.pos += 1;
             Ok(v)
         }
@@ -628,7 +658,12 @@ pub mod ots {
             Ok(self.take(n)?.to_vec())
         }
 
-        fn timestamp(&mut self, msg: Vec<u8>, depth: usize, out: &mut Vec<Terminal>) -> Result<(), RegistryError> {
+        fn timestamp(
+            &mut self,
+            msg: Vec<u8>,
+            depth: usize,
+            out: &mut Vec<Terminal>,
+        ) -> Result<(), RegistryError> {
             let mut tag = self.byte()?;
             while tag == 0xff {
                 let t = self.byte()?;
@@ -638,12 +673,22 @@ pub mod ots {
             self.item(tag, msg, depth, out)
         }
 
-        fn item(&mut self, tag: u8, msg: Vec<u8>, depth: usize, out: &mut Vec<Terminal>) -> Result<(), RegistryError> {
+        fn item(
+            &mut self,
+            tag: u8,
+            msg: Vec<u8>,
+            depth: usize,
+            out: &mut Vec<Terminal>,
+        ) -> Result<(), RegistryError> {
             if tag == 0x00 {
                 let atag: [u8; 8] = self.take(8)?.try_into().unwrap();
                 let payload = self.varbytes(MAX_BYTES)?;
                 let attestation = if atag == BITCOIN_TAG {
-                    let mut r = Reader { b: &payload, pos: 0, tree_ops: 0 };
+                    let mut r = Reader {
+                        b: &payload,
+                        pos: 0,
+                        tree_ops: 0,
+                    };
                     let h = r.varuint()?;
                     if r.pos != payload.len() || h > u32::MAX as u64 {
                         return err("malformed Bitcoin attestation");
@@ -657,7 +702,11 @@ pub mod ots {
                 if out.len() >= MAX_TERMINALS {
                     return err("too many terminal branches");
                 }
-                out.push(Terminal { ops: depth, digest: msg, attestation });
+                out.push(Terminal {
+                    ops: depth,
+                    digest: msg,
+                    attestation,
+                });
                 return Ok(());
             }
             if depth >= MAX_PATH_OPS {
@@ -684,7 +733,11 @@ pub mod ots {
                     }
                     m
                 }
-                t => return Err(RegistryError::Ots(format!("prohibited operation 0x{t:02x}"))),
+                t => {
+                    return Err(RegistryError::Ots(format!(
+                        "prohibited operation 0x{t:02x}"
+                    )))
+                }
             };
             if next.len() > MAX_BYTES {
                 return err("intermediate result over limit");
@@ -699,7 +752,11 @@ pub mod ots {
         if file.len() > MAX_FILE {
             return err("file over 64 KiB");
         }
-        let mut r = Reader { b: file, pos: 0, tree_ops: 0 };
+        let mut r = Reader {
+            b: file,
+            pos: 0,
+            tree_ops: 0,
+        };
         if r.take(MAGIC.len())? != MAGIC {
             return err("not an OpenTimestamps proof");
         }
@@ -715,7 +772,10 @@ pub mod ots {
         if r.pos != file.len() {
             return err("trailing bytes");
         }
-        Ok(Proof { file_digest, terminals })
+        Ok(Proof {
+            file_digest,
+            terminals,
+        })
     }
 
     /// One verified Bitcoin attestation.
@@ -742,9 +802,10 @@ pub mod ots {
         for t in &p.terminals {
             if let Attestation::Bitcoin { height } = t.attestation {
                 match header_at(height) {
-                    Some(h) if t.digest.as_slice() == header_merkle_root(&h) => {
-                        ok.push(Verified { height, block_hash: header_hash(&h) })
-                    }
+                    Some(h) if t.digest.as_slice() == header_merkle_root(&h) => ok.push(Verified {
+                        height,
+                        block_hash: header_hash(&h),
+                    }),
                     Some(_) => {}
                     None => unverifiable.push(height),
                 }
@@ -814,7 +875,12 @@ pub mod ots {
     }
 
     impl Reader<'_> {
-        fn parse_ts(&mut self, msg: Vec<u8>, depth: usize, terminals: &mut usize) -> Result<Timestamp, RegistryError> {
+        fn parse_ts(
+            &mut self,
+            msg: Vec<u8>,
+            depth: usize,
+            terminals: &mut usize,
+        ) -> Result<Timestamp, RegistryError> {
             let mut items = Vec::new();
             let mut tag = self.byte()?;
             while tag == 0xff {
@@ -826,19 +892,33 @@ pub mod ots {
             Ok(Timestamp { items })
         }
 
-        fn parse_item(&mut self, tag: u8, msg: Vec<u8>, depth: usize, terminals: &mut usize) -> Result<NodeItem, RegistryError> {
+        fn parse_item(
+            &mut self,
+            tag: u8,
+            msg: Vec<u8>,
+            depth: usize,
+            terminals: &mut usize,
+        ) -> Result<NodeItem, RegistryError> {
             if tag == 0x00 {
                 let atag: [u8; 8] = self.take(8)?.try_into().unwrap();
                 let payload = self.varbytes(MAX_BYTES)?;
                 let attestation = if atag == BITCOIN_TAG {
-                    let mut r = Reader { b: &payload, pos: 0, tree_ops: 0 };
+                    let mut r = Reader {
+                        b: &payload,
+                        pos: 0,
+                        tree_ops: 0,
+                    };
                     let h = r.varuint()?;
                     if r.pos != payload.len() || h > u32::MAX as u64 {
                         return err("malformed Bitcoin attestation");
                     }
                     RawAttestation::Bitcoin { height: h as u32 }
                 } else if atag == PENDING_TAG {
-                    let mut r = Reader { b: &payload, pos: 0, tree_ops: 0 };
+                    let mut r = Reader {
+                        b: &payload,
+                        pos: 0,
+                        tree_ops: 0,
+                    };
                     let uri_bytes = r.varbytes(MAX_BYTES)?;
                     if r.pos != payload.len() {
                         return err("malformed pending attestation");
@@ -853,7 +933,10 @@ pub mod ots {
                     return err("too many terminal branches");
                 }
                 *terminals += 1;
-                return Ok(NodeItem::Attestation { digest: msg, attestation });
+                return Ok(NodeItem::Attestation {
+                    digest: msg,
+                    attestation,
+                });
             }
             if depth >= MAX_PATH_OPS {
                 return err("path over operation limit");
@@ -880,13 +963,21 @@ pub mod ots {
                         (Op::Prepend(arg), m)
                     }
                 }
-                t => return Err(RegistryError::Ots(format!("prohibited operation 0x{t:02x}"))),
+                t => {
+                    return Err(RegistryError::Ots(format!(
+                        "prohibited operation 0x{t:02x}"
+                    )))
+                }
             };
             if next_msg.len() > MAX_BYTES {
                 return err("intermediate result over limit");
             }
             let next = self.parse_ts(next_msg.clone(), depth + 1, terminals)?;
-            Ok(NodeItem::Op { op, digest: next_msg, next })
+            Ok(NodeItem::Op {
+                op,
+                digest: next_msg,
+                next,
+            })
         }
     }
 
@@ -895,7 +986,11 @@ pub mod ots {
         if file.len() > MAX_FILE {
             return err("file over 64 KiB");
         }
-        let mut r = Reader { b: file, pos: 0, tree_ops: 0 };
+        let mut r = Reader {
+            b: file,
+            pos: 0,
+            tree_ops: 0,
+        };
         if r.take(MAGIC.len())? != MAGIC {
             return err("not an OpenTimestamps proof");
         }
@@ -911,7 +1006,10 @@ pub mod ots {
         if r.pos != file.len() {
             return err("trailing bytes");
         }
-        Ok(DetachedProof { file_digest, timestamp })
+        Ok(DetachedProof {
+            file_digest,
+            timestamp,
+        })
     }
 
     /// Parses a raw calendar response (`POST /digest` or `GET /timestamp/<hex>`) starting from `start_msg`.
@@ -922,7 +1020,11 @@ pub mod ots {
         if start_msg.len() > MAX_BYTES {
             return err("start digest over limit");
         }
-        let mut r = Reader { b: fragment, pos: 0, tree_ops: 0 };
+        let mut r = Reader {
+            b: fragment,
+            pos: 0,
+            tree_ops: 0,
+        };
         let mut terms = 0usize;
         let ts = r.parse_ts(start_msg.to_vec(), 0, &mut terms)?;
         if r.pos != fragment.len() {
@@ -1000,7 +1102,10 @@ pub mod ots {
 
     /// Computes `(file_digest = SHA256(baar_payload), blinded = SHA256(file_digest || nonce_16))`
     /// so calendars only see a fresh blinded digest (§5.1.1).
-    pub fn blinded_commitment(baar_payload: &[u8; 37], nonce_16: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
+    pub fn blinded_commitment(
+        baar_payload: &[u8; 37],
+        nonce_16: &[u8; 16],
+    ) -> ([u8; 32], [u8; 32]) {
         let file_digest = sha(baar_payload);
         let mut pre = [0u8; 48];
         pre[..32].copy_from_slice(&file_digest);
@@ -1046,7 +1151,10 @@ pub mod ots {
         for item in &ts.items {
             match item {
                 NodeItem::Op { next, .. } => collect_pending(next, out),
-                NodeItem::Attestation { digest, attestation: RawAttestation::Pending { uri } } => {
+                NodeItem::Attestation {
+                    digest,
+                    attestation: RawAttestation::Pending { uri },
+                } => {
                     out.push((uri.clone(), digest.clone()));
                 }
                 NodeItem::Attestation { .. } => {}
@@ -1061,7 +1169,12 @@ pub mod ots {
         out
     }
 
-    fn replace_pending(ts: &Timestamp, commitment: &[u8], upgraded: &Timestamp, count: &mut usize) -> Timestamp {
+    fn replace_pending(
+        ts: &Timestamp,
+        commitment: &[u8],
+        upgraded: &Timestamp,
+        count: &mut usize,
+    ) -> Timestamp {
         let mut items = Vec::new();
         for item in &ts.items {
             match item {
@@ -1070,9 +1183,10 @@ pub mod ots {
                     digest: digest.clone(),
                     next: replace_pending(next, commitment, upgraded, count),
                 }),
-                NodeItem::Attestation { digest, attestation: RawAttestation::Pending { .. } }
-                    if digest.as_slice() == commitment =>
-                {
+                NodeItem::Attestation {
+                    digest,
+                    attestation: RawAttestation::Pending { .. },
+                } if digest.as_slice() == commitment => {
                     *count += 1;
                     items.extend(upgraded.items.clone());
                 }
@@ -1198,7 +1312,13 @@ mod tests {
     #[test]
     fn leaf_kinds_never_collide() {
         let rec = b"same bytes";
-        let kinds = [LeafKind::Item, LeafKind::Transfer, LeafKind::Release, LeafKind::History, LeafKind::Summary];
+        let kinds = [
+            LeafKind::Item,
+            LeafKind::Transfer,
+            LeafKind::Release,
+            LeafKind::History,
+            LeafKind::Summary,
+        ];
         for a in kinds {
             for b in kinds {
                 assert_eq!(a == b, leaf(a, rec) == leaf(b, rec));
@@ -1246,13 +1366,22 @@ mod tests {
         let (m, files) = manifest(&item);
         let signed = m.sign(&item).unwrap();
         let pk = item.x_only_public_key().0;
-        assert_eq!(verify_record(RecordType::Manifest, &signed, &pk).unwrap(), m.body().unwrap());
-        assert_eq!(verify_record(RecordType::Grant, &signed, &pk), Err(RegistryError::WrongType));
+        assert_eq!(
+            verify_record(RecordType::Manifest, &signed, &pk).unwrap(),
+            m.body().unwrap()
+        );
+        assert_eq!(
+            verify_record(RecordType::Grant, &signed, &pk),
+            Err(RegistryError::WrongType)
+        );
         assert_eq!(
             verify_record(RecordType::Manifest, &signed, &key(4).x_only_public_key().0),
             Err(RegistryError::BadSignature)
         );
-        assert!(m.sign(&key(4)).is_none(), "only the item key signs its manifest");
+        assert!(
+            m.sign(&key(4)).is_none(),
+            "only the item key signs its manifest"
+        );
         // the attachment order does not change the body
         let mut r = m.clone();
         r.attachments.reverse();
@@ -1274,7 +1403,10 @@ mod tests {
         let b = Fields::new().bytes(b"ab").u8(7).bytes(&long).into_vec();
         let f = split_fields(&b).unwrap();
         assert_eq!(f, vec![&b"ab"[..], &[7u8][..], &long[..]]);
-        assert!(split_fields(&[0xfd, 0x02, 0x00, 1, 2]).is_none(), "non-minimal length");
+        assert!(
+            split_fields(&[0xfd, 0x02, 0x00, 1, 2]).is_none(),
+            "non-minimal length"
+        );
         assert!(split_fields(&[3, 1, 2]).is_none(), "truncated");
     }
 
@@ -1290,7 +1422,8 @@ mod tests {
         let item = key(3);
         let (m, _) = manifest(&item);
         let signed = m.sign(&item).unwrap();
-        let body = verify_record(RecordType::Manifest, &signed, &item.x_only_public_key().0).unwrap();
+        let body =
+            verify_record(RecordType::Manifest, &signed, &item.x_only_public_key().0).unwrap();
         let parsed = Manifest::parse(body).unwrap();
         assert_eq!(parsed, m);
         // Unsorted attachment list is non-canonical and rejected.
@@ -1333,7 +1466,10 @@ mod tests {
         assert_eq!(ots::serialize_proof(&tree).unwrap(), ots_pending);
         let pendings = ots::pending_commitments(&tree);
         assert_eq!(pendings.len(), 1);
-        assert_eq!(pendings[0].0, "https://alice.btc.calendar.opentimestamps.org");
+        assert_eq!(
+            pendings[0].0,
+            "https://alice.btc.calendar.opentimestamps.org"
+        );
         assert_eq!(pendings[0].1, blinded);
 
         // Simulated upgraded calendar fragment (append 4 bytes -> sha256 -> Bitcoin(800001))
@@ -1354,7 +1490,8 @@ mod tests {
 
         let mut hdr = [0u8; 80];
         hdr[36..68].copy_from_slice(&merkle_root);
-        let (ok, unv) = ots::verify(&payload, &upg_bytes, &|h| (h == 800_001).then_some(hdr)).unwrap();
+        let (ok, unv) =
+            ots::verify(&payload, &upg_bytes, &|h| (h == 800_001).then_some(hdr)).unwrap();
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0].height, 800_001);
         assert!(unv.is_empty());

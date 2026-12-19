@@ -14,8 +14,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const TOR_BROWSER_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
+const TOR_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
 const MAPSFORGE_MAGIC: &[u8] = b"mapsforge binary OSM";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_MAP_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB hard safety cap
@@ -89,7 +88,9 @@ pub fn verify_or_delete_map_file(path: &Path, expected_sha256: &str) -> Result<S
         let mut buf = [0u8; 64 * 1024];
         let mut total = magic.len() as u64;
         loop {
-            let n = f.read(&mut buf).map_err(|e| format!("read map file: {e}"))?;
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("read map file: {e}"))?;
             if n == 0 {
                 break;
             }
@@ -149,7 +150,9 @@ where
     if existing > 0 {
         req = req.set("Range", &format!("bytes={existing}-"));
     }
-    let resp = req.call().map_err(|e| format!("Tor download failed: {e}"))?;
+    let resp = req
+        .call()
+        .map_err(|e| format!("Tor download failed: {e}"))?;
     let status = resp.status();
     let resumed = status == 206 && existing > 0;
     let content_len = resp
@@ -234,7 +237,10 @@ mod tests {
         let payload = [MAPSFORGE_MAGIC, b"\x00\x00\x00\x05test-data"].concat();
         fs::write(&good, &payload).unwrap();
         let expected = hex::encode(Sha256::digest(&payload));
-        assert_eq!(verify_or_delete_map_file(&good, &expected).unwrap(), expected);
+        assert_eq!(
+            verify_or_delete_map_file(&good, &expected).unwrap(),
+            expected
+        );
         assert!(good.exists());
 
         // 2. Corrupted download (wrong SHA-256) must fail AND be deleted

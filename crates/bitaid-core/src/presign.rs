@@ -239,10 +239,8 @@ impl IncidentSet {
 
     /// The outcome message the oracle must attest for the ending `label` of `pot`.
     pub fn message(&self, pot: Pot, label: &str) -> Option<[u8; 32]> {
-        self.find(pot, label).map(|p| {
-            p.ending
-                .message(&self.bound, self.terms.set_version)
-        })
+        self.find(pot, label)
+            .map(|p| p.ending.message(&self.bound, self.terms.set_version))
     }
 
     pub fn find(&self, pot: Pot, label: &str) -> Option<&Payout> {

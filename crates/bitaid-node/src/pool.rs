@@ -56,11 +56,18 @@ impl PoolView {
     }
     /// The preferred key's threshold, as its key generation recorded it.
     pub fn preferred_threshold(&self) -> Option<usize> {
-        self.preferred.as_ref().and_then(|p| p.public.min_signers()).map(|t| t as usize)
+        self.preferred
+            .as_ref()
+            .and_then(|p| p.public.min_signers())
+            .map(|t| t as usize)
     }
     /// Both keys, as a registration names the pool.
     pub fn pool_id(&self) -> String {
-        crate::case::pool_id_full(&self.key_hex(), &self.attest_hex(), &self.preferred_hex().unwrap_or_default())
+        crate::case::pool_id_full(
+            &self.key_hex(),
+            &self.attest_hex(),
+            &self.preferred_hex().unwrap_or_default(),
+        )
     }
     pub fn member_of(&self, identity: &str) -> Option<u16> {
         self.ids
@@ -94,7 +101,7 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
     // another, and a stranger's cannot void the pool (review finding: one spoofed hello blinded
     // discovery for every node joining after)
     let mut hello: BTreeMap<(u16, String), u16> = BTreeMap::new(); // (member, identity) -> t
-    // ready by (member, identity) -> (key|public with every member's identity, members, qualified)
+                                                                   // ready by (member, identity) -> (key|public with every member's identity, members, qualified)
     let mut ready: BTreeMap<(u16, String), (String, Vec<u16>, Vec<u16>)> = BTreeMap::new();
     let mut commits: BTreeMap<String, Commitments> = BTreeMap::new(); // by sender identity
     loop {
@@ -127,9 +134,19 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
             } => {
                 // a ready counts only from the identity it itself names for its member: a copy sent
                 // by anyone else is ignored, and a ready naming other identities is another pool
-                let own = members.iter().position(|m| *m == member).and_then(|i| ids.get(i));
+                let own = members
+                    .iter()
+                    .position(|m| *m == member)
+                    .and_then(|i| ids.get(i));
                 if own == Some(&env.sender) {
-                    ready.insert((member, env.sender.clone()), (format!("{key}|{public}|{}", ids.join(",")), members, qualified));
+                    ready.insert(
+                        (member, env.sender.clone()),
+                        (
+                            format!("{key}|{public}|{}", ids.join(",")),
+                            members,
+                            qualified,
+                        ),
+                    );
                 }
             }
             Msg::PoolNonceCommit { commitments, .. } => {
@@ -149,7 +166,13 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
             for m in &members {
                 let who: Vec<&String> = ready
                     .iter()
-                    .filter(|((rm, id), v)| rm == m && v.0 == kp && v.1 == members && v.2 == qualified && hello.contains_key(&(*m, (*id).clone())))
+                    .filter(|((rm, id), v)| {
+                        rm == m
+                            && v.0 == kp
+                            && v.1 == members
+                            && v.2 == qualified
+                            && hello.contains_key(&(*m, (*id).clone()))
+                    })
                     .map(|((_, id), _)| id)
                     .collect();
                 if who.len() == 1 {
@@ -158,7 +181,8 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
                 }
             }
             let distinct: BTreeSet<&String> = ids.values().collect();
-            if ids.len() == members.len() && distinct.len() == members.len() && !members.is_empty() {
+            if ids.len() == members.len() && distinct.len() == members.len() && !members.is_empty()
+            {
                 found.push((kp, members, qualified, ids, t0.unwrap_or(0)));
             }
         }
@@ -180,14 +204,21 @@ pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView>
             continue; // commitments still arriving
         }
         // every qualified dealer's commitments of one shape, or the view would void or panic
-        let shape = |c: &Commitments| (c.c.len(), c.c.first().map_or(0, |v| v.len()), c.c.iter().all(|v| v.len() == c.c[0].len()));
+        let shape = |c: &Commitments| {
+            (
+                c.c.len(),
+                c.c.first().map_or(0, |v| v.len()),
+                c.c.iter().all(|v| v.len() == c.c[0].len()),
+            )
+        };
         let s0 = shape(&by_dealer[q.iter().next()?]);
         if !s0.2 || s0.0 == 0 || q.iter().any(|d| shape(&by_dealer[d]) != s0) {
             n.log("pool setup: dealers' nonce commitments differ in shape; not using this pool");
             return None;
         }
         let pk = |i: usize| {
-            frost::keys::PublicKeyPackage::deserialize(&hex::decode(first.split('|').nth(i)?).ok()?).ok()
+            frost::keys::PublicKeyPackage::deserialize(&hex::decode(first.split('|').nth(i)?).ok()?)
+                .ok()
         };
         let (public, cosign) = (pk(1)?, pk(2)?);
         // "key|attest|cosign|ids" or, with the preferred key, "key|attest|cosign|preferred|ids"
@@ -298,7 +329,11 @@ fn collect_pool<T>(
             ));
             next_note = Instant::now() + Duration::from_secs(300);
         }
-        let left = left.min(next_note.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)));
+        let left = left.min(
+            next_note
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_secs(1)),
+        );
         let got = n.wait(left, |env, e| {
             if e.tag("pool") != Some(nm.as_str()) {
                 return None;
@@ -372,7 +407,11 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     let members: Vec<u16> = hellos.keys().copied().collect();
     n.log(&format!(
         "all pool members present: {}",
-        hellos.iter().map(|(m, w)| format!("{m}={}", crate::pre(w, 8))).collect::<Vec<_>>().join(" ")
+        hellos
+            .iter()
+            .map(|(m, w)| format!("{m}={}", crate::pre(w, 8)))
+            .collect::<Vec<_>>()
+            .join(" ")
     ));
     // ---- two FROST key generations: one key only attests outcomes under the batch's committed
     // nonces, the other only co-signs transactions with fresh nonces. One key doing both would let
@@ -391,16 +430,29 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     }
     let key = dkg(n, &name, me, &cfg, &members, &hellos, "", cfg.t)?;
     let cosign_key = dkg(n, &name, me, &cfg, &members, &hellos, "cosign", cfg.t)?;
-    n.log(&format!("pool keys: attestation {}, co-signing {}", hex::encode(key.xonly()), hex::encode(cosign_key.xonly())));
+    n.log(&format!(
+        "pool keys: attestation {}, co-signing {}",
+        hex::encode(key.xonly()),
+        hex::encode(cosign_key.xonly())
+    ));
     // ---- the preferred co-signing key (B.1 two doors), its own key generation at ⌈3N/4⌉ of the
     // members present; off unless BITAID_TWO_DOORS=1 (activation stays off)
     let preferred_key = if two_doors_enabled() {
         let tp = bitaid_core::stall::preferred_threshold(members.len()) as u16;
         let k = dkg(n, &name, me, &cfg, &members, &hellos, "preferred", tp)?;
-        if k.xonly() == key.xonly() || k.xonly() == cosign_key.xonly() || key.xonly() == cosign_key.xonly() {
-            return Err("two-door pool setup refused: the three group keys are not distinct".into());
+        if k.xonly() == key.xonly()
+            || k.xonly() == cosign_key.xonly()
+            || key.xonly() == cosign_key.xonly()
+        {
+            return Err(
+                "two-door pool setup refused: the three group keys are not distinct".into(),
+            );
         }
-        n.log(&format!("pool keys: preferred {} at {tp} of {}", hex::encode(k.xonly()), members.len()));
+        n.log(&format!(
+            "pool keys: preferred {} at {tp} of {}",
+            hex::encode(k.xonly()),
+            members.len()
+        ));
         Some(k)
     } else {
         None
@@ -442,8 +494,10 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
                 let c: Commitments = serde_json::from_str(commitments).ok()?;
                 // the shape this member's own batch has: as many nonces, each of degree t - 1; a dealer
                 // sending more or fewer would void or crash every attestation under the batch
-                let shape = c.c.len() == mine_c.c.len() && c.c.iter().all(|v| v.len() == mine_c.c[0].len());
-                (shape && c.dealer != me && ids.get(&c.dealer) == Some(&env.sender)).then_some((c.dealer, c))
+                let shape =
+                    c.c.len() == mine_c.c.len() && c.c.iter().all(|v| v.len() == mine_c.c[0].len());
+                (shape && c.dealer != me && ids.get(&c.dealer) == Some(&env.sender))
+                    .then_some((c.dealer, c))
             }
             _ => None,
         }
@@ -526,7 +580,11 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
             }
         }
     }
-    let against_me: Vec<u16> = complaints.iter().filter(|c| c.1 == me).map(|c| c.0).collect();
+    let against_me: Vec<u16> = complaints
+        .iter()
+        .filter(|c| c.1 == me)
+        .map(|c| c.0)
+        .collect();
     if !against_me.is_empty() {
         let shares = against_me
             .iter()
@@ -542,7 +600,11 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
             },
         );
     }
-    let accused: BTreeSet<u16> = complaints.iter().map(|c| c.1).filter(|d| *d != me).collect();
+    let accused: BTreeSet<u16> = complaints
+        .iter()
+        .map(|c| c.1)
+        .filter(|d| *d != me)
+        .collect();
     let reveals = if accused.is_empty() {
         BTreeMap::new()
     } else {
@@ -550,8 +612,10 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
             Msg::PoolNonceReveal { dealer, shares, .. }
                 if accused.contains(dealer) && ids.get(dealer) == Some(&env.sender) =>
             {
-                let v: Vec<nonces::Shares> =
-                    shares.iter().filter_map(|x| serde_json::from_str(x).ok()).collect();
+                let v: Vec<nonces::Shares> = shares
+                    .iter()
+                    .filter_map(|x| serde_json::from_str(x).ok())
+                    .collect();
                 Some((*dealer, v))
             }
             _ => None,
@@ -565,7 +629,12 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
         let answer = reveals
             .get(d)
             .and_then(|v| v.iter().find(|x| x.to == *who && x.dealer == *d))
-            .filter(|x| commits.get(d).map(|c| nonces::verify_share(c, x)).unwrap_or(false));
+            .filter(|x| {
+                commits
+                    .get(d)
+                    .map(|c| nonces::verify_share(c, x))
+                    .unwrap_or(false)
+            });
         match answer {
             Some(x) => {
                 // the complaint is answered: the dealer stays; a complainer that is this member now has
@@ -594,7 +663,11 @@ pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
         hex::encode(key.public.serialize().unwrap()),
         hex::encode(cosign_key.public.serialize().unwrap())
     );
-    let mut key_hex = format!("{}{}", hex::encode(key.xonly()), hex::encode(cosign_key.xonly()));
+    let mut key_hex = format!(
+        "{}{}",
+        hex::encode(key.xonly()),
+        hex::encode(cosign_key.xonly())
+    );
     if let Some(p) = &preferred_key {
         public_hex.push('|');
         public_hex.push_str(&hex::encode(p.public.serialize().unwrap()));
@@ -671,7 +744,10 @@ fn dkg(
     let r1 = collect_pool(n, name, cfg.n as usize - 1, cfg.wait, |env| {
         match &env.msg {
             Msg::PoolDkg1 {
-                member, package, purpose: p, ..
+                member,
+                package,
+                purpose: p,
+                ..
             } if *member != me && p == purpose && ids.get(member) == Some(&env.sender) => {
                 frost::keys::dkg::round1::Package::deserialize(&hex::decode(package).ok()?)
                     .ok()
@@ -709,9 +785,12 @@ fn dkg(
     let keys = n.keys;
     let r2 = collect_pool(n, name, cfg.n as usize - 1, cfg.wait, |env| {
         match &env.msg {
-            Msg::PoolDkg2 { from, sealed, purpose: p, .. }
-                if *from != me && p == purpose && ids.get(from) == Some(&env.sender) =>
-            {
+            Msg::PoolDkg2 {
+                from,
+                sealed,
+                purpose: p,
+                ..
+            } if *from != me && p == purpose && ids.get(from) == Some(&env.sender) => {
                 let mine = &sealed.iter().find(|(to, _)| *to == me)?.1;
                 let aad = format!("{name}/dkg2{purpose}/{from}/{me}");
                 let pt = wire::unseal(
@@ -741,20 +820,34 @@ fn dkg(
 /// Where a member records the nonce indices it has attested under (one file per attestation key).
 fn spent_path(key: &MemberKey) -> String {
     let dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
-        format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into()))
+        format!(
+            "{}/.bitaid",
+            crate::config::var("HOME").unwrap_or(".".into())
+        )
     });
     let _ = std::fs::create_dir_all(&dir);
-    format!("{dir}/spent_{}_{}.txt", &hex::encode(key.xonly())[..16], key.id)
+    format!(
+        "{dir}/spent_{}_{}.txt",
+        &hex::encode(key.xonly())[..16],
+        key.id
+    )
 }
 
 /// Where a pool member persists co-signed bond/funding exits (`relock` / `withdraw`) so a restart
 /// cannot co-sign a conflicting exit on an already co-signed outpoint.
 pub fn exit_store_path(cosign_key: &MemberKey) -> String {
     let dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
-        format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into()))
+        format!(
+            "{}/.bitaid",
+            crate::config::var("HOME").unwrap_or(".".into())
+        )
     });
     let _ = std::fs::create_dir_all(&dir);
-    format!("{dir}/exits_{}_{}.txt", &hex::encode(cosign_key.xonly())[..16], cosign_key.id)
+    format!(
+        "{dir}/exits_{}_{}.txt",
+        &hex::encode(cosign_key.xonly())[..16],
+        cosign_key.id
+    )
 }
 
 /// Persistent append-only log of outpoints for which this pool member has already issued a FROST
@@ -787,9 +880,15 @@ impl ExitStore {
                     continue;
                 }
                 let mut parts = line.split_whitespace();
-                let kind = parts.next().ok_or_else(|| format!("{path}:{}: missing kind", idx + 1))?;
-                let op_s = parts.next().ok_or_else(|| format!("{path}:{}: missing outpoint", idx + 1))?;
-                let tx_s = parts.next().ok_or_else(|| format!("{path}:{}: missing txid", idx + 1))?;
+                let kind = parts
+                    .next()
+                    .ok_or_else(|| format!("{path}:{}: missing kind", idx + 1))?;
+                let op_s = parts
+                    .next()
+                    .ok_or_else(|| format!("{path}:{}: missing outpoint", idx + 1))?;
+                let tx_s = parts
+                    .next()
+                    .ok_or_else(|| format!("{path}:{}: missing txid", idx + 1))?;
                 if parts.next().is_some() {
                     return Err(format!("{path}:{}: unexpected trailing tokens", idx + 1));
                 }
@@ -800,11 +899,17 @@ impl ExitStore {
                 match kind {
                     "relock" => {
                         if withdrawn.contains_key(&op) {
-                            return Err(format!("{path}:{}: outpoint {op} both withdrawn and relocked", idx + 1));
+                            return Err(format!(
+                                "{path}:{}: outpoint {op} both withdrawn and relocked",
+                                idx + 1
+                            ));
                         }
                         if let Some(prev) = relocked.get(&op) {
                             if *prev != txid {
-                                return Err(format!("{path}:{}: conflicting relock txid for {op}", idx + 1));
+                                return Err(format!(
+                                    "{path}:{}: conflicting relock txid for {op}",
+                                    idx + 1
+                                ));
                             }
                         } else {
                             relocked.insert(op, txid);
@@ -812,7 +917,10 @@ impl ExitStore {
                     }
                     "withdraw" => {
                         if relocked.contains_key(&op) {
-                            return Err(format!("{path}:{}: outpoint {op} both relocked and withdrawn", idx + 1));
+                            return Err(format!(
+                                "{path}:{}: outpoint {op} both relocked and withdrawn",
+                                idx + 1
+                            ));
                         }
                         withdrawn.insert(op, txid);
                     }
@@ -887,13 +995,18 @@ impl Member {
 
     /// The share a session uses: the preferred share for a preferred-door session (B.1), if held.
     fn share_for(&self, preferred: bool) -> Option<&MemberKey> {
-        if preferred { self.preferred_key.as_ref() } else { Some(&self.cosign_key) }
+        if preferred {
+            self.preferred_key.as_ref()
+        } else {
+            Some(&self.cosign_key)
+        }
     }
 
     /// A commitment under the ordinary or the preferred co-signing share.
     pub fn commit_door(&self, preferred: bool) -> Option<(frost::round1::SigningNonces, String)> {
         let k = self.share_for(preferred)?;
-        let (nonces, c) = frost::round1::commit(k.key_package.signing_share(), &mut rand::thread_rng());
+        let (nonces, c) =
+            frost::round1::commit(k.key_package.signing_share(), &mut rand::thread_rng());
         Some((nonces, hex::encode(c.serialize().unwrap())))
     }
 
@@ -920,17 +1033,14 @@ impl Member {
             .ok()
             .and_then(|b| frost::SigningPackage::deserialize(&b).ok())
             .ok_or("unreadable package")?;
-        if !pkg
-            .signing_commitments()
-            .contains_key(&conv::id(key.id))
-        {
+        if !pkg.signing_commitments().contains_key(&conv::id(key.id)) {
             return Err("this member was not chosen for the session");
         }
         if pkg.message() != digest {
             return Err("not the digest this member checked");
         }
-        let sh = frost::round2::sign(&pkg, nonces, &key.key_package)
-            .map_err(|_| "signing failed")?;
+        let sh =
+            frost::round2::sign(&pkg, nonces, &key.key_package).map_err(|_| "signing failed")?;
         Ok(hex::encode(sh.serialize()))
     }
 
@@ -966,7 +1076,8 @@ impl Member {
                 .append(true)
                 .open(&path)
                 .map_err(|_| "cannot record the spent nonce")?;
-            f.write_all(line.as_bytes()).map_err(|_| "cannot record the spent nonce")?;
+            f.write_all(line.as_bytes())
+                .map_err(|_| "cannot record the spent nonce")?;
             f.sync_all().map_err(|_| "cannot record the spent nonce")?;
         }
         let sh = attest::share(&self.key, &mut self.batch, index, &msg)?;
@@ -1044,7 +1155,8 @@ pub fn reserve_nonces(
                 if a.len() + have >= v.t && at_t.is_none() {
                     at_t = Some(Instant::now());
                 }
-                a.len() + have >= v.members.len() || at_t.is_some_and(|t| t.elapsed() > Duration::from_secs(5))
+                a.len() + have >= v.members.len()
+                    || at_t.is_some_and(|t| t.elapsed() > Duration::from_secs(5))
             },
         );
         got.extend(acks);
@@ -1098,12 +1210,27 @@ pub fn cosign_preferred(
     first: u32,
     tries: u32,
 ) -> Result<([u8; 64], u32, Vec<u16>), String> {
-    let p = view.preferred.clone().ok_or("the pool has no preferred key")?;
-    let t = view.preferred_threshold().ok_or("preferred key without a recorded threshold")?;
+    let p = view
+        .preferred
+        .clone()
+        .ok_or("the pool has no preferred key")?;
+    let t = view
+        .preferred_threshold()
+        .ok_or("preferred key without a recorded threshold")?;
     let mut v = view.clone();
     v.t = t;
     v.cosign = p;
-    cosign_door(n, &v, case, tx_hex, input, digest, first, tries, "preferred")
+    cosign_door(
+        n,
+        &v,
+        case,
+        tx_hex,
+        input,
+        digest,
+        first,
+        tries,
+        "preferred",
+    )
 }
 
 /// `cosign` with at most `tries` sessions (one, to test a refusal at a given moment).
@@ -1171,7 +1298,10 @@ fn cosign_door(
                     && v.member_of(&env.sender) == Some(*member)
                     && !ex.contains(member) =>
                 {
-                    let x = frost::round1::SigningCommitments::deserialize(&hex::decode(commitment).ok()?).ok()?;
+                    let x = frost::round1::SigningCommitments::deserialize(
+                        &hex::decode(commitment).ok()?,
+                    )
+                    .ok()?;
                     answered.entry(*member).or_insert(t_req.elapsed());
                     Some((*member, x))
                 }
@@ -1208,7 +1338,12 @@ fn cosign_door(
         let t_sign = Instant::now();
         // each chosen member has just shown how long its link takes, by committing: a share is
         // waited for three times the slowest of those round trips, and at least a minute
-        let slowest = chosen.iter().filter_map(|m| answered.get(m)).max().copied().unwrap_or_default();
+        let slowest = chosen
+            .iter()
+            .filter_map(|m| answered.get(m))
+            .max()
+            .copied()
+            .unwrap_or_default();
         let limit = (slowest * 3).max(Duration::from_secs(60));
         let shares = n.collect(
             // the signing round ends when every chosen member has signed; one that does not within
@@ -1283,9 +1418,10 @@ pub fn attestations(
     loop {
         if !sent_cancel {
             if let Some(crate::commands::Command::CancelAlert { reason, .. }) =
-                crate::commands::take(Duration::ZERO, |x| {
-                    matches!(x, crate::commands::Command::CancelAlert { case: cc, .. } if cc == case)
-                })
+                crate::commands::take(
+                    Duration::ZERO,
+                    |x| matches!(x, crate::commands::Command::CancelAlert { case: cc, .. } if cc == case),
+                )
             {
                 let h = n.tip();
                 if n.has_on_scene_seat(case) {
@@ -1317,7 +1453,9 @@ pub fn attestations(
                         },
                         false,
                     );
-                    n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
+                    n.log(&format!(
+                        "CANCEL sent after seating ({reason}) at height {h}"
+                    ));
                 }
                 sent_cancel = true;
             }

@@ -106,7 +106,9 @@ impl Rpc {
                 Err(ureq::Error::Transport(t))
                     if t0.elapsed() < std::time::Duration::from_secs(240) && never_sent(t) =>
                 {
-                    crate::say!("chain node not reached for {method} ({t}); asking again in {wait} s");
+                    crate::say!(
+                        "chain node not reached for {method} ({t}); asking again in {wait} s"
+                    );
                     std::thread::sleep(std::time::Duration::from_secs(wait));
                 }
                 _ => break r,
@@ -115,7 +117,10 @@ impl Rpc {
         // a slow call is named: on a phone the node handles no message while it waits for one
         // (the first app run: a location read 228 s after it arrived)
         if t0.elapsed() >= std::time::Duration::from_secs(5) {
-            crate::say!("chain call {method} took {:.1} s", t0.elapsed().as_secs_f64());
+            crate::say!(
+                "chain call {method} took {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
         }
         // a long-lived wallet's listings outgrow the client's default cap of 10 MB: read up to 256 MB
         let body = |resp: ureq::Response| -> Result<String, String> {
@@ -202,7 +207,9 @@ impl Rpc {
 
     /// Raw 80-byte consensus-encoded block header for `block_hash`.
     pub fn raw_header(&self, block_hash: &str) -> Option<Vec<u8>> {
-        let h = self.call("getblockheader", json!([block_hash, false])).ok()?;
+        let h = self
+            .call("getblockheader", json!([block_hash, false]))
+            .ok()?;
         let bytes = hex::decode(h.as_str()?).ok()?;
         (bytes.len() == 80).then_some(bytes)
     }
@@ -215,7 +222,9 @@ impl Rpc {
 
     /// Height of `block_hash` if it is on the active chain (`confirmations >= 1`).
     pub fn active_header_height(&self, block_hash: &str) -> Option<u32> {
-        let v = self.call("getblockheader", json!([block_hash, true])).ok()?;
+        let v = self
+            .call("getblockheader", json!([block_hash, true]))
+            .ok()?;
         let conf = v["confirmations"].as_i64().unwrap_or(-1);
         if conf < 1 {
             return None;
@@ -326,7 +335,10 @@ impl Rpc {
         let t0 = std::time::Instant::now();
         while self.height() < start + k {
             if t0.elapsed() > std::time::Duration::from_secs(crate::slow(1800)) {
-                return Err(format!("no new block in {} s (at {start})", crate::slow(1800)));
+                return Err(format!(
+                    "no new block in {} s (at {start})",
+                    crate::slow(1800)
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(1000));
         }
@@ -372,7 +384,18 @@ impl Rpc {
             let amount = format!("{:.8}", sats as f64 / 1e8);
             // at the node's estimate (the wallet's own choice ran several times higher on signet)
             let params = match self.wallet_fee_rate() {
-                Some(r) => json!([addr.to_string(), amount, "", "", false, true, null, "unset", null, r]),
+                Some(r) => json!([
+                    addr.to_string(),
+                    amount,
+                    "",
+                    "",
+                    false,
+                    true,
+                    null,
+                    "unset",
+                    null,
+                    r
+                ]),
                 None => json!([addr.to_string(), amount]),
             };
             match self.wcall("sendtoaddress", params) {
@@ -441,11 +464,18 @@ impl Rpc {
         if v.is_null() {
             return Ok(None);
         }
-        let value = Amount::from_btc(v["value"].as_f64().ok_or("no value")?).map_err(|e| e.to_string())?;
+        let value =
+            Amount::from_btc(v["value"].as_f64().ok_or("no value")?).map_err(|e| e.to_string())?;
         let spk = ScriptBuf::from_hex(v["scriptPubKey"]["hex"].as_str().ok_or("no script")?)
             .map_err(|e| e.to_string())?;
         let c = v["confirmations"].as_u64().unwrap_or(0) as u32;
-        Ok(Some((TxOut { value, script_pubkey: spk }, c)))
+        Ok(Some((
+            TxOut {
+                value,
+                script_pubkey: spk,
+            },
+            c,
+        )))
     }
 
     /// The output at `op` if it is unspent and in a block: (output, confirmations).
@@ -459,12 +489,22 @@ impl Rpc {
         let value = Amount::from_btc(v["value"].as_f64()?).ok()?;
         let spk = ScriptBuf::from_hex(v["scriptPubKey"]["hex"].as_str()?).ok()?;
         let c = v["confirmations"].as_u64().unwrap_or(0) as u32;
-        Some((TxOut { value, script_pubkey: spk }, c))
+        Some((
+            TxOut {
+                value,
+                script_pubkey: spk,
+            },
+            c,
+        ))
     }
 
     /// Watch-only UTXO scan for an externally funded Taproot bond address (zero wallet keys needed).
     /// Returns the first unspent output paying at least `min_sats`.
-    pub fn find_utxo_by_address(&self, addr: &str, min_sats: u64) -> Result<Option<(OutPoint, u64)>, String> {
+    pub fn find_utxo_by_address(
+        &self,
+        addr: &str,
+        min_sats: u64,
+    ) -> Result<Option<(OutPoint, u64)>, String> {
         let v = self
             .call("scantxoutset", json!(["start", [format!("addr({addr})")]]))
             .map_err(|e| e.to_string())?;
@@ -481,7 +521,13 @@ impl Rpc {
             }
             if let (Some(txs), Some(vout)) = (u["txid"].as_str(), u["vout"].as_u64()) {
                 if let Ok(txid) = Txid::from_str(txs) {
-                    return Ok(Some((OutPoint { txid, vout: vout as u32 }, sats)));
+                    return Ok(Some((
+                        OutPoint {
+                            txid,
+                            vout: vout as u32,
+                        },
+                        sats,
+                    )));
                 }
             }
         }
@@ -522,13 +568,17 @@ impl Rpc {
     fn from_index(&self, txid: &str) -> Option<Value> {
         let (vout, h, bh) = self.index.lock().unwrap().1.get(txid)?.clone();
         let tip = self.tip();
-        Some(json!({"txid": txid, "vout": vout, "blockhash": bh, "confirmations": tip.saturating_sub(h) + 1}))
+        Some(
+            json!({"txid": txid, "vout": vout, "blockhash": bh, "confirmations": tip.saturating_sub(h) + 1}),
+        )
     }
 
     /// The chain's height, asked at most every 5 s (lookups of unknown transactions are frequent).
     fn tip(&self) -> u32 {
         let mut t = self.tip.lock().unwrap();
-        if t.1.map_or(true, |at| at.elapsed() > std::time::Duration::from_secs(5)) {
+        if t.1
+            .map_or(true, |at| at.elapsed() > std::time::Duration::from_secs(5))
+        {
             *t = (self.height(), Some(std::time::Instant::now()));
         }
         t.0
@@ -574,13 +624,15 @@ impl Rpc {
     pub fn follow(rpc: &std::sync::Arc<Rpc>) {
         let w = std::sync::Arc::downgrade(rpc);
         // read at once, then every 2 s (Neon: the first read waited 2 s at start)
-        let _ = std::thread::Builder::new().name("bitaid-chain".into()).spawn(move || loop {
-            match w.upgrade() {
-                Some(r) => r.sync_now(),
-                None => break,
-            }
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        });
+        let _ = std::thread::Builder::new()
+            .name("bitaid-chain".into())
+            .spawn(move || loop {
+                match w.upgrade() {
+                    Some(r) => r.sync_now(),
+                    None => break,
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            });
     }
 
     /// One refresh, whoever asks: one at a time, and no lock on the index or the ledger held across
@@ -599,7 +651,11 @@ impl Rpc {
         {
             let mut ix = self.index.lock().unwrap();
             if ix.0 == 0 {
-                let env = |k: &str| crate::config::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+                let env = |k: &str| {
+                    crate::config::var(k)
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                };
                 ix.0 = env("BITAID_INDEX_FROM")
                     .unwrap_or_else(|| tip.saturating_sub(env("BITAID_INDEX_BACK").unwrap_or(36)))
                     .max(1);
@@ -633,7 +689,10 @@ impl Rpc {
             self.ledger.lock().unwrap().truncate(h);
             ix.1.retain(|_, v| v.1 < h);
             ix.0 = h;
-            self.memo.lock().unwrap().retain(|k, _| !k.starts_with("bh:") && !k.starts_with("tx:"));
+            self.memo
+                .lock()
+                .unwrap()
+                .retain(|k, _| !k.starts_with("bh:") && !k.starts_with("tx:"));
         }
         loop {
             let h = self.index.lock().unwrap().0;
@@ -686,7 +745,10 @@ impl Rpc {
     /// output; the funded output comes first. Returns it.
     /// Publishes a record alone (an anchor): one OP_RETURN output and the wallet's change.
     pub fn record(&self, record: &[u8]) -> Result<Txid, String> {
-        let raw = self.call("createrawtransaction", json!([[], [{"data": hex::encode(record)}]]))?;
+        let raw = self.call(
+            "createrawtransaction",
+            json!([[], [{"data": hex::encode(record)}]]),
+        )?;
         let mut opts = json!({"lockUnspents": true});
         if let Some(r) = self.wallet_fee_rate() {
             opts["fee_rate"] = json!(r);
@@ -703,9 +765,15 @@ impl Rpc {
                 Ok(x) => break x,
                 Err(e)
                     if tries < 6
-                        && ["missingorspent", "conflict", "replacement", "Insufficient funds", "exceeds your balance"]
-                            .iter()
-                            .any(|m| e.contains(m)) =>
+                        && [
+                            "missingorspent",
+                            "conflict",
+                            "replacement",
+                            "Insufficient funds",
+                            "exceeds your balance",
+                        ]
+                        .iter()
+                        .any(|m| e.contains(m)) =>
                 {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
@@ -716,7 +784,12 @@ impl Rpc {
         Txid::from_str(txid.as_str().unwrap_or("")).map_err(|e| e.to_string())
     }
 
-    pub fn fund_with_record(&self, spk: &ScriptBuf, sats: u64, record: &[u8]) -> Result<OutPoint, String> {
+    pub fn fund_with_record(
+        &self,
+        spk: &ScriptBuf,
+        sats: u64,
+        record: &[u8],
+    ) -> Result<OutPoint, String> {
         let addr = Address::from_script(spk, self.network()).map_err(|e| e.to_string())?;
         let amount = format!("{:.8}", sats as f64 / 1e8);
         let raw = self.call(
@@ -744,9 +817,15 @@ impl Rpc {
                 // confirmed: asked again
                 Err(e)
                     if tries < 12
-                        && ["missingorspent", "conflict", "replacement", "Insufficient funds", "exceeds your balance"]
-                            .iter()
-                            .any(|m| e.contains(m)) =>
+                        && [
+                            "missingorspent",
+                            "conflict",
+                            "replacement",
+                            "Insufficient funds",
+                            "exceeds your balance",
+                        ]
+                        .iter()
+                        .any(|m| e.contains(m)) =>
                 {
                     std::thread::sleep(std::time::Duration::from_secs(3));
                 }
@@ -1006,8 +1085,13 @@ impl Rpc {
     pub fn output_paying(&self, txid: &str, vout: u32, spk: &ScriptBuf) -> Option<u64> {
         let h = spk.to_hex_string();
         let v = self.tx_json(txid)?;
-        let o = v["vout"].as_array()?.iter().find(|x| x["n"].as_u64() == Some(vout as u64))?.clone();
-        (o["scriptPubKey"]["hex"] == h).then(|| (o["value"].as_f64().unwrap_or(0.0) * 1e8).round() as u64)
+        let o = v["vout"]
+            .as_array()?
+            .iter()
+            .find(|x| x["n"].as_u64() == Some(vout as u64))?
+            .clone();
+        (o["scriptPubKey"]["hex"] == h)
+            .then(|| (o["value"].as_f64().unwrap_or(0.0) * 1e8).round() as u64)
     }
 
     pub fn paid_to(&self, txid: &str, spk: &ScriptBuf) -> u64 {

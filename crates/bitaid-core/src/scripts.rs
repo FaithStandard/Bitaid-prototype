@@ -19,7 +19,10 @@ pub fn nums() -> XOnlyPublicKey {
 /// Two keys must sign: `<a> OP_CHECKSIGVERIFY <b> OP_CHECKSIG`. Witness: `[sig_b, sig_a, script, control]`.
 /// `<k> OP_CHECKSIG`: one key alone (used for a pool's preferred group key).
 pub fn single_key(k: &XOnlyPublicKey) -> ScriptBuf {
-    Builder::new().push_x_only_key(k).push_opcode(OP_CHECKSIG).into_script()
+    Builder::new()
+        .push_x_only_key(k)
+        .push_opcode(OP_CHECKSIG)
+        .into_script()
 }
 
 pub fn two_keys(a: &XOnlyPublicKey, b: &XOnlyPublicKey) -> ScriptBuf {
@@ -100,7 +103,12 @@ pub fn after_relative(n: u32, x: &XOnlyPublicKey) -> ScriptBuf {
 
 /// `script` behind a relative timelock of `n` blocks: `<n> OP_CSV OP_DROP <script>`.
 pub fn after_relative_script(n: u32, script: &ScriptBuf) -> ScriptBuf {
-    let mut v = Builder::new().push_int(n as i64).push_opcode(OP_CSV).push_opcode(OP_DROP).into_script().into_bytes();
+    let mut v = Builder::new()
+        .push_int(n as i64)
+        .push_opcode(OP_CSV)
+        .push_opcode(OP_DROP)
+        .into_script()
+        .into_bytes();
     v.extend_from_slice(script.as_bytes());
     ScriptBuf::from_bytes(v)
 }

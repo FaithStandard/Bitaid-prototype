@@ -33,6 +33,9 @@ sleep 0.5
 # the tier-1 ruling under a tier 2 it never received)
 for i in 1 2 3 4; do
   D=""; X=""; [ -n "$DEAF" ] && [ $i = 3 ] && D="tier-committed"; [ -n "$DEAF" ] && [ $i = 4 ] && X="--liar"
+  # WITHHOLD_PREF=1 (two doors): pool3 and pool4 commit to every preferred round and then withhold their
+  # shares, so the preferred door (3 of 4) fails after commitments and the fallback carries the move
+  [ -n "$WITHHOLD_PREF" ] && [ $i -ge 3 ] && X="$X --withhold-preferred"
   BITAID_DEAF_AFTER=$D BITAID_WALLET=w $BIN/bitaid-node --role pool-member --name pool$i --id $i --n 4 --t 3 $X $P --exit-after 300 2>$L/pool$i.log & PIDS="$PIDS $!"
 done
 [ -n "$Q4_PROTECTED" ] && ARCHIVISTS=${ARCHIVISTS:-3}
@@ -67,9 +70,6 @@ for i in $(seq 1 ${ARBS:-10}); do
   # forfeiture refunds the fee and a replacement is drawn (§10.4); arb10 otherwise sits idle
   [ $i = 10 ] && extra="--tiers 2"
   [ $i = 1 ] && extra="$extra --greedy-release"
-  # FLAG=40: arb1 flags the closed case 40 s after it is final; with REVIEW_PCT=0 the draw passes it over,
-  # the units are released, and the flagged review must reach the entry bonds
-  [ -n "$FLAG" ] && [ $i = 1 ] && extra="$extra --flag-after $FLAG"
   # review duty (§10.3): every arbitrator takes a replacement seat only at 25,000 sats or more; with
   # ARBS=26, arb21-24 pay their way out of any review seat they are drawn for and arb25-26 stay silent
   extra="$extra --review-price 25000"
@@ -87,6 +87,10 @@ for i in $(seq 1 ${ARBS:-10}); do
   [ -n "$LAPSE" ] && [ $i = 8 ] && extra="--corrupt --tiers 1,2 --no-forfeits"
   BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name arb$i $P $extra --offer-window 8 --exit-after 600 >$L/arb$i.out 2>$L/arb$i.log & PIDS="$PIDS $!"
 done
+# FLAG=40: an independent hunter (registered, on no tier of the case, never a review seat) flags the
+# closed case 40 s after it is final (§10.3); with REVIEW_PCT=0 the draw passes it over and the flagged
+# review decides. A flag from anyone seated on the case does not count.
+[ -n "$FLAG" ] && { BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name hunter $P --tiers 99 --flag-after $FLAG --review-price 25000 --offer-window 8 --exit-after 600 >$L/hunter.out 2>$L/hunter.log & PIDS="$PIDS $!"; }
 sleep 2
 COMMON="$P --mine --archivists ${ARCHIVISTS:-1} --settle-wait ${SETTLE_WAIT:-600}"
 R3APPEAL="--appeal --greedy"; [ -n "$CHALLENGE" ] && R3APPEAL=""
@@ -137,7 +141,13 @@ done
 # with a review, wait for it to settle before the next case
 [ -n "$REVIEW_PCT" ] && for i in $(seq 1 300); do [ $(grep -c "cleared the verdict\|seizure distributed\|passed it over\|verdict stands" $L/archivist.out 2>/dev/null) -ge $c ] && break; sleep 2; done
 done
-[ -n "$FLAG" ] && for i in $(seq 1 400); do grep -q "seizure distributed\|cleared the verdict\|FAIL" $L/archivist.out 2>/dev/null && break; sleep 2; done
+# EXPECT="a|b|...": the exact outcomes this run must show (substrings in the nodes' output); the run
+# waits for all of them and fails if any is missing, instead of passing on the absence of FAIL
+expect_all() { [ -z "$EXPECT" ] && return 1; echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do grep -qF -- "$pat" $L/*.out 2>/dev/null || exit 1; done; }
+[ -n "$FLAG" ] && for i in $(seq 1 400); do
+  if [ -n "$EXPECT" ]; then expect_all && break; else grep -q "seizure distributed\|cleared the verdict\|FAIL" $L/archivist.out 2>/dev/null && break; fi
+  grep -q "FAIL" $L/archivist.out 2>/dev/null && break; sleep 2
+done
 sleep 20
 grep -h "review\|FAIL" $L/archivist.out
 grep -h "review\|unit of\|FAIL" $L/arb*.out | sort | uniq -c | tee arb_release.txt
@@ -154,9 +164,14 @@ if [ -n "$AUDIT" ]; then
   fi
   grep -h "PASS\|FAIL" $L/audit-links.out $L/audit-archive.out
 fi
+if [ -n "$EXPECT" ]; then
+  miss=$(echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do grep -qF -- "$pat" $L/*.out 2>/dev/null || echo "$pat"; done)
+  if [ -n "$miss" ]; then { echo "$miss" | sed 's/^/[FAIL] expect expected outcome never shown: /'; echo "[expect] 0 passed, 1 failed"; } > $L/expect.out
+  else { echo "[PASS] expect every expected outcome shown: $EXPECT"; echo "[expect] 1 passed, 0 failed"; } > $L/expect.out; fi
+fi
 kill $PIDS 2>/dev/null
 [ "$CHALLENGE" = bad ] && CHALLENGER=4
 [ -n "$CHALLENGE" ] && for i in $(seq 1 150); do grep -q "passed" $L/arb${CHALLENGER:-1}.out 2>/dev/null && break; sleep 2; done
 [ -n "$HOSTILE" ] && { for i in $(seq 1 60); do grep -q "passed" $L/hostile.out 2>/dev/null && break; sleep 2; done; kill $HP 2>/dev/null; }
-cat $L/caller.out $L/r1.out $L/r3.out $L/arb${CHALLENGER:-1}.out $([ -n "$HOSTILE" ] && echo $L/hostile.out) $([ -n "$AUDIT" ] && echo $L/audit.out) | tee arb_result.txt
+cat $L/caller.out $L/r1.out $L/r3.out $L/arb${CHALLENGER:-1}.out $([ -n "$EXPECT" ] && echo $L/expect.out) $([ -n "$HOSTILE" ] && echo $L/hostile.out) $([ -n "$AUDIT" ] && echo $L/audit.out) | tee arb_result.txt
 grep -h "FAIL" $L/*.out >/dev/null && exit 1 || exit 0

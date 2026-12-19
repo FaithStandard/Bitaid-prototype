@@ -73,7 +73,10 @@ pub fn combine(
     // a share on another index) cannot make the interpolation fail (review finding)
     // the index is chosen among shares that verify, never from the first share seen: a forged share
     // on another index must not shut out the honest ones (review finding)
-    let good: Vec<&Share> = shares.iter().filter(|s| &s.message == m && s.index < batch.r.len() && verify(pool, batch, s)).collect();
+    let good: Vec<&Share> = shares
+        .iter()
+        .filter(|s| &s.message == m && s.index < batch.r.len() && verify(pool, batch, s))
+        .collect();
     let indices: std::collections::BTreeSet<usize> = good.iter().map(|s| s.index).collect();
     let mut valid: Vec<&Share> = vec![];
     for index in indices {
