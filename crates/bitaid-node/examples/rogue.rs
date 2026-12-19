@@ -10,9 +10,7 @@
 //! cargo run --release --example rogue -- --peer 127.0.0.1:7700 [--wait SECS] [--flood N] [--storm N]
 //! (needs BITAID_RPC and BITAID_WALLET: its stakes are paid from that wallet, kept in BITAID_LINK_DIR)
 use bitaid_node::chain::Rpc;
-use bitaid_node::gossip::{
-    self, Credential, BURST, MAX_IN, MAX_JUNK, MAX_LINE, PER_KEY, PROOF_SECS,
-};
+use bitaid_node::gossip::{self, Credential, BURST, MAX_IN, MAX_JUNK, MAX_LINE, PER_KEY, PROOF_SECS};
 use bitaid_node::node::link_credentials;
 use bitaid_node::nostr::{kind, now, Event};
 use bitaid_node::wire::{self, b64, Msg};
@@ -25,9 +23,7 @@ use std::time::{Duration, Instant};
 
 fn arg(name: &str) -> Option<String> {
     let a: Vec<String> = std::env::args().collect();
-    a.iter()
-        .position(|x| x == name)
-        .and_then(|i| a.get(i + 1).cloned())
+    a.iter().position(|x| x == name).and_then(|i| a.get(i + 1).cloned())
 }
 
 static PASSED: Mutex<(u32, u32)> = Mutex::new((0, 0));
@@ -55,10 +51,7 @@ fn junk(k: &Keypair, at: u64) -> Event {
     Event::new_at(
         k,
         kind::CASE,
-        vec![
-            vec!["c".into(), rand_hex()],
-            vec!["t".into(), "Noise".into()],
-        ],
+        vec![vec!["c".into(), rand_hex()], vec!["t".into(), "Noise".into()]],
         b64(&rand::random::<[u8; 24]>()),
         at,
     )
@@ -101,11 +94,7 @@ struct Observer {
 }
 
 /// Dials and answers the Core's challenge with `proof` (built from the challenge); None: no proof.
-fn open(
-    peer: &str,
-    socks: Option<&str>,
-    proof: Option<&dyn Fn(&[u8; 32]) -> String>,
-) -> std::io::Result<TcpStream> {
+fn open(peer: &str, socks: Option<&str>, proof: Option<&dyn Fn(&[u8; 32]) -> String>) -> std::io::Result<TcpStream> {
     let s = gossip::dial(peer, socks)?;
     let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
@@ -131,11 +120,7 @@ fn open(
 
 /// Dials with a proper proof for `c`.
 fn connect(peer: &str, socks: Option<&str>, c: &Credential) -> std::io::Result<TcpStream> {
-    open(
-        peer,
-        socks,
-        Some(&|ch: &[u8; 32]| gossip::proof_line(c, ch, peer)),
-    )
+    open(peer, socks, Some(&|ch: &[u8; 32]| gossip::proof_line(c, ch, peer)))
 }
 
 impl Observer {
@@ -192,26 +177,13 @@ fn main() {
     // the stakes this stranger pays for its own keys, like anyone (kept and reused while unspent)
     let rpc = Rpc::from_env();
     let mut cs = link_credentials(
-        &[
-            "rogue-obs",
-            "rogue-a",
-            "rogue-b",
-            "rogue-c",
-            "rogue-d",
-            "rogue-e",
-            "rogue-f",
-        ],
+        &["rogue-obs", "rogue-a", "rogue-b", "rogue-c", "rogue-d", "rogue-e", "rogue-f"],
         &rpc,
     );
     assert_eq!(cs.len(), 7, "cannot lock the link stakes");
     let (cf, ce, cd, cc, cb, ca, co) = (
-        cs.pop().unwrap(),
-        cs.pop().unwrap(),
-        cs.pop().unwrap(),
-        cs.pop().unwrap(),
-        cs.pop().unwrap(),
-        cs.pop().unwrap(),
-        cs.pop().unwrap(),
+        cs.pop().unwrap(), cs.pop().unwrap(), cs.pop().unwrap(), cs.pop().unwrap(),
+        cs.pop().unwrap(), cs.pop().unwrap(), cs.pop().unwrap(),
     );
     if wait > 0 {
         println!("rogue: waiting {wait} s, so the attacks land while a case runs");
@@ -240,38 +212,18 @@ fn main() {
         gossip::proof_line(&ca, &other, &peer)
     };
     match open(&peer, socks, Some(&bad)) {
-        Ok(mut s) => report(
-            closed_within(&mut s, closed_by),
-            "a proof signed over another challenge: refused, link closed",
-        ),
+        Ok(mut s) => report(closed_within(&mut s, closed_by), "a proof signed over another challenge: refused, link closed"),
         Err(e) => report(false, &format!("wrong signature: {e}")),
     }
     // A3. someone else's stake: a fresh key claiming another key's outpoint
-    let thief = Credential {
-        keys: keys(),
-        stake: ca.stake.clone(),
-    };
-    match open(
-        &peer,
-        socks,
-        Some(&|ch: &[u8; 32]| gossip::proof_line(&thief, ch, &peer)),
-    ) {
-        Ok(mut s) => report(
-            closed_within(&mut s, closed_by),
-            "another key's stake claimed: refused, link closed",
-        ),
+    let thief = Credential { keys: keys(), stake: ca.stake.clone() };
+    match open(&peer, socks, Some(&|ch: &[u8; 32]| gossip::proof_line(&thief, ch, &peer))) {
+        Ok(mut s) => report(closed_within(&mut s, closed_by), "another key's stake claimed: refused, link closed"),
         Err(e) => report(false, &format!("stolen stake: {e}")),
     }
     // A4. a proof signed for another Core (what a hostile Core could pass on from its own peers)
-    match open(
-        &peer,
-        socks,
-        Some(&|ch: &[u8; 32]| gossip::proof_line(&ca, ch, "elsewhere.onion:7700")),
-    ) {
-        Ok(mut s) => report(
-            closed_within(&mut s, closed_by),
-            "a proof signed for another Core's address: refused, link closed",
-        ),
+    match open(&peer, socks, Some(&|ch: &[u8; 32]| gossip::proof_line(&ca, ch, "elsewhere.onion:7700"))) {
+        Ok(mut s) => report(closed_within(&mut s, closed_by), "a proof signed for another Core's address: refused, link closed"),
         Err(e) => report(false, &format!("proof for another address: {e}")),
     }
 
@@ -360,10 +312,7 @@ fn main() {
             let probe = junk(&k, now());
             let _ = s.write_all(&line(&probe));
             let cut = closed_within(&mut s, closed_by);
-            report(
-                cut && !obs.got(&probe.id),
-                "the same key back after its abuse: banned, its link refused at the proof",
-            );
+            report(cut && !obs.got(&probe.id), "the same key back after its abuse: banned, its link refused at the proof");
         }
         Err(_) => report(true, "the same key back after its abuse: banned, refused"),
     }
@@ -371,18 +320,13 @@ fn main() {
     // B5. garbage lines close the link
     let mut c = connect(&peer, socks, &cc).expect("cannot connect");
     for i in 0..(MAX_JUNK + 50) {
-        if c.write_all(format!("not a message {i}\n").as_bytes())
-            .is_err()
-        {
+        if c.write_all(format!("not a message {i}\n").as_bytes()).is_err() {
             break;
         }
     }
     report(
         closed_within(&mut c, 30),
-        &format!(
-            "{} lines of garbage: link closed, key banned",
-            MAX_JUNK + 50
-        ),
+        &format!("{} lines of garbage: link closed, key banned", MAX_JUNK + 50),
     );
 
     // B6. a flood of validly signed junk is cut at the rate limit

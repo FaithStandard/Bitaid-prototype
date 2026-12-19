@@ -55,9 +55,7 @@ impl CachedProof {
         let computed = tx.compute_txid();
         let want_txid = Txid::from_str(&self.txid).map_err(|e| format!("bad txid: {e}"))?;
         if computed != want_txid {
-            return Err(format!(
-                "txid mismatch: expected {want_txid}, got {computed}"
-            ));
+            return Err(format!("txid mismatch: expected {want_txid}, got {computed}"));
         }
 
         let merkle_path =
@@ -163,8 +161,8 @@ impl ProofCache {
         let final_path = self.dir.join(format!("{}.json", entry.txid));
         let tmp_path = self.dir.join(format!("{}.json.tmp", entry.txid));
         {
-            let mut f =
-                fs::File::create(&tmp_path).map_err(|e| format!("create tmp proof file: {e}"))?;
+            let mut f = fs::File::create(&tmp_path)
+                .map_err(|e| format!("create tmp proof file: {e}"))?;
             f.write_all(&json_bytes)
                 .map_err(|e| format!("write tmp proof file: {e}"))?;
             let _ = f.sync_all();
@@ -354,9 +352,7 @@ mod tests {
     use bitcoin::consensus::Encodable;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, BlockHash, CompactTarget, ScriptBuf, Sequence, TxIn, TxMerkleNode, TxOut, Witness,
-    };
+    use bitcoin::{Amount, BlockHash, CompactTarget, ScriptBuf, Sequence, TxIn, TxMerkleNode, TxOut, Witness};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const REGTEST_BITS: u32 = 0x207fffff;
@@ -502,9 +498,7 @@ mod tests {
         assert_eq!(reloaded.len(), 1);
         backend.inner().pruned.store(true, Ordering::Relaxed);
 
-        let (raw, bh, h) = backend
-            .raw_tx_and_block(&txid)
-            .expect("served from proof cache after prune");
+        let (raw, bh, h) = backend.raw_tx_and_block(&txid).expect("served from proof cache after prune");
         assert_eq!(raw, encode_tx(&tx));
         assert_eq!(bh, hash.to_string());
         assert_eq!(h, 100);

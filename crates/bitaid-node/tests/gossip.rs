@@ -136,31 +136,11 @@ fn bonded_links() {
             Err("no such stake".into())
         }
     });
-    let demand = Demand {
-        verify,
-        names: vec![],
-    };
+    let demand = Demand { verify, names: vec![] };
     let _core = Gossip::start_with(Some(&core_addr), &[], None, Some(demand), None).unwrap();
-    let cred = Credential {
-        keys: staked,
-        stake: "s:0".into(),
-    };
-    let mut a = Gossip::start_with(
-        None,
-        std::slice::from_ref(&core_addr),
-        None,
-        None,
-        Some(cred.clone()),
-    )
-    .unwrap();
-    let mut b = Gossip::start_with(
-        None,
-        std::slice::from_ref(&core_addr),
-        None,
-        None,
-        Some(cred),
-    )
-    .unwrap();
+    let cred = Credential { keys: staked, stake: "s:0".into() };
+    let mut a = Gossip::start_with(None, std::slice::from_ref(&core_addr), None, None, Some(cred.clone())).unwrap();
+    let mut b = Gossip::start_with(None, std::slice::from_ref(&core_addr), None, None, Some(cred)).unwrap();
     let mut stranger = Gossip::start(None, std::slice::from_ref(&core_addr), None).unwrap();
     a.wait_links(1, Duration::from_secs(5));
     b.wait_links(1, Duration::from_secs(5));
@@ -170,28 +150,15 @@ fn bonded_links() {
         g.subscribe("x", vec![Filter::kinds(&[kind::CASE])]);
     }
     let k = kp();
-    let mk = |t: &str| {
-        Event::new(
-            &k,
-            kind::CASE,
-            vec![vec!["t".into(), t.into()]],
-            String::new(),
-        )
-    };
+    let mk = |t: &str| Event::new(&k, kind::CASE, vec![vec!["t".into(), t.into()]], String::new());
     // the staked peer's message reaches the other staked peer, and not the stranger
     let e1 = mk("from a");
     a.publish(&e1);
     let got = b.next_event(Duration::from_secs(5)).map(|x| x.1.id);
     assert_eq!(got.as_deref(), Some(e1.id.as_str()));
-    assert!(
-        stranger.next_event(Duration::from_secs(2)).is_none(),
-        "the stranger was sent a message"
-    );
+    assert!(stranger.next_event(Duration::from_secs(2)).is_none(), "the stranger was sent a message");
     // the stranger's message goes nowhere
     let e2 = mk("from the stranger");
     stranger.publish(&e2);
-    assert!(
-        b.next_event(Duration::from_secs(3)).is_none(),
-        "a message without a stake was carried"
-    );
+    assert!(b.next_event(Duration::from_secs(3)).is_none(), "a message without a stake was carried");
 }

@@ -12,7 +12,9 @@
 
 use crate::chain::Rpc;
 use crate::gossip::LocalLink;
-use crate::wire::{self, light_ask_hash, LightRecord, LightTxProof, Msg, LIGHT_MAX_LOCATOR};
+use crate::wire::{
+    self, light_ask_hash, LightRecord, LightTxProof, Msg, LIGHT_MAX_LOCATOR,
+};
 use bitaid_core::light::HeaderChain;
 use bitcoin::block::Header;
 use bitcoin::consensus::Decodable;
@@ -295,13 +297,8 @@ impl LinkTipSource {
 
 /// The current link ID for `peer` (it changes when the link reconnects), else `fallback`.
 fn live_link_id(link: &LocalLink, peer: Option<&str>, fallback: u64) -> u64 {
-    peer.and_then(|p| {
-        link.outbound_peers()
-            .into_iter()
-            .find(|(_, a)| a == p)
-            .map(|(id, _)| id)
-    })
-    .unwrap_or(fallback)
+    peer.and_then(|p| link.outbound_peers().into_iter().find(|(_, a)| a == p).map(|(id, _)| id))
+        .unwrap_or(fallback)
 }
 
 impl TipSource for LinkTipSource {
@@ -329,16 +326,10 @@ impl TipSource for LinkTipSource {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(format!(
-                    "tip source {} timed out",
-                    crate::pre(&self.signer_pubkey, 12)
-                ));
+                return Err(format!("tip source {} timed out", crate::pre(&self.signer_pubkey, 12)));
             }
             let Some((lid, env)) = self.link.recv_answer_for(&req_id, left) else {
-                return Err(format!(
-                    "tip source {} timed out",
-                    crate::pre(&self.signer_pubkey, 12)
-                ));
+                return Err(format!("tip source {} timed out", crate::pre(&self.signer_pubkey, 12)));
             };
             if lid != link_id {
                 continue;
@@ -467,15 +458,7 @@ impl CoreLight {
         link: LocalLink,
         keys: Keypair,
     ) -> Result<Self, String> {
-        Self::new_with_ancestors(
-            network,
-            anchor_height,
-            anchor_header,
-            &[],
-            core_pubkey,
-            link,
-            keys,
-        )
+        Self::new_with_ancestors(network, anchor_height, anchor_header, &[], core_pubkey, link, keys)
     }
 
     /// Creates a `CoreLight` anchored at `(anchor_height, anchor_header)` along with up to 10
@@ -493,9 +476,8 @@ impl CoreLight {
         if core_pubkey.len() != 64 || hex::decode(&core_pubkey).is_err() {
             return Err("CoreLight requires a valid 32-byte hex core_pubkey".into());
         }
-        let headers =
-            HeaderChain::new_with_ancestors(network, anchor_height, anchor_header, ancestors)
-                .map_err(|e| e.to_string())?;
+        let headers = HeaderChain::new_with_ancestors(network, anchor_height, anchor_header, ancestors)
+            .map_err(|e| e.to_string())?;
         let (h, bh) = headers.tip();
         Ok(Self {
             core_pubkey,
@@ -776,7 +758,11 @@ impl CoreLight {
     /// Spawns a lightweight background thread that sends one `LightAsk` (headers + `KIND_ANCHOR`
     /// records) every `interval` instead of reading whole blocks over RPC, and logs periodic
     /// `chain stats` every 60 s so even a stalled run reports its counts.
-    pub fn follow(light: &std::sync::Arc<CoreLight>, rpc: std::sync::Arc<Rpc>, interval: Duration) {
+    pub fn follow(
+        light: &std::sync::Arc<CoreLight>,
+        rpc: std::sync::Arc<Rpc>,
+        interval: Duration,
+    ) {
         let w = std::sync::Arc::downgrade(light);
         let _ = std::thread::Builder::new()
             .name("bitaid-light-follow".into())
@@ -852,11 +838,7 @@ impl CoreLight {
     }
 
     pub fn median_block_spacing_secs(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap()
-            .headers
-            .median_block_spacing_secs()
+        self.state.lock().unwrap().headers.median_block_spacing_secs()
     }
 
     /// Returns cached `(unspent, spent_by, height, trust)` for an outpoint, if known.
@@ -977,9 +959,7 @@ impl CoreLight {
         if st.distrusted {
             return Err(format!(
                 "Core is distrusted ({})",
-                st.distrust_reason
-                    .as_deref()
-                    .unwrap_or("prior proof failure")
+                st.distrust_reason.as_deref().unwrap_or("prior proof failure")
             ));
         }
         st.credible_tip = (*tip_height, tip_hash.clone());
@@ -1094,10 +1074,7 @@ impl CoreLight {
         now_secs: u32,
     ) -> Result<(), String> {
         if env.sender.to_ascii_lowercase() != self.core_pubkey {
-            return Err(format!(
-                "LightAnswer signed by unexpected key {}",
-                env.sender
-            ));
+            return Err(format!("LightAnswer signed by unexpected key {}", env.sender));
         }
         env.msg.check_light_bounds(raw_len)?;
         let Msg::LightAnswer {
@@ -1123,9 +1100,7 @@ impl CoreLight {
         if st.distrusted {
             return Err(format!(
                 "Core is distrusted ({})",
-                st.distrust_reason
-                    .as_deref()
-                    .unwrap_or("prior proof failure")
+                st.distrust_reason.as_deref().unwrap_or("prior proof failure")
             ));
         }
 
@@ -1136,8 +1111,9 @@ impl CoreLight {
         if !headers.is_empty() {
             let mut decoded = Vec::with_capacity(headers.len());
             for (i, raw) in headers.iter().enumerate() {
-                let h = Header::consensus_decode(&mut raw.as_slice())
-                    .map_err(|e| Self::mark_distrusted(&mut st, format!("bad header {i}: {e}")))?;
+                let h = Header::consensus_decode(&mut raw.as_slice()).map_err(|e| {
+                    Self::mark_distrusted(&mut st, format!("bad header {i}: {e}"))
+                })?;
                 decoded.push(h);
             }
             let prev_tip_hash = st.headers.tip().1;
@@ -1164,10 +1140,8 @@ impl CoreLight {
                         ..
                     } = &mut *st;
                     cached_txs.retain(|_, c| active.height_of(&c.block_hash).is_some());
-                    cached_outputs.retain(|_, c| {
-                        c.block_hash
-                            .is_none_or(|bh| active.height_of(&bh).is_some())
-                    });
+                    cached_outputs
+                        .retain(|_, c| c.block_hash.is_none_or(|bh| active.height_of(&bh).is_some()));
                     for recs in cached_records.values_mut() {
                         recs.retain(|r| active.height_of(&r.value.block_hash).is_some());
                     }
@@ -1203,9 +1177,7 @@ impl CoreLight {
         if *tip_height == v_h && *tip_hash != v_hash.to_string() {
             return Err(Self::mark_distrusted(
                 &mut st,
-                format!(
-                    "tip hash mismatch at height {v_h}: Core claims {tip_hash}, chain has {v_hash}"
-                ),
+                format!("tip hash mismatch at height {v_h}: Core claims {tip_hash}, chain has {v_hash}"),
             ));
         }
 
@@ -1227,20 +1199,13 @@ impl CoreLight {
 
         // 3. Verify every output against its Merkle-proven creating transaction.
         for o in outputs {
-            let op = OutPoint::from_str(&o.outpoint).map_err(|e| {
-                Self::mark_distrusted(&mut st, format!("bad outpoint {}: {e}", o.outpoint))
-            })?;
+            let op = OutPoint::from_str(&o.outpoint)
+                .map_err(|e| Self::mark_distrusted(&mut st, format!("bad outpoint {}: {e}", o.outpoint)))?;
             let creating = st
                 .txs
                 .get(&op.txid)
                 .filter(|c| c.trust == Trust::Verified)
-                .map(|c| {
-                    (
-                        c.tx.output.get(op.vout as usize).cloned(),
-                        c.block_hash,
-                        c.height,
-                    )
-                });
+                .map(|c| (c.tx.output.get(op.vout as usize).cloned(), c.block_hash, c.height));
             let (txout, bh, height) = match creating {
                 Some((Some(out), bh, h)) => (Some(out), Some(bh), h),
                 Some((None, _, _)) => {
@@ -1494,9 +1459,7 @@ impl CoreLight {
             if st.distrusted {
                 return Err(format!(
                     "Core is distrusted ({})",
-                    st.distrust_reason
-                        .as_deref()
-                        .unwrap_or("prior proof failure")
+                    st.distrust_reason.as_deref().unwrap_or("prior proof failure")
                 ));
             }
             st.headers.tip()
@@ -1587,18 +1550,16 @@ impl CoreLight {
                             return Err(msg);
                         }
                         None => {
-                            errors
-                                .push(format!("{}: omitted status for {op}", crate::pre(&pk, 12)));
+                            errors.push(format!(
+                                "{}: omitted status for {op}",
+                                crate::pre(&pk, 12)
+                            ));
                         }
                     }
                 }
             } else {
                 let st = self.state.lock().unwrap();
-                if st
-                    .headers
-                    .hash_at(check.height)
-                    .is_some_and(|h| h != check.hash)
-                {
+                if st.headers.hash_at(check.height).is_some_and(|h| h != check.hash) {
                     let msg = format!(
                         "tip cross-check FAILED: independent source {} forks at {}: {}",
                         crate::pre(&pk, 12),
@@ -1628,8 +1589,7 @@ impl CoreLight {
                     Duration::from_secs(REFRESH_TIMEOUT_SECS),
                     now_secs,
                 ) {
-                    let msg =
-                        format!("tip cross-check FAILED ({reason}); Core refresh failed: {e}");
+                    let msg = format!("tip cross-check FAILED ({reason}); Core refresh failed: {e}");
                     crate::say!("FAIL: {msg}");
                     return Err(msg);
                 }
@@ -1798,12 +1758,13 @@ impl ChainSource for CoreLight {
     fn paid_to(&self, txid: &Txid, spk: &ScriptBuf) -> Option<Trusted<u64>> {
         let st = self.state.lock().unwrap();
         let c = st.txs.get(txid)?;
-        let sum: u64 =
-            c.tx.output
-                .iter()
-                .filter(|o| &o.script_pubkey == spk)
-                .map(|o| o.value.to_sat())
-                .sum();
+        let sum: u64 = c
+            .tx
+            .output
+            .iter()
+            .filter(|o| &o.script_pubkey == spk)
+            .map(|o| o.value.to_sat())
+            .sum();
         (sum > 0).then_some(Trusted {
             value: sum,
             trust: c.trust,
@@ -1831,10 +1792,7 @@ impl ChainSource for CoreLight {
             return Err(format!("tx {txid} is only Credible, not Verified"));
         }
         if st.headers.height_of(&c.block_hash).is_none() {
-            return Err(format!(
-                "tx {txid} block {} not on active chain",
-                c.block_hash
-            ));
+            return Err(format!("tx {txid} block {} not on active chain", c.block_hash));
         }
         Ok(crate::ledger::record_of(&c.tx).is_some_and(|p| p == payload))
     }
@@ -1885,8 +1843,7 @@ pub fn pair_with_core(
     use std::io::{BufRead, BufReader, Write};
     let core_pk = core_pubkey_hex.trim().to_ascii_lowercase();
     let core_xo = wire::xonly(&core_pk).ok_or_else(|| "invalid core pubkey".to_string())?;
-    let sec_bytes =
-        hex::decode(phone_secret_hex.trim()).map_err(|_| "invalid phone secret".to_string())?;
+    let sec_bytes = hex::decode(phone_secret_hex.trim()).map_err(|_| "invalid phone secret".to_string())?;
     let secp = bitcoin::secp256k1::Secp256k1::new();
     let sk = bitcoin::secp256k1::SecretKey::from_slice(&sec_bytes)
         .map_err(|_| "invalid phone secret key".to_string())?;
@@ -1900,11 +1857,7 @@ pub fn pair_with_core(
         .map_err(|e| format!("cannot reach home node: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|e| format!("clone stream: {e}"))?,
-    );
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone stream: {e}"))?);
 
     // Read the Core's opening challenge line (confirms home node is reachable).
     let mut line = String::new();
@@ -1915,12 +1868,7 @@ pub fn pair_with_core(
         return Err("home node closed connection".into());
     }
 
-    let sealed = hex::encode(wire::seal(
-        &phone_kp,
-        &core_xo,
-        b"bitaid/pair",
-        tok.as_bytes(),
-    ));
+    let sealed = hex::encode(wire::seal(&phone_kp, &core_xo, b"bitaid/pair", tok.as_bytes()));
     let signed = wire::sign(&phone_kp, 0, Msg::PairRequest { sealed });
     let frame = format!("{{\"local\":\"{}\"}}\n", wire::b64(&signed));
     stream
@@ -2272,9 +2220,7 @@ mod tests {
         let (_, signed) = answer_ask(&*chain, &core_kp, &ask).unwrap();
         let env = wire::verify(&signed).unwrap();
 
-        light
-            .ingest_credible(&ask_hash, &env, signed.len())
-            .unwrap();
+        light.ingest_credible(&ask_hash, &env, signed.len()).unwrap();
         assert_eq!(light.utxo(&fund_op).unwrap().trust, Trust::Credible);
         assert_eq!(light.output_status(&fund_op).unwrap().3, Trust::Credible);
         assert!(light.verified_utxo(&fund_op).is_err());
@@ -2284,10 +2230,7 @@ mod tests {
             .verify_answer_at(&ask_hash, &env, signed.len(), base_time + 300)
             .unwrap();
         assert_eq!(light.utxo(&fund_op).unwrap().trust, Trust::Verified);
-        assert_eq!(
-            light.verified_utxo(&fund_op).unwrap().script_pubkey,
-            bond_spk
-        );
+        assert_eq!(light.verified_utxo(&fund_op).unwrap().script_pubkey, bond_spk);
         assert!(light.sign_gate(&[fund_txid], &[fund_op]).is_err());
 
         // Add 2 independent sources agreeing on tip AND unspent status (plus Core's own key ignored).
@@ -2508,14 +2451,7 @@ mod tests {
         .unwrap();
 
         light
-            .sync_once_at(
-                vec![],
-                vec![],
-                None,
-                1,
-                Duration::from_secs(5),
-                base_time + 120,
-            )
+            .sync_once_at(vec![], vec![], None, 1, Duration::from_secs(5), base_time + 120)
             .unwrap();
         assert_eq!(light.anchored(&root_hex), Some(1));
 
@@ -2528,14 +2464,7 @@ mod tests {
             ],
         );
         light
-            .sync_once_at(
-                vec![],
-                vec![],
-                None,
-                1,
-                Duration::from_secs(5),
-                base_time + 200,
-            )
+            .sync_once_at(vec![], vec![], None, 1, Duration::from_secs(5), base_time + 200)
             .unwrap();
         assert_eq!(light.verified_tip().0, 2);
         assert_eq!(light.anchored(&root_hex), None);
@@ -2664,11 +2593,7 @@ mod tests {
 
         // Simulate a transient Core proof failure on record #67 (index 66 in block 1):
         // Core must stop BEFORE #67 (records_through = (1, 65)), never sign past it!
-        chain
-            .unprovable
-            .lock()
-            .unwrap()
-            .insert(blocked_txid.clone());
+        chain.unprovable.lock().unwrap().insert(blocked_txid.clone());
 
         let core_g = Gossip::start(Some("127.0.0.1:0"), &[], None).unwrap();
         let addr = core_g.listen_addr().unwrap().to_string();
@@ -2807,23 +2732,13 @@ mod tests {
 
         // Deliver in REVERSE order: height-3 answer arrives first, height-2 answer arrives second.
         light
-            .apply_answer_at(
-                &ah_b,
-                &wire::verify(&sb).unwrap(),
-                sb.len(),
-                base_time + 240,
-            )
+            .apply_answer_at(&ah_b, &wire::verify(&sb).unwrap(), sb.len(), base_time + 240)
             .unwrap();
         assert_eq!(light.verified_tip(), (3, h3_hash));
 
         // Second (older/overlapping) answer must be a clean no-op, NOT a distrust!
         light
-            .apply_answer_at(
-                &ah_a,
-                &wire::verify(&sa).unwrap(),
-                sa.len(),
-                base_time + 240,
-            )
+            .apply_answer_at(&ah_a, &wire::verify(&sa).unwrap(), sa.len(), base_time + 240)
             .unwrap();
         assert!(!light.is_distrusted());
         assert_eq!(light.verified_tip(), (3, h3_hash));
@@ -2857,12 +2772,7 @@ mod tests {
         };
         let sc = wire::sign(&core_kp, 2, lighter_ans);
         light
-            .apply_answer_at(
-                &ah_c,
-                &wire::verify(&sc).unwrap(),
-                sc.len(),
-                base_time + 240,
-            )
+            .apply_answer_at(&ah_c, &wire::verify(&sc).unwrap(), sc.len(), base_time + 240)
             .unwrap();
         assert!(!light.is_distrusted());
         assert_eq!(light.verified_tip(), (3, h3_hash));
@@ -2955,12 +2865,7 @@ mod tests {
         };
         let bad_raw = wire::sign(&core_kp, 1, bad_ans);
         assert!(light
-            .apply_answer_at(
-                &ah,
-                &wire::verify(&bad_raw).unwrap(),
-                bad_raw.len(),
-                base_time + 60
-            )
+            .apply_answer_at(&ah, &wire::verify(&bad_raw).unwrap(), bad_raw.len(), base_time + 60)
             .is_err());
         assert!(light.is_distrusted());
 
@@ -2972,21 +2877,14 @@ mod tests {
             unspent: true,
             out: expected_out.clone(),
         }));
-        assert_eq!(
-            light.credible_utxo_from_tip_sources(&op),
-            None,
-            "1 source is not enough"
-        );
+        assert_eq!(light.credible_utxo_from_tip_sources(&op), None, "1 source is not enough");
         light.add_tip_source(Box::new(FallbackSrc {
             pk: w2_pk,
             op,
             unspent: true,
             out: expected_out.clone(),
         }));
-        assert_eq!(
-            light.credible_utxo_from_tip_sources(&op),
-            Some(expected_out)
-        );
+        assert_eq!(light.credible_utxo_from_tip_sources(&op), Some(expected_out));
         assert!(
             light.sign_gate(&[], &[op]).is_err(),
             "distrusted Core must NEVER pass sign_gate even when credible fallback succeeds"

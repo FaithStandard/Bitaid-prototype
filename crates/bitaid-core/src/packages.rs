@@ -188,15 +188,10 @@ impl ServiceOffer {
         let mut seen_outpoints = BTreeSet::new();
         for (idx, layer) in self.insurer_layers.iter().enumerate() {
             if layer.layer_id.trim().is_empty() || !seen_layer_ids.insert(layer.layer_id.as_str()) {
-                return Err(format!(
-                    "insurer layer {idx} has empty or duplicate layer_id"
-                ));
+                return Err(format!("insurer layer {idx} has empty or duplicate layer_id"));
             }
             if layer.refund_spk_hex.trim().is_empty() {
-                return Err(format!(
-                    "insurer layer {} missing refund script",
-                    layer.layer_id
-                ));
+                return Err(format!("insurer layer {} missing refund script", layer.layer_id));
             }
             let mut prev_cov: Option<u8> = None;
             let mut cov_set = BTreeSet::new();
@@ -252,9 +247,9 @@ impl ServiceOffer {
                             layer.layer_id, res.package
                         ));
                     }
-                    layer_sum = layer_sum.checked_add(res.amount_sats).ok_or_else(|| {
-                        format!("insurer layer {} total overflows u64", layer.layer_id)
-                    })?;
+                    layer_sum = layer_sum
+                        .checked_add(res.amount_sats)
+                        .ok_or_else(|| format!("insurer layer {} total overflows u64", layer.layer_id))?;
                     funded_codes.insert(res.package);
                 }
                 if layer_sum > layer.policy_cap_sats {
@@ -336,9 +331,7 @@ impl ServiceOffer {
     /// Rejects adding or mutating a package once frozen ("No late report reduces an accepted allocation").
     pub fn try_add_package(&mut self, spec: PackageSpec) -> Result<(), String> {
         if self.frozen {
-            return Err(
-                "offer is frozen after acceptance; request a linked supplementary offer".into(),
-            );
+            return Err("offer is frozen after acceptance; request a linked supplementary offer".into());
         }
         self.packages.push(spec);
         self.packages.sort_by_key(|p| p.code);
@@ -394,9 +387,7 @@ pub struct PackagePots {
 
 /// Applies the caller's basis-point split independently to bounty and reward, and partitions each
 /// funded package's bounty into intervention vs documentation pools (§3.6, §11.4.1).
-pub fn allocate_caller_pots(
-    offer: &ServiceOffer,
-) -> Result<BTreeMap<PackageCode, PackagePots>, String> {
+pub fn allocate_caller_pots(offer: &ServiceOffer) -> Result<BTreeMap<PackageCode, PackagePots>, String> {
     offer.validate()?;
     let weights: BTreeMap<PackageCode, u64> = offer
         .packages
@@ -567,11 +558,7 @@ pub fn reserve_seats(
     }
 
     let mut ranked: Vec<SeatCandidate> = candidates.to_vec();
-    ranked.sort_by(|a, b| {
-        Reverse(a.rank_score)
-            .cmp(&Reverse(b.rank_score))
-            .then(a.bond_id.cmp(&b.bond_id))
-    });
+    ranked.sort_by(|a, b| Reverse(a.rank_score).cmp(&Reverse(b.rank_score)).then(a.bond_id.cmp(&b.bond_id)));
 
     let f = funded.len();
     let elig_per_pkg: Vec<Vec<usize>> = funded
@@ -589,13 +576,7 @@ pub fn reserve_seats(
     // Maximum matching of packages `from..f` onto candidates not in `used` (Kuhn's augmenting
     // paths; at most 8 packages, so O(8 * edges)).
     fn max_matching(from: usize, f: usize, elig: &[Vec<usize>], used: &[bool]) -> usize {
-        fn augment(
-            p: usize,
-            elig: &[Vec<usize>],
-            used: &[bool],
-            seen: &mut [bool],
-            owner: &mut [usize],
-        ) -> bool {
+        fn augment(p: usize, elig: &[Vec<usize>], used: &[bool], seen: &mut [bool], owner: &mut [usize]) -> bool {
             for &c in &elig[p] {
                 if used[c] || seen[c] {
                     continue;
@@ -664,8 +645,7 @@ pub fn reserve_seats(
     let extra_slots = offer.max_seats.saturating_sub(seated_indices.len());
     if extra_slots > 0 && !funded.is_empty() {
         let funding_weights: BTreeMap<PackageCode, u64> = funded.iter().copied().collect();
-        let extras =
-            split_by_weights(extra_slots as u64, &funding_weights).map_err(str::to_string)?;
+        let extras = split_by_weights(extra_slots as u64, &funding_weights).map_err(str::to_string)?;
         let mut vacant = 0usize;
         for (p_idx, &(code, _)) in funded.iter().enumerate() {
             let want = extras[&code] as usize;
@@ -688,10 +668,7 @@ pub fn reserve_seats(
                 if vacant == 0 {
                     break;
                 }
-                if cand
-                    .offered_packages
-                    .iter()
-                    .any(|c| funded_codes.contains(c))
+                if cand.offered_packages.iter().any(|c| funded_codes.contains(c))
                     && seated_indices.insert(c_idx)
                 {
                     vacant -= 1;
@@ -740,10 +717,7 @@ pub fn nominal_package_seats(offer: &ServiceOffer) -> Result<BTreeMap<PackageCod
     } else {
         funded.keys().map(|&c| (c, 0)).collect()
     };
-    Ok(funded
-        .keys()
-        .map(|&c| (c, 1 + extras[&c] as usize))
-        .collect())
+    Ok(funded.keys().map(|&c| (c, 1 + extras[&c] as usize)).collect())
 }
 
 /// Checks classes against an offer: each names a funded package; per package they fit its nominal
@@ -756,10 +730,7 @@ pub fn check_package_classes(offer: &ServiceOffer, classes: &[PackageClass]) -> 
             return Err("seat class reserves no seats".into());
         }
         if !nominal.contains_key(&c.package) {
-            return Err(format!(
-                "seat class names package {} that the offer does not fund",
-                c.package.as_u8()
-            ));
+            return Err(format!("seat class names package {} that the offer does not fund", c.package.as_u8()));
         }
         *per.entry(c.package).or_default() += c.count;
     }
@@ -776,9 +747,7 @@ pub fn check_package_classes(offer: &ServiceOffer, classes: &[PackageClass]) -> 
     let cap = n.saturating_sub((n / 4).max(1));
     let total: usize = per.values().sum();
     if total > cap {
-        return Err(format!(
-            "{total} restricted seats exceed the cap of {cap} for {n} seats (§5.2)"
-        ));
+        return Err(format!("{total} restricted seats exceed the cap of {cap} for {n} seats (§5.2)"));
     }
     Ok(())
 }
@@ -816,18 +785,12 @@ pub fn reserve_seats_with_classes(
         }
     }
     let mut ranked: Vec<SeatCandidate> = candidates.to_vec();
-    ranked.sort_by(|a, b| {
-        Reverse(a.rank_score)
-            .cmp(&Reverse(b.rank_score))
-            .then(a.bond_id.cmp(&b.bond_id))
-    });
+    ranked.sort_by(|a, b| Reverse(a.rank_score).cmp(&Reverse(b.rank_score)).then(a.bond_id.cmp(&b.bond_id)));
     let f = funded.len();
     let elig: Vec<Vec<usize>> = funded
         .iter()
         .map(|&(code, _)| {
-            (0..ranked.len())
-                .filter(|&i| ranked[i].offered_packages.contains(&code))
-                .collect()
+            (0..ranked.len()).filter(|&i| ranked[i].offered_packages.contains(&code)).collect()
         })
         .collect();
     // restricted seats of each package in seat-index order, as class indices
@@ -856,9 +819,7 @@ pub fn reserve_seats_with_classes(
             if used[c] {
                 continue;
             }
-            let ps: Vec<usize> = (from..f)
-                .filter(|&p| elig[p].binary_search(&c).is_ok())
-                .collect();
+            let ps: Vec<usize> = (from..f).filter(|&p| elig[p].binary_search(&c).is_ok()).collect();
             if ps.is_empty() {
                 continue;
             }
@@ -934,16 +895,9 @@ pub fn reserve_seats_with_classes(
             let want = extras[&code] as usize;
             let mut filled = 0usize;
             // remaining restricted seats of this package (an uncovered package has none to fill)
-            let restricted_left: &[usize] = if primary[p] == usize::MAX {
-                &[]
-            } else {
-                seq[p].get(1..).unwrap_or(&[])
-            };
+            let restricted_left: &[usize] = if primary[p] == usize::MAX { &[] } else { seq[p].get(1..).unwrap_or(&[]) };
             for &k in restricted_left.iter().take(want) {
-                let pick = elig[p]
-                    .iter()
-                    .copied()
-                    .find(|&c| !seated.contains(&c) && ok(c, k));
+                let pick = elig[p].iter().copied().find(|&c| !seated.contains(&c) && ok(c, k));
                 let pick = pick.or_else(|| {
                     *relaxed.entry(k).or_default() += 1;
                     elig[p].iter().copied().find(|&c| !seated.contains(&c))
@@ -978,10 +932,7 @@ pub fn reserve_seats_with_classes(
         }
     }
     let plan = SeatReservationPlan {
-        seated: seated
-            .into_iter()
-            .map(|i| ranked[i].bond_id.clone())
-            .collect(),
+        seated: seated.into_iter().map(|i| ranked[i].bond_id.clone()).collect(),
         primary_matches,
         reserved_counts,
         uncovered_packages,
@@ -1087,8 +1038,7 @@ struct Frac {
     den: u128,
 }
 
-const OVERFLOW: &str =
-    "SP1 settlement arithmetic exceeds exact u128 range; schedule not representable";
+const OVERFLOW: &str = "SP1 settlement arithmetic exceeds exact u128 range; schedule not representable";
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
@@ -1114,17 +1064,11 @@ impl Frac {
             return Ok(Frac::ZERO);
         }
         let g = gcd_u128(num, den);
-        Ok(Frac {
-            num: num / g,
-            den: den / g,
-        })
+        Ok(Frac { num: num / g, den: den / g })
     }
 
     fn int(v: u64) -> Self {
-        Frac {
-            num: v as u128,
-            den: 1,
-        }
+        Frac { num: v as u128, den: 1 }
     }
 
     /// `self * n / d`, reduced before multiplying to keep intermediates small.
@@ -1288,9 +1232,7 @@ pub fn validate_ballots(
     let check = |what: &str, m: &BTreeMap<usize, u8>| -> Result<(), String> {
         for (&i, &w) in m {
             if i >= seat_count {
-                return Err(format!(
-                    "{what}: seat {i} is outside the {seat_count}-seat roster"
-                ));
+                return Err(format!("{what}: seat {i} is outside the {seat_count}-seat roster"));
             }
             if w > 2 {
                 return Err(format!("{what}: seat {i} weight {w} is not 0, 1 or 2"));
@@ -1300,10 +1242,7 @@ pub fn validate_ballots(
     };
     for b in ballots {
         if !pots.contains_key(&b.code) {
-            return Err(format!(
-                "ballot references package {} not present in accepted offer",
-                b.code.as_u8()
-            ));
+            return Err(format!("ballot references package {} not present in accepted offer", b.code.as_u8()));
         }
         if !seen.insert(b.code) {
             return Err(format!("duplicate ballot for package {}", b.code.as_u8()));
@@ -1890,10 +1829,7 @@ mod tests {
         assert_eq!(property_valuation_median(&[8, 2, 5, 6], 3), Some(5));
         assert_eq!(property_valuation_median(&[2], 2), None);
         assert_eq!(
-            assign_indivisible_recording(&[
-                PackageCode::FireAndHazards,
-                PackageCode::PersonalSecurity
-            ]),
+            assign_indivisible_recording(&[PackageCode::FireAndHazards, PackageCode::PersonalSecurity]),
             Some(PackageCode::PersonalSecurity)
         );
     }
@@ -1903,10 +1839,7 @@ mod tests {
         let m1: BTreeMap<u8, u64> = [(7, 1), (4, 1)].into();
         assert_eq!(split_by_weights(1, &m1).unwrap(), [(4, 1), (7, 0)].into());
         let m2: BTreeMap<u8, u64> = [(1, 70), (3, 20), (6, 10)].into();
-        assert_eq!(
-            split_by_weights(2, &m2).unwrap(),
-            [(1, 2), (3, 0), (6, 0)].into()
-        );
+        assert_eq!(split_by_weights(2, &m2).unwrap(), [(1, 2), (3, 0), (6, 0)].into());
         let m3: BTreeMap<u8, u64> = [(1, 3), (2, 2), (4, 7)].into();
         for total in 0..=1000 {
             let s = split_by_weights(total, &m3).unwrap();
@@ -1986,25 +1919,13 @@ mod tests {
         let single = settle_single_source(&offer, 2, &ballots).unwrap();
         assert_eq!(single.seat_total_sats, vec![50_000, 25_000]);
         assert_eq!(single.caller_unearned_total, 25_000);
-        assert_eq!(
-            single.per_package_earned[&PackageCode::FireAndHazards],
-            (0, 50_000)
-        );
-        assert_eq!(
-            single.per_package_earned[&PackageCode::AnimalRescue],
-            (0, 25_000)
-        );
+        assert_eq!(single.per_package_earned[&PackageCode::FireAndHazards], (0, 50_000));
+        assert_eq!(single.per_package_earned[&PackageCode::AnimalRescue], (0, 25_000));
 
         // Full v3 worked table with specialist layers (50k+450k Fire, 50k+150k Livestock):
         // Fire fully contained = 500,000 earned; half of animals = 100,000 earned (50k caller + 50k livestock, 100k retained).
-        assert_eq!(
-            settle_source_priority(&[50_000, 450_000], 500_000).unwrap(),
-            vec![0, 0]
-        );
-        assert_eq!(
-            settle_source_priority(&[50_000, 150_000], 100_000).unwrap(),
-            vec![0, 100_000]
-        );
+        assert_eq!(settle_source_priority(&[50_000, 450_000], 500_000).unwrap(), vec![0, 0]);
+        assert_eq!(settle_source_priority(&[50_000, 150_000], 100_000).unwrap(), vec![0, 100_000]);
     }
 
     #[test]
@@ -2063,14 +1984,8 @@ mod tests {
         assert_eq!(res.seat_reward_sats, vec![200_000, 0]);
         assert_eq!(res.seat_total_sats, vec![260_000, 60_000]);
         assert_eq!(res.caller_unearned_total, 200_000);
-        assert_eq!(
-            res.per_package_earned[&PackageCode::Medical],
-            (60_000, 200_000)
-        );
-        assert_eq!(
-            res.per_package_earned[&PackageCode::RescueAndTransport],
-            (60_000, 0)
-        );
+        assert_eq!(res.per_package_earned[&PackageCode::Medical], (60_000, 200_000));
+        assert_eq!(res.per_package_earned[&PackageCode::RescueAndTransport], (60_000, 0));
 
         // Integrated single provider delivering both services earns all 520,000 sats.
         let both_seat0 = vec![
@@ -2223,14 +2138,8 @@ mod tests {
         ];
         let plan = reserve_seats(&amb_offer, &cands).unwrap();
         // b_fire_only offers neither Security nor Medical, so only b_sec, b_both, b_med are seated.
-        assert_eq!(
-            plan.primary_matches[&PackageCode::PersonalSecurity],
-            Some("b_sec".into())
-        );
-        assert_eq!(
-            plan.primary_matches[&PackageCode::Medical],
-            Some("b_both".into())
-        );
+        assert_eq!(plan.primary_matches[&PackageCode::PersonalSecurity], Some("b_sec".into()));
+        assert_eq!(plan.primary_matches[&PackageCode::Medical], Some("b_both".into()));
         assert_eq!(plan.seated, vec!["b_sec", "b_both", "b_med"]);
         assert!(plan.uncovered_packages.is_empty());
 
@@ -2243,26 +2152,15 @@ mod tests {
 
     #[test]
     fn multi_source_burning_farm_caps_scopes_q4_and_per_source_ratios() {
-        let spk_fire =
-            "51201111111111111111111111111111111111111111111111111111111111111111".to_string();
-        let spk_live =
-            "51202222222222222222222222222222222222222222222222222222222222222222".to_string();
-        let spk_sec =
-            "51203333333333333333333333333333333333333333333333333333333333333333".to_string();
+        let spk_fire = "51201111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let spk_live = "51202222222222222222222222222222222222222222222222222222222222222222".to_string();
+        let spk_sec = "51203333333333333333333333333333333333333333333333333333333333333333".to_string();
 
         let offer = ServiceOffer {
             catalogue_version: SP1_CATALOGUE_VERSION,
             packages: vec![
-                PackageSpec {
-                    code: PackageCode::FireAndHazards,
-                    endpoint: "fire-ep".into(),
-                    split_bps: 5_000,
-                },
-                PackageSpec {
-                    code: PackageCode::AnimalRescue,
-                    endpoint: "barn-ep".into(),
-                    split_bps: 5_000,
-                },
+                PackageSpec { code: PackageCode::FireAndHazards, endpoint: "fire-ep".into(), split_bps: 5_000 },
+                PackageSpec { code: PackageCode::AnimalRescue, endpoint: "barn-ep".into(), split_bps: 5_000 },
             ],
             caller_bounty: 0,
             caller_reward: 100_000,
@@ -2311,13 +2209,8 @@ mod tests {
                 },
             ],
         };
-        offer
-            .validate()
-            .expect("valid multi-source Burning Farm offer");
-        assert!(
-            settle_single_source(&offer, 2, &[]).is_err(),
-            "single-source must refuse multi-source offer"
-        );
+        offer.validate().expect("valid multi-source Burning Farm offer");
+        assert!(settle_single_source(&offer, 2, &[]).is_err(), "single-source must refuse multi-source offer");
 
         let ballots = vec![
             PackageBallot {
@@ -2370,24 +2263,12 @@ mod tests {
         // Livestock insurer: 50k -> seat 1, 100k -> Livestock refund (never caller!)
         assert_eq!(ms.sources[2].seat_reward_sats, vec![0, 50_000]);
         assert_eq!(ms.sources[2].unearned_reward, 100_000);
-        assert_eq!(
-            ms.sources[2].refund_spk_hex.as_deref(),
-            Some(spk_live.as_str())
-        );
+        assert_eq!(ms.sources[2].refund_spk_hex.as_deref(), Some(spk_live.as_str()));
         for src in &ms.sources {
             assert_eq!(src.bounty_ratio.0.iter().sum::<u64>(), src.bounty_ratio.1);
             assert_eq!(src.reward_ratio.0.iter().sum::<u64>(), src.reward_ratio.1);
-            let draw = disputed_bucket_draw(
-                &src.reward_ratio.0,
-                src.reward_ratio.1,
-                20,
-                &"11".repeat(32),
-                "bf",
-            );
-            assert_eq!(
-                draw.iter().sum::<u32>(),
-                if src.reward_total > 0 { 20 } else { 0 }
-            );
+            let draw = disputed_bucket_draw(&src.reward_ratio.0, src.reward_ratio.1, 20, &"11".repeat(32), "bf");
+            assert_eq!(draw.iter().sum::<u32>(), if src.reward_total > 0 { 20 } else { 0 });
         }
 
         // Q4 on seat 1 (Livestock): caller 50k + Livestock 150k untouched because priority draw only draws net_earned = 0!
@@ -2398,8 +2279,7 @@ mod tests {
 
         // Pre-partitioned 300k layer: 150k/150k ok, duplicate outpoint refused, wrong role / out-of-scope refused
         let mut bad_dup = offer.clone();
-        bad_dup.insurer_layers[1].reservations[0].outpoint =
-            bad_dup.insurer_layers[0].reservations[0].outpoint.clone();
+        bad_dup.insurer_layers[1].reservations[0].outpoint = bad_dup.insurer_layers[0].reservations[0].outpoint.clone();
         assert!(bad_dup.validate().is_err());
 
         let mut bad_role = offer.clone();

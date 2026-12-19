@@ -129,17 +129,9 @@ fn main() {
     let pctl = seiz.control(seizure_leaf::POOL).serialize();
     let dp = txbuild::scriptspend_digest(&pool, 0, &prev, &pl);
     let pwit = |orc: bool, signers: &[usize]| {
-        let mut items: Vec<Vec<u8>> = vec![if orc {
-            oracle.cosign(&dp).to_vec()
-        } else {
-            vec![]
-        }];
+        let mut items: Vec<Vec<u8>> = vec![if orc { oracle.cosign(&dp).to_vec() } else { vec![] }];
         for i in (0..3).rev() {
-            items.push(if signers.contains(&i) {
-                sign_bip340(&parties[i], &dp).to_vec()
-            } else {
-                vec![]
-            });
+            items.push(if signers.contains(&i) { sign_bip340(&parties[i], &dp).to_vec() } else { vec![] });
         }
         items.push(pl.to_bytes());
         items.push(pctl.clone());
@@ -206,11 +198,7 @@ fn main() {
     ]);
     rpc.mine(LOCK);
     let late = rpc.package(&back);
-    rep.check(
-        "Fallback: pool and archivists both gone — the parties take the seizure output last",
-        late.is_ok(),
-        &reasons(&late),
-    );
+    rep.check("Fallback: pool and archivists both gone — the parties take the seizure output last", late.is_ok(), &reasons(&late));
     rpc.mine(1);
 
     println!("{} passed, {} failed", rep.0, rep.1);

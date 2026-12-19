@@ -26,10 +26,7 @@ fn main() {
         .filter(|(i, w)| {
             w.iter().all(|c| c.is_ascii_hexdigit())
                 && (*i == 0 || !text.as_bytes()[i - 1].is_ascii_hexdigit())
-                && text
-                    .as_bytes()
-                    .get(i + 64)
-                    .is_none_or(|c| !c.is_ascii_hexdigit())
+                && text.as_bytes().get(i + 64).is_none_or(|c| !c.is_ascii_hexdigit())
         })
         .map(|(_, w)| String::from_utf8(w.to_vec()).unwrap())
         .collect::<HashSet<_>>()

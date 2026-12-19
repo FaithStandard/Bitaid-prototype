@@ -9,14 +9,16 @@
 use bitaid_core::outputs::{funding_leaf, funding_with};
 use bitaid_core::scripts::KeyPolicy;
 use bitaid_core::txbuild;
+use bitaid_oracle::cosign::{sign_local, Behaviour};
+use bitaid_oracle::keygen::{self, MemberKey};
 use bitaid_node::arb::{self, Bond, Replay};
 use bitaid_node::case::{self, Alerted, Rostered};
 use bitaid_node::chain::Rpc;
 use bitaid_node::external_bond::{build_relock_tx, ExternalBondDescriptor};
 use bitaid_node::pool::ExitStore;
 use bitaid_node::relock::{
-    complete_relock_witness, prepare_relock_request, sign_forfeit_leaf_digest,
-    verify_relock_cosign, RelockChain,
+    complete_relock_witness, prepare_relock_request, sign_forfeit_leaf_digest, verify_relock_cosign,
+    RelockChain,
 };
 use bitaid_node::wire::{
     self, Act, Ballot, Class, Envelope, Msg, RelockBondDesc, Template, WithdrawKind,
@@ -25,8 +27,6 @@ use bitaid_node::withdraw::{
     build_withdrawal_psbt, build_withdrawal_tx, finalize_withdrawal_psbt, psbt_from_base64,
     psbt_to_base64, sign_psbt_with_cold_key, verify_withdrawal_cosign, withdraw_auth_digest,
 };
-use bitaid_oracle::cosign::{sign_local, Behaviour};
-use bitaid_oracle::keygen::{self, MemberKey};
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey, XOnlyPublicKey};
 use bitcoin::sighash::TapSighashType;
@@ -127,10 +127,7 @@ impl RegtestNode {
             if rpc.call("getblockcount", json!([])).is_ok() {
                 break;
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "bitcoind did not start in 20s"
-            );
+            assert!(start.elapsed() < Duration::from_secs(20), "bitcoind did not start in 20s");
             std::thread::sleep(Duration::from_millis(100));
         }
         let _ = rpc.call("createwallet", json!(["w"]));
@@ -171,7 +168,9 @@ impl RegtestNode {
         let info = wrpc
             .call("getdescriptorinfo", json!([priv_desc]))
             .expect("getdescriptorinfo");
-        let checksum = info["checksum"].as_str().expect("descriptor checksum");
+        let checksum = info["checksum"]
+            .as_str()
+            .expect("descriptor checksum");
         let checked = format!("{priv_desc}#{checksum}");
         let imp = wrpc
             .wcall(
@@ -184,11 +183,7 @@ impl RegtestNode {
                 }]]),
             )
             .expect("importdescriptors");
-        assert_eq!(
-            imp[0]["success"],
-            json!(true),
-            "importdescriptors failed: {imp}"
-        );
+        assert_eq!(imp[0]["success"], json!(true), "importdescriptors failed: {imp}");
         wrpc
     }
 }
@@ -230,17 +225,14 @@ impl FrostPool {
         stores: Option<&mut [ExitStore]>,
     ) -> Result<([u8; 64], Msg), String> {
         // 3 threshold pool members each independently verify & persist BEFORE signing.
-        let mut first_auth: Option<([u8; 32], Msg)> = None;
+        let mut first_auth: Option<( [u8; 32], Msg )> = None;
         for m in 0..3 {
             let (d, auth) = verify_withdrawal_cosign(
                 hist,
                 rpc,
                 tx,
                 &self.oracle_hex,
-                stores
-                    .as_ref()
-                    .map(|s| &s[m].relocked)
-                    .unwrap_or(&HashMap::new()),
+                stores.as_ref().map(|s| &s[m].relocked).unwrap_or(&HashMap::new()),
                 1,
             )?;
             if first_auth.is_none() {
@@ -302,11 +294,7 @@ fn test_template(refund_xpub: String) -> Template {
         endpoint_blocks: 6,
         refund_delay: 200,
         review_delay: 2,
-        review_pct: Some(if FORCE_REVIEW.with(|f| f.get()) {
-            100
-        } else {
-            0
-        }),
+        review_pct: Some(if FORCE_REVIEW.with(|f| f.get()) { 100 } else { 0 }),
         min_labor_score: 0,
         stepdown_if_unfilled: true,
         refund_xpub,
@@ -375,10 +363,7 @@ fn setup_responder_case(
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let bond_op = rt
-        .rpc
-        .fund(&bond_desc.script_pubkey().unwrap(), 1_000_000)
-        .unwrap();
+    let bond_op = rt.rpc.fund(&bond_desc.script_pubkey().unwrap(), 1_000_000).unwrap();
     let h_funded = rt.mine(1);
 
     let reg_sig = schnorr_sign(
@@ -411,13 +396,7 @@ fn setup_responder_case(
         sent_ms: 0,
     };
     let oracle_id = case::pool_id(&pool.oracle_hex, &h32(attest_kp));
-    let alerted = Alerted::check(
-        &h32(caller_kp),
-        &alert_msg,
-        |op| rt.rpc.output(op),
-        &oracle_id,
-    )
-    .unwrap();
+    let alerted = Alerted::check(&h32(caller_kp), &alert_msg, |op| rt.rpc.output(op), &oracle_id).unwrap();
 
     let resp_musig_hex = hex::encode(resp_musig_kp.public_key().serialize());
     let caller_musig_hex = hex::encode(caller_musig_kp.public_key().serialize());
@@ -552,15 +531,7 @@ fn setup_responder_case(
     };
 
     let mut history = vec![
-        env_at(
-            arch_kp,
-            h_funded,
-            Msg::Announce {
-                role: "archivist".into(),
-                key: h32(arch_kp),
-                url: "http://127.0.0.1:7481".into(),
-            },
-        ),
+        env_at(arch_kp, h_funded, Msg::Announce { role: "archivist".into(), key: h32(arch_kp), url: "http://127.0.0.1:7481".into() }),
         env_at(caller_kp, h_funded, alert_msg),
         env_at(resp_id_kp, h_funded, accept_msg),
         env_at(caller_kp, h_funded, roster_msg),
@@ -591,16 +562,12 @@ fn setup_responder_case(
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
-            disputed_items: vec![],
+        disputed_items: vec![],
         };
         let caller_ballot = Ballot {
             acts: vec![Act {
                 seat: 0,
-                class: if dispute_to_tier1 {
-                    Class::None
-                } else {
-                    Class::Documentation
-                },
+                class: if dispute_to_tier1 { Class::None } else { Class::Documentation },
                 footage: None,
             }],
             outcome_achieved: true,
@@ -608,7 +575,7 @@ fn setup_responder_case(
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![],
-            disputed_items: vec![],
+        disputed_items: vec![],
         };
         let salt_r = [0x11u8; 32];
         let salt_c = [0x22u8; 32];
@@ -616,40 +583,10 @@ fn setup_responder_case(
         let c_c = caller_ballot.commitment(&salt_c, &h32(caller_kp));
         let ch = h_inc + 1;
         let rh = ch + 1;
-        history.push(env_at(
-            resp_id_kp,
-            ch,
-            Msg::BallotCommit {
-                case_id: case_id.clone(),
-                commitment: hex::encode(c_r),
-            },
-        ));
-        history.push(env_at(
-            caller_kp,
-            ch,
-            Msg::BallotCommit {
-                case_id: case_id.clone(),
-                commitment: hex::encode(c_c),
-            },
-        ));
-        history.push(env_at(
-            caller_kp,
-            rh,
-            Msg::BallotReveal {
-                case_id: case_id.clone(),
-                ballot: caller_ballot,
-                salt: hex::encode(salt_c),
-            },
-        ));
-        history.push(env_at(
-            resp_id_kp,
-            rh,
-            Msg::BallotReveal {
-                case_id: case_id.clone(),
-                ballot: clean_ballot,
-                salt: hex::encode(salt_r),
-            },
-        ));
+        history.push(env_at(resp_id_kp, ch, Msg::BallotCommit { case_id: case_id.clone(), commitment: hex::encode(c_r) }));
+        history.push(env_at(caller_kp, ch, Msg::BallotCommit { case_id: case_id.clone(), commitment: hex::encode(c_c) }));
+        history.push(env_at(caller_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: caller_ballot, salt: hex::encode(salt_c) }));
+        history.push(env_at(resp_id_kp, rh, Msg::BallotReveal { case_id: case_id.clone(), ballot: clean_ballot, salt: hex::encode(salt_r) }));
         if !dispute_to_tier1 {
             close_height = rt.mine(tmpl.dispute_blocks + 3);
             let attest_h = close_height;
@@ -722,10 +659,7 @@ fn w01_idle_bond_psbt_with_bitcoin_core_cold_wallet() {
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let op = rt
-        .rpc
-        .fund(&desc.script_pubkey().unwrap(), 1_500_000)
-        .unwrap();
+    let op = rt.rpc.fund(&desc.script_pubkey().unwrap(), 1_500_000).unwrap();
     let h = rt.mine(1);
 
     let cold_wallet = rt.create_cold_wallet("cold_w01", &desc.public_fallback_descriptor(), &cold);
@@ -733,10 +667,7 @@ fn w01_idle_bond_psbt_with_bitcoin_core_cold_wallet() {
     let tx = build_withdrawal_tx(op, 1_500_000, dest_spk.clone(), 1_000).unwrap();
     let txid = tx.compute_txid();
 
-    let auth_sig = Some(hex::encode(schnorr_sign(
-        &s0,
-        &withdraw_auth_digest(&op, &txid),
-    )));
+    let auth_sig = Some(hex::encode(schnorr_sign(&s0, &withdraw_auth_digest(&op, &txid))));
     let hist = vec![env_at(
         &resp_id,
         h,
@@ -752,16 +683,9 @@ fn w01_idle_bond_psbt_with_bitcoin_core_cold_wallet() {
     )];
 
     let (osig, auth_msg) = pool.cosign_withdrawal(&hist, &rt.rpc, &tx, None).unwrap();
-    assert!(matches!(
-        auth_msg,
-        Msg::WithdrawalAuth {
-            kind: WithdrawKind::Bond,
-            ..
-        }
-    ));
+    assert!(matches!(auth_msg, Msg::WithdrawalAuth { kind: WithdrawKind::Bond, .. }));
 
-    let psbt =
-        build_withdrawal_psbt(WithdrawKind::Bond, &desc, op, 1_500_000, tx, Some(osig)).unwrap();
+    let psbt = build_withdrawal_psbt(WithdrawKind::Bond, &desc, op, 1_500_000, tx, Some(osig)).unwrap();
     let b64 = psbt_to_base64(&psbt);
 
     // Real Bitcoin Core descriptor wallet holding ONLY `cold`'s key signs the PSBT.
@@ -769,28 +693,16 @@ fn w01_idle_bond_psbt_with_bitcoin_core_cold_wallet() {
         .wcall("walletprocesspsbt", json!([b64, true, "DEFAULT"]))
         .expect("Bitcoin Core walletprocesspsbt");
     let signed_b64 = proc_res["psbt"].as_str().expect("processed psbt");
-    assert_eq!(
-        proc_res["complete"],
-        json!(true),
-        "Core wallet must see complete 2-of-2 leaf: {proc_res}"
-    );
+    assert_eq!(proc_res["complete"], json!(true), "Core wallet must see complete 2-of-2 leaf: {proc_res}");
 
     // Verify BOTH Bitcoin Core `finalizepsbt` AND `withdraw::finalize_withdrawal_psbt` accept it.
-    let fin_core = cold_wallet
-        .call("finalizepsbt", json!([signed_b64]))
-        .expect("Core finalizepsbt");
+    let fin_core = cold_wallet.call("finalizepsbt", json!([signed_b64])).expect("Core finalizepsbt");
     assert_eq!(fin_core["complete"], json!(true));
     let signed_psbt = psbt_from_base64(signed_b64).unwrap();
     let finalized_tx = finalize_withdrawal_psbt(&signed_psbt, WithdrawKind::Bond, &desc).unwrap();
-    assert_eq!(
-        serialize_hex(&finalized_tx),
-        fin_core["hex"].as_str().unwrap()
-    );
+    assert_eq!(serialize_hex(&finalized_tx), fin_core["hex"].as_str().unwrap());
 
-    let sent_txid = rt
-        .rpc
-        .send_raw(&finalized_tx)
-        .expect("broadcast Core-signed PSBT withdrawal");
+    let sent_txid = rt.rpc.send_raw(&finalized_tx).expect("broadcast Core-signed PSBT withdrawal");
     assert_eq!(sent_txid, txid);
     rt.mine(1);
     assert!(rt.rpc.confirmed_utxo(&op).is_none());
@@ -803,12 +715,9 @@ fn w02_bond_in_hold_refused_then_allowed_after_hold() {
     let pool = FrostPool::new_3of4();
     let (caller, resp_id, scoped, cold, attest, arch, dest) =
         (kp(10), kp(11), kp(12), kp(13), kp(14), kp(15), kp(16));
-    let mut fx = setup_responder_case(
-        &rt, &pool, 20, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, false,
-    );
+    let mut fx = setup_responder_case(&rt, &pool, 20, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, false);
 
-    let tx_early =
-        build_withdrawal_tx(fx.responder_bond_op, 1_000_000, p2tr_spk(&dest), 600).unwrap();
+    let tx_early = build_withdrawal_tx(fx.responder_bond_op, 1_000_000, p2tr_spk(&dest), 600).unwrap();
     let h_req = rt.rpc.height();
     fx.history.push(env_at(
         &resp_id,
@@ -847,26 +756,9 @@ fn w02_bond_in_hold_refused_then_allowed_after_hold() {
             cold_tx_hex: None,
         },
     ));
-    let (osig, _) = pool
-        .cosign_withdrawal(&fx.history, &rt.rpc, &tx_ok, None)
-        .unwrap();
-    let mut psbt = build_withdrawal_psbt(
-        WithdrawKind::Bond,
-        &fx.responder_desc,
-        fx.responder_bond_op,
-        1_000_000,
-        tx_ok,
-        Some(osig),
-    )
-    .unwrap();
-    sign_psbt_with_cold_key(
-        &mut psbt,
-        WithdrawKind::Bond,
-        &fx.responder_desc,
-        &cold,
-        TapSighashType::All,
-    )
-    .unwrap();
+    let (osig, _) = pool.cosign_withdrawal(&fx.history, &rt.rpc, &tx_ok, None).unwrap();
+    let mut psbt = build_withdrawal_psbt(WithdrawKind::Bond, &fx.responder_desc, fx.responder_bond_op, 1_000_000, tx_ok, Some(osig)).unwrap();
+    sign_psbt_with_cold_key(&mut psbt, WithdrawKind::Bond, &fx.responder_desc, &cold, TapSighashType::All).unwrap();
     let final_tx = finalize_withdrawal_psbt(&psbt, WithdrawKind::Bond, &fx.responder_desc).unwrap();
     rt.rpc.send_raw(&final_tx).unwrap();
     rt.mine(1);
@@ -879,9 +771,7 @@ fn w03_bond_with_open_case_refused() {
     let pool = FrostPool::new_3of4();
     let (caller, resp_id, scoped, cold, attest, arch, dest) =
         (kp(21), kp(22), kp(23), kp(24), kp(25), kp(26), kp(27));
-    let mut fx = setup_responder_case(
-        &rt, &pool, 30, &caller, &resp_id, &scoped, &cold, &attest, &arch, true, false,
-    );
+    let mut fx = setup_responder_case(&rt, &pool, 30, &caller, &resp_id, &scoped, &cold, &attest, &arch, true, false);
 
     let tx = build_withdrawal_tx(fx.responder_bond_op, 1_000_000, p2tr_spk(&dest), 500).unwrap();
     fx.history.push(env_at(
@@ -911,9 +801,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     let pool = FrostPool::new_3of4();
     let (caller, resp_id, scoped, cold, attest, arch, dest) =
         (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36), kp(37));
-    let mut fx = setup_responder_case(
-        &rt, &pool, 40, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true,
-    );
+    let mut fx = setup_responder_case(&rt, &pool, 40, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
 
     // Add a clean Tier-1 ruling (OutcomeAchieved=true, zero faults) so final_ruling() is Some
     // and FORCE_REVIEW triggers a staged Pending(1) review with zero forfeiture on resp_bond.
@@ -934,15 +822,10 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
             scoped_secret_hex: None,
             cold_origin: None,
         };
-        let reg_rec =
-            bitaid_node::ledger::register_record(&xo(&ab_kp), &xo(&ac_kp), desc.fallback_height, 0);
+        let reg_rec = bitaid_node::ledger::register_record(&xo(&ab_kp), &xo(&ac_kp), desc.fallback_height, 0);
         let b_op = rt
             .rpc
-            .fund_with_record(
-                &desc.script_pubkey().unwrap(),
-                bitaid_node::sats(arb::ENTRY_BOND),
-                &reg_rec,
-            )
+            .fund_with_record(&desc.script_pubkey().unwrap(), bitaid_node::sats(arb::ENTRY_BOND), &reg_rec)
             .unwrap();
         let h_off = rt.mine(1);
         let pspk = p2tr_spk(akp);
@@ -972,8 +855,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     let esc_spk = arb::escrow(&xo(&caller), lock, OutPoint::default(), 0, ScriptBuf::new())
         .tree(&pool.oracle_xo)
         .script_pubkey();
-    let rec =
-        bitaid_node::ledger::post_record(&fx.alerted.case_id, 1, fee as u32, &xo(&caller), lock);
+    let rec = bitaid_node::ledger::post_record(&fx.alerted.case_id, 1, fee as u32, &xo(&caller), lock);
     let post_op = rt.rpc.fund_with_record(&esc_spk, esc_amt, &rec).unwrap();
     let h_open = rt.mine(1);
     fx.history.push(env_at(
@@ -1018,11 +900,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
         ));
     }
     let clean_verdict = Ballot {
-        acts: vec![Act {
-            seat: 0,
-            class: Class::Documentation,
-            footage: None,
-        }],
+        acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
@@ -1036,26 +914,8 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     for (i, akp) in arb_kps.iter().enumerate() {
         let salt = [0x40 + i as u8; 32];
         let comm = clean_verdict.commitment(&salt, &h32(akp));
-        fx.history.push(env_at(
-            akp,
-            commit_h,
-            Msg::VerdictCommit {
-                case_id: fx.case_id.clone(),
-                tier: 1,
-                commitment: hex::encode(comm),
-                twofa_sig: None,
-            },
-        ));
-        fx.history.push(env_at(
-            akp,
-            commit_h + 1,
-            Msg::VerdictReveal {
-                case_id: fx.case_id.clone(),
-                tier: 1,
-                verdict: clean_verdict.clone(),
-                salt: hex::encode(salt),
-            },
-        ));
+        fx.history.push(env_at(akp, commit_h, Msg::VerdictCommit { case_id: fx.case_id.clone(), tier: 1, commitment: hex::encode(comm), twofa_sig: None }));
+        fx.history.push(env_at(akp, commit_h + 1, Msg::VerdictReveal { case_id: fx.case_id.clone(), tier: 1, verdict: clean_verdict.clone(), salt: hex::encode(salt) }));
         reveals_in.push(h32(akp));
         reveals_vec.push((h32(akp), clean_verdict.clone()));
     }
@@ -1063,11 +923,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     let comm_hash = arb::tier_commitment(&fx.case_id, 1, &seats, &reveals_vec);
     let tc_op = rt
         .rpc
-        .fund_with_record(
-            &tc_spk,
-            1_000,
-            &bitaid_node::ledger::tier_record(&fx.case_id, 1, &comm_hash),
-        )
+        .fund_with_record(&tc_spk, 1_000, &bitaid_node::ledger::tier_record(&fx.case_id, 1, &comm_hash))
         .unwrap();
     let h_commit = rt.mine(1);
     fx.history.push(env_at(
@@ -1087,32 +943,25 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     let h_pool = rt.rpc.height();
     for i in 0..(2 * arb::REVIEW_PANEL as u8) {
         let k = kp(0x90 + i);
-        fx.history.push(env_at(
-            &k,
-            h_pool,
-            Msg::SeatOffer {
-                case_id: "ee".repeat(32),
-                tier: 1,
-                bond: format!("{}:{}", "dd".repeat(32), i),
-                bond_scoped: h32(&k),
-                bond_cold: h32(&kp(0xb0 + i)),
-                bond_fallback: h_pool + 60_000,
-                bond_scoped_keys: vec![],
-                bond_scoped_threshold: None,
-                bond_value: bitaid_node::sats(arb::ENTRY_BOND),
-                payout_spk: p2tr_spk(&k).to_hex_string(),
-                twofa_sig: None,
-            },
-        ));
+        fx.history.push(env_at(&k, h_pool, Msg::SeatOffer {
+            case_id: "ee".repeat(32),
+            tier: 1,
+            bond: format!("{}:{}", "dd".repeat(32), i),
+            bond_scoped: h32(&k),
+            bond_cold: h32(&kp(0xb0 + i)),
+            bond_fallback: h_pool + 60_000,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
+            bond_value: bitaid_node::sats(arb::ENTRY_BOND),
+            payout_spk: p2tr_spk(&k).to_hex_string(),
+            twofa_sig: None,
+        }));
     }
     // Wait well past the 12-block hold AND draw_depth.
     rt.mine(25);
     let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
     assert!(
-        matches!(
-            rp.review_state(&fx.alerted, &rt.rpc),
-            arb::ReviewState::Pending(_)
-        ),
+        matches!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::Pending(_)),
         "case must be under active Pending review"
     );
 
@@ -1140,19 +989,9 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
 fn w05_relocked_bond_lineage_enforces_hold_and_withdraws_tip() {
     let rt = RegtestNode::start("w05");
     let pool = FrostPool::new_3of4();
-    let (caller, resp_id, s0, s1, cold, attest, arch, dest) = (
-        kp(41),
-        kp(42),
-        kp(43),
-        kp(44),
-        kp(45),
-        kp(46),
-        kp(47),
-        kp(48),
-    );
-    let mut fx = setup_responder_case(
-        &rt, &pool, 50, &caller, &resp_id, &s0, &cold, &attest, &arch, false, false,
-    );
+    let (caller, resp_id, s0, s1, cold, attest, arch, dest) =
+        (kp(41), kp(42), kp(43), kp(44), kp(45), kp(46), kp(47), kp(48));
+    let mut fx = setup_responder_case(&rt, &pool, 50, &caller, &resp_id, &s0, &cold, &attest, &arch, false, false);
 
     // Re-lock op_0 -> op_1 inside the hold!
     let new_desc = ExternalBondDescriptor {
@@ -1180,25 +1019,11 @@ fn w05_relocked_bond_lineage_enforces_hold_and_withdraws_tip() {
     .unwrap();
     let h_req = rt.mine(1);
     fx.history.push(env_at(&resp_id, h_req, relock_req));
-    let (chk_d, _) = verify_relock_cosign(
-        &fx.history,
-        &rt.rpc,
-        &relock_tx,
-        &pool.oracle_hex,
-        &HashMap::new(),
-        h_req + 100,
-    )
-    .unwrap();
+    let (chk_d, _) = verify_relock_cosign(&fx.history, &rt.rpc, &relock_tx, &pool.oracle_hex, &HashMap::new(), h_req + 100).unwrap();
     assert_eq!(chk_d, relock_digest);
     let osig_relock = pool.cosign(&relock_digest);
     let csig_relock = sign_forfeit_leaf_digest(&cold, &relock_digest);
-    complete_relock_witness(
-        &fx.responder_desc,
-        &mut relock_tx,
-        &csig_relock,
-        &osig_relock,
-    )
-    .unwrap();
+    complete_relock_witness(&fx.responder_desc, &mut relock_tx, &csig_relock, &osig_relock).unwrap();
     rt.rpc.package(&relock_tx).unwrap();
     rt.mine(1);
     let op_1 = OutPoint::new(relock_tx.compute_txid(), 0);
@@ -1218,20 +1043,15 @@ fn w05_relocked_bond_lineage_enforces_hold_and_withdraws_tip() {
             cold_tx_hex: None,
         },
     ));
-    let err_hold = pool
-        .cosign_withdrawal(&fx.history, &rt.rpc, &tx_early, None)
-        .unwrap_err();
+    let err_hold = pool.cosign_withdrawal(&fx.history, &rt.rpc, &tx_early, None).unwrap_err();
     assert!(err_hold.contains("hold"), "err: {err_hold}");
 
     // 2. Mine past hold -> withdrawing superseded op_0 is still refused; op_1 succeeds!
     while rt.rpc.height() <= fx.close_height + 12 {
         rt.mine(1);
     }
-    let tx_old =
-        build_withdrawal_tx(fx.responder_bond_op, 1_000_000, p2tr_spk(&dest), 500).unwrap();
-    assert!(pool
-        .cosign_withdrawal(&fx.history, &rt.rpc, &tx_old, None)
-        .is_err());
+    let tx_old = build_withdrawal_tx(fx.responder_bond_op, 1_000_000, p2tr_spk(&dest), 500).unwrap();
+    assert!(pool.cosign_withdrawal(&fx.history, &rt.rpc, &tx_old, None).is_err());
 
     let tx_tip = build_withdrawal_tx(op_1, 1_000_000, p2tr_spk(&dest), 600).unwrap();
     fx.history.push(env_at(
@@ -1247,26 +1067,9 @@ fn w05_relocked_bond_lineage_enforces_hold_and_withdraws_tip() {
             cold_tx_hex: None,
         },
     ));
-    let (osig_w, _) = pool
-        .cosign_withdrawal(&fx.history, &rt.rpc, &tx_tip, None)
-        .unwrap();
-    let mut psbt = build_withdrawal_psbt(
-        WithdrawKind::Bond,
-        &new_desc,
-        op_1,
-        1_000_000,
-        tx_tip,
-        Some(osig_w),
-    )
-    .unwrap();
-    sign_psbt_with_cold_key(
-        &mut psbt,
-        WithdrawKind::Bond,
-        &new_desc,
-        &cold,
-        TapSighashType::Default,
-    )
-    .unwrap();
+    let (osig_w, _) = pool.cosign_withdrawal(&fx.history, &rt.rpc, &tx_tip, None).unwrap();
+    let mut psbt = build_withdrawal_psbt(WithdrawKind::Bond, &new_desc, op_1, 1_000_000, tx_tip, Some(osig_w)).unwrap();
+    sign_psbt_with_cold_key(&mut psbt, WithdrawKind::Bond, &new_desc, &cold, TapSighashType::Default).unwrap();
     let final_tx = finalize_withdrawal_psbt(&psbt, WithdrawKind::Bond, &new_desc).unwrap();
     rt.rpc.send_raw(&final_tx).unwrap();
     rt.mine(1);
@@ -1288,18 +1091,12 @@ fn w06_withdrawal_freezes_bond_and_blocks_new_case_and_relock_allows_rbf() {
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let op = rt
-        .rpc
-        .fund(&desc.script_pubkey().unwrap(), 1_000_000)
-        .unwrap();
+    let op = rt.rpc.fund(&desc.script_pubkey().unwrap(), 1_000_000).unwrap();
     let h0 = rt.mine(1);
 
     // Authorize withdrawal #1 (user pockets PSBT without broadcasting).
     let tx1 = build_withdrawal_tx(op, 1_000_000, p2tr_spk(&dest), 500).unwrap();
-    let auth1_sig = Some(hex::encode(schnorr_sign(
-        &scoped,
-        &withdraw_auth_digest(&op, &tx1.compute_txid()),
-    )));
+    let auth1_sig = Some(hex::encode(schnorr_sign(&scoped, &withdraw_auth_digest(&op, &tx1.compute_txid()))));
     let mut hist = vec![env_at(
         &resp_id,
         h0,
@@ -1332,37 +1129,14 @@ fn w06_withdrawal_freezes_bond_and_blocks_new_case_and_relock_allows_rbf() {
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let (rtx, _, rreq) = prepare_relock_request(
-        &hist,
-        &rt.rpc,
-        &h32(&resp_id),
-        op,
-        &desc,
-        1_000_000,
-        &next_desc,
-        &s_next,
-        Some(&cold),
-        None,
-    )
-    .unwrap();
+    let (rtx, _, rreq) = prepare_relock_request(&hist, &rt.rpc, &h32(&resp_id), op, &desc, 1_000_000, &next_desc, &s_next, Some(&cold), None).unwrap();
     hist.push(env_at(&resp_id, h1, rreq));
-    let err_rl = verify_relock_cosign(
-        &hist,
-        &rt.rpc,
-        &rtx,
-        &pool.oracle_hex,
-        &HashMap::new(),
-        h1 + 100,
-    )
-    .unwrap_err();
+    let err_rl = verify_relock_cosign(&hist, &rt.rpc, &rtx, &pool.oracle_hex, &HashMap::new(), h1 + 100).unwrap_err();
     assert!(err_rl.contains("withdrawal"), "err: {err_rl}");
 
     // RBF fee-bump withdrawal tx2 on the SAME `op` STILL co-signs & confirms!
     let tx2 = build_withdrawal_tx(op, 1_000_000, p2tr_spk(&dest), 1_500).unwrap();
-    let auth2_sig = Some(hex::encode(schnorr_sign(
-        &scoped,
-        &withdraw_auth_digest(&op, &tx2.compute_txid()),
-    )));
+    let auth2_sig = Some(hex::encode(schnorr_sign(&scoped, &withdraw_auth_digest(&op, &tx2.compute_txid()))));
     hist.push(env_at(
         &resp_id,
         h1,
@@ -1377,16 +1151,8 @@ fn w06_withdrawal_freezes_bond_and_blocks_new_case_and_relock_allows_rbf() {
         },
     ));
     let (osig2, _) = pool.cosign_withdrawal(&hist, &rt.rpc, &tx2, None).unwrap();
-    let mut psbt2 =
-        build_withdrawal_psbt(WithdrawKind::Bond, &desc, op, 1_000_000, tx2, Some(osig2)).unwrap();
-    sign_psbt_with_cold_key(
-        &mut psbt2,
-        WithdrawKind::Bond,
-        &desc,
-        &cold,
-        TapSighashType::All,
-    )
-    .unwrap();
+    let mut psbt2 = build_withdrawal_psbt(WithdrawKind::Bond, &desc, op, 1_000_000, tx2, Some(osig2)).unwrap();
+    sign_psbt_with_cold_key(&mut psbt2, WithdrawKind::Bond, &desc, &cold, TapSighashType::All).unwrap();
     let fin2 = finalize_withdrawal_psbt(&psbt2, WithdrawKind::Bond, &desc).unwrap();
     rt.rpc.send_raw(&fin2).unwrap();
     rt.mine(1);
@@ -1408,18 +1174,12 @@ fn w07_stranger_cannot_grief_freeze_or_withdraw() {
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let op = rt
-        .rpc
-        .fund(&desc.script_pubkey().unwrap(), 1_000_000)
-        .unwrap();
+    let op = rt.rpc.fund(&desc.script_pubkey().unwrap(), 1_000_000).unwrap();
     let h = rt.mine(1);
 
     // Stranger tries both bogus auth_sig and no auth_sig against someone else's bond!
     let tx = build_withdrawal_tx(op, 1_000_000, p2tr_spk(&dest), 500).unwrap();
-    let bogus_sig = hex::encode(schnorr_sign(
-        &stranger,
-        &withdraw_auth_digest(&op, &tx.compute_txid()),
-    ));
+    let bogus_sig = hex::encode(schnorr_sign(&stranger, &withdraw_auth_digest(&op, &tx.compute_txid())));
     let hist = vec![env_at(
         &stranger,
         h,
@@ -1434,10 +1194,7 @@ fn w07_stranger_cannot_grief_freeze_or_withdraw() {
         },
     )];
     let chain = RelockChain::from_history(&hist, &rt.rpc, &pool.oracle_hex);
-    assert!(
-        !chain.is_frozen(&op),
-        "stranger must NEVER freeze someone else's bond"
-    );
+    assert!(!chain.is_frozen(&op), "stranger must NEVER freeze someone else's bond");
     assert!(pool.cosign_withdrawal(&hist, &rt.rpc, &tx, None).is_err());
 }
 
@@ -1456,24 +1213,13 @@ fn w08_lost_devices_cold_first_withdrawal() {
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let op = rt
-        .rpc
-        .fund(&desc.script_pubkey().unwrap(), 1_000_000)
-        .unwrap();
+    let op = rt.rpc.fund(&desc.script_pubkey().unwrap(), 1_000_000).unwrap();
     let h = rt.mine(1);
 
     // User lost phone + Home Node; cold wallet signs the PSBT FIRST (SIGHASH_ALL) with zero hot keys.
     let tx = build_withdrawal_tx(op, 1_000_000, p2tr_spk(&dest), 800).unwrap();
-    let mut psbt =
-        build_withdrawal_psbt(WithdrawKind::Bond, &desc, op, 1_000_000, tx.clone(), None).unwrap();
-    let csig_bytes = sign_psbt_with_cold_key(
-        &mut psbt,
-        WithdrawKind::Bond,
-        &desc,
-        &cold,
-        TapSighashType::All,
-    )
-    .unwrap();
+    let mut psbt = build_withdrawal_psbt(WithdrawKind::Bond, &desc, op, 1_000_000, tx.clone(), None).unwrap();
+    let csig_bytes = sign_psbt_with_cold_key(&mut psbt, WithdrawKind::Bond, &desc, &cold, TapSighashType::All).unwrap();
     let csig_full = {
         let mut v = csig_bytes.to_vec();
         v.push(TapSighashType::All as u8);
@@ -1495,8 +1241,7 @@ fn w08_lost_devices_cold_first_withdrawal() {
         },
     )];
     let (osig, _) = pool.cosign_withdrawal(&hist, &rt.rpc, &tx, None).unwrap();
-    bitaid_node::withdraw::attach_oracle_sig_to_psbt(&mut psbt, WithdrawKind::Bond, &desc, &osig)
-        .unwrap();
+    bitaid_node::withdraw::attach_oracle_sig_to_psbt(&mut psbt, WithdrawKind::Bond, &desc, &osig).unwrap();
     let finalized = finalize_withdrawal_psbt(&psbt, WithdrawKind::Bond, &desc).unwrap();
     rt.rpc.send_raw(&finalized).unwrap();
     rt.mine(1);
@@ -1518,30 +1263,17 @@ fn w09_persisted_exit_store_survives_restart() {
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let op = rt
-        .rpc
-        .fund(&desc.script_pubkey().unwrap(), 1_000_000)
-        .unwrap();
+    let op = rt.rpc.fund(&desc.script_pubkey().unwrap(), 1_000_000).unwrap();
     let h = rt.mine(1);
 
-    let dir = std::env::temp_dir().join(format!(
-        "bitaid-w09-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
+    let dir = std::env::temp_dir().join(format!("bitaid-w09-{}-{}", std::process::id(), rand::random::<u32>()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut stores: Vec<ExitStore> = (0..3)
-        .map(|i| {
-            ExitStore::open_path(dir.join(format!("m{i}.txt")).to_string_lossy().to_string())
-                .unwrap()
-        })
+        .map(|i| ExitStore::open_path(dir.join(format!("m{i}.txt")).to_string_lossy().to_string()).unwrap())
         .collect();
 
     let tx = build_withdrawal_tx(op, 1_000_000, p2tr_spk(&dest), 500).unwrap();
-    let auth_w09 = Some(hex::encode(schnorr_sign(
-        &s0,
-        &withdraw_auth_digest(&op, &tx.compute_txid()),
-    )));
+    let auth_w09 = Some(hex::encode(schnorr_sign(&s0, &withdraw_auth_digest(&op, &tx.compute_txid()))));
     let hist_w = vec![env_at(
         &resp_id,
         h,
@@ -1555,25 +1287,16 @@ fn w09_persisted_exit_store_survives_restart() {
             cold_tx_hex: None,
         },
     )];
-    pool.cosign_withdrawal(&hist_w, &rt.rpc, &tx, Some(&mut stores))
-        .unwrap();
+    pool.cosign_withdrawal(&hist_w, &rt.rpc, &tx, Some(&mut stores)).unwrap();
 
     // Simulate oracle member restart: reload ExitStore from disk!
     let mut reloaded: Vec<ExitStore> = (0..3)
-        .map(|i| {
-            ExitStore::open_path(dir.join(format!("m{i}.txt")).to_string_lossy().to_string())
-                .unwrap()
-        })
+        .map(|i| ExitStore::open_path(dir.join(format!("m{i}.txt")).to_string_lossy().to_string()).unwrap())
         .collect();
-    let rtx = build_relock_tx(
-        op,
-        1_000_000,
-        &ExternalBondDescriptor {
-            scoped_keys: vec![h32(&s1)],
-            ..desc
-        },
-    )
-    .unwrap();
+    let rtx = build_relock_tx(op, 1_000_000, &ExternalBondDescriptor {
+        scoped_keys: vec![h32(&s1)],
+        ..desc
+    }).unwrap();
     // Even if history is cleared/restarted, persisted ExitStore refuses conflicting re-lock!
     assert!(reloaded[0].record_relock(op, rtx.compute_txid()).is_err());
 
@@ -1590,24 +1313,14 @@ fn w10_caller_funding_output_withdrawal_psbt() {
 
     // 1. Idle funding output withdraws cleanly through Bitcoin Core cold wallet PSBT.
     let fb = rt.rpc.height() + 900;
-    let ft1 = funding_with(
-        &secp,
-        &xo(&wallet1),
-        &KeyPolicy::single(xo(&scoped1)),
-        &pool.oracle_xo,
-        fb,
-    );
+    let ft1 = funding_with(&secp, &xo(&wallet1), &KeyPolicy::single(xo(&scoped1)), &pool.oracle_xo, fb);
     let op_idle = rt.rpc.fund(&ft1.script_pubkey(), 300_000).unwrap();
     let h0 = rt.mine(1);
-    let (desc1, fb1) =
-        funding_withdraw_descriptor(&wallet1, &scoped1, &pool.oracle_hex, fb, 300_000);
+    let (desc1, fb1) = funding_withdraw_descriptor(&wallet1, &scoped1, &pool.oracle_hex, fb, 300_000);
     let cold_w = rt.create_cold_wallet("cold_w10", &fb1, &wallet1);
 
     let tx_idle = build_withdrawal_tx(op_idle, 300_000, p2tr_spk(&dest), 600).unwrap();
-    let auth_idle = Some(hex::encode(schnorr_sign(
-        &scoped1,
-        &withdraw_auth_digest(&op_idle, &tx_idle.compute_txid()),
-    )));
+    let auth_idle = Some(hex::encode(schnorr_sign(&scoped1, &withdraw_auth_digest(&op_idle, &tx_idle.compute_txid()))));
     let mut hist = vec![env_at(
         &caller,
         h0,
@@ -1621,31 +1334,11 @@ fn w10_caller_funding_output_withdrawal_psbt() {
             cold_tx_hex: None,
         },
     )];
-    let (osig, _) = pool
-        .cosign_withdrawal(&hist, &rt.rpc, &tx_idle, None)
-        .unwrap();
-    let psbt = build_withdrawal_psbt(
-        WithdrawKind::Funding,
-        &desc1,
-        op_idle,
-        300_000,
-        tx_idle,
-        Some(osig),
-    )
-    .unwrap();
-    let proc_res = cold_w
-        .wcall(
-            "walletprocesspsbt",
-            json!([psbt_to_base64(&psbt), true, "DEFAULT"]),
-        )
-        .unwrap();
+    let (osig, _) = pool.cosign_withdrawal(&hist, &rt.rpc, &tx_idle, None).unwrap();
+    let psbt = build_withdrawal_psbt(WithdrawKind::Funding, &desc1, op_idle, 300_000, tx_idle, Some(osig)).unwrap();
+    let proc_res = cold_w.wcall("walletprocesspsbt", json!([psbt_to_base64(&psbt), true, "DEFAULT"])).unwrap();
     assert_eq!(proc_res["complete"], json!(true));
-    let fin_tx = finalize_withdrawal_psbt(
-        &psbt_from_base64(proc_res["psbt"].as_str().unwrap()).unwrap(),
-        WithdrawKind::Funding,
-        &desc1,
-    )
-    .unwrap();
+    let fin_tx = finalize_withdrawal_psbt(&psbt_from_base64(proc_res["psbt"].as_str().unwrap()).unwrap(), WithdrawKind::Funding, &desc1).unwrap();
     rt.rpc.send_raw(&fin_tx).unwrap();
     rt.mine(1);
     assert_eq!(rt.rpc.received(&p2tr_spk(&dest)), 299_400);
@@ -1654,20 +1347,11 @@ fn w10_caller_funding_output_withdrawal_psbt() {
     let refund_xpub = "tpubDD4AsydV6ErjAwETbT1vEtBQbCQDM3oAKikVn4vuWpd6s2rEtgnkdGprCqZSyvmPjYmHproGS9vNnPp3b1jhz1GqmypNFYQ3xqRfa3rUP24".to_string();
     let tmpl = test_template(refund_xpub);
     let f2_val: u64 = tmpl.pots.iter().sum();
-    let ft2 = funding_with(
-        &secp,
-        &xo(&wallet2),
-        &KeyPolicy::single(xo(&scoped2)),
-        &pool.oracle_xo,
-        fb,
-    );
+    let ft2 = funding_with(&secp, &xo(&wallet2), &KeyPolicy::single(xo(&scoped2)), &pool.oracle_xo, fb);
     let op_alert = rt.rpc.fund(&ft2.script_pubkey(), f2_val).unwrap();
     let h1 = rt.mine(1);
     let (desc2, _) = funding_withdraw_descriptor(&wallet2, &scoped2, &pool.oracle_hex, fb, f2_val);
-    let reg_sig = schnorr_sign(
-        &wallet2,
-        &case::registration_digest(&h32(&scoped2), &tmpl, &op_alert.to_string()),
-    );
+    let reg_sig = schnorr_sign(&wallet2, &case::registration_digest(&h32(&scoped2), &tmpl, &op_alert.to_string()));
     let reg_bytes = wire::sign(
         &caller,
         h1,
@@ -1711,13 +1395,8 @@ fn w10_caller_funding_output_withdrawal_psbt() {
             cold_tx_hex: None,
         },
     ));
-    let err = pool
-        .cosign_withdrawal(&hist, &rt.rpc, &tx_alerted, None)
-        .unwrap_err();
-    assert!(
-        err.contains("alert"),
-        "refusal mentions active alert: {err}"
-    );
+    let err = pool.cosign_withdrawal(&hist, &rt.rpc, &tx_alerted, None).unwrap_err();
+    assert!(err.contains("alert"), "refusal mentions active alert: {err}");
 
     // And op_idle, once authorized by WithdrawalRequest in hist, is frozen against new alerts!
     let chain = RelockChain::from_history(&hist, &rt.rpc, &pool.oracle_hex);

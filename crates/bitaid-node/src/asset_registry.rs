@@ -14,10 +14,10 @@ use crate::light_client::HeaderStore;
 use crate::wire;
 use bitaid_core::registry::ots;
 use bitaid_core::registry::{
-    baar_payload, batch_path, batch_root, check_file, file_commitment, header_hash,
-    header_merkle_root, leaf, prior_credit, root_from_path, sign_record, split_fields, tag_hash,
-    verify_direct, verify_record, Acquisition, Attachment, BatchPath, DirectProof, Fields,
-    LeafKind, Manifest, MarkType, RecordType,
+    baar_payload, batch_path, batch_root, check_file, file_commitment, header_hash, header_merkle_root,
+    leaf, prior_credit, root_from_path, sign_record, split_fields, tag_hash, verify_direct,
+    verify_record, Acquisition, Attachment, BatchPath, DirectProof, Fields, LeafKind, Manifest,
+    MarkType, RecordType,
 };
 use bitcoin::secp256k1::{Keypair, Parity, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -95,13 +95,7 @@ fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> [u
     hkdf_extract(salt, &labeled)
 }
 
-fn labeled_expand(
-    suite_id: &[u8],
-    prk: &[u8; 32],
-    label: &[u8],
-    info: &[u8],
-    len: usize,
-) -> Vec<u8> {
+fn labeled_expand(suite_id: &[u8], prk: &[u8; 32], label: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut labeled = Vec::with_capacity(2 + 7 + suite_id.len() + label.len() + info.len());
     labeled.extend_from_slice(&(len as u16).to_be_bytes());
     labeled.extend_from_slice(b"HPKE-v1");
@@ -156,15 +150,9 @@ fn hpke_key_nonce(shared_secret: &[u8], info: &[u8]) -> ([u8; 32], [u8; 12]) {
     let key: [u8; 32] = labeled_expand(HPKE_SUITE_BASE_CHACHA, &secret, b"key", &ks_context, 32)
         .try_into()
         .unwrap();
-    let nonce: [u8; 12] = labeled_expand(
-        HPKE_SUITE_BASE_CHACHA,
-        &secret,
-        b"base_nonce",
-        &ks_context,
-        12,
-    )
-    .try_into()
-    .unwrap();
+    let nonce: [u8; 12] = labeled_expand(HPKE_SUITE_BASE_CHACHA, &secret, b"base_nonce", &ks_context, 12)
+        .try_into()
+        .unwrap();
     (key, nonce)
 }
 
@@ -173,13 +161,7 @@ fn kem_derive_secret(dh: &[u8; 32], enc: &[u8; 33], pk_r_ser: &[u8; 33]) -> Vec<
     kem_ctx.extend_from_slice(enc);
     kem_ctx.extend_from_slice(pk_r_ser);
     let eae_prk = labeled_extract(KEM_SUITE_SECP256K1, b"", b"eae_prk", dh);
-    labeled_expand(
-        KEM_SUITE_SECP256K1,
-        &eae_prk,
-        b"shared_secret",
-        &kem_ctx,
-        32,
-    )
+    labeled_expand(KEM_SUITE_SECP256K1, &eae_prk, b"shared_secret", &kem_ctx, 32)
 }
 
 /// Seals `plaintext` to `recipient_pk` under RFC 9180 HPKE Base Mode with associated data `aad`.
@@ -197,13 +179,7 @@ pub fn hpke_seal(
     let shared_secret = kem_derive_secret(&dh, &enc, &pk_r_ser);
     let (key, nonce) = hpke_key_nonce(&shared_secret, info);
     let ct = ChaCha20Poly1305::new(&key.into())
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad })
         .map_err(|_| "hpke encrypt failed".to_string())?;
     Ok(HpkeCiphertext {
         enc: enc.to_vec(),
@@ -313,10 +289,7 @@ fn file_aad(file_id: &[u8], commitment: &[u8; 32]) -> Vec<u8> {
 /// - owner selfie (`owner-selfie`) is required,
 /// - `MarkType::Serial` requires `serial-photo`,
 /// - `MarkType::DistinguishingMarks` requires at least 2 distinguishing-mark photographs.
-pub fn validate_non_draft(
-    mark: MarkType,
-    attachments: &[AssetAttachmentInput],
-) -> Result<(), String> {
+pub fn validate_non_draft(mark: MarkType, attachments: &[AssetAttachmentInput]) -> Result<(), String> {
     let has_selfie = attachments
         .iter()
         .any(|a| a.role == "owner-selfie" && !a.plaintext.is_empty());
@@ -370,8 +343,7 @@ pub fn create_item(
     for a in attachments {
         let file_salt: [u8; 32] = rand::random();
         let file_key: [u8; 32] = rand::random();
-        let commitment =
-            file_commitment(&a.file_id, &a.role, &file_salt, &sha256_bytes(&a.plaintext));
+        let commitment = file_commitment(&a.file_id, &a.role, &file_salt, &sha256_bytes(&a.plaintext));
         let ct = wire::encrypt(&file_key, &file_aad(&a.file_id, &commitment), &a.plaintext);
         let blob_hash = store.put(ct);
         manifest_atts.push(Attachment {
@@ -479,9 +451,7 @@ pub fn export_recovery_bundle(
 ) -> Result<Vec<u8>, String> {
     let mut plains = BTreeMap::new();
     for f in &asset.files {
-        let ct = store
-            .get(&f.blob_hash)
-            .ok_or("missing ciphertext for export")?;
+        let ct = store.get(&f.blob_hash).ok_or("missing ciphertext for export")?;
         let pt = wire::decrypt(&f.file_key, &file_aad(&f.file_id, &f.commitment), ct)
             .ok_or("corrupt attachment ciphertext")?;
         plains.insert(f.file_id.clone(), pt);
@@ -492,11 +462,7 @@ pub fn export_recovery_bundle(
     };
     let mut raw = Vec::new();
     ciborium::into_writer(&bundle, &mut raw).map_err(|e| e.to_string())?;
-    Ok(wire::encrypt(
-        recovery_key,
-        b"bitaid-asset-recovery-v1",
-        &raw,
-    ))
+    Ok(wire::encrypt(recovery_key, b"bitaid-asset-recovery-v1", &raw))
 }
 
 pub fn import_recovery_bundle(
@@ -703,12 +669,7 @@ impl ItemGrant {
             .u8(self.recipient_role as u8)
             .u32(self.issue_height)
             .u32(self.expiry_height)
-            .bytes(
-                self.delegation_digest
-                    .as_ref()
-                    .map(|d| d.as_slice())
-                    .unwrap_or(&[]),
-            )
+            .bytes(self.delegation_digest.as_ref().map(|d| d.as_slice()).unwrap_or(&[]))
             .u32(files.len() as u32);
         for id in &files {
             f = f.bytes(id);
@@ -1095,9 +1056,7 @@ impl OtsTorClient {
     pub fn new(socks_addr: impl Into<String>, calendars: Vec<String>) -> Result<Self, String> {
         let socks = socks_addr.into().trim().to_string();
         if socks.is_empty() || !socks.contains(':') {
-            return Err(
-                "Tor SOCKS5 proxy address is required for OTS (no clearnet fallback)".into(),
-            );
+            return Err("Tor SOCKS5 proxy address is required for OTS (no clearnet fallback)".into());
         }
         let mut cals = Vec::with_capacity(calendars.len());
         for c in calendars {
@@ -1135,10 +1094,7 @@ impl OtsTorClient {
 
     fn read_capped(resp: ureq::Response) -> Result<Vec<u8>, String> {
         if resp.status() != 200 {
-            return Err(format!(
-                "OTS calendar answered HTTP {} (redirects are not followed)",
-                resp.status()
-            ));
+            return Err(format!("OTS calendar answered HTTP {} (redirects are not followed)", resp.status()));
         }
         let mut buf = Vec::with_capacity(1024);
         resp.into_reader()
@@ -1167,9 +1123,9 @@ impl OtsTorClient {
                 .set("Accept", "application/vnd.opentimestamps.v1")
                 .send_bytes(&blinded);
             match res {
-                Ok(resp) => match Self::read_capped(resp).and_then(|raw| {
-                    ots::parse_fragment(&blinded, &raw).map_err(|e| format!("{e:?}"))
-                }) {
+                Ok(resp) => match Self::read_capped(resp)
+                    .and_then(|raw| ots::parse_fragment(&blinded, &raw).map_err(|e| format!("{e:?}")))
+                {
                     Ok(ts) => branches.push((nonce, ts)),
                     Err(e) => errs.push(format!("{cal}: {e}")),
                 },
@@ -1177,10 +1133,7 @@ impl OtsTorClient {
             }
         }
         if branches.is_empty() {
-            return Err(format!(
-                "all OTS calendar submissions failed: {}",
-                errs.join("; ")
-            ));
+            return Err(format!("all OTS calendar submissions failed: {}", errs.join("; ")));
         }
         ots::build_blinded_proof(baar_payload, &branches).map_err(|e| format!("{e:?}"))
     }
@@ -1312,9 +1265,7 @@ pub fn verify_record_proofs_with_report(
                     Err(bitaid_core::registry::RegistryError::HeaderUnavailable(h)) => {
                         unverifiable.push(h);
                     }
-                    Err(e) => {
-                        rejected_routes.push(format!("route {idx} direct proof rejected: {e:?}"))
-                    }
+                    Err(e) => rejected_routes.push(format!("route {idx} direct proof rejected: {e:?}")),
                 }
             }
             ProofRoute::Ots(bytes) => {
@@ -1328,9 +1279,7 @@ pub fn verify_record_proofs_with_report(
                         }
                         unverifiable.extend(unv);
                     }
-                    Err(e) => {
-                        rejected_routes.push(format!("route {idx} OTS proof rejected: {e:?}"))
-                    }
+                    Err(e) => rejected_routes.push(format!("route {idx} OTS proof rejected: {e:?}")),
                 }
             }
         }
@@ -1342,9 +1291,7 @@ pub fn verify_record_proofs_with_report(
         let tip = headers.tip_height();
         let confs = tip.saturating_sub(inc_h).saturating_add(1);
         let status = if tip < inc_h {
-            PriorEvidenceStatus::Unverifiable {
-                heights: vec![inc_h],
-            }
+            PriorEvidenceStatus::Unverifiable { heights: vec![inc_h] }
         } else if let Some(start_h) = incident_start_height {
             if inc_h >= start_h {
                 PriorEvidenceStatus::PostIncidentNoCredit {

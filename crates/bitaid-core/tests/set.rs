@@ -74,9 +74,7 @@ fn full_set_six_signers() {
     // attesting Bounty's protected distribution route completes payout to parties.protected
     let bm = set.message(Pot::Bounty, "protected distribution").unwrap();
     let bs = oracle.attest(&event_id(&case, Pot::Bounty), &bm).unwrap();
-    let btx = set
-        .complete(Pot::Bounty, "protected distribution", bs)
-        .unwrap();
+    let btx = set.complete(Pot::Bounty, "protected distribution", bs).unwrap();
     assert_eq!(btx.output[0].script_pubkey, spk(99));
     assert_eq!(btx.output[0].value.to_sat(), 300_000);
     // a second, different attestation under the same nonce is refused by the oracle
@@ -199,11 +197,6 @@ fn messages_bound_to_the_set() {
     assert_ne!(a.bound, b.bound);
     for p in &a.payouts {
         let m = a.message(p.ending.pot, &p.ending.label).unwrap();
-        assert_ne!(
-            Some(m),
-            b.message(p.ending.pot, &p.ending.label),
-            "{}",
-            p.ending.label
-        );
+        assert_ne!(Some(m), b.message(p.ending.pot, &p.ending.label), "{}", p.ending.label);
     }
 }

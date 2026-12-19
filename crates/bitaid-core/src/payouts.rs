@@ -61,12 +61,7 @@ fn by_weights(value: u64, weights: &[u32], to: &[ScriptBuf]) -> Vec<(u64, Script
 ///
 /// Uses `u128` intermediates to avoid overflow, awards largest-remainder leftover sats in canonical
 /// seat order, merges sub-`DUST` shares into the largest recipient, and preserves `sum == value`.
-pub fn exact_outputs(
-    value: u64,
-    nums: &[u64],
-    _den: u64,
-    to: &[ScriptBuf],
-) -> Vec<(u64, ScriptBuf)> {
+pub fn exact_outputs(value: u64, nums: &[u64], _den: u64, to: &[ScriptBuf]) -> Vec<(u64, ScriptBuf)> {
     if value == 0 || to.is_empty() {
         return vec![];
     }
@@ -89,12 +84,7 @@ pub fn exact_outputs(
     let paid: u64 = shares.iter().map(|s| s.0).sum();
     let mut rem = value - paid;
     let mut rem_order: Vec<usize> = (0..shares.len()).collect();
-    rem_order.sort_by(|&a, &b| {
-        shares[b]
-            .1
-            .cmp(&shares[a].1)
-            .then(shares[a].2.cmp(&shares[b].2))
-    });
+    rem_order.sort_by(|&a, &b| shares[b].1.cmp(&shares[a].1).then(shares[a].2.cmp(&shares[b].2)));
     for idx in rem_order {
         if rem == 0 {
             break;
@@ -103,12 +93,7 @@ pub fn exact_outputs(
         rem -= 1;
     }
     let big = (0..shares.len())
-        .max_by(|&a, &b| {
-            shares[a]
-                .0
-                .cmp(&shares[b].0)
-                .then(shares[b].2.cmp(&shares[a].2))
-        })
+        .max_by(|&a, &b| shares[a].0.cmp(&shares[b].0).then(shares[b].2.cmp(&shares[a].2)))
         .unwrap();
     let big_id = shares[big].2;
     let dust: u64 = shares
@@ -176,11 +161,7 @@ pub fn outputs(ending: &Ending, value: u64, p: &Parties) -> Vec<(u64, ScriptBuf)
             } else if paid < DUST {
                 paid = 0;
             }
-            let mut o = if paid > 0 {
-                by_weights(paid, v, &p.responders)
-            } else {
-                vec![]
-            };
+            let mut o = if paid > 0 { by_weights(paid, v, &p.responders) } else { vec![] };
             if value - paid > 0 {
                 o.push((value - paid, p.caller.clone()));
             }
@@ -228,11 +209,7 @@ mod tests {
         assert_eq!(outs[2].0, 33_333);
         assert_eq!(outs.iter().map(|x| x.0).sum::<u64>(), 100_000);
         // Combining two pots merges identical destinations without losing a sat.
-        let m = merge_outputs(vec![
-            (33_334, to[0].clone()),
-            (50_000, to[0].clone()),
-            (200, to[1].clone()),
-        ]);
+        let m = merge_outputs(vec![(33_334, to[0].clone()), (50_000, to[0].clone()), (200, to[1].clone())]);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0], (83_534, to[0].clone()));
     }

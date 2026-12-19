@@ -113,7 +113,11 @@ impl ElectrumFallback {
         for offset in 0..n {
             let idx = (st.next_idx + offset) % n;
             let cand = &self.servers[idx];
-            if st.backoff.get(cand).is_some_and(|(_, until)| now < *until) {
+            if st
+                .backoff
+                .get(cand)
+                .is_some_and(|(_, until)| now < *until)
+            {
                 continue;
             }
             st.next_idx = (idx + 1) % n;
@@ -131,7 +135,7 @@ impl ElectrumFallback {
             .unwrap_or(1);
         let secs = (ELECTRUM_BASE_BACKOFF_SECS
             .saturating_mul(1u64 << (fails.saturating_sub(1).min(6))))
-        .min(ELECTRUM_MAX_BACKOFF_SECS);
+            .min(ELECTRUM_MAX_BACKOFF_SECS);
         st.backoff
             .insert(server.to_string(), (fails, now + Duration::from_secs(secs)));
     }
@@ -157,9 +161,9 @@ impl ElectrumFallback {
             .ok_or_else(|| "BITAID_SOCKS not set; refusing non-Tor Electrum fetch".to_string())?;
         let now = Instant::now();
         self.try_consume_budget(now)?;
-        let server = self.pick_server(now).ok_or_else(|| {
-            "no eligible Tor Electrum servers (none configured or all in backoff)".to_string()
-        })?;
+        let server = self
+            .pick_server(now)
+            .ok_or_else(|| "no eligible Tor Electrum servers (none configured or all in backoff)".to_string())?;
 
         let res = (|| -> Result<ElectrumProof, String> {
             let mut stream = socks5_connect(socks, &server)?;
@@ -189,15 +193,7 @@ impl ElectrumFallback {
                 .as_u64()
                 .ok_or("Electrum get_merkle missing 'pos'")? as u32;
 
-            verify_electrum_proof(
-                txid,
-                height,
-                n_tx,
-                &raw_tx_hex,
-                &branch_hex,
-                pos,
-                raw_header,
-            )
+            verify_electrum_proof(txid, height, n_tx, &raw_tx_hex, &branch_hex, pos, raw_header)
         })();
 
         match &res {
@@ -377,16 +373,7 @@ fn build_pmt_from_branch(
         }
     }
 
-    traverse(
-        depth,
-        0,
-        pos,
-        n_tx,
-        txid_internal,
-        branch,
-        &mut flags,
-        &mut hashes,
-    );
+    traverse(depth, 0, pos, n_tx, txid_internal, branch, &mut flags, &mut hashes);
 
     // Pack flags LSB-first into bytes as required by BIP37 / Bitcoin consensus.
     let flag_bytes_len = flags.len().div_ceil(8);
@@ -457,8 +444,8 @@ fn socks5_connect(socks_addr: &str, target: &str) -> Result<TcpStream, String> {
         return Err("hostname too long for SOCKS5".into());
     }
 
-    let mut stream =
-        TcpStream::connect(socks_addr).map_err(|e| format!("connect SOCKS5 {socks_addr}: {e}"))?;
+    let mut stream = TcpStream::connect(socks_addr)
+        .map_err(|e| format!("connect SOCKS5 {socks_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(ELECTRUM_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ELECTRUM_IO_TIMEOUT));
 
@@ -523,9 +510,7 @@ mod tests {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::Version;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness,
-    };
+    use bitcoin::{Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
 
     fn make_tx(tag: u32) -> Transaction {
         Transaction {

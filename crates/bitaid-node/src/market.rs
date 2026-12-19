@@ -37,22 +37,12 @@ pub struct Bid {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// fell below the fee: a top-up within the grace window keeps it active
-    Graced {
-        case: String,
-        until: u32,
-    },
-    PricedOut {
-        case: String,
-    },
+    Graced { case: String, until: u32 },
+    PricedOut { case: String },
     /// the fee came down to a standing bid: seated at `fee`, the rest of the posting returned
-    Promoted {
-        case: String,
-        fee: u64,
-    },
+    Promoted { case: String, fee: u64 },
     /// its bid never met the fee before its last hearing: the case ends by refund
-    Expired {
-        case: String,
-    },
+    Expired { case: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,14 +173,12 @@ impl Market {
 
     fn step(&mut self, t: u64) {
         let b = self.backlog();
-        let x = (((b as i128 - t as i128) * PPM as i128) / t as i128)
-            .clamp(-PPM as i128, PPM as i128) as i64;
+        let x = (((b as i128 - t as i128) * PPM as i128) / t as i128).clamp(-PPM as i128, PPM as i128) as i64;
         self.over_steps = if b > t { self.over_steps + 1 } else { 0 };
         let mut step = STEP_PPM * x / PPM;
         if step > 0 {
             // each further week of unbroken congestion halves the rise
-            let halvings =
-                (self.over_steps.saturating_sub(1) / (WEEK_BLOCKS / STEP_BLOCKS)).min(30);
+            let halvings = (self.over_steps.saturating_sub(1) / (WEEK_BLOCKS / STEP_BLOCKS)).min(30);
             step >>= halvings;
         }
         let f = self.fee as i128;
@@ -221,10 +209,7 @@ impl Market {
                 match *since {
                     None => {
                         *since = Some(h);
-                        out.push(Event::Graced {
-                            case: b.case.clone(),
-                            until: h + GRACE_BLOCKS,
-                        });
+                        out.push(Event::Graced { case: b.case.clone(), until: h + GRACE_BLOCKS });
                     }
                     Some(s) if h >= s + GRACE_BLOCKS => moved.push(b.case.clone()),
                     _ => {}
@@ -256,10 +241,7 @@ impl Market {
         });
         while self.standby.first().is_some_and(|b| b.fee >= self.fee) {
             let b = self.standby.remove(0);
-            out.push(Event::Promoted {
-                case: b.case.clone(),
-                fee: self.fee,
-            });
+            out.push(Event::Promoted { case: b.case.clone(), fee: self.fee });
             self.since.entry(b.case.clone()).or_insert(h);
             self.active.push((b, None));
         }
@@ -271,13 +253,7 @@ mod tests {
     use super::*;
 
     fn bid(c: usize, fee: u64, h: u32) -> Bid {
-        Bid {
-            case: format!("c{c}"),
-            fee,
-            weight: 1,
-            posted_at: h,
-            last_hearing: h + 20_000,
-        }
+        Bid { case: format!("c{c}"), fee, weight: 1, posted_at: h, last_hearing: h + 20_000 }
     }
 
     #[test]
@@ -338,19 +314,11 @@ mod tests {
         assert!(matches!(&ev[0], Event::Graced { .. }));
         assert!(m.is_active("c1"));
         let ev = m.advance(18 * 3, 1);
-        assert!(
-            ev.contains(&Event::PricedOut { case: "c1".into() }),
-            "{ev:?}"
-        );
+        assert!(ev.contains(&Event::PricedOut { case: "c1".into() }), "{ev:?}");
         assert!(m.is_standby("c1"));
         // nothing active: the fee falls to the standing bid, which is then seated
         let ev = m.advance(18 * 30, 1);
-        assert!(
-            ev.iter().any(
-                |e| matches!(e, Event::Promoted { case, fee } if case == "c1" && *fee <= 10_000)
-            ),
-            "{ev:?}"
-        );
+        assert!(ev.iter().any(|e| matches!(e, Event::Promoted { case, fee } if case == "c1" && *fee <= 10_000)), "{ev:?}");
         assert!(m.is_active("c1"));
     }
 
@@ -362,50 +330,17 @@ mod tests {
         m.advance(18, 1);
         assert_eq!(m.top_up("c1", 13_000), Some(Placement::Active));
         let ev = m.advance(18 * 4, 1);
-        assert!(
-            !ev.iter().any(|e| matches!(e, Event::PricedOut { .. })),
-            "{ev:?}"
-        );
+        assert!(!ev.iter().any(|e| matches!(e, Event::PricedOut { .. })), "{ev:?}");
     }
 
     #[test]
     fn standby_order_is_bid_then_legitimacy_then_age_and_bids_expire() {
         let mut m = Market::new(10_000, 0);
-        m.post(Bid {
-            case: "low".into(),
-            fee: 5_000,
-            weight: 9,
-            posted_at: 0,
-            last_hearing: 50_000,
-        });
-        m.post(Bid {
-            case: "old".into(),
-            fee: 8_000,
-            weight: 1,
-            posted_at: 0,
-            last_hearing: 50_000,
-        });
-        m.post(Bid {
-            case: "new".into(),
-            fee: 8_000,
-            weight: 1,
-            posted_at: 5,
-            last_hearing: 50_000,
-        });
-        m.post(Bid {
-            case: "legit".into(),
-            fee: 8_000,
-            weight: 3,
-            posted_at: 9,
-            last_hearing: 50_000,
-        });
-        m.post(Bid {
-            case: "late".into(),
-            fee: 1,
-            weight: 1,
-            posted_at: 0,
-            last_hearing: 100,
-        });
+        m.post(Bid { case: "low".into(), fee: 5_000, weight: 9, posted_at: 0, last_hearing: 50_000 });
+        m.post(Bid { case: "old".into(), fee: 8_000, weight: 1, posted_at: 0, last_hearing: 50_000 });
+        m.post(Bid { case: "new".into(), fee: 8_000, weight: 1, posted_at: 5, last_hearing: 50_000 });
+        m.post(Bid { case: "legit".into(), fee: 8_000, weight: 3, posted_at: 9, last_hearing: 50_000 });
+        m.post(Bid { case: "late".into(), fee: 1, weight: 1, posted_at: 0, last_hearing: 100 });
         assert_eq!(m.backlog(), 0, "standing bids add nothing to demand");
         let ev = m.advance(18 * 40, 1);
         let order: Vec<&str> = ev
@@ -416,9 +351,7 @@ mod tests {
             })
             .collect();
         assert_eq!(&order[..3], &["legit", "old", "new"]);
-        assert!(ev.contains(&Event::Expired {
-            case: "late".into()
-        }));
+        assert!(ev.contains(&Event::Expired { case: "late".into() }));
     }
 
     #[test]
@@ -427,13 +360,7 @@ mod tests {
             let mut m = Market::new(7_777, 3);
             let mut all = vec![];
             for i in 0..300u32 {
-                m.post(Bid {
-                    case: format!("c{i}"),
-                    fee: 7_000 + (i as u64 * 37) % 3_000,
-                    weight: 1 + (i as u64 % 3),
-                    posted_at: i * 9,
-                    last_hearing: i * 9 + 3_000,
-                });
+                m.post(Bid { case: format!("c{i}"), fee: 7_000 + (i as u64 * 37) % 3_000, weight: 1 + (i as u64 % 3), posted_at: i * 9, last_hearing: i * 9 + 3_000 });
                 all.extend(m.advance(i * 9, 20));
                 if i % 3 == 0 {
                     m.clear(&format!("c{}", i / 2));

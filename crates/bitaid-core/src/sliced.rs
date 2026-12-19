@@ -301,8 +301,9 @@ mod tests {
 
     #[test]
     fn sliced_pot_fanout_and_adaptor_payout_verify() {
-        let spk =
-            |b: u8| ScriptBuf::from_bytes(vec![0x51, 0x20].into_iter().chain([b; 32]).collect());
+        let spk = |b: u8| {
+            ScriptBuf::from_bytes(vec![0x51, 0x20].into_iter().chain([b; 32]).collect())
+        };
         let secrets = [random_scalar(), random_scalar(), random_scalar()];
         let signers: Vec<Point> = secrets.iter().map(|s| *s * G).collect();
         let ctx = musig::taproot_ctx(&signers);
@@ -333,20 +334,14 @@ mod tests {
         set.sign_locally(&secrets, 1_000_000);
 
         let att0 = oracle
-            .attest(
-                "s0",
-                &slice_outcome_msg(&set.bound, 0, Pot::Reward, 0, Some((0, false))),
-            )
+            .attest("s0", &slice_outcome_msg(&set.bound, 0, Pot::Reward, 0, Some((0, false))))
             .unwrap();
         let tx0 = set.finalize_slice(0, Some((0, false)), att0).unwrap();
         assert_eq!(tx0.input[0].previous_output.vout, 0);
         assert_eq!(tx0.output[0].value.to_sat(), 100_000);
 
         let att1 = oracle
-            .attest(
-                "s1",
-                &slice_outcome_msg(&set.bound, 0, Pot::Reward, 1, Some((1, true))),
-            )
+            .attest("s1", &slice_outcome_msg(&set.bound, 0, Pot::Reward, 1, Some((1, true))))
             .unwrap();
         let tx1 = set.finalize_slice(1, Some((1, true)), att1).unwrap();
         assert_eq!(tx1.input[0].previous_output.vout, 1);

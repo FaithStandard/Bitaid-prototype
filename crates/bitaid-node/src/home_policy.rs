@@ -140,9 +140,7 @@ impl PolicyTracker {
             return CoSignDecision::Refused("manual approval mode enabled".to_string());
         }
         if policy.require_log_match && !req.has_log_match {
-            return CoSignDecision::Refused(
-                "case not verified in Home Node chain/gossip log".to_string(),
-            );
+            return CoSignDecision::Refused("case not verified in Home Node chain/gossip log".to_string());
         }
         if !in_active_hours(req.minute_of_day, &policy.hours_start, &policy.hours_end) {
             return CoSignDecision::Refused(format!(
@@ -162,11 +160,7 @@ impl PolicyTracker {
                         d_km, policy.area_radius_km
                     ));
                 }
-                _ => {
-                    return CoSignDecision::Refused(
-                        "no distance to check against the area limit".into(),
-                    )
-                }
+                _ => return CoSignDecision::Refused("no distance to check against the area limit".into()),
             }
         }
 
@@ -181,9 +175,7 @@ impl PolicyTracker {
                     ));
                 }
                 let used_24h = self.rolling_24h_noshow_sats(req.now_secs);
-                if !already_open
-                    && used_24h.saturating_add(req.noshow_sats) > policy.max_24h_noshow_sats
-                {
+                if !already_open && used_24h.saturating_add(req.noshow_sats) > policy.max_24h_noshow_sats {
                     return CoSignDecision::Refused(format!(
                         "24h no-show exposure cap exceeded ({} + {} > {} sats)",
                         used_24h, req.noshow_sats, policy.max_24h_noshow_sats
@@ -282,10 +274,7 @@ mod tests {
             ..Default::default()
         };
         let mut tr = PolicyTracker::new();
-        assert_eq!(
-            tr.evaluate(&pol, &base_req("case-1")),
-            CoSignDecision::Approved
-        );
+        assert_eq!(tr.evaluate(&pol, &base_req("case-1")), CoSignDecision::Approved);
         // Second concurrent case blocked by max_open_cases
         let d2 = tr.evaluate(&pol, &base_req("case-2"));
         assert!(matches!(d2, CoSignDecision::Refused(ref r) if r.contains("max_open_cases")));
@@ -312,19 +301,12 @@ mod tests {
         let mut tr = PolicyTracker::new();
         let mut far = base_req("case-far");
         far.distance_km = Some(12.4);
-        assert!(
-            matches!(tr.evaluate(&pol, &far), CoSignDecision::Refused(ref r) if r.contains("area limit"))
-        );
+        assert!(matches!(tr.evaluate(&pol, &far), CoSignDecision::Refused(ref r) if r.contains("area limit")));
         let mut unknown = far.clone();
         unknown.distance_km = None;
-        assert!(
-            matches!(tr.evaluate(&pol, &unknown), CoSignDecision::Refused(ref r) if r.contains("no distance"))
-        );
+        assert!(matches!(tr.evaluate(&pol, &unknown), CoSignDecision::Refused(ref r) if r.contains("no distance")));
         unknown.distance_km = Some(f64::NAN);
-        assert!(matches!(
-            tr.evaluate(&pol, &unknown),
-            CoSignDecision::Refused(_)
-        ));
+        assert!(matches!(tr.evaluate(&pol, &unknown), CoSignDecision::Refused(_)));
     }
 
     #[test]

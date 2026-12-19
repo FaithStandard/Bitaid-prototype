@@ -169,8 +169,7 @@ fn serve(
                 tiny_http::Method::Get if path == "log" => {
                     let mut out = String::new();
                     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                        if let Some(c) = f.file_name().to_str().and_then(|n| n.strip_prefix("log-"))
-                        {
+                        if let Some(c) = f.file_name().to_str().and_then(|n| n.strip_prefix("log-")) {
                             out.push_str(c);
                             out.push('\n');
                         }
@@ -314,11 +313,7 @@ pub fn seal_chunk(
     chunk_idx: usize,
     chunk: &[u8],
 ) -> Vec<u8> {
-    crate::wire::encrypt(
-        evidence_key,
-        format!("{case_id}/{chunk_idx}").as_bytes(),
-        chunk,
-    )
+    crate::wire::encrypt(evidence_key, format!("{case_id}/{chunk_idx}").as_bytes(), chunk)
 }
 
 /// Encrypts footage with the case's evidence key and cuts it into blobs of `chunk` bytes.
@@ -382,8 +377,7 @@ impl EvidenceStreamer {
         let (tx, rx) = std::sync::mpsc::channel::<StreamerMsg>();
         std::thread::spawn(move || {
             let mut next_chunk_idx = 0usize;
-            let mut pending: std::collections::VecDeque<PendingChunk> =
-                std::collections::VecDeque::new();
+            let mut pending: std::collections::VecDeque<PendingChunk> = std::collections::VecDeque::new();
             // All sealed chunk hashes in order (uploaded + still pending): anchored as merkle_root + count
             // so chunks uploaded after close (or handed over from the phone) verify against the commitment.
             let mut all_sealed_hashes: Vec<[u8; 32]> = Vec::new();
@@ -445,12 +439,7 @@ impl EvidenceStreamer {
                                 if filled == 0 {
                                     break;
                                 }
-                                let blob = seal_chunk(
-                                    &evidence_key,
-                                    &case_id,
-                                    next_chunk_idx,
-                                    &buf[..filled],
-                                );
+                                let blob = seal_chunk(&evidence_key, &case_id, next_chunk_idx, &buf[..filled]);
                                 let h = sha256(&blob);
                                 let spool = spool_dir.join(format!("{next_chunk_idx:06}"));
                                 std::fs::write(&spool, &blob)?;
@@ -478,25 +467,17 @@ impl EvidenceStreamer {
                                     total / 1024,
                                     pending.len()
                                 );
-                                emit_status(
-                                    uploaded_count,
-                                    pending.len(),
-                                    segments_uploaded,
-                                    &all_sealed_hashes,
-                                );
+                                emit_status(uploaded_count, pending.len(), segments_uploaded, &all_sealed_hashes);
                             }
                             Ok(_) => {}
                             Err(e) => {
-                                crate::say!(
-                                    "[{node_name}] BCAEN could not read or spool {path}: {e}"
-                                );
+                                crate::say!("[{node_name}] BCAEN could not read or spool {path}: {e}");
                             }
                         }
                     }
                     Ok(StreamerMsg::FlushAndStop(reply)) => {
                         flush_reply = Some(reply);
-                        flush_deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                        flush_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -516,10 +497,7 @@ impl EvidenceStreamer {
                         let blob = match std::fs::read(&front.spool) {
                             Ok(b) => b,
                             Err(e) => {
-                                crate::say!(
-                                    "[{node_name}] BCAEN spool {} unreadable ({e}); skipped",
-                                    front.spool.display()
-                                );
+                                crate::say!("[{node_name}] BCAEN spool {} unreadable ({e}); skipped", front.spool.display());
                                 pending.pop_front();
                                 continue;
                             }
@@ -549,15 +527,9 @@ impl EvidenceStreamer {
                             blobs.push((done.hash_hex, done.len));
                             slice_roots.push(done.slice_root_hex);
                             backoff_secs = 1;
-                            emit_status(
-                                uploaded_count,
-                                pending.len(),
-                                segments_uploaded,
-                                &all_sealed_hashes,
-                            );
+                            emit_status(uploaded_count, pending.len(), segments_uploaded, &all_sealed_hashes);
                         } else {
-                            next_retry_at = std::time::Instant::now()
-                                + std::time::Duration::from_secs(backoff_secs);
+                            next_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs);
                             backoff_secs = (backoff_secs * 2).min(15);
                         }
                     }
@@ -601,8 +573,9 @@ impl EvidenceStreamer {
                         }
                         // Keep draining remaining spooled chunks after close (up to 30 min) so
                         // late-arriving blobs still reach BCAEN and match the anchored root+count.
-                        post_close_deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_secs(1800));
+                        post_close_deadline = Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(1800),
+                        );
                     }
                 }
 
@@ -613,10 +586,7 @@ impl EvidenceStreamer {
                 }
             }
         });
-        Self {
-            tx,
-            queued_segments: 0,
-        }
+        Self { tx, queued_segments: 0 }
     }
 
     pub fn queue_segment(&mut self, path: String, camera: String) {
@@ -672,20 +642,11 @@ pub fn open_footage(evidence_key: &[u8; 32], case_id: &str, blobs: &[Vec<u8>]) -
 pub fn fetch_log(server: &str, case: &str) -> Result<Vec<u8>, String> {
     let server = &crate::local_url(server);
     let resp = crate::http_for(server)
-        .get(&if case.is_empty() {
-            format!("{server}/log")
-        } else {
-            format!("{server}/log/{case}")
-        })
-        .timeout(std::time::Duration::from_secs(
-            if server.contains(".onion") { 90 } else { 20 },
-        ))
+        .get(&if case.is_empty() { format!("{server}/log") } else { format!("{server}/log/{case}") })
+        .timeout(std::time::Duration::from_secs(if server.contains(".onion") { 90 } else { 20 }))
         .call()
         .map_err(|e| e.to_string())?;
     let mut b = Vec::new();
-    resp.into_reader()
-        .take(64 << 20)
-        .read_to_end(&mut b)
-        .map_err(|e| e.to_string())?;
+    resp.into_reader().take(64 << 20).read_to_end(&mut b).map_err(|e| e.to_string())?;
     Ok(b)
 }

@@ -34,10 +34,7 @@ mod tests {
         let before = super::var("PATH").is_ok();
         super::set([("BITAID_X".to_string(), "1".to_string())].into());
         assert_eq!(super::var("BITAID_X").as_deref(), Ok("1"));
-        assert!(
-            super::var("PATH").is_err(),
-            "the environment is not read once settings are set"
-        );
+        assert!(super::var("PATH").is_err(), "the environment is not read once settings are set");
         let _ = before;
     }
 }

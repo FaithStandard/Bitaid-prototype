@@ -11,18 +11,9 @@ pub enum Event {
     /// a line of the role's log
     Log { node: String, text: String },
     /// a check the role made, passed or failed, with its detail
-    Check {
-        node: String,
-        what: String,
-        ok: bool,
-        detail: String,
-    },
+    Check { node: String, what: String, ok: bool, detail: String },
     /// the role finished: its checks passed and failed
-    Summary {
-        node: String,
-        passed: u32,
-        failed: u32,
-    },
+    Summary { node: String, passed: u32, failed: u32 },
     /// the role stopped on a fault (a panic in its thread): whatever the app showed is no longer true
     Fatal { node: String, text: String },
     /// a non-fatal security or operational warning (e.g. Core distrusted; signing disabled while alerts stay active)
@@ -61,12 +52,7 @@ pub enum Event {
         intervener_pct: u8,
     },
     /// the exact location, opened the moment it arrives (§13): what the responder drives to
-    Location {
-        node: String,
-        case: String,
-        lat: f64,
-        lon: f64,
-    },
+    Location { node: String, case: String, lat: f64, lon: f64 },
     /// with `--ask-vote`, the role waits for the attendee's ballot on this case until the commit window closes
     BallotDue {
         node: String,
@@ -87,105 +73,38 @@ pub enum Event {
     BallotClosed { node: String, case: String },
     /// the responder passed on an alert: the user declined, or its joining window closed before an
     /// accept (an accept tapped after this is too late, and the app must not show the case as joined)
-    AlertPassed {
-        node: String,
-        case: String,
-        timed_out: bool,
-    },
+    AlertPassed { node: String, case: String, timed_out: bool },
     /// the caller's pool is ready: with `--ask-alert` the role waits for RaiseAlert
     ReadyToAlert { node: String },
     /// the caller's alert is live on the network, with the current count of confirmed responders
-    CallerActive {
-        node: String,
-        case: String,
-        responders: usize,
-    },
+    CallerActive { node: String, case: String, responders: usize },
     /// a sealed live update from the caller (triage poll, text note, audio hash, or duress)
-    CallerUpdate {
-        node: String,
-        case: String,
-        kind: String,
-        body: String,
-    },
+    CallerUpdate { node: String, case: String, kind: String, body: String },
     /// the responder has found the pool, posted its bond and now listens for alerts in these cells:
     /// what an app shows as on duty (before it, the node is still connecting)
-    Listening {
-        node: String,
-        home: String,
-        cells: usize,
-    },
+    Listening { node: String, home: String, cells: usize },
     /// the responder moved and re-subscribed to a new H3 cell set (updates count without clearing case state)
-    ListeningCells {
-        node: String,
-        home: String,
-        cells: usize,
-    },
+    ListeningCells { node: String, home: String, cells: usize },
     /// seat ranking outcome for a responder who accepted an alert (§5.2):
     /// status is "pending", "seated", "standby", or "released"
-    SeatStatus {
-        node: String,
-        case: String,
-        status: String,
-        detail: String,
-    },
+    SeatStatus { node: String, case: String, status: String, detail: String },
     /// a decrypted message from the coordination room (seated + standby; §5.2, PR #49)
-    CoordMessage {
-        node: String,
-        case: String,
-        sender: String,
-        text: String,
-    },
+    CoordMessage { node: String, case: String, sender: String, text: String },
     /// a decrypted tactical event from the scene channel (seated + UnitMembers + caller; §5.2, PR #49)
-    SceneMessage {
-        node: String,
-        case: String,
-        sender: String,
-        kind: String,
-        body: String,
-    },
+    SceneMessage { node: String, case: String, sender: String, kind: String, body: String },
     /// a seated unit registered a delegated `UnitMember` device on the scene channel (§5.2, PR #49)
-    UnitMemberAdded {
-        node: String,
-        case: String,
-        seat: String,
-        member_device_key: String,
-        role: String,
-    },
+    UnitMemberAdded { node: String, case: String, seat: String, member_device_key: String, role: String },
     /// a closer standby unit is waiting: pre-confirmation (`confirmed == false`) offers one-tap
     /// timely release; post-confirmation (`confirmed == true`) offers `UnitMember` sub-hire (§5.2, PR #49)
-    CloserStandby {
-        node: String,
-        case: String,
-        standby_pubkey: String,
-        eta_band: u8,
-        confirmed: bool,
-    },
+    CloserStandby { node: String, case: String, standby_pubkey: String, eta_band: u8, confirmed: bool },
     /// caller cancelled the alert with their normal PIN (§11.5, PR #50)
-    CaseCancelled {
-        node: String,
-        case: String,
-        at_height: u32,
-        reason: String,
-    },
+    CaseCancelled { node: String, case: String, at_height: u32, reason: String },
     /// a seated unit is Q5-verified on scene (<= 150 m + accuracy; §11.5)
-    SeatOnScene {
-        node: String,
-        case: String,
-        seat: String,
-        on_scene_count: usize,
-    },
+    SeatOnScene { node: String, case: String, seat: String, on_scene_count: usize },
     /// a majority of on-scene seated units called "resolved", or caller resolved after arrival (§9, §11.5)
-    SceneResolved {
-        node: String,
-        case: String,
-        at_height: u32,
-    },
+    SceneResolved { node: String, case: String, at_height: u32 },
     /// effective auto-accept policy actually active on the running responder node
-    AutoAcceptPolicy {
-        node: String,
-        enabled: bool,
-        max_distance_m: u64,
-    },
+    AutoAcceptPolicy { node: String, enabled: bool, max_distance_m: u64 },
     /// live BCAEN chunked upload progress for caller's recorded segments (§8)
     EvidenceUploadStatus {
         node: String,
@@ -256,16 +175,7 @@ mod tests {
     fn sink_receives() {
         let (tx, rx) = std::sync::mpsc::channel();
         set_sink(tx);
-        emit(Event::Log {
-            node: "n".into(),
-            text: "hello".into(),
-        });
-        assert_eq!(
-            rx.recv().unwrap(),
-            Event::Log {
-                node: "n".into(),
-                text: "hello".into()
-            }
-        );
+        emit(Event::Log { node: "n".into(), text: "hello".into() });
+        assert_eq!(rx.recv().unwrap(), Event::Log { node: "n".into(), text: "hello".into() });
     }
 }

@@ -255,8 +255,7 @@ fn m3_two_package_medical_and_transport_single_source() {
         stall: None,
     };
     std::env::remove_var("BITAID_SP1_EXPERIMENTAL");
-    tmpl.check()
-        .expect("SP1 Template::check passes without experimental flag");
+    tmpl.check().expect("SP1 Template::check passes without experimental flag");
 
     let mut bad_tmpl = tmpl.clone();
     bad_tmpl.service_offer.as_mut().unwrap().max_seats = 4;
@@ -292,10 +291,7 @@ fn m3_two_package_medical_and_transport_single_source() {
     let plan = reserve_seats(&offer, &cands).unwrap();
     assert!(!plan.seated.contains(&h32(&kp(90))));
     assert_eq!(plan.seated.len(), 3);
-    assert_eq!(
-        plan.primary_matches[&PackageCode::Medical],
-        Some(h32(&r_ids[0]))
-    );
+    assert_eq!(plan.primary_matches[&PackageCode::Medical], Some(h32(&r_ids[0])));
     assert_eq!(
         plan.primary_matches[&PackageCode::RescueAndTransport],
         Some(h32(&r_ids[1]))
@@ -446,9 +442,7 @@ fn m3_two_package_medical_and_transport_single_source() {
             ftree.scripts[funding_leaf::ACCEPT].to_bytes(),
             ftree.control(funding_leaf::ACCEPT).serialize(),
         ]);
-        rt.rpc
-            .package(&inc_signed)
-            .expect("confirm SP1 incident tx");
+        rt.rpc.package(&inc_signed).expect("confirm SP1 incident tx");
         rt.mine(1);
         (alerted, rostered, set, secrets)
     };
@@ -466,9 +460,7 @@ fn m3_two_package_medical_and_transport_single_source() {
     let xpub = bitcoin::bip32::Xpub::from_str(&tmpl.refund_xpub).unwrap();
     let caller_ref_a = caller_refund_spk(&xpub, &cid_a);
     let coop_tx = set_a.sign_cooperative_close_locally(&exact_a.merged, &secrets_a);
-    rt.rpc
-        .package(&coop_tx)
-        .expect("relay SP1 cooperative close");
+    rt.rpc.package(&coop_tx).expect("relay SP1 cooperative close");
     rt.mine(1);
     let coop_id = coop_tx.compute_txid().to_string();
     assert_eq!(rt.rpc.paid_to(&coop_id, &p2tr_spk(&r_ids[0])), 260_000);
@@ -481,8 +473,7 @@ fn m3_two_package_medical_and_transport_single_source() {
     let (alerted_b, rostered_b, set_b, _) = setup_incident(cid_b, &mut oracle_obj);
     let parties_b = case::terms(&alerted_b, &rostered_b).parties;
     let exact_b =
-        exact_sp1_single_source_outputs(pots, &offer, &parties_b, &[med_ballot, tr_ballot])
-            .unwrap();
+        exact_sp1_single_source_outputs(pots, &offer, &parties_b, &[med_ballot, tr_ballot]).unwrap();
     let (_, arch_policy) = case::protected_tree(&alerted_b, &rostered_b).unwrap();
     let tpl = ProtectedTemplate::new(arch_policy, xo(&oracle_kp), xo(&caller_w)).unwrap();
 
@@ -538,17 +529,13 @@ fn m3_two_package_medical_and_transport_single_source() {
     let r_att = oracle_obj
         .attest(
             &event_id(&cid_b, Pot::Reward),
-            &set_b
-                .message(Pot::Reward, "protected distribution")
-                .unwrap(),
+            &set_b.message(Pot::Reward, "protected distribution").unwrap(),
         )
         .unwrap();
     let b_att = oracle_obj
         .attest(
             &event_id(&cid_b, Pot::Bounty),
-            &set_b
-                .message(Pot::Bounty, "protected distribution")
-                .unwrap(),
+            &set_b.message(Pot::Bounty, "protected distribution").unwrap(),
         )
         .unwrap();
 
@@ -579,8 +566,7 @@ fn m3_two_package_medical_and_transport_single_source() {
     );
     assert_eq!(rt.rpc.paid_to(&bou_cid, &p2tr_spk(&r_ids[1])), 60_000);
     assert_eq!(
-        rt.rpc
-            .paid_to(&dep_tx.compute_txid().to_string(), &caller_ref_b)
+        rt.rpc.paid_to(&dep_tx.compute_txid().to_string(), &caller_ref_b)
             + rt.rpc.paid_to(&rew_cid, &caller_ref_b),
         250_000
     );
@@ -619,9 +605,7 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
         let _ = rt.rpc.call("createwallet", json!([wname]));
         let wrpc = Rpc::new(&rt.rpc_url, wname);
         for _ in 0..6 {
-            let addr = wrpc
-                .wcall("getnewaddress", json!([]))
-                .expect("new wallet addr");
+            let addr = wrpc.wcall("getnewaddress", json!([])).expect("new wallet addr");
             rt.rpc
                 .wcall("sendtoaddress", json!([addr.as_str().unwrap(), 1.0]))
                 .expect("fund role wallet");
@@ -731,68 +715,43 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
     guard.children.push(spawn_logged(
         "core",
         "w",
-        &[
-            s("--role"),
-            s("core"),
-            s("--name"),
-            s("core"),
-            s("--listen-gossip"),
-            gossip_addr.clone(),
-        ],
+        &[s("--role"), s("core"), s("--name"), s("core"), s("--listen-gossip"), gossip_addr.clone()],
     ));
     let start_wait = Instant::now();
     loop {
         if TcpStream::connect(&gossip_addr).is_ok() {
             break;
         }
-        assert!(
-            start_wait.elapsed() < Duration::from_secs(15),
-            "core gossip port did not open"
-        );
+        assert!(start_wait.elapsed() < Duration::from_secs(15), "core gossip port did not open");
         std::thread::sleep(Duration::from_millis(100));
     }
 
     let pool_args = vec![s("--peer"), gossip_addr.clone(), s("--pool"), s("sp1p")];
     for i in 1..=4 {
         let mut args = vec![
-            s("--role"),
-            s("pool-member"),
-            s("--name"),
-            format!("pool{i}"),
-            s("--id"),
-            i.to_string(),
-            s("--n"),
-            s("4"),
-            s("--t"),
-            s("3"),
-            s("--exit-after"),
-            s("300"),
+            s("--role"), s("pool-member"),
+            s("--name"), format!("pool{i}"),
+            s("--id"), i.to_string(),
+            s("--n"), s("4"),
+            s("--t"), s("3"),
+            s("--exit-after"), s("300"),
         ];
         args.extend(pool_args.clone());
-        guard
-            .children
-            .push(spawn_logged(&format!("pool{i}"), "w", &args));
+        guard.children.push(spawn_logged(&format!("pool{i}"), "w", &args));
     }
 
     for (idx, adir) in arch_dirs.iter().enumerate() {
         let i = idx + 1;
         let port = free_port();
         let mut args = vec![
-            s("--role"),
-            s("archivist"),
-            s("--name"),
-            format!("arch{i}"),
-            s("--dir"),
-            adir.to_string_lossy().into_owned(),
-            s("--listen"),
-            format!("127.0.0.1:{port}"),
-            s("--exit-after"),
-            s("300"),
+            s("--role"), s("archivist"),
+            s("--name"), format!("arch{i}"),
+            s("--dir"), adir.to_string_lossy().into_owned(),
+            s("--listen"), format!("127.0.0.1:{port}"),
+            s("--exit-after"), s("300"),
         ];
         args.extend(pool_args.clone());
-        guard
-            .children
-            .push(spawn_logged(&format!("arch{i}"), "w", &args));
+        guard.children.push(spawn_logged(&format!("arch{i}"), "w", &args));
     }
 
     let ready_deadline = Instant::now() + Duration::from_secs(90);
@@ -810,70 +769,46 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
         if pools_ok && archs_ok {
             break;
         }
-        assert!(
-            Instant::now() < ready_deadline,
-            "pool/archivists not ready in 90s"
-        );
+        assert!(Instant::now() < ready_deadline, "pool/archivists not ready in 90s");
         std::thread::sleep(Duration::from_millis(250));
     }
 
     // Security-only responder bypasses client filter via --force-accept and stakes highest bond
     // (5M sats) so only caller reserve_seats + pool check_roster can exclude it!
     let mut r_sec_args = vec![
-        s("--role"),
-        s("responder"),
-        s("--name"),
-        s("resp-sec"),
-        s("--bond"),
-        s("5000000"),
-        s("--packages"),
-        s("1"),
+        s("--role"), s("responder"),
+        s("--name"), s("resp-sec"),
+        s("--bond"), s("5000000"),
+        s("--packages"), s("1"),
         s("--force-accept"),
-        s("--accept-delay-ms"),
-        s("0"),
-        s("--archivists"),
-        s("3"),
-        s("--settle-wait"),
-        s("240"),
+        s("--accept-delay-ms"), s("0"),
+        s("--archivists"), s("3"),
+        s("--settle-wait"), s("240"),
     ];
     r_sec_args.extend(pool_args.clone());
     let mut r_sec = spawn_logged("resp_sec", "resp_sec", &r_sec_args);
 
     let mut r_med_args = vec![
-        s("--role"),
-        s("responder"),
-        s("--name"),
-        s("resp-med"),
-        s("--bond"),
-        s("3000000"),
-        s("--packages"),
-        s("3"),
-        s("--accept-delay-ms"),
-        s("300"),
-        s("--archivists"),
-        s("3"),
-        s("--settle-wait"),
-        s("240"),
+        s("--role"), s("responder"),
+        s("--name"), s("resp-med"),
+        s("--bond"), s("3000000"),
+        s("--packages"), s("3"),
+        s("--accept-delay-ms"), s("300"),
+        s("--archivists"), s("3"),
+        s("--settle-wait"), s("240"),
         s("--broadcast"),
     ];
     r_med_args.extend(pool_args.clone());
     let mut r_med = spawn_logged("resp_med", "resp_med", &r_med_args);
 
     let mut r_tr_args = vec![
-        s("--role"),
-        s("responder"),
-        s("--name"),
-        s("resp-tr"),
-        s("--bond"),
-        s("2000000"),
-        s("--packages"),
-        s("6"),
-        s("--accept-delay-ms"),
-        s("300"),
-        s("--archivists"),
-        s("3"),
-        s("--settle-wait"),
-        s("240"),
+        s("--role"), s("responder"),
+        s("--name"), s("resp-tr"),
+        s("--bond"), s("2000000"),
+        s("--packages"), s("6"),
+        s("--accept-delay-ms"), s("300"),
+        s("--archivists"), s("3"),
+        s("--settle-wait"), s("240"),
     ];
     r_tr_args.extend(pool_args.clone());
     let mut r_tr = spawn_logged("resp_tr", "resp_tr", &r_tr_args);
@@ -881,39 +816,23 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
     std::thread::sleep(Duration::from_secs(2));
 
     let mut caller_args = vec![
-        s("--role"),
-        s("caller"),
-        s("--name"),
-        s("caller"),
-        s("--deposit"),
-        s("50000"),
-        s("--reward"),
-        s("400000"),
-        s("--bounty"),
-        s("100000"),
-        s("--good-faith-pct"),
-        s("0"),
-        s("--sp1-offer"),
-        s("3:6000:medical-ep,6:4000:transport-ep"),
-        s("--max-seats"),
-        s("2"),
-        s("--window"),
-        s("8"),
-        s("--dispute-blocks"),
-        s("3"),
-        s("--commit-blocks"),
-        s("8"),
-        s("--reveal-blocks"),
-        s("3"),
-        s("--review-pct"),
-        s("0"),
-        s("--archivists"),
-        s("3"),
-        s("--alert-delay"),
-        s("2"),
+        s("--role"), s("caller"),
+        s("--name"), s("caller"),
+        s("--deposit"), s("50000"),
+        s("--reward"), s("400000"),
+        s("--bounty"), s("100000"),
+        s("--good-faith-pct"), s("0"),
+        s("--sp1-offer"), s("3:6000:medical-ep,6:4000:transport-ep"),
+        s("--max-seats"), s("2"),
+        s("--window"), s("8"),
+        s("--dispute-blocks"), s("3"),
+        s("--commit-blocks"), s("8"),
+        s("--reveal-blocks"), s("3"),
+        s("--review-pct"), s("0"),
+        s("--archivists"), s("3"),
+        s("--alert-delay"), s("2"),
         s("--mine"),
-        s("--settle-wait"),
-        s("240"),
+        s("--settle-wait"), s("240"),
     ];
     caller_args.extend(pool_args.clone());
     let mut caller = spawn_logged("caller", "caller", &caller_args);
@@ -964,8 +883,7 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
         "Medical responder should receive exact 300000 sats (240k reward + 60k bounty):\n{r_med_out}"
     );
     assert!(
-        r_tr_out.contains("my shares arrived at my payout address")
-            && r_tr_out.contains("40000 sats"),
+        r_tr_out.contains("my shares arrived at my payout address") && r_tr_out.contains("40000 sats"),
         "Transport responder should receive exact 40000 sats (Transport bounty only):\n{r_tr_out}"
     );
 
@@ -977,10 +895,7 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
             let fname = entry.file_name().to_string_lossy().into_owned();
             if fname.starts_with("protected-") && fname.ends_with("-1.tx") && rew_child.is_none() {
                 rew_child = Some(deserialize(&fs::read(entry.path()).unwrap()).unwrap());
-            } else if fname.starts_with("protected-")
-                && fname.ends_with("-2.tx")
-                && bou_child.is_none()
-            {
+            } else if fname.starts_with("protected-") && fname.ends_with("-2.tx") && bou_child.is_none() {
                 bou_child = Some(deserialize(&fs::read(entry.path()).unwrap()).unwrap());
             }
         }
@@ -1044,10 +959,8 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
     // Distinct on-chain insurer buffer UTXOs + ProtectedTemplate targets for Fire (450,000) and Livestock (150,000)
     let fire_buf = buffer(&secp, &xo(&fire_sc), &xo(&fire_cold), &xo(&oracle_kp), bf);
     let live_buf = buffer(&secp, &xo(&live_sc), &xo(&live_cold), &xo(&oracle_kp), bf);
-    let tpl_fire =
-        ProtectedTemplate::new(arch_policy.clone(), xo(&oracle_kp), xo(&fire_cold)).unwrap();
-    let tpl_live =
-        ProtectedTemplate::new(arch_policy.clone(), xo(&oracle_kp), xo(&live_cold)).unwrap();
+    let tpl_fire = ProtectedTemplate::new(arch_policy.clone(), xo(&oracle_kp), xo(&fire_cold)).unwrap();
+    let tpl_live = ProtectedTemplate::new(arch_policy.clone(), xo(&oracle_kp), xo(&live_cold)).unwrap();
     let fire_op = rt.rpc.fund(&fire_buf.script_pubkey(), 450_000).unwrap();
     let live_op = rt.rpc.fund(&live_buf.script_pubkey(), 150_000).unwrap();
 
@@ -1308,17 +1221,13 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
     let inc_tx = case::incident_tx(&alerted, &rostered);
     rostered.incident_txid = inc_tx.compute_txid();
 
-    let member_witnesses: std::collections::HashMap<String, std::collections::HashSet<String>> =
-        ["m0", "m1", "m2"]
-            .into_iter()
-            .map(|m| (m.to_string(), cands_all.iter().cloned().collect()))
-            .collect();
+    let member_witnesses: std::collections::HashMap<String, std::collections::HashSet<String>> = ["m0", "m1", "m2"]
+        .into_iter()
+        .map(|m| (m.to_string(), cands_all.iter().cloned().collect()))
+        .collect();
     let no_flagged = std::collections::HashSet::new();
     let no_prev_digests = std::collections::HashSet::new();
-    let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let pool_members: Vec<String> = ["m0", "m1", "m2", "m3"].into_iter().map(String::from).collect();
     let empty_standings = std::collections::HashMap::new();
     let empty_rel = std::collections::HashSet::new();
     let empty_2fa = std::collections::HashMap::new();
@@ -1403,20 +1312,13 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
     // Settle multi-source Burning Farm on regtest:
     // Full Fire (500k -> r0), half Animal (100k -> r1); Livestock retains 100k -> live_refund_spk (never caller!).
     let mut set = case::build_set(&alerted, &rostered);
-    let secrets = vec![
-        musig_scalar(&caller_m),
-        musig_scalar(&r0_m),
-        musig_scalar(&r1_m),
-    ];
+    let secrets = vec![musig_scalar(&caller_m), musig_scalar(&r0_m), musig_scalar(&r1_m)];
     set.sign_locally(&secrets);
     let mut inc_signed = inc_tx;
     let inc_d = txbuild::scriptspend_digest(
         &inc_signed,
         0,
-        &[txbuild::txout(
-            caller_funding_sats,
-            caller_ftree.script_pubkey(),
-        )],
+        &[txbuild::txout(caller_funding_sats, caller_ftree.script_pubkey())],
         &caller_ftree.scripts[funding_leaf::ACCEPT],
     );
     inc_signed.input[0].witness = Witness::from_slice(&[
@@ -1425,9 +1327,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         caller_ftree.scripts[funding_leaf::ACCEPT].to_bytes(),
         caller_ftree.control(funding_leaf::ACCEPT).serialize(),
     ]);
-    rt.rpc
-        .package(&inc_signed)
-        .expect("confirm multi-source caller incident tx");
+    rt.rpc.package(&inc_signed).expect("confirm multi-source caller incident tx");
     rt.mine(1);
 
     let b_fire = PackageBallot {
@@ -1449,41 +1349,30 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         documentation_grades: BTreeMap::new(),
         objectives: vec![ObjectiveOutcome::Equal {
             units: vec![
-                UnitOutcome {
-                    applicable: true,
-                    achieved: true,
-                    good_faith_eligible: false,
-                    contributors: [(1, 2)].into(),
-                },
-                UnitOutcome {
-                    applicable: true,
-                    achieved: false,
-                    good_faith_eligible: false,
-                    contributors: BTreeMap::new(),
-                },
+                UnitOutcome { applicable: true, achieved: true, good_faith_eligible: false, contributors: [(1, 2)].into() },
+                UnitOutcome { applicable: true, achieved: false, good_faith_eligible: false, contributors: BTreeMap::new() },
             ],
         }],
     };
     let parties = case::terms(&alerted, &rostered).parties;
-    let ms = exact_sp1_multi_source_outputs(pots[0], &offer, &parties, &[b_fire, b_live], &[], &[])
-        .unwrap();
+    let ms = exact_sp1_multi_source_outputs(
+        pots[0],
+        &offer,
+        &parties,
+        &[b_fire, b_live],
+        &[],
+        &[],
+    )
+    .unwrap();
 
     // Spend caller's incident pot via protected distribution (50k r0, 50k r1) + deposit return
-    let caller_rew_parent_id = set
-        .find(Pot::Reward, "protected distribution")
-        .unwrap()
-        .tx
-        .compute_txid();
+    let caller_rew_parent_id = set.find(Pot::Reward, "protected distribution").unwrap().tx.compute_txid();
     let (_, caller_arch_pol) = case::protected_tree(&alerted, &rostered).unwrap();
-    let tpl_caller =
-        ProtectedTemplate::new(caller_arch_pol, xo(&oracle_kp), xo(&caller_w)).unwrap();
+    let tpl_caller = ProtectedTemplate::new(caller_arch_pol, xo(&oracle_kp), xo(&caller_w)).unwrap();
     let mut sorted_archs: Vec<&Keypair> = archs.iter().collect();
     sorted_archs.sort_by_key(|k| xo(k));
 
-    let sign_child = |tpl: &ProtectedTemplate,
-                      pot_val: u64,
-                      parent_txid: bitcoin::Txid,
-                      outs: &[(u64, ScriptBuf)]| {
+    let sign_child = |tpl: &ProtectedTemplate, pot_val: u64, parent_txid: bitcoin::Txid, outs: &[(u64, ScriptBuf)]| {
         let mut child = build_distribution_child(parent_txid, pot_val, outs).unwrap();
         let dig = child_sighash(tpl, &child, pot_val);
         attach_distribute_witness(
@@ -1497,15 +1386,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
             ],
         )
         .unwrap();
-        verify_child_before_parent_release(
-            tpl,
-            parent_txid,
-            pot_val,
-            &child,
-            true,
-            PROTECTED_COLD_DELAY,
-        )
-        .unwrap();
+        verify_child_before_parent_release(tpl, parent_txid, pot_val, &child, true, PROTECTED_COLD_DELAY).unwrap();
         child
     };
 
@@ -1551,83 +1432,30 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         live_buf.control(buffer_leaf::DRAW).serialize(),
     ]);
 
-    let caller_child = sign_child(
-        &tpl_caller,
-        pots[1],
-        caller_rew_parent_id,
-        &ms.sources[0].reward,
-    );
-    let fire_child = sign_child(
-        &tpl_fire,
-        fire_prot,
-        fire_parent.compute_txid(),
-        &ms.sources[1].reward,
-    );
-    let live_child = sign_child(
-        &tpl_live,
-        live_prot,
-        live_parent.compute_txid(),
-        &ms.sources[2].reward,
-    );
+    let caller_child = sign_child(&tpl_caller, pots[1], caller_rew_parent_id, &ms.sources[0].reward);
+    let fire_child = sign_child(&tpl_fire, fire_prot, fire_parent.compute_txid(), &ms.sources[1].reward);
+    let live_child = sign_child(&tpl_live, live_prot, live_parent.compute_txid(), &ms.sources[2].reward);
 
-    let d_att = oracle_obj
-        .attest(
-            &event_id(&cid_bytes, Pot::Deposit),
-            &set.message(Pot::Deposit, "returned").unwrap(),
-        )
-        .unwrap();
-    let r_att = oracle_obj
-        .attest(
-            &event_id(&cid_bytes, Pot::Reward),
-            &set.message(Pot::Reward, "protected distribution").unwrap(),
-        )
-        .unwrap();
-    rt.rpc
-        .package(&set.complete(Pot::Deposit, "returned", d_att).unwrap())
-        .expect("deposit return");
-    rt.rpc
-        .package(
-            &set.complete(Pot::Reward, "protected distribution", r_att)
-                .unwrap(),
-        )
-        .expect("caller reward parent");
+    let d_att = oracle_obj.attest(&event_id(&cid_bytes, Pot::Deposit), &set.message(Pot::Deposit, "returned").unwrap()).unwrap();
+    let r_att = oracle_obj.attest(&event_id(&cid_bytes, Pot::Reward), &set.message(Pot::Reward, "protected distribution").unwrap()).unwrap();
+    rt.rpc.package(&set.complete(Pot::Deposit, "returned", d_att).unwrap()).expect("deposit return");
+    rt.rpc.package(&set.complete(Pot::Reward, "protected distribution", r_att).unwrap()).expect("caller reward parent");
     rt.rpc.package(&fire_parent).expect("fire insurer parent");
-    rt.rpc
-        .package(&live_parent)
-        .expect("livestock insurer parent");
+    rt.rpc.package(&live_parent).expect("livestock insurer parent");
     rt.mine(1);
 
     rt.rpc.package(&caller_child).expect("caller child");
     rt.rpc.package(&fire_child).expect("fire insurer child");
-    rt.rpc
-        .package(&live_child)
-        .expect("livestock insurer child");
+    rt.rpc.package(&live_child).expect("livestock insurer child");
     rt.mine(1);
 
-    let caller_ref = caller_refund_spk(
-        &bitcoin::bip32::Xpub::from_str(&tmpl.refund_xpub).unwrap(),
-        &cid_bytes,
-    );
+    let caller_ref = caller_refund_spk(&bitcoin::bip32::Xpub::from_str(&tmpl.refund_xpub).unwrap(), &cid_bytes);
     let fire_cid = fire_child.compute_txid().to_string();
     let live_cid = live_child.compute_txid().to_string();
     let cal_cid = caller_child.compute_txid().to_string();
 
-    assert_eq!(
-        rt.rpc.paid_to(&cal_cid, &p2tr_spk(&r0)) + rt.rpc.paid_to(&fire_cid, &p2tr_spk(&r0)),
-        500_000
-    );
-    assert_eq!(
-        rt.rpc.paid_to(&cal_cid, &p2tr_spk(&r1)) + rt.rpc.paid_to(&live_cid, &p2tr_spk(&r1)),
-        100_000
-    );
-    assert_eq!(
-        rt.rpc.paid_to(&live_cid, &live_refund_spk),
-        100_000,
-        "unearned Livestock balance returns to Livestock insurer"
-    );
-    assert_eq!(
-        rt.rpc.paid_to(&live_cid, &caller_ref),
-        0,
-        "insurer balance must NEVER go to caller"
-    );
+    assert_eq!(rt.rpc.paid_to(&cal_cid, &p2tr_spk(&r0)) + rt.rpc.paid_to(&fire_cid, &p2tr_spk(&r0)), 500_000);
+    assert_eq!(rt.rpc.paid_to(&cal_cid, &p2tr_spk(&r1)) + rt.rpc.paid_to(&live_cid, &p2tr_spk(&r1)), 100_000);
+    assert_eq!(rt.rpc.paid_to(&live_cid, &live_refund_spk), 100_000, "unearned Livestock balance returns to Livestock insurer");
+    assert_eq!(rt.rpc.paid_to(&live_cid, &caller_ref), 0, "insurer balance must NEVER go to caller");
 }

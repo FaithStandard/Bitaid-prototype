@@ -109,10 +109,7 @@ impl RegtestNode {
             if rpc.call("getblockcount", json!([])).is_ok() {
                 break;
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "bitcoind did not start in 20s"
-            );
+            assert!(start.elapsed() < Duration::from_secs(20), "bitcoind did not start in 20s");
             std::thread::sleep(Duration::from_millis(100));
         }
         let _ = rpc.call("createwallet", json!(["w"]));
@@ -166,11 +163,7 @@ impl RegtestNode {
                 }]]),
             )
             .expect("importdescriptors");
-        assert_eq!(
-            imp[0]["success"],
-            json!(true),
-            "importdescriptors failed: {imp}"
-        );
+        assert_eq!(imp[0]["success"], json!(true), "importdescriptors failed: {imp}");
         wrpc
     }
 }
@@ -288,10 +281,7 @@ fn setup_2of2_case(
         scoped_secret_hex: None,
         cold_origin: None,
     };
-    let bond_op = rt
-        .rpc
-        .fund(&bond_desc.script_pubkey().unwrap(), bond_sats)
-        .unwrap();
+    let bond_op = rt.rpc.fund(&bond_desc.script_pubkey().unwrap(), bond_sats).unwrap();
     let h_funded = rt.mine(1);
 
     let reg_sig = schnorr_sign(
@@ -331,13 +321,7 @@ fn setup_2of2_case(
     let alert_raw = wire::sign(caller_kp, h_funded, alert_msg.clone());
     let alert_env = wire::verify(&alert_raw).unwrap();
     let oracle_id = case::pool_id(&h32(oracle_kp), &h32(attest_kp));
-    let alerted = Alerted::check(
-        &h32(caller_kp),
-        &alert_msg,
-        |op| rt.rpc.output(op),
-        &oracle_id,
-    )
-    .unwrap();
+    let alerted = Alerted::check(&h32(caller_kp), &alert_msg, |op| rt.rpc.output(op), &oracle_id).unwrap();
 
     let resp_musig_hex = hex::encode(resp_musig_kp.public_key().serialize());
     let caller_musig_hex = hex::encode(caller_musig_kp.public_key().serialize());
@@ -460,15 +444,7 @@ fn setup_2of2_case(
     .script_pubkey();
 
     let history = vec![
-        env_at(
-            arch_kp,
-            h_funded,
-            Msg::Announce {
-                role: "archivist".into(),
-                key: h32(arch_kp),
-                url: "http://127.0.0.1:7481".into(),
-            },
-        ),
+        env_at(arch_kp, h_funded, Msg::Announce { role: "archivist".into(), key: h32(arch_kp), url: "http://127.0.0.1:7481".into() }),
         alert_env,
         env_at(resp_id_kp, h_funded, accept_msg),
         roster_env,
@@ -525,15 +501,10 @@ fn settle_tier1_fault_ruling(
             scoped_secret_hex: None,
             cold_origin: None,
         };
-        let reg_rec =
-            bitaid_node::ledger::register_record(&xo(&ab_kp), &xo(&ac_kp), desc.fallback_height, 0);
+        let reg_rec = bitaid_node::ledger::register_record(&xo(&ab_kp), &xo(&ac_kp), desc.fallback_height, 0);
         let b_op = rt
             .rpc
-            .fund_with_record(
-                &desc.script_pubkey().unwrap(),
-                bitaid_node::sats(arb::ENTRY_BOND),
-                &reg_rec,
-            )
+            .fund_with_record(&desc.script_pubkey().unwrap(), bitaid_node::sats(arb::ENTRY_BOND), &reg_rec)
             .unwrap();
         let h_off = rt.mine(1);
         let pspk = p2tr_spk(akp);
@@ -561,17 +532,10 @@ fn settle_tier1_fault_ruling(
     let fee = arb::seat_fee(alerted.template.arb_fee, 1);
     let esc_amt = arb::panel_size(1) as u64 * fee;
     let lock = tip + arb::post_lock() + 100;
-    let esc_spk = arb::escrow(
-        &xo(caller_kp),
-        lock,
-        OutPoint::default(),
-        0,
-        ScriptBuf::new(),
-    )
-    .tree(&xo(oracle_kp))
-    .script_pubkey();
-    let rec =
-        bitaid_node::ledger::post_record(&alerted.case_id, 1, fee as u32, &xo(caller_kp), lock);
+    let esc_spk = arb::escrow(&xo(caller_kp), lock, OutPoint::default(), 0, ScriptBuf::new())
+        .tree(&xo(oracle_kp))
+        .script_pubkey();
+    let rec = bitaid_node::ledger::post_record(&alerted.case_id, 1, fee as u32, &xo(caller_kp), lock);
     let post_op = rt.rpc.fund_with_record(&esc_spk, esc_amt, &rec).unwrap();
     let h_open = rt.mine(1);
     history.push(env_at(
@@ -618,18 +582,10 @@ fn settle_tier1_fault_ruling(
     }
 
     let fault_ballot = Ballot {
-        acts: vec![Act {
-            seat: 0,
-            class: Class::Documentation,
-            footage: None,
-        }],
+        acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
         outcome_achieved: false,
         misuse: false,
-        faults: vec![Fault {
-            seat: 0,
-            severity: Severity::Lapse,
-            harmed: None,
-        }],
+        faults: vec![Fault { seat: 0, severity: Severity::Lapse, harmed: None }],
         q4_faults: vec![],
         package_ballots: vec![],
         disputed_items: vec![],
@@ -640,26 +596,8 @@ fn settle_tier1_fault_ruling(
     for (i, akp) in arb_kps.iter().enumerate() {
         let salt = [0x40 + i as u8; 32];
         let comm = fault_ballot.commitment(&salt, &h32(akp));
-        history.push(env_at(
-            akp,
-            commit_h,
-            Msg::VerdictCommit {
-                case_id: alerted.case_hex.clone(),
-                tier: 1,
-                commitment: hex::encode(comm),
-                twofa_sig: None,
-            },
-        ));
-        history.push(env_at(
-            akp,
-            commit_h + 1,
-            Msg::VerdictReveal {
-                case_id: alerted.case_hex.clone(),
-                tier: 1,
-                verdict: fault_ballot.clone(),
-                salt: hex::encode(salt),
-            },
-        ));
+        history.push(env_at(akp, commit_h, Msg::VerdictCommit { case_id: alerted.case_hex.clone(), tier: 1, commitment: hex::encode(comm), twofa_sig: None }));
+        history.push(env_at(akp, commit_h + 1, Msg::VerdictReveal { case_id: alerted.case_hex.clone(), tier: 1, verdict: fault_ballot.clone(), salt: hex::encode(salt) }));
         reveals_in.push(h32(akp));
         reveals_vec.push((h32(akp), fault_ballot.clone()));
     }
@@ -667,11 +605,7 @@ fn settle_tier1_fault_ruling(
     let comm_hash = arb::tier_commitment(&alerted.case_hex, 1, &seats, &reveals_vec);
     let tc_op = rt
         .rpc
-        .fund_with_record(
-            &tc_spk,
-            1_000,
-            &bitaid_node::ledger::tier_record(&alerted.case_hex, 1, &comm_hash),
-        )
+        .fund_with_record(&tc_spk, 1_000, &bitaid_node::ledger::tier_record(&alerted.case_hex, 1, &comm_hash))
         .unwrap();
     let h_commit = rt.mine(1);
     history.push(env_at(
@@ -699,8 +633,9 @@ fn settle_tier1_fault_ruling(
 #[test]
 fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
     let rt = RegtestNode::start("b01");
-    let (caller, resp_id, p_phone, p_home, cold, oracle, attest, arch) =
-        (kp(1), kp(2), kp(3), kp(4), kp(5), kp(6), kp(7), kp(8));
+    let (caller, resp_id, p_phone, p_home, cold, oracle, attest, arch) = (
+        kp(1), kp(2), kp(3), kp(4), kp(5), kp(6), kp(7), kp(8),
+    );
     let mut fx = setup_2of2_case(
         &rt, 11, &caller, &resp_id, &p_phone, &p_home, &cold, &oracle, &attest, &arch,
     );
@@ -716,8 +651,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         1_000_000,
         100,
         &HashMap::new(),
-    )
-    .is_ok());
+    ).is_ok());
 
     let mut acc_bad_1of1 = fx.accept_info.clone();
     acc_bad_1of1.bond_scoped_keys = vec![];
@@ -731,8 +665,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         1_000_000,
         100,
         &HashMap::new(),
-    )
-    .is_err());
+    ).is_err());
 
     // 2. Build link-local ForfeitCosignRequest as phone would send to Home Node.
     let cosign_req = Msg::ForfeitCosignRequest {
@@ -768,8 +701,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &mut tracker,
         Some((13.6929, -89.2182)),
         1_700_000_000,
-    )
-    .is_err());
+    ).is_err());
 
     // Missing independent gossip log match refused when require_log_match = true.
     assert!(handle_forfeit_cosign_request(
@@ -783,8 +715,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &mut tracker,
         Some((13.6929, -89.2182)),
         1_700_000_000,
-    )
-    .is_err());
+    ).is_err());
 
     // Manual confirmation mode refused.
     let manual_policy = HomePolicy {
@@ -802,8 +733,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &mut tracker,
         Some((13.6929, -89.2182)),
         1_700_000_000,
-    )
-    .is_err());
+    ).is_err());
 
     // Out-of-radius alert refused.
     let tight_policy = HomePolicy {
@@ -823,8 +753,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &mut tracker,
         Some((0.0, 0.0)),
         1_700_000_000,
-    )
-    .is_err());
+    ).is_err());
 
     // Valid paired + log match + within limits approved & returns Home Node signatures!
     let home_sigs = handle_forfeit_cosign_request(
@@ -845,12 +774,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
     let bond_2of2 = Bond::with_policy(
         fx.bond_op,
         fx.bond_value,
-        wire::bond_policy_from_fields(
-            &fx.bond_desc.scoped_keys[0],
-            &fx.bond_desc.scoped_keys,
-            Some(2),
-        )
-        .unwrap(),
+        wire::bond_policy_from_fields(&fx.bond_desc.scoped_keys[0], &fx.bond_desc.scoped_keys, Some(2)).unwrap(),
         xo(&cold),
         fx.bond_desc.fallback_height,
         fx.payout_spk.clone(),
@@ -863,20 +787,13 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         &fx.seizure_spk,
     );
     assert_eq!(home_sigs.len(), ds.len());
-    let phone_only_sigs: Vec<String> = ds
-        .iter()
-        .map(|d| hex::encode(schnorr_sign(&p_phone, d)))
-        .collect();
+    let phone_only_sigs: Vec<String> = ds.iter().map(|d| hex::encode(schnorr_sign(&p_phone, d))).collect();
 
     // Settle attending vote as loser_pays so Tier-0 forfeiture is due.
     let mut ballot_h = fx.history.clone();
     let bh = rt.rpc.height() + 1;
     let b_resp = Ballot {
-        acts: vec![Act {
-            seat: 0,
-            class: Class::Documentation,
-            footage: None,
-        }],
+        acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
@@ -885,11 +802,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         disputed_items: vec![],
     };
     let b_caller = Ballot {
-        acts: vec![Act {
-            seat: 0,
-            class: Class::None,
-            footage: None,
-        }],
+        acts: vec![Act { seat: 0, class: Class::None, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
@@ -899,40 +812,10 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
     };
     let s1 = [0x11u8; 32];
     let s2 = [0x22u8; 32];
-    ballot_h.push(env_at(
-        &resp_id,
-        bh,
-        Msg::BallotCommit {
-            case_id: fx.alerted.case_hex.clone(),
-            commitment: hex::encode(b_resp.commitment(&s1, &h32(&resp_id))),
-        },
-    ));
-    ballot_h.push(env_at(
-        &caller,
-        bh,
-        Msg::BallotCommit {
-            case_id: fx.alerted.case_hex.clone(),
-            commitment: hex::encode(b_caller.commitment(&s2, &h32(&caller))),
-        },
-    ));
-    ballot_h.push(env_at(
-        &resp_id,
-        bh + 1,
-        Msg::BallotReveal {
-            case_id: fx.alerted.case_hex.clone(),
-            ballot: b_resp,
-            salt: hex::encode(s1),
-        },
-    ));
-    ballot_h.push(env_at(
-        &caller,
-        bh + 1,
-        Msg::BallotReveal {
-            case_id: fx.alerted.case_hex.clone(),
-            ballot: b_caller,
-            salt: hex::encode(s2),
-        },
-    ));
+    ballot_h.push(env_at(&resp_id, bh, Msg::BallotCommit { case_id: fx.alerted.case_hex.clone(), commitment: hex::encode(b_resp.commitment(&s1, &h32(&resp_id))) }));
+    ballot_h.push(env_at(&caller, bh, Msg::BallotCommit { case_id: fx.alerted.case_hex.clone(), commitment: hex::encode(b_caller.commitment(&s2, &h32(&caller))) }));
+    ballot_h.push(env_at(&resp_id, bh + 1, Msg::BallotReveal { case_id: fx.alerted.case_hex.clone(), ballot: b_resp, salt: hex::encode(s1) }));
+    ballot_h.push(env_at(&caller, bh + 1, Msg::BallotReveal { case_id: fx.alerted.case_hex.clone(), ballot: b_caller, salt: hex::encode(s2) }));
     settle_tier1_fault_ruling(&rt, &mut ballot_h, &fx.alerted, &caller, &oracle);
 
     let mut hist_phone_only = ballot_h.clone();
@@ -950,10 +833,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
         },
     ));
     let rp_bad = Replay::build(&hist_phone_only, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
-    assert!(
-        rp_bad.penalties().is_empty(),
-        "1-of-1 phone sig must not satisfy 2-of-2 bond"
-    );
+    assert!(rp_bad.penalties().is_empty(), "1-of-1 phone sig must not satisfy 2-of-2 bond");
 
     // 4. Combined [P_phone, P_home] forfeitures pass Replay::build AND settle on Bitcoin Core regtest!
     let combined_sigs: Vec<String> = ds
@@ -984,13 +864,8 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
     assert_eq!(pens.len(), 1);
     let mut pen_tx = pens[0].tx.clone();
     let osig = schnorr_sign(&oracle, &pens[0].digest);
-    assert!(pens[0]
-        .bond
-        .witness_from_pre(&xo(&oracle), &mut pen_tx, &pens[0].pre, &osig));
-    let pen_txid = rt
-        .rpc
-        .package(&pen_tx)
-        .expect("broadcast 2-of-2 CHECKSIGADD forfeiture");
+    assert!(pens[0].bond.witness_from_pre(&xo(&oracle), &mut pen_tx, &pens[0].pre, &osig));
+    let pen_txid = rt.rpc.package(&pen_tx).expect("broadcast 2-of-2 CHECKSIGADD forfeiture");
     rt.mine(1);
     assert!(rt.rpc.tx_height(&pen_txid.to_string()).is_some());
     assert!(rt.rpc.received(&fx.seizure_spk) >= pens[0].amount);
@@ -1000,16 +875,7 @@ fn b01_two_of_two_bond_accept_forfeit_and_policy_refusal() {
 fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
     let rt = RegtestNode::start("b02");
     let (caller, resp_id, p_phone0, p_home0, p_phone1, p_home1, cold, oracle, attest, arch) = (
-        kp(21),
-        kp(22),
-        kp(23),
-        kp(24),
-        kp(25),
-        kp(26),
-        kp(27),
-        kp(28),
-        kp(29),
-        kp(30),
+        kp(21), kp(22), kp(23), kp(24), kp(25), kp(26), kp(27), kp(28), kp(29), kp(30),
     );
     let mut fx = setup_2of2_case(
         &rt, 21, &caller, &resp_id, &p_phone0, &p_home0, &cold, &oracle, &attest, &arch,
@@ -1018,12 +884,7 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
     let bond_2of2 = Bond::with_policy(
         fx.bond_op,
         fx.bond_value,
-        wire::bond_policy_from_fields(
-            &fx.bond_desc.scoped_keys[0],
-            &fx.bond_desc.scoped_keys,
-            Some(2),
-        )
-        .unwrap(),
+        wire::bond_policy_from_fields(&fx.bond_desc.scoped_keys[0], &fx.bond_desc.scoped_keys, Some(2)).unwrap(),
         xo(&cold),
         fx.bond_desc.fallback_height,
         fx.payout_spk.clone(),
@@ -1037,20 +898,11 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
     );
     let combined_sigs: Vec<String> = ds
         .iter()
-        .map(|d| {
-            Bond::encode_policy_sigs(&[
-                Some(schnorr_sign(&p_phone0, d)),
-                Some(schnorr_sign(&p_home0, d)),
-            ])
-        })
+        .map(|d| Bond::encode_policy_sigs(&[Some(schnorr_sign(&p_phone0, d)), Some(schnorr_sign(&p_home0, d))]))
         .collect();
     let bh = rt.rpc.height() + 1;
     let b_resp = Ballot {
-        acts: vec![Act {
-            seat: 0,
-            class: Class::Documentation,
-            footage: None,
-        }],
+        acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
@@ -1059,11 +911,7 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         disputed_items: vec![],
     };
     let b_caller = Ballot {
-        acts: vec![Act {
-            seat: 0,
-            class: Class::None,
-            footage: None,
-        }],
+        acts: vec![Act { seat: 0, class: Class::None, footage: None }],
         outcome_achieved: true,
         misuse: false,
         faults: vec![],
@@ -1073,53 +921,19 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
     };
     let s1 = [0x31u8; 32];
     let s2 = [0x32u8; 32];
-    fx.history.push(env_at(
-        &resp_id,
-        bh - 1,
-        Msg::Forfeits {
-            case_id: fx.alerted.case_hex.clone(),
-            tier: 0,
-            stake: fx.bond_op.to_string(),
-            value: fx.bond_value,
-            sigs: combined_sigs,
-            holders: vec![],
-            preferred: String::new(),
-        },
-    ));
-    fx.history.push(env_at(
-        &resp_id,
-        bh,
-        Msg::BallotCommit {
-            case_id: fx.alerted.case_hex.clone(),
-            commitment: hex::encode(b_resp.commitment(&s1, &h32(&resp_id))),
-        },
-    ));
-    fx.history.push(env_at(
-        &caller,
-        bh,
-        Msg::BallotCommit {
-            case_id: fx.alerted.case_hex.clone(),
-            commitment: hex::encode(b_caller.commitment(&s2, &h32(&caller))),
-        },
-    ));
-    fx.history.push(env_at(
-        &resp_id,
-        bh + 1,
-        Msg::BallotReveal {
-            case_id: fx.alerted.case_hex.clone(),
-            ballot: b_resp,
-            salt: hex::encode(s1),
-        },
-    ));
-    fx.history.push(env_at(
-        &caller,
-        bh + 1,
-        Msg::BallotReveal {
-            case_id: fx.alerted.case_hex.clone(),
-            ballot: b_caller,
-            salt: hex::encode(s2),
-        },
-    ));
+    fx.history.push(env_at(&resp_id, bh - 1, Msg::Forfeits {
+        case_id: fx.alerted.case_hex.clone(),
+        tier: 0,
+        stake: fx.bond_op.to_string(),
+        value: fx.bond_value,
+        sigs: combined_sigs,
+        holders: vec![],
+        preferred: String::new(),
+    }));
+    fx.history.push(env_at(&resp_id, bh, Msg::BallotCommit { case_id: fx.alerted.case_hex.clone(), commitment: hex::encode(b_resp.commitment(&s1, &h32(&resp_id))) }));
+    fx.history.push(env_at(&caller, bh, Msg::BallotCommit { case_id: fx.alerted.case_hex.clone(), commitment: hex::encode(b_caller.commitment(&s2, &h32(&caller))) }));
+    fx.history.push(env_at(&resp_id, bh + 1, Msg::BallotReveal { case_id: fx.alerted.case_hex.clone(), ballot: b_resp, salt: hex::encode(s1) }));
+    fx.history.push(env_at(&caller, bh + 1, Msg::BallotReveal { case_id: fx.alerted.case_hex.clone(), ballot: b_caller, salt: hex::encode(s2) }));
     settle_tier1_fault_ruling(&rt, &mut fx.history, &fx.alerted, &caller, &oracle);
 
     // Advance past 144-block re-lock cooldown, still inside 12,960-block hold.
@@ -1149,18 +963,10 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
     .unwrap();
 
     // Real Bitcoin Core 31.1 blank descriptor wallet (holding ONLY cold's WIF) signs the v3+P2A relock PSBT!
-    let psbt_unsigned =
-        build_relock_psbt(&fx.bond_desc, fx.bond_op, fx.bond_value, rtx.clone(), None).unwrap();
-    let cold_wallet = rt.create_cold_wallet(
-        "cold_2of2_b02",
-        &fx.bond_desc.public_fallback_descriptor(),
-        &cold,
-    );
+    let psbt_unsigned = build_relock_psbt(&fx.bond_desc, fx.bond_op, fx.bond_value, rtx.clone(), None).unwrap();
+    let cold_wallet = rt.create_cold_wallet("cold_2of2_b02", &fx.bond_desc.public_fallback_descriptor(), &cold);
     let proc_res = cold_wallet
-        .wcall(
-            "walletprocesspsbt",
-            json!([psbt_to_base64(&psbt_unsigned), true, "DEFAULT"]),
-        )
+        .wcall("walletprocesspsbt", json!([psbt_to_base64(&psbt_unsigned), true, "DEFAULT"]))
         .expect("Core walletprocesspsbt on 2-of-2 bond relock PSBT");
     let mut psbt_signed = psbt_from_base64(proc_res["psbt"].as_str().unwrap()).unwrap();
     let cold_sig = extract_cold_sig_from_relock_psbt(&psbt_signed, &fx.bond_desc)
@@ -1168,58 +974,35 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
         .expect("cold signature from Core wallet");
 
     let authed_req = match base_req {
-        Msg::RelockRequest {
-            case_id,
-            old_op,
-            new_op,
-            old_desc,
-            new_desc,
-            moved_forfeits,
-            entry_seizure,
-            holders,
-            ..
-        } => Msg::RelockRequest {
-            case_id,
-            old_op,
-            new_op,
-            old_desc,
-            new_desc,
-            moved_forfeits,
-            entry_seizure,
-            holders,
-            cold_auth_sig: Some(hex::encode(cold_sig.to_vec())),
-        },
+        Msg::RelockRequest { case_id, old_op, new_op, old_desc, new_desc, moved_forfeits, entry_seizure, holders, .. } => {
+            Msg::RelockRequest {
+                case_id,
+                old_op,
+                new_op,
+                old_desc,
+                new_desc,
+                moved_forfeits,
+                entry_seizure,
+                holders,
+                cold_auth_sig: Some(hex::encode(cold_sig.to_vec())),
+            }
+        }
         _ => unreachable!(),
     };
     let h_req = rt.rpc.height();
     fx.history.push(env_at(&resp_id, h_req, authed_req));
-    let (cosign_d, relocked_msg) = verify_relock_cosign(
-        &fx.history,
-        &rt.rpc,
-        &rtx,
-        &h32(&oracle),
-        &HashMap::new(),
-        h_req + 100,
-    )
-    .unwrap();
+    let (cosign_d, relocked_msg) = verify_relock_cosign(&fx.history, &rt.rpc, &rtx, &h32(&oracle), &HashMap::new(), h_req + 100).unwrap();
     assert_eq!(cosign_d, relock_d);
     fx.history.push(env_at(&oracle, h_req, relocked_msg));
     let osig = schnorr_sign(&oracle, &cosign_d);
     attach_oracle_sig_to_relock_psbt(&mut psbt_signed, &fx.bond_desc, &osig).unwrap();
 
     let finalized_rust = finalize_relock_psbt(&psbt_signed, &fx.bond_desc).unwrap();
-    let fin_core = cold_wallet
-        .call("finalizepsbt", json!([psbt_to_base64(&psbt_signed)]))
-        .unwrap();
+    let fin_core = cold_wallet.call("finalizepsbt", json!([psbt_to_base64(&psbt_signed)])).unwrap();
     assert_eq!(fin_core["complete"], json!(true));
-    assert_eq!(
-        serialize_hex(&finalized_rust),
-        fin_core["hex"].as_str().unwrap()
-    );
+    assert_eq!(serialize_hex(&finalized_rust), fin_core["hex"].as_str().unwrap());
 
-    rt.rpc
-        .package(&finalized_rust)
-        .expect("broadcast 2-of-2 bond relock package");
+    rt.rpc.package(&finalized_rust).expect("broadcast 2-of-2 bond relock package");
     rt.mine(1);
     let new_op = OutPoint::new(finalized_rust.compute_txid(), 0);
     assert!(rt.rpc.confirmed_utxo(&new_op).is_some());
@@ -1232,16 +1015,8 @@ fn b02_two_of_two_bond_cold_psbt_relock_and_moved_2of2_forfeit_on_chain() {
     assert_eq!(pens[0].bond.scoped_threshold, 2);
     assert_eq!(pens[0].bond.scoped_keys.len(), 2);
     let mut pen_tx = pens[0].tx.clone();
-    assert!(pens[0].bond.witness_from_pre(
-        &xo(&oracle),
-        &mut pen_tx,
-        &pens[0].pre,
-        &schnorr_sign(&oracle, &pens[0].digest)
-    ));
-    let pen_txid = rt
-        .rpc
-        .package(&pen_tx)
-        .expect("broadcast moved 2-of-2 forfeiture on new_op");
+    assert!(pens[0].bond.witness_from_pre(&xo(&oracle), &mut pen_tx, &pens[0].pre, &schnorr_sign(&oracle, &pens[0].digest)));
+    let pen_txid = rt.rpc.package(&pen_tx).expect("broadcast moved 2-of-2 forfeiture on new_op");
     rt.mine(1);
     assert!(rt.rpc.tx_height(&pen_txid.to_string()).is_some());
     assert!(rt.rpc.received(&fx.seizure_spk) >= pens[0].amount);

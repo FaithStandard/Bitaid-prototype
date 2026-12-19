@@ -47,11 +47,7 @@ pub fn read(name: &str, path: &str) -> std::io::Result<Option<String>> {
         },
     };
     bytes
-        .map(|b| {
-            String::from_utf8(b).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{name}: not text"))
-            })
-        })
+        .map(|b| String::from_utf8(b).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{name}: not text"))))
         .transpose()
 }
 
@@ -74,11 +70,7 @@ pub fn append(name: &str, path: &str, line: &str) -> std::io::Result<()> {
             use std::io::Write;
             // one write call per line: several nodes appending to one folder on Windows interleaved
             // their lines byte by byte when written in pieces (the public-signet run of 2026-10-31)
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?
-                .write_all(line.as_bytes())
+            std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
         }
     }
 }
@@ -100,12 +92,7 @@ mod tests {
             Ok(())
         }
         fn append(&self, name: &str, line: &str) -> std::io::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .entry(name.into())
-                .or_default()
-                .extend_from_slice(line.as_bytes());
+            self.0.lock().unwrap().entry(name.into()).or_default().extend_from_slice(line.as_bytes());
             Ok(())
         }
     }
@@ -119,10 +106,7 @@ mod tests {
         append("k.jsonl", &p("k.jsonl"), "x\n").unwrap();
         append("k.jsonl", &p("k.jsonl"), "y\n").unwrap();
         assert_eq!(read("a.key", &p("a.key")).unwrap().as_deref(), Some("one"));
-        assert_eq!(
-            read("k.jsonl", &p("k.jsonl")).unwrap().as_deref(),
-            Some("x\ny\n")
-        );
+        assert_eq!(read("k.jsonl", &p("k.jsonl")).unwrap().as_deref(), Some("x\ny\n"));
         assert_eq!(read("none", &p("none")).unwrap(), None);
         // a file that exists but cannot be read is an error, never "absent"
         std::fs::create_dir_all(dir.join("adir")).unwrap();

@@ -59,9 +59,7 @@ pub const KIND_TIER: u8 = 6;
 pub fn tier_record(case: &str, tier: u32, commitment: &[u8; 32]) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.push(KIND_TIER);
-    v.extend_from_slice(
-        &<[u8; 32]>::try_from(hex::decode(case).unwrap_or_default()).unwrap_or_default(),
-    );
+    v.extend_from_slice(&<[u8; 32]>::try_from(hex::decode(case).unwrap_or_default()).unwrap_or_default());
     v.push(tier.min(255) as u8);
     v.extend_from_slice(commitment);
     v
@@ -89,9 +87,9 @@ pub fn incident_record(case: &[u8; 32]) -> Vec<u8> {
 /// The record a transaction carries, as the reader takes it: its first OP_RETURN output that holds
 /// one. (For whoever signs a transaction and must know what the chain will read from it.)
 pub fn record_of(tx: &bitcoin::Transaction) -> Option<Vec<u8>> {
-    tx.output.iter().find_map(|o| {
-        op_return_payload(&hex::encode(o.script_pubkey.as_bytes())).filter(|p| p.starts_with(MAGIC))
-    })
+    tx.output
+        .iter()
+        .find_map(|o| op_return_payload(&hex::encode(o.script_pubkey.as_bytes())).filter(|p| p.starts_with(MAGIC)))
 }
 
 /// The key whose signature a spent tapscript ends by checking (`… <key> OP_CHECKSIG`), read from an
@@ -107,8 +105,7 @@ fn closing_key(witness: &[Value]) -> Option<XOnlyPublicKey> {
     }
     let script = hex::decode(witness[n - 2].as_str()?).ok()?;
     let k = script.len().checked_sub(34)?;
-    (script[k] == 0x20 && script[k + 33] == 0xac)
-        .then(|| XOnlyPublicKey::from_slice(&script[k + 1..k + 33]).ok())?
+    (script[k] == 0x20 && script[k + 33] == 0xac).then(|| XOnlyPublicKey::from_slice(&script[k + 1..k + 33]).ok())?
 }
 
 /// A release's record (5 bytes), carried by the transaction that hands a posting's escrow back
@@ -138,22 +135,13 @@ pub fn checkpoint_root(leaves: &[String]) -> Option<String> {
             for l in many {
                 b.extend_from_slice(&<[u8; 32]>::try_from(hex::decode(l).ok()?).ok()?);
             }
-            Some(hex::encode(bitaid_core::hashes::tagged(
-                "Bitaid/checkpoint",
-                &b,
-            )))
+            Some(hex::encode(bitaid_core::hashes::tagged("Bitaid/checkpoint", &b)))
         }
     }
 }
 
 /// A posting's record: 4 + 1 + 32 + 1 + 4 + 32 + 4 = 78 bytes.
-pub fn post_record(
-    case: &[u8; 32],
-    tier: u8,
-    fee: u32,
-    poster: &XOnlyPublicKey,
-    lock: u32,
-) -> Vec<u8> {
+pub fn post_record(case: &[u8; 32], tier: u8, fee: u32, poster: &XOnlyPublicKey, lock: u32) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.push(KIND_POST);
     v.extend_from_slice(case);
@@ -165,12 +153,7 @@ pub fn post_record(
 }
 
 /// A registration's record: 4 + 1 + 32 + 32 + 4 + 1 = 74 bytes.
-pub fn register_record(
-    scoped: &XOnlyPublicKey,
-    cold: &XOnlyPublicKey,
-    fallback: u32,
-    vout: u8,
-) -> Vec<u8> {
+pub fn register_record(scoped: &XOnlyPublicKey, cold: &XOnlyPublicKey, fallback: u32, vout: u8) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.push(KIND_REGISTER);
     v.extend_from_slice(&scoped.serialize());
@@ -249,9 +232,7 @@ fn le32(b: &[u8]) -> u32 {
 fn op_return_payload(hex_spk: &str) -> Option<Vec<u8>> {
     let b = hex::decode(hex_spk).ok()?;
     match b.as_slice() {
-        [0x6a, n, rest @ ..] if (*n as usize) <= 75 && rest.len() == *n as usize => {
-            Some(rest.to_vec())
-        }
+        [0x6a, n, rest @ ..] if (*n as usize) <= 75 && rest.len() == *n as usize => Some(rest.to_vec()),
         [0x6a, 0x4c, n, rest @ ..] if rest.len() == *n as usize => Some(rest.to_vec()),
         _ => None,
     }
@@ -262,14 +243,7 @@ fn out_at(tx: &Value, txid: &Txid, vout: usize) -> Option<(OutPoint, u64, Script
     // amounts arrive as BTC with eight decimals; round, never truncate
     let value = (o["value"].as_f64()? * 1e8).round() as u64;
     let spk = ScriptBuf::from_hex(o["scriptPubKey"]["hex"].as_str()?).ok()?;
-    Some((
-        OutPoint {
-            txid: *txid,
-            vout: vout as u32,
-        },
-        value,
-        spk,
-    ))
+    Some((OutPoint { txid: *txid, vout: vout as u32 }, value, spk))
 }
 
 impl Ledger {
@@ -279,11 +253,7 @@ impl Ledger {
     }
     /// The hash recorded for a block read, to compare with the chain's (a reorganisation).
     pub fn hash_at(&self, height: u32) -> Option<&str> {
-        self.blocks
-            .iter()
-            .rev()
-            .find(|b| b.0 == height)
-            .map(|b| b.1.as_str())
+        self.blocks.iter().rev().find(|b| b.0 == height).map(|b| b.1.as_str())
     }
     /// The blocks read, newest first (to find where a reorganisation forked).
     pub fn blocks_back(&self) -> impl Iterator<Item = &(u32, String)> {
@@ -303,24 +273,14 @@ impl Ledger {
         for (pos, tx) in txs.iter().enumerate() {
             // at most one record per transaction: the first OP_RETURN that parses
             let rec = tx["vout"].as_array().into_iter().flatten().find_map(|o| {
-                op_return_payload(o["scriptPubKey"]["hex"].as_str()?)
-                    .filter(|p| p.starts_with(MAGIC))
+                op_return_payload(o["scriptPubKey"]["hex"].as_str()?).filter(|p| p.starts_with(MAGIC))
             });
-            let release = rec
-                .as_ref()
-                .is_some_and(|p| p.len() == 5 && p[4] == KIND_RELEASE);
+            let release = rec.as_ref().is_some_and(|p| p.len() == 5 && p[4] == KIND_RELEASE);
             // spends first: a recorded output spent in this block
             for i in tx["vin"].as_array().into_iter().flatten() {
-                let (Some(t), Some(v)) = (i["txid"].as_str(), i["vout"].as_u64()) else {
-                    continue;
-                };
-                let Ok(txid) = Txid::from_str(t) else {
-                    continue;
-                };
-                if let Some((posting, ix)) = self.watch.remove(&OutPoint {
-                    txid,
-                    vout: v as u32,
-                }) {
+                let (Some(t), Some(v)) = (i["txid"].as_str(), i["vout"].as_u64()) else { continue };
+                let Ok(txid) = Txid::from_str(t) else { continue };
+                if let Some((posting, ix)) = self.watch.remove(&OutPoint { txid, vout: v as u32 }) {
                     match posting {
                         true => {
                             self.postings[ix].at.spent = Some(height);
@@ -330,9 +290,7 @@ impl Ledger {
                     }
                 }
             }
-            let Some(txid) = tx["txid"].as_str().and_then(|t| Txid::from_str(t).ok()) else {
-                continue;
-            };
+            let Some(txid) = tx["txid"].as_str().and_then(|t| Txid::from_str(t).ok()) else { continue };
             let Some(p) = rec else { continue };
             match (p.get(4), p.len()) {
                 (Some(&KIND_POST), 78) => {
@@ -348,15 +306,7 @@ impl Ledger {
                         fee: le32(&p[38..42]) as u64,
                         poster,
                         lock: le32(&p[74..78]),
-                        at: Anchor {
-                            op,
-                            value,
-                            spk,
-                            height,
-                            pos,
-                            spent: None,
-                            released: false,
-                        },
+                        at: Anchor { op, value, spk, height, pos, spent: None, released: false },
                     });
                 }
                 (Some(&KIND_ANCHOR), 37) => {
@@ -380,13 +330,7 @@ impl Ledger {
                         .filter_map(|i| closing_key(i["txinwitness"].as_array()?))
                         .collect();
                     if !signed_by.is_empty() {
-                        self.incidents.push(Incident {
-                            case: hex::encode(&p[5..37]),
-                            txid,
-                            height,
-                            pos,
-                            signed_by,
-                        });
+                        self.incidents.push(Incident { case: hex::encode(&p[5..37]), txid, height, pos, signed_by });
                     }
                 }
                 (Some(&KIND_REGISTER), 74) => {
@@ -402,15 +346,7 @@ impl Ledger {
                         scoped,
                         cold,
                         fallback: le32(&p[69..73]),
-                        at: Anchor {
-                            op,
-                            value,
-                            spk,
-                            height,
-                            pos,
-                            spent: None,
-                            released: false,
-                        },
+                        at: Anchor { op, value, spk, height, pos, spent: None, released: false },
                     });
                 }
                 _ => {}
@@ -455,16 +391,12 @@ impl Ledger {
 
     /// The incident of `case` co-signed by the pool `oracle`: the first on the chain, if any.
     pub fn incident(&self, case: &str, oracle: &XOnlyPublicKey) -> Option<&Incident> {
-        self.incidents
-            .iter()
-            .find(|i| i.case == case && i.signed_by.contains(oracle))
+        self.incidents.iter().find(|i| i.case == case && i.signed_by.contains(oracle))
     }
 
     /// The posting recorded in transaction `txid`, if any.
     pub fn posting(&self, txid: &str) -> Option<&Posting> {
-        self.postings
-            .iter()
-            .find(|p| p.at.op.txid.to_string() == txid)
+        self.postings.iter().find(|p| p.at.op.txid.to_string() == txid)
     }
 }
 
@@ -474,13 +406,10 @@ mod tests {
     use serde_json::json;
 
     fn key(b: u8) -> XOnlyPublicKey {
-        bitcoin::secp256k1::Keypair::from_seckey_slice(
-            &bitcoin::secp256k1::Secp256k1::new(),
-            &[b; 32],
-        )
-        .unwrap()
-        .x_only_public_key()
-        .0
+        bitcoin::secp256k1::Keypair::from_seckey_slice(&bitcoin::secp256k1::Secp256k1::new(), &[b; 32])
+            .unwrap()
+            .x_only_public_key()
+            .0
     }
     fn txid(n: u8) -> String {
         hex::encode([n; 32])
@@ -500,10 +429,7 @@ mod tests {
         if let Some(r) = rec {
             vout.push(json!({"value": 0.0, "scriptPubKey": {"hex": opret(r)}}));
         }
-        let vin: Vec<Value> = spends
-            .iter()
-            .map(|(t, v)| json!({"txid": txid(*t), "vout": v}))
-            .collect();
+        let vin: Vec<Value> = spends.iter().map(|(t, v)| json!({"txid": txid(*t), "vout": v})).collect();
         json!({"txid": txid(id), "vin": vin, "vout": vout})
     }
 
@@ -527,57 +453,25 @@ mod tests {
         );
         assert_eq!(l.postings.len(), 1);
         let p = &l.postings[0];
-        assert_eq!(
-            (p.case.as_str(), p.tier, p.fee, p.lock),
-            (hex::encode([7; 32]).as_str(), 1, 20_000, 900)
-        );
-        assert_eq!(
-            (p.at.value, p.at.height, p.at.pos, p.at.spent),
-            (60_000, 100, 0, None)
-        );
+        assert_eq!((p.case.as_str(), p.tier, p.fee, p.lock), (hex::encode([7; 32]).as_str(), 1, 20_000, 900));
+        assert_eq!((p.at.value, p.at.height, p.at.pos, p.at.spent), (60_000, 100, 0, None));
         assert_eq!(l.registrations.len(), 1);
-        assert_eq!(
-            (l.registrations[0].at.op.vout, l.registrations[0].at.value),
-            (1, 10_000_000)
-        );
+        assert_eq!((l.registrations[0].at.op.vout, l.registrations[0].at.value), (1, 10_000_000));
         // the escrow is spent in block 103; the bond in 104
-        l.absorb(
-            103,
-            "h103",
-            &[tx(5, &[(1, 0)], &[(0.0006, "5120ee")], None)],
-        );
+        l.absorb(103, "h103", &[tx(5, &[(1, 0)], &[(0.0006, "5120ee")], None)]);
         l.absorb(104, "h104", &[tx(6, &[(2, 1)], &[(0.1, "5120ee")], None)]);
         assert_eq!(l.postings[0].at.spent, Some(103));
         assert_eq!(l.registrations[0].at.spent, Some(104));
         assert!(!l.postings[0].at.released);
         // a block already read changes nothing
-        l.absorb(
-            103,
-            "other",
-            &[tx(9, &[], &[(0.0006, "5120aa")], Some(&post))],
-        );
+        l.absorb(103, "other", &[tx(9, &[], &[(0.0006, "5120aa")], Some(&post))]);
         assert_eq!(l.postings.len(), 1);
         // the chain reorganises from 103: both are unspent again, and can be spent again
         l.truncate(103);
-        assert_eq!(
-            (l.tip(), l.postings[0].at.spent, l.registrations[0].at.spent),
-            (Some(100), None, None)
-        );
+        assert_eq!((l.tip(), l.postings[0].at.spent, l.registrations[0].at.spent), (Some(100), None, None));
         // this time by a release: the spend carries the release record
-        l.absorb(
-            103,
-            "h103b",
-            &[tx(
-                7,
-                &[(1, 0)],
-                &[(0.0006, "5120ee")],
-                Some(&release_record()),
-            )],
-        );
-        assert_eq!(
-            (l.postings[0].at.spent, l.postings[0].at.released),
-            (Some(103), true)
-        );
+        l.absorb(103, "h103b", &[tx(7, &[(1, 0)], &[(0.0006, "5120ee")], Some(&release_record()))]);
+        assert_eq!((l.postings[0].at.spent, l.postings[0].at.released), (Some(103), true));
         assert_eq!(l.hash_at(103), Some("h103b"));
         // cut back below the records: nothing is left
         l.truncate(100);
@@ -586,38 +480,18 @@ mod tests {
 
     #[test]
     fn anchors_count_from_the_first_block_that_holds_them() {
-        let (a, b, c) = (
-            hex::encode([1u8; 32]),
-            hex::encode([2u8; 32]),
-            hex::encode([3u8; 32]),
-        );
+        let (a, b, c) = (hex::encode([1u8; 32]), hex::encode([2u8; 32]), hex::encode([3u8; 32]));
         // one id is its own root; several are anchored under one root, in the order listed
         assert_eq!(checkpoint_root(&[a.clone()]), Some(a.clone()));
         let root = checkpoint_root(&[a.clone(), b.clone()]).unwrap();
         assert_ne!(Some(root.clone()), checkpoint_root(&[b.clone(), a.clone()]));
-        assert!(
-            checkpoint_root(&[]).is_none() && checkpoint_root(&["zz".into(), a.clone()]).is_none()
-        );
+        assert!(checkpoint_root(&[]).is_none() && checkpoint_root(&["zz".into(), a.clone()]).is_none());
         let rec = |r: &str| anchor_record(&<[u8; 32]>::try_from(hex::decode(r).unwrap()).unwrap());
         let mut l = Ledger::default();
-        l.absorb(
-            200,
-            "h200",
-            &[tx(1, &[], &[(1.0, "5120aa")], Some(&rec(&root)))],
-        );
+        l.absorb(200, "h200", &[tx(1, &[], &[(1.0, "5120aa")], Some(&rec(&root)))]);
         // the same root anchored again later, and a single id anchored alone
-        l.absorb(
-            203,
-            "h203",
-            &[
-                tx(2, &[], &[], Some(&rec(&root))),
-                tx(3, &[], &[], Some(&rec(&c))),
-            ],
-        );
-        assert_eq!(
-            (l.anchored(&root), l.anchored(&c), l.anchored(&a)),
-            (Some(200), Some(203), None)
-        );
+        l.absorb(203, "h203", &[tx(2, &[], &[], Some(&rec(&root))), tx(3, &[], &[], Some(&rec(&c)))]);
+        assert_eq!((l.anchored(&root), l.anchored(&c), l.anchored(&a)), (Some(200), Some(203), None));
         // a record of another length is not an anchor
         l.absorb(204, "h204", &[tx(4, &[], &[], Some(&rec(&b)[..36]))]);
         assert_eq!(l.anchored(&b), None);
@@ -643,27 +517,17 @@ mod tests {
             hex::encode(s)
         };
         let control = hex::encode([0xc0u8; 33]);
-        let tx = |id: u8, wit: Value| {
-            json!({"txid": txid(id), "vin": [{"txid": txid(1), "vout": 0, "txinwitness": wit}],
-            "vout": [{"value": 0.001, "scriptPubKey": {"hex": "51"}}, {"value": 0, "scriptPubKey": {"hex": opret(&incident_record(&case))}}]})
-        };
+        let tx = |id: u8, wit: Value| json!({"txid": txid(id), "vin": [{"txid": txid(1), "vout": 0, "txinwitness": wit}],
+            "vout": [{"value": 0.001, "scriptPubKey": {"hex": "51"}}, {"value": 0, "scriptPubKey": {"hex": opret(&incident_record(&case))}}]});
         let mut l = Ledger::default();
-        l.absorb(
-            10,
-            "a",
-            &[
-                // a key-path spend: one signature, no script, nobody's word
-                tx(20, json!(["00"])),
-                // a script that ends by checking some other key
-                tx(21, json!(["00", "00", script(&other), control])),
-            ],
-        );
+        l.absorb(10, "a", &[
+            // a key-path spend: one signature, no script, nobody's word
+            tx(20, json!(["00"])),
+            // a script that ends by checking some other key
+            tx(21, json!(["00", "00", script(&other), control])),
+        ]);
         assert!(l.incident(&hex::encode(case), &pool).is_none());
-        l.absorb(
-            11,
-            "b",
-            &[tx(22, json!(["00", "00", script(&pool), control]))],
-        );
+        l.absorb(11, "b", &[tx(22, json!(["00", "00", script(&pool), control]))]);
         let i = l.incident(&hex::encode(case), &pool).expect("read");
         assert_eq!((i.height, i.signed_by.clone()), (11, vec![pool]));
         l.truncate(11);

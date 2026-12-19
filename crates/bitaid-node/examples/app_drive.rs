@@ -31,20 +31,15 @@ impl bitaid_node::secrets::SecretStore for DirStore {
     fn append(&self, name: &str, line: &str) -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(&self.0)?;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.0.join(name))?
-            .write_all(line.as_bytes())
+        std::fs::OpenOptions::new().create(true).append(true).open(self.0.join(name))?.write_all(line.as_bytes())
     }
 }
 
 fn main() {
     // the settings, as the app would hand them over (here from this process's environment, once,
     // before any role thread exists)
-    let settings: HashMap<String, String> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("BITAID_") || k == "HOME")
-        .collect();
+    let settings: HashMap<String, String> =
+        std::env::vars().filter(|(k, _)| k.starts_with("BITAID_") || k == "HOME").collect();
     let ballot: Vec<String> = settings
         .get("BITAID_APP_BALLOT")
         .cloned()
@@ -54,28 +49,19 @@ fn main() {
         .collect();
     let updates = settings.get("BITAID_APP_UPDATES").is_some_and(|v| v == "1");
     let mut sent_live = false;
-    let no_accept = settings
-        .get("BITAID_APP_NO_ACCEPT")
-        .is_some_and(|v| v == "1");
-    let vote_delay: u64 = settings
-        .get("BITAID_APP_VOTE_DELAY_S")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let no_accept = settings.get("BITAID_APP_NO_ACCEPT").is_some_and(|v| v == "1");
+    let vote_delay: u64 = settings.get("BITAID_APP_VOTE_DELAY_S").and_then(|v| v.parse().ok()).unwrap_or(0);
     // BITAID_APP_MOVE_TO="lat,lon" (tests): once on duty, the phone reports it has moved there (a fresh,
     // accurate fix), as the service's location updates would
     let move_to: Option<(f64, f64)> = settings.get("BITAID_APP_MOVE_TO").and_then(|v| {
         let (a, b) = v.split_once(',')?;
         Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
     });
-    let store = settings.get("BITAID_LINK_DIR").cloned().unwrap_or_else(|| {
-        format!(
-            "{}/.bitaid",
-            settings.get("HOME").cloned().unwrap_or(".".into())
-        )
-    });
-    bitaid_node::secrets::set_store(std::sync::Arc::new(DirStore(
-        std::path::Path::new(&store).join("app-store"),
-    )));
+    let store = settings
+        .get("BITAID_LINK_DIR")
+        .cloned()
+        .unwrap_or_else(|| format!("{}/.bitaid", settings.get("HOME").cloned().unwrap_or(".".into())));
+    bitaid_node::secrets::set_store(std::sync::Arc::new(DirStore(std::path::Path::new(&store).join("app-store"))));
     bitaid_node::config::set(settings);
     let (tx, rx) = std::sync::mpsc::channel();
     events::set_sink(tx);
@@ -95,35 +81,18 @@ fn main() {
                         // BITAID_APP_UPDATES=1 (tests): the caller answers the first triage question at
                         // once, before anyone has confirmed (so the node must hold it for them) ...
                         if updates {
-                            commands::send(Command::CallerUpdate {
-                                kind: "poll".into(),
-                                body: "Attacker: Yes, here".into(),
-                            });
+                            commands::send(Command::CallerUpdate { kind: "poll".into(), body: "Attacker: Yes, here".into() });
                         }
                     }
                     // ... and types a line once the first responder has confirmed (delivered live)
-                    Event::CallerActive { responders, .. }
-                        if updates && responders >= 1 && !sent_live =>
-                    {
+                    Event::CallerActive { responders, .. } if updates && responders >= 1 && !sent_live => {
                         sent_live = true;
-                        commands::send(Command::CallerUpdate {
-                            kind: "text".into(),
-                            body: "Second floor, back door is open".into(),
-                        });
+                        commands::send(Command::CallerUpdate { kind: "text".into(), body: "Second floor, back door is open".into() });
                     }
                     Event::Listening { .. } => {
                         if let Some((lat, lon)) = move_to {
-                            let at = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs();
-                            commands::send(Command::Position {
-                                lat,
-                                lon,
-                                accuracy_m: 10.0,
-                                at,
-                                stationary_since_fix: false,
-                            });
+                            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                            commands::send(Command::Position { lat, lon, accuracy_m: 10.0, at, stationary_since_fix: false });
                         }
                     }
                     Event::Alert { case, .. } => {
@@ -141,12 +110,7 @@ fn main() {
                         let classes = ballot.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(delay));
-                            commands::send(Command::Vote {
-                                case,
-                                classes,
-                                achieved: true,
-                                misuse: false,
-                            })
+                            commands::send(Command::Vote { case, classes, achieved: true, misuse: false })
                         });
                     }
                     // shown, never hidden: a real app would mark the node down until it restarts it

@@ -4,6 +4,11 @@
 //! registration → alert in an H3 cell → acceptances → roster → the pre-signed set signed across
 //! machines → oracle co-signature → incident transaction → evidence on archivists → blind ballots →
 //! deemed consent → the oracle's attestations → payouts confirmed.
+use bitaid_core::endings::Pot;
+use bitaid_core::hashes::{case_id as hash_case, tagged};
+use bitaid_core::oracle::{even, random_scalar, sign_bip340};
+use bitaid_core::outputs::{self, funding_leaf};
+use bitaid_core::txbuild;
 use crate::arb;
 use crate::blossom;
 use crate::case::{self, Alerted, Rostered};
@@ -13,11 +18,6 @@ use crate::nostr::{kind, Filter};
 use crate::pool::{self, PoolView};
 use crate::settle::{decide, Decision};
 use crate::wire::{self, b64, h32, Act, Ballot, Class, Msg, Template};
-use bitaid_core::endings::Pot;
-use bitaid_core::hashes::{case_id as hash_case, tagged};
-use bitaid_core::oracle::{even, random_scalar, sign_bip340};
-use bitaid_core::outputs::{self, funding_leaf};
-use bitaid_core::txbuild;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{OutPoint, Transaction, Witness};
@@ -162,19 +162,11 @@ fn metres_to_cell(lat: f64, lon: f64, cell: h3o::CellIndex) -> f64 {
         }
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = dx * dx + dy * dy;
-        let t = if len2 > 0.0 {
-            (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let t = if len2 > 0.0 { (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
         let (px, py) = (ax + t * dx, ay + t * dy);
         best = best.min((px * px + py * py).sqrt());
     }
-    if inside {
-        0.0
-    } else {
-        best
-    }
+    if inside { 0.0 } else { best }
 }
 
 /// An alert is tagged with the parents of its resolution-9 cell, and an H3 parent does not exactly
@@ -191,32 +183,16 @@ fn hierarchy_pad_m(res: h3o::Resolution) -> f64 {
 /// `Some(distance to the alert's cell)` when even the nearest point of that cell is farther than
 /// the reach plus the position's accuracy; `None` when it may be within reach (or the cell does
 /// not parse, which the alert checks reject elsewhere).
-pub(crate) fn beyond_reach_m(
-    lat: f64,
-    lon: f64,
-    accuracy_m: f64,
-    reach_m: u64,
-    cell: &str,
-) -> Option<f64> {
+pub(crate) fn beyond_reach_m(lat: f64, lon: f64, accuracy_m: f64, reach_m: u64, cell: &str) -> Option<f64> {
     let c: h3o::CellIndex = cell.parse().ok()?;
     let d = metres_to_cell(lat, lon, c);
-    let slack = if accuracy_m.is_finite() && accuracy_m > 0.0 {
-        accuracy_m
-    } else {
-        0.0
-    };
+    let slack = if accuracy_m.is_finite() && accuracy_m > 0.0 { accuracy_m } else { 0.0 };
     (d > reach_m as f64 + slack).then_some(d)
 }
 
 /// Every cell at `res` that reaches within `reach_m` metres of `(lat, lon)`, grown outward from the
 /// home cell; stops early once more than `cap` cells are needed.
-fn cover_at(
-    lat: f64,
-    lon: f64,
-    reach_m: f64,
-    res: h3o::Resolution,
-    cap: usize,
-) -> (h3o::CellIndex, Vec<h3o::CellIndex>) {
+fn cover_at(lat: f64, lon: f64, reach_m: f64, res: h3o::Resolution, cap: usize) -> (h3o::CellIndex, Vec<h3o::CellIndex>) {
     let home = h3o::LatLng::new(lat, lon).expect("lat/lon").to_cell(res);
     let mut seen = std::collections::HashSet::from([home]);
     let mut out = vec![home];
@@ -270,18 +246,13 @@ pub(crate) fn reach_cells(lat: f64, lon: f64, reach_m: u64) -> (h3o::CellIndex, 
 /// `reach_cells(lat, lon, reach_m)` subscribes to (`"subscribed": true`), plus a 2-ring
 /// surrounding context grid at the same H3 resolution (`"subscribed": false`) for map orientation.
 pub fn reach_cell_polygons_json(lat: f64, lon: f64, reach_m: u64) -> String {
-    if !lat.is_finite()
-        || !lon.is_finite()
-        || !(-90.0..=90.0).contains(&lat)
-        || !(-180.0..=180.0).contains(&lon)
-    {
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return r#"{"resolution":0,"subscribed_count":0,"cells":[]}"#.into();
     }
     let (home, ids) = reach_cells(lat, lon, reach_m);
     let home_str = home.to_string();
     let sub_set: std::collections::HashSet<String> = ids.iter().cloned().collect();
-    let mut all_cells: std::collections::BTreeSet<h3o::CellIndex> =
-        std::collections::BTreeSet::new();
+    let mut all_cells: std::collections::BTreeSet<h3o::CellIndex> = std::collections::BTreeSet::new();
     for id in &ids {
         if let Ok(cell) = h3o::CellIndex::from_str(id) {
             all_cells.insert(cell);
@@ -335,11 +306,7 @@ pub(crate) fn position_age_secs(now_secs: u64, pos_at_secs: u64) -> Option<u64> 
 /// Exact distance in metres from `(lat, lon)` to the nearest point of an H3 cell (0 m if inside
 /// the cell; otherwise the minimum distance to its 6 boundary edges).
 pub(crate) fn min_distance_to_cell_m(lat: f64, lon: f64, cell_str: &str) -> Option<f64> {
-    if !lat.is_finite()
-        || !lon.is_finite()
-        || !(-90.0..=90.0).contains(&lat)
-        || !(-180.0..=180.0).contains(&lon)
-    {
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return None;
     }
     let origin = h3o::LatLng::new(lat, lon).ok()?;
@@ -472,10 +439,7 @@ fn chain_view(rpc: &Rpc) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBu
 fn light_chain_view(
     cl: &crate::light_client::CoreLight,
 ) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBuf)> + '_ {
-    light_chain_view_timeout(
-        cl,
-        Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
-    )
+    light_chain_view_timeout(cl, Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS))
 }
 
 fn light_chain_view_timeout(
@@ -496,7 +460,14 @@ fn light_chain_view_timeout(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as u32;
-        let _ = cl.sync_once_at(vec![], vec![op.to_string()], None, 0, timeout, now_ts);
+        let _ = cl.sync_once_at(
+            vec![],
+            vec![op.to_string()],
+            None,
+            0,
+            timeout,
+            now_ts,
+        );
         cl.utxo(op)
             .map(|t| (t.value.value.to_sat(), t.value.script_pubkey))
     }
@@ -545,12 +516,10 @@ fn init_responder_light(n: &Node) -> Option<std::sync::Arc<crate::light_client::
         } else {
             (tip / 2_016) * 2_016
         };
-        let hash = n.rpc.block_hash_at(h).unwrap_or_else(|| {
-            crate::stop(
-                3,
-                format!("BITAID_CHAIN=core: cannot read anchor hash at {h}"),
-            )
-        });
+        let hash = n
+            .rpc
+            .block_hash_at(h)
+            .unwrap_or_else(|| crate::stop(3, format!("BITAID_CHAIN=core: cannot read anchor hash at {h}")));
         (h, hash)
     };
     // Wait briefly so all configured outbound links (Core + TipSources) finish connecting before
@@ -576,65 +545,61 @@ fn init_responder_light(n: &Node) -> Option<std::sync::Arc<crate::light_client::
     // Fetch the anchor header, its 10 hash-linked ancestors (for exact BIP113 MTP), and any
     // post-anchor headers in ONE LightAsk over the Core's LocalLink. Fall back to sequential
     // wallet RPC `getblockheader` calls only if an older Core doesn't support `anchor_hash`.
-    let (anchor_hdr, ancestors, post_anchor) =
-        match crate::light_client::CoreLight::fetch_anchor_bundle(
-            &link,
-            core_lid,
-            &core_pubkey,
-            &n.keys,
-            anchor_h,
-            &anchor_hash,
-            Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
-        ) {
-            Ok(bundle) => bundle,
-            Err(e) => {
-                n.log(&format!(
-                    "anchor_hash LightAsk unavailable ({e}); falling back to RPC header fetch"
-                ));
-                let anchor_raw = n.rpc.raw_header(&anchor_hash).unwrap_or_else(|| {
-                    crate::stop(
-                        3,
-                        format!("BITAID_CHAIN=core: cannot read anchor header at {anchor_h}"),
-                    )
-                });
-                let anchor_hdr: bitcoin::block::Header =
-                    bitcoin::consensus::Decodable::consensus_decode(&mut anchor_raw.as_slice())
-                        .unwrap_or_else(|e| {
-                            crate::stop(3, format!("BITAID_CHAIN=core: bad anchor header: {e}"))
-                        });
-                if anchor_hdr.block_hash().to_string() != anchor_hash {
-                    crate::stop(
+    let (anchor_hdr, ancestors, post_anchor) = match crate::light_client::CoreLight::fetch_anchor_bundle(
+        &link,
+        core_lid,
+        &core_pubkey,
+        &n.keys,
+        anchor_h,
+        &anchor_hash,
+        Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+    ) {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            n.log(&format!(
+                "anchor_hash LightAsk unavailable ({e}); falling back to RPC header fetch"
+            ));
+            let anchor_raw = n.rpc.raw_header(&anchor_hash).unwrap_or_else(|| {
+                crate::stop(
+                    3,
+                    format!("BITAID_CHAIN=core: cannot read anchor header at {anchor_h}"),
+                )
+            });
+            let anchor_hdr: bitcoin::block::Header =
+                bitcoin::consensus::Decodable::consensus_decode(&mut anchor_raw.as_slice())
+                    .unwrap_or_else(|e| {
+                        crate::stop(3, format!("BITAID_CHAIN=core: bad anchor header: {e}"))
+                    });
+            if anchor_hdr.block_hash().to_string() != anchor_hash {
+                crate::stop(
                     3,
                     format!(
                         "BITAID_CHAIN=core: anchor header hash mismatch: got {}, expected {anchor_hash}",
                         anchor_hdr.block_hash()
                     ),
                 );
-                }
-                let mut ancestors_rev: Vec<bitcoin::block::Header> = Vec::new();
-                let mut prev_hash = anchor_hdr.prev_blockhash;
-                for _ in 0..anchor_h.min(10) {
-                    let raw = n.rpc.raw_header(&prev_hash.to_string()).unwrap_or_else(|| {
-                        crate::stop(
-                            3,
-                            format!("BITAID_CHAIN=core: cannot read ancestor header {prev_hash}"),
-                        )
-                    });
-                    let hdr: bitcoin::block::Header =
-                        bitcoin::consensus::Decodable::consensus_decode(&mut raw.as_slice())
-                            .unwrap_or_else(|e| {
-                                crate::stop(
-                                    3,
-                                    format!("BITAID_CHAIN=core: bad ancestor header: {e}"),
-                                )
-                            });
-                    prev_hash = hdr.prev_blockhash;
-                    ancestors_rev.push(hdr);
-                }
-                ancestors_rev.reverse();
-                (anchor_hdr, ancestors_rev, Vec::new())
             }
-        };
+            let mut ancestors_rev: Vec<bitcoin::block::Header> = Vec::new();
+            let mut prev_hash = anchor_hdr.prev_blockhash;
+            for _ in 0..anchor_h.min(10) {
+                let raw = n.rpc.raw_header(&prev_hash.to_string()).unwrap_or_else(|| {
+                    crate::stop(
+                        3,
+                        format!("BITAID_CHAIN=core: cannot read ancestor header {prev_hash}"),
+                    )
+                });
+                let hdr: bitcoin::block::Header =
+                    bitcoin::consensus::Decodable::consensus_decode(&mut raw.as_slice())
+                        .unwrap_or_else(|e| {
+                            crate::stop(3, format!("BITAID_CHAIN=core: bad ancestor header: {e}"))
+                        });
+                prev_hash = hdr.prev_blockhash;
+                ancestors_rev.push(hdr);
+            }
+            ancestors_rev.reverse();
+            (anchor_hdr, ancestors_rev, Vec::new())
+        }
+    };
 
     let cl = std::sync::Arc::new(
         crate::light_client::CoreLight::new_with_ancestors(
@@ -712,11 +677,7 @@ fn init_responder_light(n: &Node) -> Option<std::sync::Arc<crate::light_client::
 /// transaction created it, spent or not, since an observer busy elsewhere may read a case's alert
 /// only after the incident has already spent the funding.
 fn chain_seen(rpc: &Rpc) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBuf)> + '_ {
-    move |op| {
-        rpc.utxo(op)
-            .map(|o| (o.value.to_sat(), o.script_pubkey))
-            .or_else(|| rpc.output(op))
-    }
+    move |op| rpc.utxo(op).map(|o| (o.value.to_sat(), o.script_pubkey)).or_else(|| rpc.output(op))
 }
 
 /// Blocks until an output's fallback leaf lets its owner's key alone spend it: a year (52,560) on a
@@ -734,23 +695,11 @@ fn fallback_blocks() -> u32 {
 /// Keeps a per-case secret on disk next to the link keys: the seizure output's fallback, after its
 /// lock, needs every party's per-case key (review N10). Test chains only, as every key file here.
 fn keep_case_key(n: &Node, case: &str, what: &str, k: &Scalar) {
-    let dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
-        format!(
-            "{}/.bitaid",
-            crate::config::var("HOME").unwrap_or(".".into())
-        )
-    });
-    let file = format!(
-        "case_{}_{what}_{}.key",
-        crate::pre(case, 16),
-        crate::pre(&n.me(), 8)
-    );
-    if crate::secrets::write(&file, &format!("{dir}/{file}"), &hex::encode(k.serialize())).is_err()
-    {
-        n.log(&format!(
-            "could not keep the {what} key of case {}",
-            crate::pre(case, 8)
-        ));
+    let dir = crate::config::var("BITAID_LINK_DIR")
+        .unwrap_or_else(|_| format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into())));
+    let file = format!("case_{}_{what}_{}.key", crate::pre(case, 16), crate::pre(&n.me(), 8));
+    if crate::secrets::write(&file, &format!("{dir}/{file}"), &hex::encode(k.serialize())).is_err() {
+        n.log(&format!("could not keep the {what} key of case {}", crate::pre(case, 8)));
     }
 }
 
@@ -782,10 +731,7 @@ fn keep_keys(kind: &str, who: &str, a: &Scalar, b: &Scalar, oracle: &str, fallba
         Some(stem) => format!("{stem}-{who}.jsonl"),
         None => format!("{path}-{who}"),
     };
-    let file = std::path::Path::new(&path)
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or(path.clone());
+    let file = std::path::Path::new(&path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or(path.clone());
     let _ = crate::secrets::append(&file, &path, &format!("{line}\n"));
 }
 
@@ -832,9 +778,11 @@ fn reclaim() -> i32 {
                 .ok()
                 .and_then(|b| Scalar::from_slice(&b).ok())
         };
-        let (Some(a), Some(b), Some(o)) =
-            (sc("a"), sc("b"), v["oracle"].as_str().and_then(wire::xonly))
-        else {
+        let (Some(a), Some(b), Some(o)) = (
+            sc("a"),
+            sc("b"),
+            v["oracle"].as_str().and_then(wire::xonly),
+        ) else {
             continue;
         };
         let bf = v["fallback"].as_u64().unwrap_or(u64::MAX) as u32;
@@ -854,11 +802,7 @@ fn reclaim() -> i32 {
         let total: u64 = coins.iter().map(|c| c.1).sum();
         let who = v["who"].as_str().unwrap_or("?");
         if tip < bf {
-            println!(
-                "{who} {}: {total} sats in {} coin(s), back after block {bf} (now {tip})",
-                v["kind"].as_str().unwrap_or("?"),
-                coins.len()
-            );
+            println!("{who} {}: {total} sats in {} coin(s), back after block {bf} (now {tip})", v["kind"].as_str().unwrap_or("?"), coins.len());
             waiting += total;
             continue;
         }
@@ -879,10 +823,7 @@ fn reclaim() -> i32 {
                 .collect(),
             output: vec![txbuild::txout(total - fee, to.clone())],
         };
-        let prev: Vec<bitcoin::TxOut> = coins
-            .iter()
-            .map(|c| txbuild::txout(c.1, spk.clone()))
-            .collect();
+        let prev: Vec<bitcoin::TxOut> = coins.iter().map(|c| txbuild::txout(c.1, spk.clone())).collect();
         let leaf = &tree.scripts[funding_leaf::FALLBACK];
         for i in 0..tx.input.len() {
             let d = txbuild::scriptspend_digest(&tx, i, &prev, leaf);
@@ -892,23 +833,12 @@ fn reclaim() -> i32 {
                 tree.control(funding_leaf::FALLBACK).serialize(),
             ]);
         }
-        match rpc.call(
-            "sendrawtransaction",
-            serde_json::json!([serialize_hex(&tx)]),
-        ) {
+        match rpc.call("sendrawtransaction", serde_json::json!([serialize_hex(&tx)])) {
             Ok(t) => {
-                println!(
-                    "{who} {}: {total} sats back ({} coin(s), fee {fee}) — {}",
-                    v["kind"].as_str().unwrap_or("?"),
-                    coins.len(),
-                    t.as_str().unwrap_or("")
-                );
+                println!("{who} {}: {total} sats back ({} coin(s), fee {fee}) — {}", v["kind"].as_str().unwrap_or("?"), coins.len(), t.as_str().unwrap_or(""));
                 back += total - fee;
             }
-            Err(e) => println!(
-                "{who} {}: {total} sats not sent: {e}",
-                v["kind"].as_str().unwrap_or("?")
-            ),
+            Err(e) => println!("{who} {}: {total} sats not sent: {e}", v["kind"].as_str().unwrap_or("?")),
         }
     }
     println!("{path}: {checked} outputs checked, {empty} already empty; reclaimed {back} sats; {waiting} sats still waiting for their fallback height");
@@ -942,15 +872,12 @@ fn parse_scoped_from_fallback_desc(fb: &str) -> Option<(Vec<String>, usize)> {
     None
 }
 
-fn load_descriptor_for_withdraw(
-    path: &str,
-) -> Result<crate::external_bond::ExternalBondDescriptor, String> {
+fn load_descriptor_for_withdraw(path: &str) -> Result<crate::external_bond::ExternalBondDescriptor, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     if let Ok(d) = serde_json::from_str::<crate::external_bond::ExternalBondDescriptor>(&raw) {
         return Ok(d);
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {path}: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {path}: {e}"))?;
     let cold_key = v["p_cold"]
         .as_str()
         .or_else(|| v["cold_key"].as_str())
@@ -967,10 +894,7 @@ fn load_descriptor_for_withdraw(
     let sats = v["sats"].as_u64().unwrap_or(RESPONDER_BOND);
     let cold_origin = v["cold_origin"].as_str().map(String::from);
     let (scoped_keys, scoped_threshold) = if let Some(arr) = v["scoped_keys"].as_array() {
-        let keys: Vec<String> = arr
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect();
+        let keys: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
         let thresh = v["scoped_threshold"].as_u64().unwrap_or(1) as usize;
         (keys, thresh)
     } else if let Some(fb) = v["fallback_descriptor"].as_str() {
@@ -1064,11 +988,7 @@ fn withdraw_request(mut n: Node) -> i32 {
                 .map_err(|e| format!("cannot read {cold_path}: {e}"))?;
             let cpsbt = crate::withdraw::psbt_from_base64(&b64_s)?;
             let tx = cpsbt.unsigned_tx.clone();
-            let op = tx
-                .input
-                .first()
-                .ok_or("cold PSBT has no inputs")?
-                .previous_output;
+            let op = tx.input.first().ok_or("cold PSBT has no inputs")?.previous_output;
             let (out, conf) = n
                 .rpc
                 .confirmed_utxo(&op)
@@ -1107,14 +1027,8 @@ fn withdraw_request(mut n: Node) -> i32 {
             let sess = 200_000u32 + (rand::random::<u16>() as u32);
             let (osig, _, _) =
                 pool::cosign(&mut n, &view, &reg, &serialize_hex(&tx), 0, &digest, sess)?;
-            let mut out_psbt = crate::withdraw::build_withdrawal_psbt(
-                kind,
-                &desc,
-                op,
-                val,
-                tx.clone(),
-                Some(osig),
-            )?;
+            let mut out_psbt =
+                crate::withdraw::build_withdrawal_psbt(kind, &desc, op, val, tx.clone(), Some(osig))?;
             let lh = bitcoin::taproot::TapLeafHash::from_script(
                 &tree.scripts[if kind == crate::wire::WithdrawKind::Bond {
                     bitaid_core::outputs::bond_leaf::WITHDRAW
@@ -1124,9 +1038,7 @@ fn withdraw_request(mut n: Node) -> i32 {
                 bitcoin::taproot::LeafVersion::TapScript,
             );
             let cold_x = wire::xonly(&desc.cold_key).ok_or("invalid cold_key")?;
-            out_psbt.inputs[0]
-                .tap_script_sigs
-                .insert((cold_x, lh), csig);
+            out_psbt.inputs[0].tap_script_sigs.insert((cold_x, lh), csig);
             let b64_out = crate::withdraw::psbt_to_base64(&out_psbt);
             if let Some(out_path) = arg("--out-psbt") {
                 std::fs::write(&out_path, &b64_out)
@@ -1144,8 +1056,8 @@ fn withdraw_request(mut n: Node) -> i32 {
                 "fallback_descriptor": desc.public_fallback_descriptor(),
             }));
         } else if let Some(op_s) = arg("--outpoint") {
-            let op =
-                OutPoint::from_str(op_s.trim()).map_err(|e| format!("invalid --outpoint: {e}"))?;
+            let op = OutPoint::from_str(op_s.trim())
+                .map_err(|e| format!("invalid --outpoint: {e}"))?;
             let (out, conf) = n
                 .rpc
                 .confirmed_utxo(&op)
@@ -1169,19 +1081,20 @@ fn withdraw_request(mut n: Node) -> i32 {
         let txid = tx.compute_txid();
         let auth_sig = if desc.scoped_keys.contains(&n.me()) || desc.cold_key == n.me() {
             let d = crate::withdraw::withdraw_auth_digest(&op, &txid);
-            let sig = Secp256k1::new()
-                .sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &n.keys);
+            let sig = Secp256k1::new().sign_schnorr(
+                &bitcoin::secp256k1::Message::from_digest(d),
+                &n.keys,
+            );
             Some(hex::encode(sig.serialize()))
         } else if let Some(sk_hex) = desc.scoped_secret_hex.as_deref() {
             if let Some(sc) = scalar_from(sk_hex) {
-                let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(
-                    &Secp256k1::new(),
-                    &sc.serialize(),
-                )
-                .map_err(|e| format!("invalid scoped_secret_hex: {e}"))?;
+                let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(&Secp256k1::new(), &sc.serialize())
+                    .map_err(|e| format!("invalid scoped_secret_hex: {e}"))?;
                 let d = crate::withdraw::withdraw_auth_digest(&op, &txid);
-                let sig = Secp256k1::new()
-                    .sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &kp);
+                let sig = Secp256k1::new().sign_schnorr(
+                    &bitcoin::secp256k1::Message::from_digest(d),
+                    &kp,
+                );
                 Some(hex::encode(sig.serialize()))
             } else {
                 None
@@ -1249,14 +1162,8 @@ fn withdraw_request(mut n: Node) -> i32 {
 /// Runs one role to its end, as the binary does from its command line, and returns its exit code.
 /// `args` is the command line, the program name first (M4: the library entry the app calls).
 pub fn run(args: Vec<String>) -> i32 {
-    let after = |flag: &str| {
-        args.iter()
-            .position(|x| x == flag)
-            .and_then(|i| args.get(i + 1).cloned())
-    };
-    let name = after("--name")
-        .or_else(|| after("--role"))
-        .unwrap_or_default();
+    let after = |flag: &str| args.iter().position(|x| x == flag).and_then(|i| args.get(i + 1).cloned());
+    let name = after("--name").or_else(|| after("--role")).unwrap_or_default();
     *ARGS.write().unwrap_or_else(|e| e.into_inner()) = args;
     // nothing an app sent an earlier role reaches this one
     crate::commands::clear();
@@ -1269,23 +1176,14 @@ pub fn run(args: Vec<String>) -> i32 {
     HOOK.call_once(|| {
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let thread = std::thread::current()
-                .name()
-                .unwrap_or("unnamed")
-                .to_string();
+            let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
             let node = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
             // a role that stopped itself says why, and has already printed it
             if let Some(s) = info.payload().downcast_ref::<crate::Stop>() {
-                crate::events::emit(crate::events::Event::Fatal {
-                    node,
-                    text: s.why.clone(),
-                });
+                crate::events::emit(crate::events::Event::Fatal { node, text: s.why.clone() });
                 return;
             }
-            crate::events::emit(crate::events::Event::Fatal {
-                node,
-                text: format!("panic on thread {thread}: {info}"),
-            });
+            crate::events::emit(crate::events::Event::Fatal { node, text: format!("panic on thread {thread}: {info}") });
             default(info);
         }));
     });
@@ -1294,10 +1192,7 @@ pub fn run(args: Vec<String>) -> i32 {
     // (the hook has already reported it as Fatal)
     match std::panic::catch_unwind(main_inner) {
         Ok(code) => code,
-        Err(p) => p
-            .downcast_ref::<crate::Stop>()
-            .map(|s| s.code)
-            .unwrap_or(101),
+        Err(p) => p.downcast_ref::<crate::Stop>().map(|s| s.code).unwrap_or(101),
     }
 }
 
@@ -1316,12 +1211,14 @@ fn main_inner() -> i32 {
     let peers = args_all("--peer");
     let listen = arg("--listen-gossip");
     let name = arg("--name").unwrap_or(role.clone());
-    let secret = arg("--secret").and_then(|s| h32(&s)).or_else(|| {
-        crate::config::var("BITAID_SECRET_FILE")
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p.trim()).ok())
-            .and_then(|s| h32(s.trim()))
-    });
+    let secret = arg("--secret")
+        .and_then(|s| h32(&s))
+        .or_else(|| {
+            crate::config::var("BITAID_SECRET_FILE")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+                .and_then(|s| h32(s.trim()))
+        });
     // the Specification's transport: gossip between Cores (over Tor when --socks is given);
     // --relay keeps the Nostr-relay stand-in of the earlier tests
     let node = if !peers.is_empty() || listen.is_some() {
@@ -1559,9 +1456,7 @@ fn twofa_enrol_cli(mut n: Node) -> i32 {
         vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&reg))],
     );
     let cold_xo = arg("--cold-key").as_deref().and_then(wire::xonly);
-    let local_kp = arg("--twofa-key-file")
-        .as_deref()
-        .and_then(load_secret_keypair_file);
+    let local_kp = arg("--twofa-key-file").as_deref().and_then(load_secret_keypair_file);
     let scheme_arg = arg("--twofa-scheme").unwrap_or_else(|| "bip340".to_string());
     let credential_id = arg("--twofa-credential-id");
     let rp_id = arg("--twofa-rp-id");
@@ -1589,11 +1484,7 @@ fn twofa_enrol_cli(mut n: Node) -> i32 {
             eprintln!("--proof is required unless --twofa-key-file is provided");
             return 1;
         };
-        (
-            key.scheme().as_str().to_string(),
-            pk.trim().to_string(),
-            pr.trim().to_string(),
-        )
+        (key.scheme().as_str().to_string(), pk.trim().to_string(), pr.trim().to_string())
     };
     let id = n.send_case(
         &reg,
@@ -1621,11 +1512,7 @@ fn twofa_enrol_cli(mut n: Node) -> i32 {
             "event_id": id,
         })
     );
-    if anchor_h.is_some() {
-        0
-    } else {
-        1
-    }
+    if anchor_h.is_some() { 0 } else { 1 }
 }
 
 fn twofa_remove_cli(mut n: Node) -> i32 {
@@ -1722,11 +1609,7 @@ fn twofa_remove_cli(mut n: Node) -> i32 {
             "event_id": id,
         })
     );
-    if anchor_h.is_some() {
-        0
-    } else {
-        1
-    }
+    if anchor_h.is_some() { 0 } else { 1 }
 }
 
 // =================================================================== services
@@ -1758,9 +1641,7 @@ fn pool_bond_busy(
         other != case_id
             && cosigned.contains(other)
             && (!done.contains(other)
-                || (ruled_at
-                    .get(other)
-                    .is_some_and(|h| tip_h <= h + take_blocks)
+                || (ruled_at.get(other).is_some_and(|h| tip_h <= h + take_blocks)
                     && due_arb
                         .get(other)
                         .is_some_and(|l| l.iter().any(|x| rpc.confirmations(&x.0) == 0))))
@@ -1801,7 +1682,9 @@ fn local_join_window(
     let first_acc = seen.and_then(|m| m.values().min().copied());
     let waited = first_acc
         .map(|fa| {
-            let rtt_ref = loc_req_seen.filter(|t| *t <= fa).unwrap_or(fa);
+            let rtt_ref = loc_req_seen
+                .filter(|t| *t <= fa)
+                .unwrap_or(fa);
             alert_seen
                 .map(|t| rtt_ref.saturating_duration_since(t))
                 .unwrap_or_default()
@@ -1833,10 +1716,7 @@ fn publish_local_accept_witness(
     due_arb: &HashMap<String, Vec<(bitcoin::Txid, usize, [u8; 32], String)>>,
     take_blocks: u32,
     witness_published: &mut std::collections::HashSet<(String, u32)>,
-    accept_witnesses: &mut HashMap<
-        (String, u32),
-        HashMap<String, std::collections::HashSet<String>>,
-    >,
+    accept_witnesses: &mut HashMap<(String, u32), HashMap<String, std::collections::HashSet<String>>>,
     accept_witness_raw: &mut HashMap<(String, u32), HashMap<String, Vec<u8>>>,
 ) -> Vec<String> {
     let pool_h = n.rpc.height();
@@ -1878,43 +1758,23 @@ fn publish_local_accept_witness(
         fall_margin,
     );
     let bar_hashes = if set_version == 0 && !a.template.seat_classes.is_empty() {
-        let Some(oracle) = wire::xonly(&a.oracle_key) else {
-            return local_w;
-        };
+        let Some(oracle) = wire::xonly(&a.oracle_key) else { return local_w };
         let secp = bitcoin::secp256k1::Secp256k1::verification_only();
         // An invalid bond must not start another responder's five-second clock.
         // A release withdraws the candidate, never the first-receipt clock origin.
         let before_releases = std::collections::HashSet::new();
-        let eligible: HashMap<_, _> = seen_map
-            .iter()
-            .filter_map(|(pk, at)| {
-                case::is_omitted_candidate_eligible(
-                    pk,
-                    acc.get(pk)?,
-                    a,
-                    &oracle,
-                    &secp,
-                    None,
-                    &pool_standings,
-                    &before_releases,
-                    &twofa_keys,
-                    &utxo_w,
-                    &busy_w,
-                    pool_h,
-                    min_bond_sats,
-                    fall_margin,
-                )?;
-                Some((pk.clone(), *at))
-            })
-            .collect();
+        let eligible: HashMap<_, _> = seen_map.iter().filter_map(|(pk, at)| {
+            case::is_omitted_candidate_eligible(
+                pk, acc.get(pk)?, a, &oracle, &secp, None, &pool_standings, &before_releases,
+                &twofa_keys, &utxo_w, &busy_w, pool_h, min_bond_sats, fall_margin,
+            )?;
+            Some((pk.clone(), *at))
+        }).collect();
         let hashes = case::bar_cut(&eligible, acc, at_time, effective_rel);
         // An early winner also needs omission protection on a short window.
-        local_w.extend(
-            eligible
-                .keys()
-                .filter(|pk| hashes.binary_search(&acc[*pk].accept_hash).is_ok())
-                .cloned(),
-        );
+        local_w.extend(eligible.keys().filter(|pk| {
+            hashes.binary_search(&acc[*pk].accept_hash).is_ok()
+        }).cloned());
         local_w.sort_unstable();
         local_w.dedup();
         Some(hashes)
@@ -1955,19 +1815,12 @@ fn cache_verified_witness_list(
     set_version: u32,
     pool_members: &[String],
     b64s: &[String],
-    accept_witnesses: &mut HashMap<
-        (String, u32),
-        HashMap<String, std::collections::HashSet<String>>,
-    >,
+    accept_witnesses: &mut HashMap<(String, u32), HashMap<String, std::collections::HashSet<String>>>,
     accept_witness_raw: &mut HashMap<(String, u32), HashMap<String, Vec<u8>>>,
 ) {
     for b64 in b64s {
-        let Some(raw) = wire::unb64(b64) else {
-            continue;
-        };
-        let Ok(w_env) = wire::verify(&raw) else {
-            continue;
-        };
+        let Some(raw) = wire::unb64(b64) else { continue };
+        let Ok(w_env) = wire::verify(&raw) else { continue };
         let Msg::AcceptWitness {
             case_id: cid,
             set_version: sv,
@@ -2033,19 +1886,12 @@ fn pool_member(mut n: Node) -> i32 {
     let mut accepted_raw: HashMap<String, HashMap<String, Vec<u8>>> = HashMap::new();
     let mut roster_first_seen_at: HashMap<(String, u32), Instant> = HashMap::new();
     let mut roster_confirmed_at: HashMap<(String, u32), Instant> = HashMap::new();
-    let mut accept_witnesses: HashMap<
-        (String, u32),
-        HashMap<String, std::collections::HashSet<String>>,
-    > = HashMap::new();
+    let mut accept_witnesses: HashMap<(String, u32), HashMap<String, std::collections::HashSet<String>>> = HashMap::new();
     let mut accept_witness_raw: HashMap<(String, u32), HashMap<String, Vec<u8>>> = HashMap::new();
-    let mut witness_published: std::collections::HashSet<(String, u32)> =
-        std::collections::HashSet::new();
-    let mut flagged_omissions: HashMap<(String, u32), std::collections::HashSet<String>> =
-        HashMap::new();
-    let mut omission_sent: std::collections::HashSet<(String, u32, u8)> =
-        std::collections::HashSet::new();
-    let mut known_omissions: HashMap<(String, u32, u8), std::collections::HashSet<String>> =
-        HashMap::new();
+    let mut witness_published: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
+    let mut flagged_omissions: HashMap<(String, u32), std::collections::HashSet<String>> = HashMap::new();
+    let mut omission_sent: std::collections::HashSet<(String, u32, u8)> = std::collections::HashSet::new();
+    let mut known_omissions: HashMap<(String, u32, u8), std::collections::HashSet<String>> = HashMap::new();
     let mut sig_nonces_seen: HashMap<(String, u32, String), Vec<u8>> = HashMap::new();
     let mut sig_partials_seen: HashMap<(String, u32, String), Vec<u8>> = HashMap::new();
     let mut seat_faults: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
@@ -2062,8 +1908,7 @@ fn pool_member(mut n: Node) -> i32 {
     let mut digests: HashMap<(String, u32), [u8; 32]> = HashMap::new();
     let mut session_commits: HashMap<(String, u32), String> = HashMap::new();
     // sessions this member committed to with its preferred share (B.1 two doors)
-    let mut preferred_sessions: std::collections::HashSet<(String, u32)> =
-        std::collections::HashSet::new();
+    let mut preferred_sessions: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
     let mut sessions: HashMap<(String, u32), frost_secp256k1_tr::round1::SigningNonces> =
         HashMap::new();
     let mut commits: HashMap<String, BTreeMap<String, String>> = HashMap::new();
@@ -2087,10 +1932,8 @@ fn pool_member(mut n: Node) -> i32 {
     let mut released: std::collections::HashSet<String> = Default::default();
     const RELEASE_BLOCKS: u32 = 144;
     let mut done: std::collections::HashSet<String> = Default::default();
-    let mut protected_pending: HashMap<
-        (String, u8),
-        (bitaid_core::endings::Ending, case::ProtectedChildPlan),
-    > = HashMap::new();
+    let mut protected_pending: HashMap<(String, u8), (bitaid_core::endings::Ending, case::ProtectedChildPlan)> =
+        HashMap::new();
     let mut protected_cosign: HashMap<(String, bitcoin::Txid), ([u8; 32], u8)> = HashMap::new();
     let mut last_prot_fetch: HashMap<String, Instant> = HashMap::new();
     let mut exit_store = pool::ExitStore::open(&m.cosign_key)
@@ -2133,8 +1976,7 @@ fn pool_member(mut n: Node) -> i32 {
     > = HashMap::new();
     // arbitration, per case: the current tier, who escalated it and at what height
     let mut esc: HashMap<String, (u32, String, u32)> = HashMap::new();
-    let mut offers: HashMap<(String, u32), HashMap<String, (bool, String, u32, String)>> =
-        HashMap::new(); // sender -> (bond ok, payout, its height when offering, bond)
+    let mut offers: HashMap<(String, u32), HashMap<String, (bool, String, u32, String)>> = HashMap::new(); // sender -> (bond ok, payout, its height when offering, bond)
     let mut panels: HashMap<(String, u32), Vec<String>> = HashMap::new();
     // who published each counted draw: its carrier pays the seats (tier 1 from its own posting)
     let mut panel_by: HashMap<(String, u32), String> = HashMap::new();
@@ -2148,8 +1990,7 @@ fn pool_member(mut n: Node) -> i32 {
     let mut last_commit_h: HashMap<(String, u32), u32> = HashMap::new();
     let mut deadlock_at: HashMap<String, u32> = HashMap::new();
     let mut vcommits: HashMap<(String, u32), HashMap<String, String>> = HashMap::new();
-    let mut btc_pool_commits: HashMap<(String, u32, String), Vec<crate::wire::Envelope>> =
-        HashMap::new();
+    let mut btc_pool_commits: HashMap<(String, u32, String), Vec<crate::wire::Envelope>> = HashMap::new();
     let mut vreveals: HashMap<(String, u32), Vec<(String, Ballot)>> = HashMap::new();
     let mut verdicts: HashMap<String, Ballot> = HashMap::new();
     // the tier each case's recorded verdict comes from (commitments can arrive out of order)
@@ -2168,13 +2009,7 @@ fn pool_member(mut n: Node) -> i32 {
     let mut last = Instant::now();
     // the setup again every hour (real time: the relays' day is real time), so a node joining
     // later finds the pool even after its first announcements were dropped
-    let every = Duration::from_secs(num(
-        "--reannounce",
-        crate::config::var("BITAID_REANNOUNCE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3600u64),
-    ));
+    let every = Duration::from_secs(num("--reannounce", crate::config::var("BITAID_REANNOUNCE").ok().and_then(|v| v.parse().ok()).unwrap_or(3600u64)));
     let mut announced = Instant::now();
     loop {
         if ready_at.is_empty() && protected_pending.is_empty() && last.elapsed() > secs(idle) {
@@ -2208,9 +2043,7 @@ fn pool_member(mut n: Node) -> i32 {
                 .iter()
                 .filter(|(c, (k, _, _))| esc.get(*c).is_some_and(|x| x.0 == *k))
                 .filter(|(c, (k, _, _))| {
-                    let (Some(a), Some(r)) = (alerts.get(*c), rosters.get(*c)) else {
-                        return false;
-                    };
+                    let (Some(a), Some(r)) = (alerts.get(*c), rosters.get(*c)) else { return false };
                     arb::Replay::build(&n.history, a, r, &n.rpc)
                         .and_then(|rp| rp.tiers.get(k).and_then(|t| t.lapsed_at))
                         .is_some_and(|l| tip >= l + a.template.dispute_blocks + grace)
@@ -2296,12 +2129,11 @@ fn pool_member(mut n: Node) -> i32 {
                 let fa = first_acc?;
                 // Reserving nonces announces the caller's early close. Keep the two
                 // receipt cuts in one signed packet, even on a stretched window.
-                let local_close =
-                    if !a.template.seat_classes.is_empty() && assigned.contains_key(cid) {
-                        (fa + stretch).min(Instant::now())
-                    } else {
-                        fa + stretch
-                    };
+                let local_close = if !a.template.seat_classes.is_empty() && assigned.contains_key(cid) {
+                    (fa + stretch).min(Instant::now())
+                } else {
+                    fa + stretch
+                };
                 if Instant::now() >= local_close {
                     Some((cid.clone(), local_close, window_cutoff, slack))
                 } else {
@@ -2352,17 +2184,9 @@ fn pool_member(mut n: Node) -> i32 {
             .cloned()
             .collect();
         for c in voting {
-            let (Some(a), Some(r)) = (alerts.get(&c), rosters.get(&c)) else {
-                continue;
-            };
-            let mine: Vec<&wire::Envelope> = n
-                .history
-                .iter()
-                .filter(|e| e.msg.case_id() == Some(c.as_str()))
-                .collect();
-            let Some(v) = arb::attending_vote(&mine, a, r, &n.rpc) else {
-                continue;
-            };
+            let (Some(a), Some(r)) = (alerts.get(&c), rosters.get(&c)) else { continue };
+            let mine: Vec<&wire::Envelope> = n.history.iter().filter(|e| e.msg.case_id() == Some(c.as_str())).collect();
+            let Some(v) = arb::attending_vote(&mine, a, r, &n.rpc) else { continue };
             let Some(f) = v.close else { continue };
             let h = f + a.template.dispute_blocks;
             n.log(&format!(
@@ -2409,15 +2233,9 @@ fn pool_member(mut n: Node) -> i32 {
         // a case escalated and waiting for its tier, with a tier record on the chain that this member
         // holds no commitment for: its links dropped the tier's messages, so it reads the case's
         // log from the archive (else it would never see the tier end, and never attest)
-        let waiting: Vec<String> = esc
-            .keys()
-            .filter(|c| !ready_at.contains_key(*c))
-            .cloned()
-            .collect();
+        let waiting: Vec<String> = esc.keys().filter(|c| !ready_at.contains_key(*c)).cloned().collect();
         for c in waiting {
-            if n.unread_tier_records(&c, last_fetch.get(&c).copied()) > 0
-                && last_fetch.get(&c) != Some(&tip)
-            {
+            if n.unread_tier_records(&c, last_fetch.get(&c).copied()) > 0 && last_fetch.get(&c) != Some(&tip) {
                 last_fetch.insert(c.clone(), tip);
                 n.fetch_case(&c, tip, true);
             }
@@ -2438,22 +2256,17 @@ fn pool_member(mut n: Node) -> i32 {
         let due: Vec<String> = ready_at
             .iter()
             .filter(|(c, h)| {
-                tip >= **h + grace
-                    && !held.contains(*c)
-                    && !just_read.contains(*c)
-                    && (!parked_esc.contains(*c) || tip >= **h + 4 * grace)
+                tip >= **h + grace && !held.contains(*c) && !just_read.contains(*c) && (!parked_esc.contains(*c) || tip >= **h + 4 * grace)
             })
             .filter(|(c, h)| {
                 // every anchor up to the window's close accounted for. One nobody can account for
                 // (anyone may anchor a root that lists nothing) holds the case four times the grace
                 // and no longer
-                let unknown = n.unexplained_anchors(h.saturating_sub(64), **h)
-                    + n.missing_listed(h.saturating_sub(64), **h);
+                let unknown = n.unexplained_anchors(h.saturating_sub(64), **h) + n.missing_listed(h.saturating_sub(64), **h);
                 // and only once the archive has been asked since the window closed
                 let asked = last_fetch.get(*c).copied();
                 let read = asked.is_some_and(|at| at >= **h + grace);
-                (unknown == 0 || (tip >= **h + 4 * grace && read))
-                    && n.unread_tier_records(c, asked) == 0
+                (unknown == 0 || (tip >= **h + 4 * grace && read)) && n.unread_tier_records(c, asked) == 0
             })
             .map(|(c, _)| c.clone())
             .collect();
@@ -2462,23 +2275,15 @@ fn pool_member(mut n: Node) -> i32 {
             // only a case whose incident this member co-signed, with its nonces still reserved, is
             // attested (review N1: a released case must never reach this point)
             if !cosigned.contains(&c) || !assigned.contains_key(&c) {
-                n.log(&format!(
-                    "case {}: no co-signed incident with reserved nonces; nothing to attest",
-                    crate::pre(&c, 8)
-                ));
+                n.log(&format!("case {}: no co-signed incident with reserved nonces; nothing to attest", crate::pre(&c, 8)));
                 continue;
             }
-            let (Some(a), Some(r)) = (alerts.get(&c), rosters.get(&c)) else {
-                continue;
-            };
+            let (Some(a), Some(r)) = (alerts.get(&c), rosters.get(&c)) else { continue };
             // an arbitrated case settles on its last tier's verdict; otherwise on the ballots
             let mut ruled = verdicts.contains_key(&c);
             let mut ballots: Vec<Ballot> = match verdicts.get(&c) {
                 Some(v) => vec![v.clone()],
-                None => reveals
-                    .get(&c)
-                    .map(|m| m.values().cloned().collect())
-                    .unwrap_or_default(),
+                None => reveals.get(&c).map(|m| m.values().cloned().collect()).unwrap_or_default(),
             };
             // an arbitrated case: the ruling attested is the one this member's replay of the whole
             // record (log and chain) finds, not only what it followed live — a member that missed or
@@ -2579,8 +2384,7 @@ fn pool_member(mut n: Node) -> i32 {
                                 continue;
                             };
                             let pot_u8 = e.pot.index() as u8;
-                            protected_cosign
-                                .insert((c.clone(), plan.child_txid), (plan.digest, pot_u8));
+                            protected_cosign.insert((c.clone(), plan.child_txid), (plan.digest, pot_u8));
                             protected_pending.insert((c.clone(), pot_u8), (e.clone(), plan));
                             n.log(&format!(
                                 "case {}: holding {} protected parent attestation until signed, replicated distribution child passes B.1 gate",
@@ -2630,10 +2434,9 @@ fn pool_member(mut n: Node) -> i32 {
                     ruled_at.entry(c.clone()).or_insert(n.tip());
                     done.insert(c);
                 }
-                Decision::Escalate(why) => n.log(&format!(
-                    "case {}: escalation needed: {why}",
-                    crate::pre(&c, 8)
-                )),
+                Decision::Escalate(why) => {
+                    n.log(&format!("case {}: escalation needed: {why}", crate::pre(&c, 8)))
+                }
             }
         }
         let prot_keys: Vec<(String, u8)> = protected_pending.keys().cloned().collect();
@@ -2715,19 +2518,14 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                 }
                 protected_pending.remove(&(c, pot_u8));
-            } else if last_prot_fetch
-                .get(&c)
-                .is_none_or(|t| t.elapsed() > secs(5))
-            {
+            } else if last_prot_fetch.get(&c).is_none_or(|t| t.elapsed() > secs(5)) {
                 last_prot_fetch.insert(c.clone(), Instant::now());
                 n.fetch_case(&c, tip, true);
             }
         }
         // deferred messages whose time has come go back in the mailbox
         let now_i = Instant::now();
-        let (back, keep): (Vec<_>, Vec<_>) = deferred
-            .drain(..)
-            .partition(|x: &(Instant, wire::Envelope, crate::nostr::Event)| x.0 <= now_i);
+        let (back, keep): (Vec<_>, Vec<_>) = deferred.drain(..).partition(|x: &(Instant, wire::Envelope, crate::nostr::Event)| x.0 <= now_i);
         deferred = keep;
         // bounded: only messages of a case with a checked alert are deferred at all (a funded case
         // costs money, a fresh key does not), each case holds at most MAX_DEFERRED_CASE, and past
@@ -2739,8 +2537,7 @@ fn pool_member(mut n: Node) -> i32 {
         });
         let mut per: HashMap<String, usize> = HashMap::new();
         for x in deferred.iter() {
-            *per.entry(x.1.msg.case_id().unwrap_or_default().to_string())
-                .or_default() += 1;
+            *per.entry(x.1.msg.case_id().unwrap_or_default().to_string()).or_default() += 1;
         }
         let mut cap = MAX_DEFERRED_CASE;
         while per.values().map(|v| (*v).min(cap)).sum::<usize>() > MAX_DEFERRED && cap > 1 {
@@ -2751,9 +2548,7 @@ fn pool_member(mut n: Node) -> i32 {
             let mut seen: HashMap<String, usize> = HashMap::new();
             let mut keepv = vec![true; deferred.len()];
             for (i, x) in deferred.iter().enumerate().rev() {
-                let k = seen
-                    .entry(x.1.msg.case_id().unwrap_or_default().to_string())
-                    .or_default();
+                let k = seen.entry(x.1.msg.case_id().unwrap_or_default().to_string()).or_default();
                 *k += 1;
                 keepv[i] = *k <= cap;
             }
@@ -2766,9 +2561,8 @@ fn pool_member(mut n: Node) -> i32 {
         for (_, env, e) in back {
             n.defer(env, e);
         }
-        let Some((env, ev)) = n.wait(Duration::from_millis(500), |env, e| {
-            Some((env.clone(), e.clone()))
-        }) else {
+        let Some((env, ev)) = n.wait(Duration::from_millis(500), |env, e| Some((env.clone(), e.clone())))
+        else {
             continue;
         };
         let sent_at = ev.created_at;
@@ -2801,9 +2595,7 @@ fn pool_member(mut n: Node) -> i32 {
                         ));
                         continue;
                     }
-                    alert_seen_at
-                        .entry(a.case_hex.clone())
-                        .or_insert_with(Instant::now);
+                    alert_seen_at.entry(a.case_hex.clone()).or_insert_with(Instant::now);
                     n.log(&format!(
                         "alert {} in cell {} checked",
                         crate::pre(&a.case_hex, 8),
@@ -2851,19 +2643,11 @@ fn pool_member(mut n: Node) -> i32 {
                 // answer may have come after the caller stopped waiting); other indices are not
                 if let Some(mine) = assigned.get(case_id) {
                     if mine == indices {
-                        let nonces = indices
-                            .iter()
-                            .map(|j| point_hex(&m.batch.r[*j as usize]))
-                            .collect();
+                        let nonces = indices.iter().map(|j| point_hex(&m.batch.r[*j as usize])).collect();
                         n.send_case(
                             case_id,
                             std::slice::from_ref(&s),
-                            Msg::NonceAssignment {
-                                case_id: case_id.clone(),
-                                member: me,
-                                indices: indices.clone(),
-                                nonces,
-                            },
+                            Msg::NonceAssignment { case_id: case_id.clone(), member: me, indices: indices.clone(), nonces },
                             false,
                         );
                     }
@@ -2891,19 +2675,14 @@ fn pool_member(mut n: Node) -> i32 {
                     ));
                     later!();
                 }
-                let reused = assigned.keys().any(|other| {
-                    other != case_id && alerts.get(other).is_some_and(|o| o.funding == a.funding)
-                });
+                let reused = assigned
+                    .keys()
+                    .any(|other| other != case_id && alerts.get(other).is_some_and(|o| o.funding == a.funding));
                 if reused {
-                    n.log(&format!(
-                        "nonces for {} refused: its funding output already backs another case",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("nonces for {} refused: its funding output already backs another case", crate::pre(&case_id, 8)));
                     continue;
                 }
-                if crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey)
-                    .is_frozen(&a.funding)
-                {
+                if crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey).is_frozen(&a.funding) {
                     n.log(&format!("nonces for {} refused: its funding output is frozen for withdrawal/re-lock", crate::pre(&case_id, 8)));
                     continue;
                 }
@@ -2977,29 +2756,16 @@ fn pool_member(mut n: Node) -> i32 {
                 // a responder's first Accept stands, as the replay reads it (review N3)
                 let ck_acc = n.case_keys.get(case_id).copied();
                 let raw_ev = event_raw_bytes(case_id, ck_acc, &ev);
-                let id = if alerts
-                    .get(case_id)
-                    .is_some_and(|a| !a.template.seat_classes.is_empty())
-                {
-                    if raw_ev.is_empty() {
-                        continue;
-                    }
+                let id = if alerts.get(case_id).is_some_and(|a| !a.template.seat_classes.is_empty()) {
+                    if raw_ev.is_empty() { continue; }
                     signed_accept_hash(&raw_ev)
                 } else {
                     ev.id.clone()
                 };
                 if let Some(info) = case::AcceptInfo::from_event(&env.msg, &id) {
-                    accepted
-                        .entry(case_id.clone())
-                        .or_default()
-                        .entry(s.clone())
-                        .or_insert(info);
+                    accepted.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(info);
                     if !raw_ev.is_empty() {
-                        accepted_raw
-                            .entry(case_id.clone())
-                            .or_default()
-                            .entry(s.clone())
-                            .or_insert(raw_ev);
+                        accepted_raw.entry(case_id.clone()).or_default().entry(s.clone()).or_insert(raw_ev);
                     }
                 }
                 accepted_meta
@@ -3088,16 +2854,10 @@ fn pool_member(mut n: Node) -> i32 {
                         .or_insert(raw_ev);
                 }
             }
-            Msg::Release {
-                case_id, at_height, ..
-            } => {
+            Msg::Release { case_id, at_height, .. } => {
                 let rel_h = (*at_height).max(env.height);
                 let acc_opt = accepted_meta.get(case_id).and_then(|m| m.get(&s)).copied();
-                if crate::seat_rank::release_is_timely_at(
-                    acc_opt,
-                    roster_at.get(case_id).copied(),
-                    rel_h,
-                ) {
+                if crate::seat_rank::release_is_timely_at(acc_opt, roster_at.get(case_id).copied(), rel_h) {
                     seat_releases
                         .entry(case_id.clone())
                         .or_default()
@@ -3127,10 +2887,7 @@ fn pool_member(mut n: Node) -> i32 {
                     // OnScene propagated, and the seat was already on scene at or before the
                     // cancel height, revoke the cancel and open the ballot window instead.
                     if let Some(&cancel_h) = cancelled.get(case_id) {
-                        if env.height <= cancel_h
-                            && !done.contains(case_id)
-                            && !esc.contains_key(case_id)
-                        {
+                        if env.height <= cancel_h && !done.contains(case_id) && !esc.contains_key(case_id) {
                             cancelled.remove(case_id);
                             ready_at.remove(case_id);
                             first_reveal.entry(case_id.clone()).or_insert(n.tip());
@@ -3158,9 +2915,7 @@ fn pool_member(mut n: Node) -> i32 {
                     first_reveal.entry(case_id.clone()).or_insert(n.tip());
                 }
             }
-            Msg::Cancel {
-                case_id, at_height, ..
-            } => {
+            Msg::Cancel { case_id, at_height, .. } => {
                 if let Some(a) = alerts.get(case_id) {
                     if a.caller == s && !done.contains(case_id) && !esc.contains_key(case_id) {
                         let ch = (*at_height).max(env.height).max(n.tip());
@@ -3259,14 +3014,10 @@ fn pool_member(mut n: Node) -> i32 {
                         continue;
                     }
                 }
-                if r.set_version > 0
-                    && !r.dropped_faults.is_empty()
-                    && rosters.get(case_id).is_none()
-                {
+                if r.set_version > 0 && !r.dropped_faults.is_empty() && rosters.get(case_id).is_none() {
                     later!();
                 }
-                let mut new_proven_faults: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
+                let mut new_proven_faults: std::collections::HashSet<String> = std::collections::HashSet::new();
                 if r.set_version > 0 && !r.dropped_faults.is_empty() {
                     let silent_timeout = secs(crate::slow(120));
                     let known_faults = seat_faults.get(case_id);
@@ -3278,11 +3029,7 @@ fn pool_member(mut n: Node) -> i32 {
                         }
                         let Some(prev) = prev_rosters
                             .get(&(case_id.clone(), proof.set_version()))
-                            .or_else(|| {
-                                rosters
-                                    .get(case_id)
-                                    .filter(|pr| pr.set_version == proof.set_version())
-                            })
+                            .or_else(|| rosters.get(case_id).filter(|pr| pr.set_version == proof.set_version()))
                         else {
                             deferred_prev = true;
                             break;
@@ -3291,16 +3038,8 @@ fn pool_member(mut n: Node) -> i32 {
                             .get(&(case_id.clone(), prev.set_version))
                             .copied();
                         let silent_ok = |seat_pk: &str| -> bool {
-                            let has_n = sig_nonces_seen.contains_key(&(
-                                case_id.clone(),
-                                prev.set_version,
-                                seat_pk.to_string(),
-                            ));
-                            let has_p = sig_partials_seen.contains_key(&(
-                                case_id.clone(),
-                                prev.set_version,
-                                seat_pk.to_string(),
-                            ));
+                            let has_n = sig_nonces_seen.contains_key(&(case_id.clone(), prev.set_version, seat_pk.to_string()));
+                            let has_p = sig_partials_seen.contains_key(&(case_id.clone(), prev.set_version, seat_pk.to_string()));
                             if has_n && has_p {
                                 return false;
                             }
@@ -3352,13 +3091,7 @@ fn pool_member(mut n: Node) -> i32 {
                         })
                     });
                     let changed = prev.is_some_and(|pr| r.seats != pr.seats);
-                    if prev_unconfirmed
-                        && r.set_version <= 3
-                        && changed
-                        && !all_non_released_kept
-                        && dropped_releases.is_empty()
-                        && r.dropped_faults.is_empty()
-                    {
+                    if prev_unconfirmed && r.set_version <= 3 && changed && !all_non_released_kept && dropped_releases.is_empty() && r.dropped_faults.is_empty() {
                         // Backstop for callers without attached proofs: park briefly in case Release is in flight
                         later!();
                     }
@@ -3390,22 +3123,14 @@ fn pool_member(mut n: Node) -> i32 {
                 let known = |k: &String| archivists_known.contains(k);
                 if r.archivists.is_empty() || !r.archivists.iter().all(known) {
                     if r.archivists.iter().all(known) {
-                        n.log(&format!(
-                            "roster v{} for {} refused: no archivists",
-                            r.set_version,
-                            crate::pre(&case_id, 8)
-                        ));
+                        n.log(&format!("roster v{} for {} refused: no archivists", r.set_version, crate::pre(&case_id, 8)));
                         continue;
                     }
                     later!();
                 }
                 let empty = HashMap::new();
                 let acc = accepted.get(case_id).unwrap_or(&empty);
-                if r.seats
-                    .iter()
-                    .chain(&r.candidates)
-                    .any(|x| !acc.contains_key(x))
-                {
+                if r.seats.iter().chain(&r.candidates).any(|x| !acc.contains_key(x)) {
                     // an acceptance not yet seen here: look again shortly
                     later!();
                 }
@@ -3429,11 +3154,7 @@ fn pool_member(mut n: Node) -> i32 {
                     fallback_blocks() / 2,
                     &twofa_keys,
                 ) {
-                    n.log(&format!(
-                        "roster v{} for {} refused: {e}",
-                        r.set_version,
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("roster v{} for {} refused: {e}", r.set_version, crate::pre(&case_id, 8)));
                     continue;
                 }
                 // §5.2 pool-side standing & deterministic ranking check over committed candidates (SP1 + ordinary).
@@ -3457,8 +3178,10 @@ fn pool_member(mut n: Node) -> i32 {
                         seen,
                     );
 
-                    let mut effective_rel: std::collections::HashSet<String> =
-                        seat_releases.get(case_id).cloned().unwrap_or_default();
+                    let mut effective_rel: std::collections::HashSet<String> = seat_releases
+                        .get(case_id)
+                        .cloned()
+                        .unwrap_or_default();
                     if let Some(fs) = seat_faults.get(case_id) {
                         effective_rel.extend(fs.iter().cloned());
                     }
@@ -3518,39 +3241,31 @@ fn pool_member(mut n: Node) -> i32 {
                         }
                     };
                     let majority = pool_n / 2 + 1;
-                    let empty_witnesses: HashMap<String, std::collections::HashSet<String>> =
-                        HashMap::new();
+                    let empty_witnesses: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
                     let wmap = accept_witnesses
                         .get(&(case_id.clone(), r.set_version))
                         .unwrap_or(&empty_witnesses);
-                    let mut union_members: std::collections::HashSet<&str> =
-                        embedded_witnesses.keys().map(String::as_str).collect();
+                    let mut union_members: std::collections::HashSet<&str> = embedded_witnesses
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
                     for mp in wmap.keys() {
                         if pool_ids.contains(mp) {
                             union_members.insert(mp.as_str());
                         }
                     }
                     let any_omitted = local_witnessed.iter().any(|pk| !r.candidates.contains(pk))
-                        || wmap
-                            .values()
-                            .any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)))
-                        || embedded_witnesses
-                            .values()
-                            .any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)));
-                    if any_omitted
-                        && union_members.len() < majority
-                        && roster_seen.elapsed() < Duration::from_secs(5)
-                    {
+                        || wmap.values().any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)))
+                        || embedded_witnesses.values().any(|ws| ws.iter().any(|pk| !r.candidates.contains(pk)));
+                    if any_omitted && union_members.len() < majority && roster_seen.elapsed() < Duration::from_secs(5) {
                         later!();
                     }
 
-                    let empty_flagged: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
+                    let empty_flagged: std::collections::HashSet<String> = std::collections::HashSet::new();
                     let prev_flagged = flagged_omissions
                         .get(&(case_id.clone(), r.set_version))
                         .unwrap_or(&empty_flagged);
-                    let empty_omissions: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
+                    let empty_omissions: std::collections::HashSet<String> = std::collections::HashSet::new();
                     let prev_om_digs = if r.reissue > 0 {
                         known_omissions
                             .get(&(case_id.clone(), r.set_version, r.reissue - 1))
@@ -3612,23 +3327,17 @@ fn pool_member(mut n: Node) -> i32 {
                         }
                         if union.len() > r.witness_lists.len() {
                             if let Ok(all) = case::bar_majority(case_id, &pool_ids, &union) {
-                                refresh_cut =
-                                    case::bar_majority(case_id, &pool_ids, &r.witness_lists)
-                                        .map_or(true, |in_roster| in_roster != all);
+                                refresh_cut = case::bar_majority(case_id, &pool_ids, &r.witness_lists)
+                                    .map_or(true, |in_roster| in_roster != all);
                             }
                         }
                     }
                     let ranking = case::verify_roster_ranking(&rank_ctx);
-                    let ranking = if refresh_cut
-                        && !matches!(&ranking, Err(case::RankingError::Omission { .. }))
-                    {
+                    let ranking = if refresh_cut && !matches!(&ranking, Err(case::RankingError::Omission { .. })) {
                         Err(case::RankingError::Omission {
-                            missing: Vec::new(),
-                            detail: "missing signed bar cuts change priority".into(),
+                            missing: Vec::new(), detail: "missing signed bar cuts change priority".into(),
                         })
-                    } else {
-                        ranking
-                    };
+                    } else { ranking };
                     match ranking {
                         Err(case::RankingError::Omission { missing, detail }) => {
                             n.log(&format!(
@@ -3650,9 +3359,7 @@ fn pool_member(mut n: Node) -> i32 {
                                     }
                                 }
                                 let mut missing_witnesses = Vec::new();
-                                if let Some(wraw_map) =
-                                    accept_witness_raw.get(&(case_id.clone(), r.set_version))
-                                {
+                                if let Some(wraw_map) = accept_witness_raw.get(&(case_id.clone(), r.set_version)) {
                                     let mut senders: Vec<&String> = wraw_map
                                         .keys()
                                         .filter(|k| !embedded_witnesses.contains_key(*k))
@@ -3753,11 +3460,7 @@ fn pool_member(mut n: Node) -> i32 {
                     })
                 });
                 if busy {
-                    n.log(&format!(
-                        "roster v{} for {} refused: a seat's bond already backs another open case",
-                        r.set_version,
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("roster v{} for {} refused: a seat's bond already backs another open case", r.set_version, crate::pre(&case_id, 8)));
                     continue;
                 }
                 let pos = r.seats.len() + m.view.members.iter().position(|x| *x == me).unwrap();
@@ -3805,9 +3508,7 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 }
                 if preferred_door && m.preferred_key.is_none() {
-                    n.log(
-                        "preferred-door co-signature refused: this member holds no preferred share",
-                    );
+                    n.log("preferred-door co-signature refused: this member holds no preferred share");
                     continue;
                 }
                 if *case_id == arb::registry_case() {
@@ -3818,9 +3519,7 @@ fn pool_member(mut n: Node) -> i32 {
                         continue;
                     };
                     if *input != 0 || crate::ledger::record_of(&t).is_some() {
-                        n.log(
-                            "bond exit co-signature refused: invalid input or unexpected OP_RETURN",
-                        );
+                        n.log("bond exit co-signature refused: invalid input or unexpected OP_RETURN");
                         continue;
                     }
                     let key = (case_id.clone(), *session);
@@ -3832,9 +3531,9 @@ fn pool_member(mut n: Node) -> i32 {
                     } else {
                         let old_op_opt = t.input.first().map(|i| i.previous_output);
                         let txid = t.compute_txid();
-                        if let Some((req_h, wkind)) = old_op_opt.and_then(|op| {
-                            crate::withdraw::find_matching_request(&n.history, &op, &txid)
-                        }) {
+                        if let Some((req_h, wkind)) = old_op_opt
+                            .and_then(|op| crate::withdraw::find_matching_request(&n.history, &op, &txid))
+                        {
                             if n.rpc.height() < req_h
                                 || n.unexplained_anchors(req_h.saturating_sub(16), req_h) > 0
                             {
@@ -3846,9 +3545,7 @@ fn pool_member(mut n: Node) -> i32 {
                             if wkind == crate::wire::WithdrawKind::Funding
                                 && assigned.keys().any(|c| {
                                     !released.contains(c)
-                                        && alerts
-                                            .get(c)
-                                            .is_some_and(|a| Some(a.funding) == old_op_opt)
+                                        && alerts.get(c).is_some_and(|a| Some(a.funding) == old_op_opt)
                                 })
                             {
                                 n.log("withdrawal co-signature refused: live nonce reservations exist for funding output");
@@ -3884,12 +3581,9 @@ fn pool_member(mut n: Node) -> i32 {
                         } else {
                             let req_h = old_op_opt.and_then(|oop| {
                                 n.history.iter().rev().find_map(|e| match &e.msg {
-                                    Msg::RelockRequest {
-                                        case_id: rc_id,
-                                        old_op,
-                                        ..
-                                    } if *rc_id == *case_id
-                                        && OutPoint::from_str(old_op).ok() == Some(oop) =>
+                                    Msg::RelockRequest { case_id: rc_id, old_op, .. }
+                                        if *rc_id == *case_id
+                                            && OutPoint::from_str(old_op).ok() == Some(oop) =>
                                     {
                                         Some(e.height)
                                     }
@@ -3953,12 +3647,7 @@ fn pool_member(mut n: Node) -> i32 {
                             n.send_case(
                                 case_id,
                                 std::slice::from_ref(&s),
-                                Msg::PoolCommit {
-                                    case_id: case_id.clone(),
-                                    session: *session,
-                                    member: me,
-                                    commitment,
-                                },
+                                Msg::PoolCommit { case_id: case_id.clone(), session: *session, member: me, commitment },
                                 false,
                             );
                         }
@@ -3995,17 +3684,13 @@ fn pool_member(mut n: Node) -> i32 {
                 // signed only on the incident itself, never on any other transaction, whatever else
                 // that transaction would be due
                 if !is_incident
-                    && crate::ledger::record_of(&t)
-                        .is_some_and(|p| p.get(4) == Some(&crate::ledger::KIND_INCIDENT))
+                    && crate::ledger::record_of(&t).is_some_and(|p| p.get(4) == Some(&crate::ledger::KIND_INCIDENT))
                 {
                     n.log(&format!("co-signature refused for {}: the transaction carries an incident record and is not the incident", crate::pre(&case_id, 8)));
                     continue;
                 }
                 if is_incident && (released.contains(case_id) || !assigned.contains_key(case_id)) {
-                    n.log(&format!(
-                        "incident of {} not co-signed: its nonces were released",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("incident of {} not co-signed: its nonces were released", crate::pre(&case_id, 8)));
                     continue;
                 }
                 if is_incident && !cosigned.contains(case_id) {
@@ -4016,9 +3701,7 @@ fn pool_member(mut n: Node) -> i32 {
                     let rc = crate::relock::RelockChain::from_history(&n.history, &n.rpc, &okey);
                     let again = (!rc.is_frozen(&a.funding))
                         .then_some(())
-                        .ok_or_else(|| {
-                            "the funding output is frozen for withdrawal or re-lock".to_string()
-                        })
+                        .ok_or_else(|| "the funding output is frozen for withdrawal or re-lock".to_string())
                         .and_then(|_| {
                             let check_h = roster_at.get(case_id).copied().unwrap_or(tip).min(tip);
                             let twofa_keys = crate::twofa::active_keys_at(&n.history, check_h);
@@ -4041,46 +3724,27 @@ fn pool_member(mut n: Node) -> i32 {
                                 &twofa_keys,
                             )
                         })
-                        .and_then(|_| {
-                            // the bonds' fallbacks, against the chain now
-                            let acc = accepted.get(case_id).unwrap_or(&empty);
-                            r.seats
-                                .iter()
-                                .all(|x| {
-                                    acc.get(x).is_some_and(|ac| {
-                                        ac.bond_fallback >= tip + fallback_blocks() / 2
-                                    })
-                                })
-                                .then_some(())
-                                .ok_or_else(|| {
-                                    "a seat's bond fallback has come too near".to_string()
-                                })
-                        })
-                        .and_then(|_| {
-                            (a.fallback_height >= tip + funding_margin())
-                                .then_some(())
-                                .ok_or_else(|| {
-                                    format!(
-                                        "the funding fallback (block {}) is too near",
-                                        a.fallback_height
-                                    )
-                                })
-                        });
+                    .and_then(|_| {
+                        // the bonds' fallbacks, against the chain now
+                        let acc = accepted.get(case_id).unwrap_or(&empty);
+                        r.seats
+                            .iter()
+                            .all(|x| acc.get(x).is_some_and(|ac| ac.bond_fallback >= tip + fallback_blocks() / 2))
+                            .then_some(())
+                            .ok_or_else(|| "a seat's bond fallback has come too near".to_string())
+                    })
+                    .and_then(|_| {
+                        (a.fallback_height >= tip + funding_margin())
+                            .then_some(())
+                            .ok_or_else(|| format!("the funding fallback (block {}) is too near", a.fallback_height))
+                    });
                     if let Err(e) = again {
-                        n.log(&format!(
-                            "incident of {} not co-signed: {e}",
-                            crate::pre(&case_id, 8)
-                        ));
+                        n.log(&format!("incident of {} not co-signed: {e}", crate::pre(&case_id, 8)));
                         continue;
                     }
                     // every seat has pre-signed its loser-pays forfeiture (§9) before the pots exist
-                    let seizure = arb::seizure_tree(
-                        &r.archivists,
-                        &wire::xonly(&a.oracle_key).unwrap(),
-                        &case::parties_key(a, r),
-                        &case::party_keys(a, r),
-                    )
-                    .map(|t| t.0.script_pubkey());
+                    let seizure = arb::seizure_tree(&r.archivists, &wire::xonly(&a.oracle_key).unwrap(), &case::parties_key(a, r), &case::party_keys(a, r))
+                        .map(|t| t.0.script_pubkey());
                     let fee = arb::loser_fee(a);
                     let acc_map = accepted.get(case_id).cloned().unwrap_or_default();
                     let missing: Vec<String> = r
@@ -4116,22 +3780,10 @@ fn pool_member(mut n: Node) -> i32 {
                                 if u.script_pubkey != b.tree(&case_oracle).script_pubkey() {
                                     return None;
                                 }
-                                let ds = arb::attendee_forfeit_digests_for_case(
-                                    a,
-                                    &b,
-                                    &case_oracle,
-                                    fee,
-                                    seizure.as_ref()?,
-                                );
+                                let ds = arb::attendee_forfeit_digests_for_case(a, &b, &case_oracle, fee, seizure.as_ref()?);
                                 n.history.iter().rev().find_map(|e| match &e.msg {
-                                    Msg::Forfeits {
-                                        case_id: cc,
-                                        tier: 0,
-                                        sigs,
-                                        ..
-                                    } if cc == case_id
-                                        && e.sender == **w
-                                        && sigs.len() == ds.len() =>
+                                    Msg::Forfeits { case_id: cc, tier: 0, sigs, .. }
+                                        if cc == case_id && e.sender == **w && sigs.len() == ds.len() =>
                                     {
                                         ds.iter()
                                             .zip(sigs)
@@ -4174,21 +3826,13 @@ fn pool_member(mut n: Node) -> i32 {
                         &tree.scripts[funding_leaf::ACCEPT],
                     )
                 } else if let Some((d, _)) = approved
-                    .get(&(
-                        case_id.clone(),
-                        t.compute_txid(),
-                        *input,
-                        u8::from(preferred_door),
-                    ))
+                    .get(&(case_id.clone(), t.compute_txid(), *input, u8::from(preferred_door)))
                     .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS)
                 {
                     // asked again in a later session (the requester retries when too few members
                     // committed in time): already checked, so answered at once — a replay over a slow
                     // link takes longer than a session waits
-                    n.log(&format!(
-                        "co-signing again for {} (checked before)",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("co-signing again for {} (checked before)", crate::pre(&case_id, 8)));
                     *d
                 } else if let Some((d, what)) = (!done.contains(case_id))
                     .then(|| {
@@ -4200,57 +3844,29 @@ fn pool_member(mut n: Node) -> i32 {
                             .or_else(|| esc.get(case_id).filter(|x| x.0 == 1).map(|x| &x.1));
                         // the seats whose stakes this member verified, from its own replay: the
                         // poster's escrow pays no seat that has put up none (§10.4)
-                        let staked: Option<std::collections::HashSet<String>> =
-                            rosters.get(case_id).and_then(|r| {
-                                arb::Replay::build(&n.history, a, r, &n.rpc).and_then(|rp| {
-                                    rp.tiers
-                                        .get(&1)
-                                        .map(|t| t.forfeits.keys().cloned().collect())
-                                })
-                            });
-                        escrow_payout_due(
-                            &n,
-                            a,
-                            &t,
-                            *input,
-                            panels.get(&key),
-                            offers.get(&key),
-                            opener,
-                            staked.as_ref(),
-                        )
+                        let staked: Option<std::collections::HashSet<String>> = rosters.get(case_id).and_then(|r| {
+                            arb::Replay::build(&n.history, a, r, &n.rpc)
+                                .and_then(|rp| rp.tiers.get(&1).map(|t| t.forfeits.keys().cloned().collect()))
+                        });
+                        escrow_payout_due(&n, a, &t, *input, panels.get(&key), offers.get(&key), opener, staked.as_ref())
                     })
                     .flatten()
                 {
-                    n.log(&format!(
-                        "co-signing {what} for {}",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("co-signing {what} for {}", crate::pre(&case_id, 8)));
                     d
                 } else if let Some((d, what)) = escrow_release_due(&n, a, &t, *input) {
-                    n.log(&format!(
-                        "co-signing {what} for {}",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("co-signing {what} for {}", crate::pre(&case_id, 8)));
                     d
                 } else if let Some((d, what)) = (!done.contains(case_id))
-                    .then(|| {
-                        seat_forfeit_due(&n, a, r, &t, *input, &vcommits, &fee_at, n.rpc.height())
-                    })
+                    .then(|| seat_forfeit_due(&n, a, r, &t, *input, &vcommits, &fee_at, n.rpc.height()))
                     .flatten()
                 {
                     // a seat that missed its commit deadline: its seat forfeiture refunds the fee
-                    n.log(&format!(
-                        "co-signing {what} for {}",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("co-signing {what} for {}", crate::pre(&case_id, 8)));
                     d
                 } else if done.contains(case_id) {
                     if let Some((d, pot_u8)) = (*input == 0)
-                        .then(|| {
-                            protected_cosign
-                                .get(&(case_id.clone(), t.compute_txid()))
-                                .copied()
-                        })
+                        .then(|| protected_cosign.get(&(case_id.clone(), t.compute_txid())).copied())
                         .flatten()
                     {
                         n.log(&format!(
@@ -4260,117 +3876,100 @@ fn pool_member(mut n: Node) -> i32 {
                         ));
                         d
                     } else {
-                        // after the case is final: a forfeiture or the seizure distribution, only if this
-                        // member's own replay of the log calls for exactly that transaction
-                        let tip = n.tip();
-                        let id = t.compute_txid();
-                        let missing_from_cache = due_arb
-                            .get(case_id)
-                            .is_none_or(|l| !l.iter().any(|x| x.0 == id && x.1 == *input as usize))
-                            && due_arb_at.get(case_id).is_none_or(|h| tip > *h);
-                        if !due_arb.contains_key(case_id)
-                            || due_arb_at
-                                .get(case_id)
-                                .is_none_or(|h| tip > h + REUSE_BLOCKS)
-                            || missing_from_cache
-                        {
-                            let list = arb_due(&n, a, r);
-                            due_arb.insert(case_id.clone(), list);
-                            due_arb_at.insert(case_id.clone(), tip);
+                    // after the case is final: a forfeiture or the seizure distribution, only if this
+                    // member's own replay of the log calls for exactly that transaction
+                    let tip = n.tip();
+                    let id = t.compute_txid();
+                    let missing_from_cache = due_arb
+                        .get(case_id)
+                        .is_none_or(|l| !l.iter().any(|x| x.0 == id && x.1 == *input as usize))
+                        && due_arb_at.get(case_id).is_none_or(|h| tip > *h);
+                    if !due_arb.contains_key(case_id)
+                        || due_arb_at.get(case_id).is_none_or(|h| tip > h + REUSE_BLOCKS)
+                        || missing_from_cache
+                    {
+                        let list = arb_due(&n, a, r);
+                        due_arb.insert(case_id.clone(), list);
+                        due_arb_at.insert(case_id.clone(), tip);
+                    }
+                    match due_arb[case_id]
+                        .iter()
+                        .find(|x| x.0 == id && x.1 == *input as usize)
+                        .cloned()
+                    {
+                        Some((_, _, d, what)) => {
+                            n.log(&format!("co-signing {what} for {}", crate::pre(&case_id, 8)));
+                            d
                         }
-                        match due_arb[case_id]
-                            .iter()
-                            .find(|x| x.0 == id && x.1 == *input as usize)
-                            .cloned()
-                        {
-                            Some((_, _, d, what)) => {
-                                n.log(&format!(
-                                    "co-signing {what} for {}",
-                                    crate::pre(&case_id, 8)
-                                ));
-                                d
-                            }
-                            None => {
-                                // a case unit's release: the case closed and the review draw passed
-                                // over it (§10.2, §10.3), by this member's own replay
-                                // replayed at most every few seconds per case (releases and a review's
-                                // seizure come in bursts, and a replay is slow on a phone over Tor),
-                                // unless the transaction asked for is not among those last found due
-                                let stale = match later_due.get(case_id) {
-                                    None => true,
-                                    Some(x) => {
-                                        let known = x.1.iter().any(|y| y.0 == id)
-                                            || x.2.iter().any(|y| y.3.compute_txid() == id);
-                                        x.0.elapsed() > secs(20)
-                                            || (!known && x.0.elapsed() > secs(3))
-                                    }
-                                };
-                                if stale {
-                                    let rp = arb::Replay::build(&n.history, a, r, &n.rpc);
-                                    let rel = rp
-                                        .as_ref()
-                                        .map(|rp| rp.releasable(a, &n.rpc))
-                                        .unwrap_or_default();
-                                    // after a confirmed review: the whole-unit forfeitures and their
-                                    // distribution
-                                    let rev = rp
-                                        .as_ref()
-                                        .map(|rp| rp.review_due(a, r))
-                                        .unwrap_or_default();
-                                    later_due.insert(case_id.clone(), (Instant::now(), rev, rel));
+                        None => {
+                            // a case unit's release: the case closed and the review draw passed
+                            // over it (§10.2, §10.3), by this member's own replay
+                            // replayed at most every few seconds per case (releases and a review's
+                            // seizure come in bursts, and a replay is slow on a phone over Tor),
+                            // unless the transaction asked for is not among those last found due
+                            let stale = match later_due.get(case_id) {
+                                None => true,
+                                Some(x) => {
+                                    let known = x.1.iter().any(|y| y.0 == id)
+                                        || x.2.iter().any(|y| y.3.compute_txid() == id);
+                                    x.0.elapsed() > secs(20) || (!known && x.0.elapsed() > secs(3))
                                 }
-                                let (_, rev, rel) = later_due[case_id].clone();
-                                // the preferred door co-signs only what its own replay lists for it
-                                let rev = if preferred_door {
-                                    arb::Replay::build(&n.history, a, r, &n.rpc)
-                                        .map(|rp| rp.preferred_review_due(a, r))
-                                        .unwrap_or_default()
-                                } else {
-                                    rev
-                                };
-                                if let Some((_, _, d, what)) = rev
-                                    .iter()
-                                    .find(|x| x.0 == id && x.1 == *input as usize)
-                                    .cloned()
-                                {
-                                    n.log(&format!(
-                                        "co-signing {what} for {}",
-                                        crate::pre(&case_id, 8)
-                                    ));
-                                    d
-                                } else {
-                                    match rel
-                                        .iter()
-                                        .find(|x| x.3.compute_txid() == id && *input == 0)
-                                    {
-                                        Some((k, w, b, _, d)) => {
-                                            n.log(&format!(
+                            };
+                            if stale {
+                                let rp = arb::Replay::build(&n.history, a, r, &n.rpc);
+                                let rel = rp
+                                    .as_ref()
+                                    .map(|rp| rp.releasable(a, &n.rpc))
+                                    .unwrap_or_default();
+                                // after a confirmed review: the whole-unit forfeitures and their
+                                // distribution
+                                let rev = rp
+                                    .as_ref()
+                                    .map(|rp| rp.review_due(a, r))
+                                    .unwrap_or_default();
+                                later_due.insert(case_id.clone(), (Instant::now(), rev, rel));
+                            }
+                            let (_, rev, rel) = later_due[case_id].clone();
+                            // the preferred door co-signs only what its own replay lists for it
+                            let rev = if preferred_door {
+                                arb::Replay::build(&n.history, a, r, &n.rpc)
+                                    .map(|rp| rp.preferred_review_due(a, r))
+                                    .unwrap_or_default()
+                            } else {
+                                rev
+                            };
+                            if let Some((_, _, d, what)) = rev
+                                .iter()
+                                .find(|x| x.0 == id && x.1 == *input as usize)
+                                .cloned()
+                            {
+                                n.log(&format!("co-signing {what} for {}", crate::pre(&case_id, 8)));
+                                d
+                            } else {
+                                match rel.iter().find(|x| x.3.compute_txid() == id && *input == 0) {
+                                    Some((k, w, b, _, d)) => {
+                                        n.log(&format!(
                                         "co-signing the release of {}'s tier-{k} unit ({} sats) for {}: the case is closed and its review let it go",
                                         crate::pre(&w, 8),
                                         b.value,
                                         crate::pre(&case_id, 8)
                                     ));
-                                            *d
-                                        }
-                                        None => {
-                                            n.log("co-signature refused: not a forfeiture, distribution or release the case calls for");
-                                            continue;
-                                        }
+                                        *d
+                                    }
+                                    None => {
+                                        n.log("co-signature refused: not a forfeiture, distribution or release the case calls for");
+                                        continue;
                                     }
                                 }
                             }
                         }
                     }
+                    }
                 } else {
                     n.log("co-signature refused: not the template's incident transaction");
                     continue;
                 };
-                let approval = (
-                    case_id.clone(),
-                    t.compute_txid(),
-                    *input,
-                    u8::from(preferred_door),
-                );
+                let approval = (case_id.clone(), t.compute_txid(), *input, u8::from(preferred_door));
                 // a session's nonces are made once: a request repeated (by anyone: requests are
                 // public) gets the same commitment again, never fresh nonces that would void the
                 // package the first requester builds; one for another transaction is refused
@@ -4378,21 +3977,14 @@ fn pool_member(mut n: Node) -> i32 {
                 let key = (case_id.clone(), *session);
                 if let Some(prev) = digests.get(&key) {
                     if *prev != d {
-                        n.log(
-                            "co-signature refused: this session is already for another transaction",
-                        );
+                        n.log("co-signature refused: this session is already for another transaction");
                         continue;
                     }
                     if let Some(commitment) = session_commits.get(&key).cloned() {
                         n.send_case(
                             case_id,
                             std::slice::from_ref(&s),
-                            Msg::PoolCommit {
-                                case_id: case_id.clone(),
-                                session: *session,
-                                member: me,
-                                commitment,
-                            },
+                            Msg::PoolCommit { case_id: case_id.clone(), session: *session, member: me, commitment },
                             false,
                         );
                     }
@@ -4435,10 +4027,7 @@ fn pool_member(mut n: Node) -> i32 {
                 package,
             } => {
                 let (Some(_), Some(d)) = (
-                    alerts
-                        .get(case_id)
-                        .map(|_| ())
-                        .or_else(|| (*case_id == arb::registry_case()).then_some(())),
+                    alerts.get(case_id).map(|_| ()).or_else(|| (*case_id == arb::registry_case()).then_some(())),
                     digests.get(&(case_id.clone(), *session)),
                 ) else {
                     continue;
@@ -4507,11 +4096,7 @@ fn pool_member(mut n: Node) -> i32 {
                     // link): looked at again every 10 s for an hour before it is ignored
                     let age = crate::nostr::now().saturating_sub(sent_at);
                     if age < crate::slow(3600) {
-                        deferred.push((
-                            Instant::now() + Duration::from_secs(10),
-                            env.clone(),
-                            ev.clone(),
-                        ));
+                        deferred.push((Instant::now() + Duration::from_secs(10), env.clone(), ev.clone()));
                     } else {
                         n.log(&format!("case {}: escalation to tier {tier} by {} ignored: neither a party nor a dissenter of the tier below", crate::pre(&case_id, 8), crate::pre(&s, 8)));
                     }
@@ -4523,43 +4108,28 @@ fn pool_member(mut n: Node) -> i32 {
                 if *tier == cur && cur >= 1 && !done.contains(case_id) {
                     // tier 1: a party whose own posting for the case is on the chain (issue #39)
                     let ok = if cur == 1 {
-                        let parties: Vec<&str> = std::iter::once(a.caller.as_str())
-                            .chain(r.seats.iter().map(|x| x.as_str()))
-                            .collect();
-                        wire::xonly(&a.oracle_key).is_some_and(|o| {
-                            arb::tier1_posters(&n.rpc, &o, case_id, &parties, None).contains(&s)
-                        })
+                        let parties: Vec<&str> =
+                            std::iter::once(a.caller.as_str()).chain(r.seats.iter().map(|x| x.as_str())).collect();
+                        wire::xonly(&a.oracle_key)
+                            .is_some_and(|o| arb::tier1_posters(&n.rpc, &o, case_id, &parties, None).contains(&s))
                     } else {
                         party
-                            || arb::Replay::build(&n.history, a, r, &n.rpc)
-                                .is_some_and(|rp| arb::may_appeal(&rp, *tier, &s))
+                            || arb::Replay::build(&n.history, a, r, &n.rpc).is_some_and(|rp| arb::may_appeal(&rp, *tier, &s))
                     };
                     // the tier's draw block runs from its earliest anchored appeal, whichever reached
                     // this member first
                     if ok && cur >= 2 && esc.get(case_id).is_some_and(|x| env.height < x.2) {
                         esc.insert(case_id.clone(), (*tier, s.clone(), env.height));
                     }
-                    if ok
-                        && carriers
-                            .entry((case_id.clone(), *tier))
-                            .or_default()
-                            .insert(s.clone())
-                    {
-                        n.log(&format!(
-                            "case {}: {} may carry tier {tier} too",
-                            crate::pre(&case_id, 8),
-                            crate::pre(&s, 8)
-                        ));
+                    if ok && carriers.entry((case_id.clone(), *tier)).or_default().insert(s.clone()) {
+                        n.log(&format!("case {}: {} may carry tier {tier} too", crate::pre(&case_id, 8), crate::pre(&s, 8)));
                     }
                     continue;
                 }
                 if *tier != cur + 1 || !(party || challenger) || done.contains(case_id) {
                     continue;
                 }
-                carriers
-                    .entry((case_id.clone(), *tier))
-                    .or_default()
-                    .insert(s.clone());
+                carriers.entry((case_id.clone(), *tier)).or_default().insert(s.clone());
                 if challenger {
                     n.log(&format!(
                         "case {}: a dissenter of the tier below opens tier {tier}",
@@ -4592,31 +4162,18 @@ fn pool_member(mut n: Node) -> i32 {
                 // height decides nothing
                 let h0 = if *tier == 1 {
                     let oracle = wire::xonly(&a.oracle_key);
-                    let parties: Vec<&str> = std::iter::once(a.caller.as_str())
-                        .chain(r.seats.iter().map(|x| x.as_str()))
-                        .collect();
+                    let parties: Vec<&str> =
+                        std::iter::once(a.caller.as_str()).chain(r.seats.iter().map(|x| x.as_str())).collect();
                     match oracle.and_then(|o| arb::tier1_opening(&n.rpc, &o, case_id, &parties)) {
                         Some((who, h)) if who == s => h,
                         Some(_) => {
                             // another party that posted too may carry tier 1, publishing the draw if
                             // the opener does not (Specification issue #39)
                             let posted = oracle
-                                .map(|o| {
-                                    arb::tier1_posters(&n.rpc, &o, case_id, &parties, None)
-                                        .contains(&s)
-                                })
+                                .map(|o| arb::tier1_posters(&n.rpc, &o, case_id, &parties, None).contains(&s))
                                 .unwrap_or(false);
-                            if posted
-                                && carriers
-                                    .entry((case_id.clone(), 1))
-                                    .or_default()
-                                    .insert(s.clone())
-                            {
-                                n.log(&format!(
-                                    "case {}: {} may carry tier 1 too",
-                                    crate::pre(&case_id, 8),
-                                    crate::pre(&s, 8)
-                                ));
+                            if posted && carriers.entry((case_id.clone(), 1)).or_default().insert(s.clone()) {
+                                n.log(&format!("case {}: {} may carry tier 1 too", crate::pre(&case_id, 8), crate::pre(&s, 8)));
                             }
                             continue;
                         }
@@ -4696,7 +4253,7 @@ fn pool_member(mut n: Node) -> i32 {
                         // judged at the offer's anchored height, so every member and the escalator
                         // read it the same whenever the offer reaches them
                         && *bond_fallback >= env.height + fallback_blocks() / 2)
-                        .then_some(())
+                    .then_some(())
                 })()
                 .is_some();
                 // one offer per bond root per tier, the first (as the replay and the escalator count them)
@@ -4710,10 +4267,7 @@ fn pool_member(mut n: Node) -> i32 {
                         || root_op.is_some()
                             && OutPoint::from_str(&x.3).ok().map(|o| rc.root_of(&o)) == root_op
                 });
-                m.insert(
-                    s.clone(),
-                    (ok && !dup, payout_spk.clone(), env.height, bond.clone()),
-                );
+                m.insert(s.clone(), (ok && !dup, payout_spk.clone(), env.height, bond.clone()));
             }
             Msg::Seated {
                 case_id,
@@ -4731,12 +4285,7 @@ fn pool_member(mut n: Node) -> i32 {
                     later!();
                 }
                 // the draw from the opener, or from any party or dissenter who appealed the tier too
-                if *tier != t
-                    || (by != s
-                        && !carriers
-                            .get(&(case_id.clone(), *tier))
-                            .is_some_and(|c| c.contains(&s)))
-                {
+                if *tier != t || (by != s && !carriers.get(&(case_id.clone(), *tier)).is_some_and(|c| c.contains(&s))) {
                     continue;
                 }
                 // one draw counts; another of the same tier (the same seats, by the rule) adds nothing
@@ -4755,10 +4304,7 @@ fn pool_member(mut n: Node) -> i32 {
                 // an arbitrator suspended for inactivity as of the opening is left out by rule
                 let mut off = arb::inactive(&n.history, h0);
                 // barred for missed stakes as of the opening (§10.3, issue #38)
-                off.extend(arb::stake_barred(
-                    &arb::stake_events(&n.history, &n.rpc, alerts.values()),
-                    h0,
-                ));
+                off.extend(arb::stake_barred(&arb::stake_events(&n.history, &n.rpc, alerts.values()), h0));
                 // and so is a seat of a lower tier of the case that put up no stake (issue #1)
                 if let (Some(a), Some(r)) = (alerts.get(case_id), rosters.get(case_id)) {
                     if let Some(rp) = arb::Replay::build_core(&n.history, a, r, &n.rpc) {
@@ -4774,7 +4320,8 @@ fn pool_member(mut n: Node) -> i32 {
                         .iter()
                         .filter(|(o, x)| x.0 && in_window(x.2) && !off.contains(*o))
                         .all(|(o, _)| listed.contains(o));
-                let draw_ok = crate::arb::draw(block_hash, case_id, *tier, listed, size) == *seats;
+                let draw_ok =
+                    crate::arb::draw(block_hash, case_id, *tier, listed, size) == *seats;
                 if block_ok && offers_ok && draw_ok {
                     panels.insert((case_id.clone(), *tier), seats.clone());
                     panel_by.insert((case_id.clone(), *tier), s.clone());
@@ -4789,11 +4336,7 @@ fn pool_member(mut n: Node) -> i32 {
                             retried.insert((case_id.clone(), *tier));
                             n.log(&format!("tier {tier} panel not verifiable yet (block {block_ok}, offers {offers_ok}, draw {draw_ok}); looking again"));
                         }
-                        deferred.push((
-                            Instant::now() + Duration::from_secs(10),
-                            env.clone(),
-                            ev.clone(),
-                        ));
+                        deferred.push((Instant::now() + Duration::from_secs(10), env.clone(), ev.clone()));
                     } else {
                         n.log(&format!("tier {tier} panel rejected: block {block_ok}, offers {offers_ok}, draw {draw_ok}"));
                     }
@@ -4813,10 +4356,9 @@ fn pool_member(mut n: Node) -> i32 {
                 // seat never committed
                 let ok = arb::Replay::build(&n.history, a, r, &n.rpc)
                     .and_then(|rp| {
-                        rp.tiers.get(tier).map(|t| {
-                            (t.forfeited.contains(replaced) || t.unstaked.contains(replaced))
-                                && t.seats.contains(seat)
-                        })
+                        rp.tiers
+                            .get(tier)
+                            .map(|t| (t.forfeited.contains(replaced) || t.unstaked.contains(replaced)) && t.seats.contains(seat))
                     })
                     .unwrap_or(false);
                 let key = (case_id.clone(), *tier);
@@ -4834,11 +4376,7 @@ fn pool_member(mut n: Node) -> i32 {
                     }
                     // the panel or the forfeiture behind it not yet verifiable here: looked at again
                     _ if crate::nostr::now().saturating_sub(sent_at) < crate::slow(3600) => {
-                        deferred.push((
-                            Instant::now() + Duration::from_secs(60),
-                            env.clone(),
-                            ev.clone(),
-                        ));
+                        deferred.push((Instant::now() + Duration::from_secs(60), env.clone(), ev.clone()));
                     }
                     _ => n.log("replacement seat rejected"),
                 }
@@ -4979,10 +4517,7 @@ fn pool_member(mut n: Node) -> i32 {
                         for c_env in cands {
                             if let Msg::VerdictCommit { commitment, .. } = &c_env.msg {
                                 if *commitment == want
-                                    && crate::twofa::verify_verdict_reveal_twofa(
-                                        &n.history, c_env, &env,
-                                    )
-                                    .is_ok()
+                                    && crate::twofa::verify_verdict_reveal_twofa(&n.history, c_env, &env).is_ok()
                                 {
                                     let m = vcommits.entry(key.clone()).or_default();
                                     if !m.iter().any(|(w, c)| *c == want && *w != s) {
@@ -4990,10 +4525,7 @@ fn pool_member(mut n: Node) -> i32 {
                                         let lh = last_commit_h.entry(key.clone()).or_insert(0);
                                         *lh = (*lh).max(c_env.height);
                                         if panels.get(&key).is_some_and(|p| m.len() >= p.len()) {
-                                            let h = last_commit_h
-                                                .get(&key)
-                                                .copied()
-                                                .unwrap_or(c_env.height);
+                                            let h = last_commit_h.get(&key).copied().unwrap_or(c_env.height);
                                             all_committed_at.entry(key.clone()).or_insert(h);
                                         }
                                         ok = true;
@@ -5063,14 +4595,9 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 }
                 let cm = crate::arb::tier_commitment_with(case_id, *tier, &seats, &rv, committed);
-                if !n
-                    .rpc
-                    .has_op_return(txid, &crate::ledger::tier_record(case_id, *tier, &cm))
-                {
+                if !n.rpc.has_op_return(txid, &crate::ledger::tier_record(case_id, *tier, &cm)) {
                     if retried.insert((case_id.clone(), tier + 20_000)) {
-                        n.log(&format!(
-                            "tier {tier} commitment not on chain yet; looking again"
-                        ));
+                        n.log(&format!("tier {tier} commitment not on chain yet; looking again"));
                     }
                     later!();
                 }
@@ -5135,9 +4662,7 @@ fn pool_member(mut n: Node) -> i32 {
             // the attending vote is read from the log as the chain times it (`arb::attending_vote`);
             // a ballot message only marks its case as voting
             Msg::BallotCommit { case_id, .. } | Msg::BallotReveal { case_id, .. } => {
-                if rosters.get(case_id).is_some_and(|r| r.seats.contains(&s))
-                    && !done.contains(case_id)
-                {
+                if rosters.get(case_id).is_some_and(|r| r.seats.contains(&s)) && !done.contains(case_id) {
                     first_reveal.entry(case_id.clone()).or_insert(n.tip());
                 }
             }
@@ -5292,8 +4817,9 @@ fn process_protected_children(
         .filter(|e| matches!(&e.msg, Msg::AttestShare { case_id, pot: 0, .. } if case_id == c))
         .map(|e| &e.sender)
         .collect();
-    let deposit_ready =
-        a.template.pots[0] == 0 || deposit_attested.len() >= view.t || n.rpc.height() >= fin_h + 1;
+    let deposit_ready = a.template.pots[0] == 0
+        || deposit_attested.len() >= view.t
+        || n.rpc.height() >= fin_h + 1;
     let place = r.archivists.iter().position(|x| *x == n.me()).unwrap_or(0);
     let my_pk = n.keys.x_only_public_key().0;
 
@@ -5324,10 +4850,7 @@ fn process_protected_children(
         });
 
         let my_sig = Secp256k1::new()
-            .sign_schnorr(
-                &bitcoin::secp256k1::Message::from_digest(plan.digest),
-                &n.keys,
-            )
+            .sign_schnorr(&bitcoin::secp256k1::Message::from_digest(plan.digest), &n.keys)
             .serialize();
         if signed_child.is_none() && st.signed.insert((c.to_string(), pot_u8, tid.clone())) {
             n.send_case(
@@ -5350,16 +4873,9 @@ fn process_protected_children(
         }
 
         if signed_child.is_none() {
-            let mut arch_sigs: Vec<Option<[u8; 64]>> =
-                vec![None; plan.tpl.archivists.devices.len()];
+            let mut arch_sigs: Vec<Option<[u8; 64]>> = vec![None; plan.tpl.archivists.devices.len()];
             for ev in &n.history {
-                let Msg::ProtectedChildSig {
-                    case_id,
-                    pot,
-                    txid,
-                    sig,
-                } = &ev.msg
-                else {
+                let Msg::ProtectedChildSig { case_id, pot, txid, sig } = &ev.msg else {
                     continue;
                 };
                 if case_id != c || *pot != pot_u8 || *txid != tid {
@@ -5574,13 +5090,7 @@ fn archivist(mut n: Node) -> i32 {
     let mut idle_ran = Instant::now();
     // announced again every hour, as the pool's setup is: relays forget, and a node joining later
     // must still learn where the logs are
-    let every = Duration::from_secs(num(
-        "--reannounce",
-        crate::config::var("BITAID_REANNOUNCE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3600u64),
-    ));
+    let every = Duration::from_secs(num("--reannounce", crate::config::var("BITAID_REANNOUNCE").ok().and_then(|v| v.parse().ok()).unwrap_or(3600u64)));
     let mut announced = Instant::now();
     loop {
         if announced.elapsed() >= every {
@@ -5598,11 +5108,7 @@ fn archivist(mut n: Node) -> i32 {
         // the idle work below also runs every few seconds under steady traffic: a busy case
         // (two dozen arbitrators gossiping) otherwise left the staged review unconvened for good
         let idle_due = idle_ran.elapsed() > secs(5);
-        let next = if idle_due {
-            None
-        } else {
-            n.wait(secs(1), |env, _| Some(env.clone()))
-        };
+        let next = if idle_due { None } else { n.wait(secs(1), |env, _| Some(env.clone())) };
         let Some(env) = next else {
             idle_ran = Instant::now();
             // idle: sign/assemble/replicate protected distribution children (B.1) before review work
@@ -5658,10 +5164,7 @@ fn archivist(mut n: Node) -> i32 {
         match &env.msg {
             Msg::Alert { case_id, .. } => {
                 srv.policy.allow(case_id, &env.sender);
-                n.log(&format!(
-                    "live case {}: caller may upload",
-                    crate::pre(&case_id, 8)
-                ));
+                n.log(&format!("live case {}: caller may upload", crate::pre(&case_id, 8)));
                 if let Ok(a) = Alerted::check(&env.sender, &env.msg, chain_seen(&n.rpc), &opid) {
                     n.keep_under(&a.case_hex, &a.oracle_key);
                     if let Some(r) = arb::pinned_roster(&n.history, &a, &n.rpc) {
@@ -5693,25 +5196,18 @@ fn archivist(mut n: Node) -> i32 {
                     if let Some(i) = archivists.iter().position(|x| *x == me) {
                         // a roster with fewer sealed keys than archivists is malformed: no panic
                         let pos = (sealed_keys.len() + i).checked_sub(archivists.len());
-                        if let Some(k) = pos
-                            .and_then(|p| sealed_keys.get(p))
-                            .and_then(|k| hex::decode(k).ok())
-                            .and_then(|k| {
-                                wire::unseal(
-                                    &n.keys,
-                                    &wire::xonly(&env.sender).unwrap(),
-                                    case_id.as_bytes(),
-                                    &k,
-                                )
-                            })
-                        {
+                        if let Some(k) = pos.and_then(|p| sealed_keys.get(p)).and_then(|k| hex::decode(k).ok()).and_then(|k| {
+                            wire::unseal(
+                                &n.keys,
+                                &wire::xonly(&env.sender).unwrap(),
+                                case_id.as_bytes(),
+                                &k,
+                            )
+                        }) {
                             n.add_case_key(case_id, k);
                         }
                     }
-                    if let Some(r) = alerts
-                        .get(case_id)
-                        .and_then(|a| arb::pinned_roster(&n.history, a, &n.rpc))
-                    {
+                    if let Some(r) = alerts.get(case_id).and_then(|a| arb::pinned_roster(&n.history, a, &n.rpc)) {
                         rosters.insert(case_id.clone(), r);
                     }
                 }
@@ -5759,7 +5255,10 @@ fn archivist(mut n: Node) -> i32 {
                     .find(|x| x.5.compute_txid() == t.compute_txid())
                     .map(|x| (x.0, x.5, x.6))
                 {
-                    let mine = rp.entries.get(&w).is_some_and(|e| e.2.contains(&me));
+                    let mine = rp
+                        .entries
+                        .get(&w)
+                        .is_some_and(|e| e.2.contains(&me));
                     if !mine {
                         continue;
                     }
@@ -5882,12 +5381,7 @@ enum WaitRosterResult {
 /// Returns the set, or a `SignSetError` carrying any provable fault evidence for the caller.
 /// Waits until a threshold of the pool's members has confirmed this exact roster (`RosterAck` with
 /// `set_version`, `reissue`, and `bound`), OR returns early if the caller publishes a superseding roster.
-fn wait_roster_acks(
-    n: &mut Node,
-    view: &pool::PoolView,
-    a: &Alerted,
-    r: &Rostered,
-) -> WaitRosterResult {
+fn wait_roster_acks(n: &mut Node, view: &pool::PoolView, a: &Alerted, r: &Rostered) -> WaitRosterResult {
     let want = hex::encode(case::roster_ack_id(a, r));
     let ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
     let (c, v, ri) = (a.case_hex.clone(), r.set_version, r.reissue);
@@ -5897,27 +5391,15 @@ fn wait_roster_acks(
     let got = n.collect(
         secs(crate::slow(60)),
         |env, ev| match &env.msg {
-            Msg::RosterAck {
-                case_id,
-                set_version,
-                reissue,
-                bound,
-            } if *case_id == c
-                && *set_version == v
-                && *reissue == ri
-                && *bound == want
-                && ids.contains(&env.sender) =>
+            Msg::RosterAck { case_id, set_version, reissue, bound }
+                if *case_id == c && *set_version == v && *reissue == ri && *bound == want && ids.contains(&env.sender) =>
             {
                 acks.insert(env.sender.clone()).then_some(true)
             }
-            Msg::Roster {
-                case_id,
-                set_version,
-                reissue,
-                ..
-            } if env.sender == a.caller
-                && *case_id == c
-                && (*set_version > v || (*set_version == v && *reissue > ri)) =>
+            Msg::Roster { case_id, set_version, reissue, .. }
+                if env.sender == a.caller
+                    && *case_id == c
+                    && (*set_version > v || (*set_version == v && *reissue > ri)) =>
             {
                 if superseded.is_none() {
                     if let Some(nr) = Rostered::from_msg(&env.msg) {
@@ -5947,10 +5429,7 @@ fn wait_roster_acks(
     if count >= view.t {
         WaitRosterResult::Confirmed(count)
     } else {
-        WaitRosterResult::Timeout(format!(
-            "{count} of {} pool members confirmed the roster",
-            view.t
-        ))
+        WaitRosterResult::Timeout(format!("{count} of {} pool members confirmed the roster", view.t))
     }
 }
 
@@ -6067,12 +5546,9 @@ fn wait_caller_roster_acks(
                 return None;
             }
             match &env.msg {
-                Msg::RosterAck {
-                    case_id,
-                    set_version,
-                    reissue,
-                    bound,
-                } if *case_id == c && *set_version == v && *reissue == ri && *bound == want => {
+                Msg::RosterAck { case_id, set_version, reissue, bound }
+                    if *case_id == c && *set_version == v && *reissue == ri && *bound == want =>
+                {
                     Some(CallerAckEv::Ack(env.sender.clone()))
                 }
                 Msg::RosterOmission {
@@ -6214,13 +5690,7 @@ fn sign_set(
             }
             _ => None,
         },
-        |v| {
-            v.iter()
-                .map(|x| x.0)
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                >= nsig
-        },
+        |v| v.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len() >= nsig,
     );
     let mut all_nonces: Vec<Option<(Vec<PubNonce>, Vec<u8>)>> = vec![None; nsig];
     for (i, pn, raw) in got {
@@ -6268,10 +5738,7 @@ fn sign_set(
         for x in ns.iter().flatten() {
             b.extend(x.serialize());
         }
-        {
-            use bitcoin::hashes::Hash as _;
-            hex::encode(bitcoin::hashes::sha256::Hash::hash(&b).to_byte_array())
-        }
+        { use bitcoin::hashes::Hash as _; hex::encode(bitcoin::hashes::sha256::Hash::hash(&b).to_byte_array()) }
     };
     let my_view = view(&all_nonces);
     n.send_case(
@@ -6309,13 +5776,7 @@ fn sign_set(
             }
             _ => None,
         },
-        |v| {
-            v.iter()
-                .map(|x| x.0)
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                >= nsig
-        },
+        |v| v.iter().map(|x| x.0).collect::<std::collections::HashSet<_>>().len() >= nsig,
     );
     // a signer that signed with other nonces than mine: someone sent different nonces to different
     // parties. Every nonce message is signed and reaches every party, so the one who sent two is
@@ -6325,17 +5786,8 @@ fn sign_set(
         loop {
             let mut sets: HashMap<usize, Vec<(String, String)>> = HashMap::new();
             for e in &n.history {
-                if let Msg::SigNonces {
-                    case_id,
-                    set_version,
-                    signer,
-                    nonces,
-                } = &e.msg
-                {
-                    if *case_id == c
-                        && *set_version == v
-                        && p2.get(*signer as usize) == Some(&e.sender)
-                    {
+                if let Msg::SigNonces { case_id, set_version, signer, nonces } = &e.msg {
+                    if *case_id == c && *set_version == v && p2.get(*signer as usize) == Some(&e.sender) {
                         let s = sets.entry(*signer as usize).or_default();
                         let k = nonces.concat();
                         if !s.iter().any(|(kk, _)| *kk == k) {
@@ -6354,9 +5806,7 @@ fn sign_set(
                 });
             }
             if Instant::now() >= until {
-                return Err(err_plain(
-                    "signers saw different nonces; no one's second set has arrived".into(),
-                ));
+                return Err(err_plain("signers saw different nonces; no one's second set has arrived".into()));
             }
             n.collect(Duration::from_secs(2), |_, _| None::<()>, |_| false);
         }
@@ -6397,10 +5847,7 @@ fn sign_set(
     }
     let all_parts = part_vecs;
     if let Err(e) = set.finish(&all_nonces, &all_parts) {
-        let bad_j = (0..nsig).find(|&j| {
-            set.verify_signer_partials(j, &all_nonces, &all_parts[j])
-                .is_err()
-        });
+        let bad_j = (0..nsig).find(|&j| set.verify_signer_partials(j, &all_nonces, &all_parts[j]).is_err());
         let fault = bad_j.map(|j| wire::SigningFaultProof::BadPartial {
             seat: parties[j].clone(),
             set_version: v,
@@ -6619,9 +6066,7 @@ fn maybe_coop_close(
         &ballots,
         &[],
     ) else {
-        n.log(
-            "no unanimous exact cooperative outputs (escalating/dispute); falling back to oracle",
-        );
+        n.log("no unanimous exact cooperative outputs (escalating/dispute); falling back to oracle");
         return None;
     };
     let outs = exact.merged;
@@ -6650,12 +6095,7 @@ fn maybe_coop_close(
 /// chain seconds before the attestation came, and then no one broadcast the payouts.
 fn settle_wait(n: &Node, a: &Alerted) -> Duration {
     let t = &a.template;
-    let blocks = (t.endpoint_blocks
-        + t.commit_blocks
-        + t.reveal_blocks
-        + t.dispute_blocks
-        + t.review_delay
-        + 6) as u64;
+    let blocks = (t.endpoint_blocks + t.commit_blocks + t.reveal_blocks + t.dispute_blocks + t.review_delay + 6) as u64;
     let block_secs: u64 = match &n.light {
         Some(cl) => cl.median_block_spacing_secs().max(1),
         None => match n.rpc.network() {
@@ -6720,15 +6160,12 @@ fn find_verified_protected_child(
     if let Some(tx) = check_hist(n) {
         return Some(tx);
     }
-    n.wait(
-        secs(crate::reply((wait_secs - half).max(1))),
-        |env, _| match &env.msg {
-            Msg::ProtectedChild { case_id, pot, tx } if *case_id == c && *pot == pot_u8 => {
-                verify_hex(tx)
-            }
-            _ => None,
-        },
-    )
+    n.wait(secs(crate::reply((wait_secs - half).max(1))), |env, _| match &env.msg {
+        Msg::ProtectedChild { case_id, pot, tx } if *case_id == c && *pot == pot_u8 => {
+            verify_hex(tx)
+        }
+        _ => None,
+    })
 }
 
 fn settle(
@@ -6973,13 +6410,7 @@ fn ballot_of(seats: usize, classes: &[String], achieved: bool, misuse: bool) -> 
         return None;
     }
     Some(Ballot {
-        acts: (0..seats)
-            .map(|i| Act {
-                seat: i as u8,
-                class: class_of(&classes[i]),
-                footage: None,
-            })
-            .collect(),
+        acts: (0..seats).map(|i| Act { seat: i as u8, class: class_of(&classes[i]), footage: None }).collect(),
         outcome_achieved: achieved,
         misuse,
         faults: vec![],
@@ -7056,9 +6487,7 @@ fn parse_package_code(s: &str) -> Option<bitaid_core::packages::PackageCode> {
         return PackageCode::from_u8(n);
     }
     match norm.as_str() {
-        "security" | "personal-security" | "personal_security" => {
-            Some(PackageCode::PersonalSecurity)
-        }
+        "security" | "personal-security" | "personal_security" => Some(PackageCode::PersonalSecurity),
         "property" => Some(PackageCode::Property),
         "medical" => Some(PackageCode::Medical),
         "fire" | "hazards" | "fire-and-hazards" | "fire_and_hazards" => {
@@ -7099,9 +6528,7 @@ fn parse_sp1_offer(
     for part in spec.split(',').filter(|s| !s.trim().is_empty()) {
         let segs: Vec<&str> = part.trim().splitn(3, ':').collect();
         if segs.len() < 2 {
-            return Err(format!(
-                "invalid SP1 package spec \"{part}\" (expected code:bps[:endpoint])"
-            ));
+            return Err(format!("invalid SP1 package spec \"{part}\" (expected code:bps[:endpoint])"));
         }
         let code = parse_package_code(segs[0])
             .ok_or_else(|| format!("unknown SP1 package code \"{}\"", segs[0]))?;
@@ -7155,9 +6582,7 @@ fn test_package_ballots() -> Vec<bitaid_core::packages::PackageBallot> {
 /// (tests) Seats a verdict finds Q4: `--q4` or BITAID_TEST_Q4, as "seat,seat". "@path" reads the
 /// list from a file when the verdict is formed, so a test can name a seat once the roster is known.
 fn test_q4_faults() -> Vec<u8> {
-    let raw = arg("--q4")
-        .or_else(|| crate::config::var("BITAID_TEST_Q4").ok())
-        .unwrap_or_default();
+    let raw = arg("--q4").or_else(|| crate::config::var("BITAID_TEST_Q4").ok()).unwrap_or_default();
     let spec = match raw.strip_prefix('@') {
         Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
         None => raw,
@@ -7170,9 +6595,7 @@ fn test_q4_faults() -> Vec<u8> {
 /// (tests) Fault findings for a ballot or verdict: `--fault` or BITAID_TEST_FAULT, as
 /// "seat:severity[:harmed seat]" with severity lapse, misconduct or bannable; several joined by ",".
 fn test_faults() -> Vec<wire::Fault> {
-    let spec = arg("--fault")
-        .or_else(|| crate::config::var("BITAID_TEST_FAULT").ok())
-        .unwrap_or_default();
+    let spec = arg("--fault").or_else(|| crate::config::var("BITAID_TEST_FAULT").ok()).unwrap_or_default();
     spec.split(',')
         .filter_map(|f| {
             let mut it = f.trim().split(':');
@@ -7185,11 +6608,7 @@ fn test_faults() -> Vec<wire::Fault> {
                 _ => return None,
             };
             let harmed = it.next().and_then(|h| h.parse().ok());
-            Some(wire::Fault {
-                seat,
-                severity,
-                harmed,
-            })
+            Some(wire::Fault { seat, severity, harmed })
         })
         .collect()
 }
@@ -7318,10 +6737,7 @@ fn vote(n: &mut Node, a: &Alerted, r: &Rostered, ballot: Ballot) {
     let inc_h = n
         .light
         .as_ref()
-        .and_then(|cl| {
-            crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid)
-                .map(|t| t.value)
-        })
+        .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid).map(|t| t.value))
         .or_else(|| n.rpc.tx_height(&r.incident_txid.to_string()))
         .unwrap_or_else(|| n.tip());
     let wall_cap = Instant::now() + settle_wait(n, a);
@@ -7347,7 +6763,9 @@ fn vote(n: &mut Node, a: &Alerted, r: &Rostered, ballot: Ballot) {
             break;
         }
         let _ = n.wait(Duration::from_secs(2), |env, _| match &env.msg {
-            Msg::BallotCommit { case_id, .. } if *case_id == c && seats.contains(&env.sender) => {
+            Msg::BallotCommit { case_id, .. }
+                if *case_id == c && seats.contains(&env.sender) =>
+            {
                 Some(())
             }
             _ => None,
@@ -7377,10 +6795,7 @@ fn collect_reveals(n: &mut Node, a: &Alerted, r: &Rostered) -> Vec<Ballot> {
     let inc_h = n
         .light
         .as_ref()
-        .and_then(|cl| {
-            crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid)
-                .map(|t| t.value)
-        })
+        .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid).map(|t| t.value))
         .or_else(|| n.rpc.tx_height(&r.incident_txid.to_string()))
         .unwrap_or_else(|| n.tip());
     let mut out: std::collections::HashMap<String, Ballot> = std::collections::HashMap::new();
@@ -7392,8 +6807,7 @@ fn collect_reveals(n: &mut Node, a: &Alerted, r: &Rostered) -> Vec<Ballot> {
             } = &env.msg
             {
                 if *case_id == c && seats.contains(&env.sender) {
-                    out.entry(env.sender.clone())
-                        .or_insert_with(|| ballot.clone());
+                    out.entry(env.sender.clone()).or_insert_with(|| ballot.clone());
                 }
             }
         }
@@ -7413,7 +6827,9 @@ fn collect_reveals(n: &mut Node, a: &Alerted, r: &Rostered) -> Vec<Ballot> {
             break;
         }
         let _ = n.wait(Duration::from_secs(2), |env, _| match &env.msg {
-            Msg::BallotReveal { case_id, .. } if *case_id == c && seats.contains(&env.sender) => {
+            Msg::BallotReveal { case_id, .. }
+                if *case_id == c && seats.contains(&env.sender) =>
+            {
                 Some(())
             }
             _ => None,
@@ -7551,72 +6967,34 @@ fn stake_or_replace(
     let grace = 2 * crate::checkpoint_blocks() + 2;
     // a Forfeits message from `w`, anchored before `d`, with a well-formed stake (as every replay judges)
     let put_up = |n: &Node, w: &str, d: u32| -> bool {
-        let Some(b) = offers.iter().find(|o| o.0 == w).map(|o| &o.2) else {
-            return false;
-        };
+        let Some(b) = offers.iter().find(|o| o.0 == w).map(|o| &o.2) else { return false };
         n.history.iter().any(|e| match &e.msg {
-            Msg::Forfeits {
-                case_id,
-                tier: t,
-                stake,
-                value,
-                sigs,
-                ..
-            } if case_id == c && *t == tier && e.sender == w && e.height < d => arb::stake_put_up(
-                b, stake, *value, sigs, oxo, fee, &spk, refund, case_value, &n.rpc,
-            ),
+            Msg::Forfeits { case_id, tier: t, stake, value, sigs, .. }
+                if case_id == c && *t == tier && e.sender == w && e.height < d =>
+            {
+                arb::stake_put_up(b, stake, *value, sigs, oxo, fee, &spk, refund, case_value, &n.rpc)
+            }
             _ => false,
         })
     };
     loop {
         // the stakes in so far, each verified against its seat's momentum when seated
-        let missing: Vec<String> = seats
-            .iter()
-            .filter(|w| !stakes.contains_key(*w))
-            .cloned()
-            .collect();
+        let missing: Vec<String> = seats.iter().filter(|w| !stakes.contains_key(*w)).cloned().collect();
         for w in &missing {
             let h = seat_h.get(w).copied().unwrap_or(0);
-            let got = wait_forfeits(
-                n,
-                c,
-                tier,
-                std::slice::from_ref(w),
-                offers,
-                oxo,
-                fee,
-                Some(&spk),
-                refund,
-                h,
-                case_value,
-                opid,
-                Duration::ZERO,
-            );
+            let got = wait_forfeits(n, c, tier, std::slice::from_ref(w), offers, oxo, fee, Some(&spk), refund, h, case_value, opid, Duration::ZERO);
             stakes.extend(got);
         }
-        let missing: Vec<String> = seats
-            .iter()
-            .filter(|w| !stakes.contains_key(*w))
-            .cloned()
-            .collect();
+        let missing: Vec<String> = seats.iter().filter(|w| !stakes.contains_key(*w)).cloned().collect();
         if missing.is_empty() {
             return Some(());
         }
         // until the earliest deadline among them is two blocks behind and every anchor before it is
         // accounted for (a stake anchored in time may still be on its way here)
-        let d = missing
-            .iter()
-            .map(|w| seat_h.get(w).copied().unwrap_or(0) + cb)
-            .min()
-            .unwrap_or(0);
-        let from = missing
-            .iter()
-            .map(|w| seat_h.get(w).copied().unwrap_or(0))
-            .min()
-            .unwrap_or(0);
+        let d = missing.iter().map(|w| seat_h.get(w).copied().unwrap_or(0) + cb).min().unwrap_or(0);
+        let from = missing.iter().map(|w| seat_h.get(w).copied().unwrap_or(0)).min().unwrap_or(0);
         let tip = n.rpc.height();
-        let settled = tip >= d + 2
-            && (n.unexplained_anchors(from, d.saturating_sub(1)) == 0 || tip >= d + 2 + 4 * grace);
+        let settled = tip >= d + 2 && (n.unexplained_anchors(from, d.saturating_sub(1)) == 0 || tip >= d + 2 + 4 * grace);
         if !settled {
             if tip < d + 2 {
                 n.rpc.mine(1).ok();
@@ -7636,14 +7014,7 @@ fn stake_or_replace(
             n.check(
                 &format!("tier {tier}: every seat's stake large enough for its momentum"),
                 false,
-                &format!(
-                    "{} put up a smaller one; the escalation lapses",
-                    missing
-                        .iter()
-                        .map(|w| crate::pre(w, 8))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
+                &format!("{} put up a smaller one; the escalation lapses", missing.iter().map(|w| crate::pre(w, 8)).collect::<Vec<_>>().join(",")),
             );
             return None;
         }
@@ -7651,11 +7022,7 @@ fn stake_or_replace(
         for (i, old) in late.iter().enumerate() {
             let hd = d + crate::draw_blocks() + i as u32;
             let bh = draw_hash(n, hd);
-            let left: Vec<String> = listed
-                .iter()
-                .filter(|o| !seats.contains(o) && !out.contains(o))
-                .cloned()
-                .collect();
+            let left: Vec<String> = listed.iter().filter(|o| !seats.contains(o) && !out.contains(o)).cloned().collect();
             let Some(new) = arb::draw(&bh, c, tier, &left, 1).pop() else {
                 n.log(&format!("tier {tier}: no offer left to replace the unstaked seat; the tier lapses (§10.5)"));
                 return None;
@@ -7673,12 +7040,7 @@ fn stake_or_replace(
                     block_hash: bh,
                     replaced: old.clone(),
                     seat: new.clone(),
-                    sealed_key: hex::encode(wire::seal(
-                        &n.keys,
-                        &wire::xonly(&new).unwrap(),
-                        c.as_bytes(),
-                        &key,
-                    )),
+                    sealed_key: hex::encode(wire::seal(&n.keys, &wire::xonly(&new).unwrap(), c.as_bytes(), &key)),
                     from: vec![],
                 },
                 false,
@@ -7700,11 +7062,7 @@ fn stake_or_replace(
 }
 
 /// The fee market at `height`, read from the chain (§10.6).
-fn market(
-    n: &Node,
-    oracle: &bitcoin::secp256k1::XOnlyPublicKey,
-    height: u32,
-) -> crate::market::Market {
+fn market(n: &Node, oracle: &bitcoin::secp256k1::XOnlyPublicKey, height: u32) -> crate::market::Market {
     n.rpc.ledger(|l| arb::market_at(l, oracle, height))
 }
 
@@ -7769,9 +7127,7 @@ fn escrow_payout_due(
         l.postings
             .iter()
             .find(|p| p.at.op == t.input[0].previous_output)
-            .filter(|p| {
-                p.case == a.case_hex && p.at.spent.is_none() && arb::posting_valid(p, &oracle)
-            })
+            .filter(|p| p.case == a.case_hex && p.at.spent.is_none() && arb::posting_valid(p, &oracle))
             .cloned()
     })?;
     if hex::encode(p.poster.serialize()) != *opener? {
@@ -7796,19 +7152,10 @@ fn escrow_payout_due(
             .position(|(i, o)| !used[i] && o.script_pubkey == spk && o.value.to_sat() >= fee)?;
         used[i] = true;
     }
-    let e = arb::escrow(
-        &p.poster,
-        p.lock,
-        p.at.op,
-        p.at.value,
-        bitcoin::ScriptBuf::new(),
-    );
+    let e = arb::escrow(&p.poster, p.lock, p.at.op, p.at.value, bitcoin::ScriptBuf::new());
     Some((
         e.spend_digest(&oracle, t),
-        format!(
-            "the payment of the tier-1 panel ({} × {fee} sats) out of the posting's escrow",
-            seats.len()
-        ),
+        format!("the payment of the tier-1 panel ({} × {fee} sats) out of the posting's escrow", seats.len()),
     ))
 }
 
@@ -7816,21 +7163,12 @@ fn escrow_payout_due(
 /// spends a valid, unspent posting of the case, carries the release record, and the case is not
 /// waiting for its hearing (it stands by below the market's fee, or was heard on another posting, or
 /// was never taken up). A posting whose case holds a place in the queue is not let go.
-fn escrow_release_due(
-    n: &Node,
-    a: &Alerted,
-    t: &Transaction,
-    input: u32,
-) -> Option<([u8; 32], String)> {
+fn escrow_release_due(n: &Node, a: &Alerted, t: &Transaction, input: u32) -> Option<([u8; 32], String)> {
     if input != 0 || t.input.len() != 1 {
         return None;
     }
     let rec = crate::ledger::release_record();
-    if !t.output.iter().any(|o| {
-        o.script_pubkey.is_op_return()
-            && o.script_pubkey.as_bytes().ends_with(&rec)
-            && o.script_pubkey.len() == rec.len() + 2
-    }) {
+    if !t.output.iter().any(|o| o.script_pubkey.is_op_return() && o.script_pubkey.as_bytes().ends_with(&rec) && o.script_pubkey.len() == rec.len() + 2) {
         return None;
     }
     let oracle = wire::xonly(&a.oracle_key)?;
@@ -7841,22 +7179,11 @@ fn escrow_release_due(
             .postings
             .iter()
             .find(|p| p.at.op == t.input[0].previous_output)
-            .filter(|p| {
-                p.case == a.case_hex && p.at.spent.is_none() && arb::posting_valid(p, &oracle)
-            })?;
+            .filter(|p| p.case == a.case_hex && p.at.spent.is_none() && arb::posting_valid(p, &oracle))?;
         (!arb::market_at(l, &oracle, tip).is_active(&p.case)).then(|| p.clone())
     })?;
-    let e = arb::escrow(
-        &p.poster,
-        p.lock,
-        p.at.op,
-        p.at.value,
-        bitcoin::ScriptBuf::new(),
-    );
-    Some((
-        e.spend_digest(&oracle, t),
-        "the release of a posting's escrow (its case holds no place in the queue)".into(),
-    ))
+    let e = arb::escrow(&p.poster, p.lock, p.at.op, p.at.value, bitcoin::ScriptBuf::new());
+    Some((e.spend_digest(&oracle, t), "the release of a posting's escrow (its case holds no place in the queue)".into()))
 }
 
 thread_local! {
@@ -7880,9 +7207,7 @@ thread_local! {
 /// A party whose posting stood down asks the pool to let its escrow go, once the case holds no place
 /// in the queue.
 fn release_stood_down(n: &mut Node, a: &Alerted, view: &PoolView) {
-    let Some(e) = STOOD_DOWN.with(|x| x.borrow_mut().take()) else {
-        return;
-    };
+    let Some(e) = STOOD_DOWN.with(|x| x.borrow_mut().take()) else { return };
     let c = a.case_hex.clone();
     let oxo = wire::xonly(&view.key_hex()).unwrap();
     let mut done = None;
@@ -7905,32 +7230,18 @@ fn release_stood_down(n: &mut Node, a: &Alerted, view: &PoolView) {
 }
 
 /// The poster's side of a release: the escrow back to its own wallet, with the pool's co-signature.
-fn release_escrow(
-    n: &mut Node,
-    view: &PoolView,
-    c: &str,
-    e: &arb::Bond,
-    oxo: &bitcoin::secp256k1::XOnlyPublicKey,
-) -> Result<bitcoin::Txid, String> {
-    let rec = bitcoin::script::PushBytesBuf::try_from(crate::ledger::release_record())
-        .map_err(|e| e.to_string())?;
-    let outs = vec![
-        (e.value, e.payout.clone()),
-        (0, bitcoin::ScriptBuf::new_op_return(&rec)),
-    ];
+fn release_escrow(n: &mut Node, view: &PoolView, c: &str, e: &arb::Bond, oxo: &bitcoin::secp256k1::XOnlyPublicKey) -> Result<bitcoin::Txid, String> {
+    let rec = bitcoin::script::PushBytesBuf::try_from(crate::ledger::release_record()).map_err(|e| e.to_string())?;
+    let outs = vec![(e.value, e.payout.clone()), (0, bitcoin::ScriptBuf::new_op_return(&rec))];
     let (tx0, d) = e.spend_to(oxo, &outs);
-    let pre = Secp256k1::new()
-        .sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &n.keys)
-        .serialize();
+    let pre = Secp256k1::new().sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &n.keys).serialize();
     let mut res = Err("not asked".to_string());
     for i in 0..12u32 {
         let mut tx = tx0.clone();
-        res = pool::cosign(n, view, c, &serialize_hex(&tx), 0, &d, 60_000 + 10 * i).and_then(
-            |(osig, _, _)| {
-                e.witness(oxo, &mut tx, &pre, &osig);
-                n.rpc.package(&tx)
-            },
-        );
+        res = pool::cosign(n, view, c, &serialize_hex(&tx), 0, &d, 60_000 + 10 * i).and_then(|(osig, _, _)| {
+            e.witness(oxo, &mut tx, &pre, &osig);
+            n.rpc.package(&tx)
+        });
         match &res {
             Err(x) if x.contains("members committed") => {
                 n.collect(Duration::from_secs(10), |_, _| None::<()>, |_| false);
@@ -7971,13 +7282,7 @@ fn escalate_tier(
         let me = n.keys.x_only_public_key().0;
         let lock = n.rpc.height() + arb::post_lock() + 6;
         let back = n.rpc.new_spk().unwrap_or_default();
-        let e0 = arb::escrow(
-            &me,
-            lock,
-            bitcoin::OutPoint::null(),
-            fee1 * size as u64,
-            back,
-        );
+        let e0 = arb::escrow(&me, lock, bitcoin::OutPoint::null(), fee1 * size as u64, back);
         let rec = crate::ledger::post_record(
             &wire::h32(&c).unwrap_or_default(),
             1,
@@ -7989,15 +7294,11 @@ fn escalate_tier(
         // someone crowding the queue would
         for _ in 0..num("--stuff", 0u32) {
             let fake: [u8; 32] = rand::random();
-            let r =
-                crate::ledger::post_record(&fake, 1, fee1.min(u32::MAX as u64) as u32, &me, lock);
+            let r = crate::ledger::post_record(&fake, 1, fee1.min(u32::MAX as u64) as u32, &me, lock);
             // a posting counts only with its escrow as output 0, as for the real one: tried again
             // when the wallet puts it elsewhere
             for _ in 0..8 {
-                if let Ok(op) = n
-                    .rpc
-                    .fund_with_record(&e0.tree(&oxo).script_pubkey(), e0.value, &r)
-                {
+                if let Ok(op) = n.rpc.fund_with_record(&e0.tree(&oxo).script_pubkey(), e0.value, &r) {
                     if op.vout == 0 {
                         STUFFED.with(|x| x.borrow_mut().push(hex::encode(fake)));
                         STUFFED_TX.with(|x| x.borrow_mut().push(op.txid));
@@ -8006,20 +7307,13 @@ fn escalate_tier(
                 }
             }
         }
-        match n
-            .rpc
-            .fund_with_record(&e0.tree(&oxo).script_pubkey(), e0.value, &rec)
-        {
+        match n.rpc.fund_with_record(&e0.tree(&oxo).script_pubkey(), e0.value, &rec) {
             Ok(op) if op.vout == 0 => {
                 post = op.txid.to_string();
                 escrow = Some(arb::Bond { op, ..e0 });
             }
             Ok(_) => {
-                n.check(
-                    "tier 1: posting on the fee market",
-                    false,
-                    "the escrow is not the first output",
-                );
+                n.check("tier 1: posting on the fee market", false, "the escrow is not the first output");
                 return None;
             }
             Err(e) => {
@@ -8031,16 +7325,9 @@ fn escalate_tier(
     // (a higher tier opens at the block that anchors its escalation on chain, §7)
     n.refresh_height();
     // (tier 1 is announced only once the chain shows this party's posting opens the case)
-    let esc_msg = Msg::Escalate {
-        case_id: c.clone(),
-        tier,
-        reason: reason.into(),
-        post: post.clone(),
-    };
+    let esc_msg = Msg::Escalate { case_id: c.clone(), tier, reason: reason.into(), post: post.clone() };
     let esc_id = if escrow.is_none() {
-        SENT_ESC
-            .with(|x| x.borrow_mut().take())
-            .unwrap_or_else(|| n.send_case(&c, &[], esc_msg.clone(), false))
+        SENT_ESC.with(|x| x.borrow_mut().take()).unwrap_or_else(|| n.send_case(&c, &[], esc_msg.clone(), false))
     } else {
         String::new()
     };
@@ -8075,20 +7362,9 @@ fn escalate_tier(
                 let tip = n.rpc.height();
                 let (on_chain, counted, backlog, recorded) = n.rpc.ledger(|l| {
                     let m = arb::market_at(l, &oxo, tip);
-                    let on = l
-                        .postings
-                        .iter()
-                        .filter(|p| stuffed.contains(&p.case) && arb::posting_valid(p, &oxo))
-                        .count();
-                    let rec = l
-                        .postings
-                        .iter()
-                        .filter(|p| stuffed.contains(&p.case))
-                        .count();
-                    let cn = stuffed
-                        .iter()
-                        .filter(|c| m.is_active(c) || m.is_standby(c))
-                        .count();
+                    let on = l.postings.iter().filter(|p| stuffed.contains(&p.case) && arb::posting_valid(p, &oxo)).count();
+                    let rec = l.postings.iter().filter(|p| stuffed.contains(&p.case)).count();
+                    let cn = stuffed.iter().filter(|c| m.is_active(c) || m.is_standby(c)).count();
                     (on, cn, m.backlog(), rec)
                 });
                 n.check(
@@ -8105,9 +7381,7 @@ fn escalate_tier(
             // once the case holds no place in the queue (heard on the other posting)
             let me = n.me();
             let opener = arb::pinned_roster(&n.history, a, &n.rpc).and_then(|r| {
-                let parties: Vec<&str> = std::iter::once(a.caller.as_str())
-                    .chain(r.seats.iter().map(|x| x.as_str()))
-                    .collect();
+                let parties: Vec<&str> = std::iter::once(a.caller.as_str()).chain(r.seats.iter().map(|x| x.as_str())).collect();
                 arb::tier1_opening(&n.rpc, &oxo, &c, &parties)
             });
             if let Some((who, oh)) = opener.filter(|o| o.0 != me) {
@@ -8120,10 +7394,7 @@ fn escalate_tier(
                     crate::pre(&who, 8)
                 ));
                 let drawn = |n: &Node| {
-                    n.history.iter().any(|e| {
-                        matches!(&e.msg, Msg::Seated { case_id, tier: 1, .. } if *case_id == c)
-                            && e.height > 0
-                    })
+                    n.history.iter().any(|e| matches!(&e.msg, Msg::Seated { case_id, tier: 1, .. } if *case_id == c) && e.height > 0)
                 };
                 let cap = Instant::now() + secs(crate::slow(7200));
                 while !drawn(n) && n.tip() < until && Instant::now() < cap {
@@ -8152,13 +7423,8 @@ fn escalate_tier(
                 // --withhold-draw (a test): the opener of tier 1 never publishes the draw, as one that
                 // disliked the panel would; another party that posted must carry it (issue #39)
                 if flag("--withhold-draw") {
-                    n.check(
-                        "tier 1: opened it and withholding the draw (expected for this test)",
-                        true,
-                        "",
-                    );
-                    let until =
-                        n.tip() + 3 * a.template.commit_blocks + a.template.dispute_blocks + 20;
+                    n.check("tier 1: opened it and withholding the draw (expected for this test)", true, "");
+                    let until = n.tip() + 3 * a.template.commit_blocks + a.template.dispute_blocks + 20;
                     return watch_tier(n, a, 1, until).flatten();
                 }
                 h
@@ -8167,11 +7433,7 @@ fn escalate_tier(
         None => match n.wait_anchored(&esc_id, secs(crate::slow(1800))) {
             Some(h) => h,
             None => {
-                n.check(
-                    &format!("tier {tier}: the escalation anchored on chain"),
-                    false,
-                    "",
-                );
+                n.check(&format!("tier {tier}: the escalation anchored on chain"), false, "");
                 return None;
             }
         },
@@ -8197,10 +7459,7 @@ fn escalate_tier(
             h_esc = h1;
             let grace = 2 * crate::checkpoint_blocks() + 2;
             let until = h1 + crate::draw_blocks() + crate::draw_depth() + 2 * grace + 2;
-            n.log(&format!(
-                "tier {tier}: {} appealed first; waiting for its draw until block {until}",
-                crate::pre(&who, 8)
-            ));
+            n.log(&format!("tier {tier}: {} appealed first; waiting for its draw until block {until}", crate::pre(&who, 8)));
             let drawn = |n: &Node| {
                 n.history.iter().any(|e| matches!(&e.msg, Msg::Seated { case_id, tier: t, .. } if *case_id == c && *t == tier))
             };
@@ -8210,11 +7469,8 @@ fn escalate_tier(
                 n.collect(Duration::from_secs(5), |_, _| None::<()>, |_| false);
             }
             if drawn(n) {
-                n.log(&format!(
-                    "tier {tier}: drawn by another appellant; following it"
-                ));
-                let end =
-                    n.tip() + a.template.dispute_blocks + a.template.commit_blocks + 4 * grace;
+                n.log(&format!("tier {tier}: drawn by another appellant; following it"));
+                let end = n.tip() + a.template.dispute_blocks + a.template.commit_blocks + 4 * grace;
                 return watch_tier(n, a, tier, end).flatten();
             }
             CARRIED.with(|x| x.set(true));
@@ -8226,17 +7482,11 @@ fn escalate_tier(
         }
     }
     let draw_h = h_esc + crate::draw_blocks();
-    n.log(&format!(
-        "ESCALATE tier {tier} ({size} seats): {reason}; drawn from block {draw_h}"
-    ));
+    n.log(&format!("ESCALATE tier {tier} ({size} seats): {reason}; drawn from block {draw_h}"));
     let t0 = Instant::now();
     // blind taking: offers name only a bond and a payout address
     let mut offers: Vec<(String, bitcoin::ScriptBuf, arb::Bond)> = vec![];
-    let struck = if review {
-        Default::default()
-    } else {
-        stake_struck(n, a, h_esc)
-    };
+    let struck = if review { Default::default() } else { stake_struck(n, a, h_esc) };
     let cap = Instant::now() + secs(crate::slow(3600));
     // the offers already read first (a party carrying a tier late finds them there), then live ones
     let mut queued: std::collections::VecDeque<wire::Envelope> = n
@@ -8397,13 +7647,7 @@ fn escalate_tier(
     let fee = crate::arb::seat_fee(a.template.arb_fee, tier);
     let r_last = arb::pinned_roster(&n.history, a, &n.rpc);
     let seizure = r_last.as_ref().and_then(|r| {
-        arb::seizure_tree(
-            &r.archivists,
-            &oxo,
-            &case::parties_key(a, r),
-            &case::party_keys(a, r),
-        )
-        .map(|t| t.0.script_pubkey())
+        arb::seizure_tree(&r.archivists, &oxo, &case::parties_key(a, r), &case::party_keys(a, r)).map(|t| t.0.script_pubkey())
     });
     let mut stakes: HashMap<String, (arb::Bond, String)> = HashMap::new();
     // per seat, the height its commit deadline counts from: the block that confirmed its fee (a
@@ -8429,29 +7673,12 @@ fn escalate_tier(
         // from the block anchoring the draw: the seats cannot stake before they are told (§10.4)
         let Some(told) = told_at(n, &seated_id, h, crate::draw_by(h, cb)) else {
             n.log(&format!("tier {tier}: the draw was not anchored by the draw block plus the stake deadline; the tier lapses"));
-            NO_CARRY.with(|x| x.set(true));
+                NO_CARRY.with(|x| x.set(true));
             return None;
         };
         let mut seat_h: HashMap<String, u32> = seats.iter().map(|x| (x.clone(), told)).collect();
         let opid = case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key);
-        stake_or_replace(
-            n,
-            &c,
-            tier,
-            &mut seats,
-            &mut seat_h,
-            &ids,
-            &mut forfeited,
-            &mut stakes,
-            &offers,
-            &oxo,
-            fee,
-            seizure.as_ref(),
-            &refund_spk,
-            value,
-            &opid,
-            cb,
-        )?;
+        stake_or_replace(n, &c, tier, &mut seats, &mut seat_h, &ids, &mut forfeited, &mut stakes, &offers, &oxo, fee, seizure.as_ref(), &refund_spk, value, &opid, cb)?;
         n.check(
         &format!("tier {tier}: every seat committed a case unit of at least twice the case value ({} sats) under its bond's script and pre-signed its forfeitures (2× to 4×, into the case's seizure output) and its seat forfeiture", 2 * value),
         seats.iter().all(|w| stakes.contains_key(w)),
@@ -8466,8 +7693,7 @@ fn escalate_tier(
         // itself); a higher tier from this party's wallet
         let paid = match &escrow {
             Some(e) => {
-                let mut outs: Vec<(u64, bitcoin::ScriptBuf)> =
-                    pay.iter().map(|x| (x.1, x.0.clone())).collect();
+                let mut outs: Vec<(u64, bitcoin::ScriptBuf)> = pay.iter().map(|x| (x.1, x.0.clone())).collect();
                 let rest = e.value.saturating_sub(outs.iter().map(|o| o.0).sum());
                 if rest > bitaid_core::payouts::DUST {
                     outs.push((rest, e.payout.clone()));
@@ -8479,11 +7705,12 @@ fn escalate_tier(
                 let mut res = Err("not asked".to_string());
                 for i in 0..12u32 {
                     let mut tx = tx0.clone();
-                    res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, 50_000 + 10 * i)
-                        .and_then(|(osig, _, _)| {
+                    res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, 50_000 + 10 * i).and_then(
+                        |(osig, _, _)| {
                             e.witness(&oxo, &mut tx, &pre, &osig);
                             n.rpc.package(&tx)
-                        });
+                        },
+                    );
                     match &res {
                         // the members check the panel from their own logs first: asked again
                         Err(x) if x.contains("members committed") => {
@@ -8500,10 +7727,7 @@ fn escalate_tier(
             Ok(txid) => {
                 n.rpc.mine(1).ok();
                 n.rpc.confirm(&[txid]);
-                let fh = n
-                    .rpc
-                    .tx_height(&txid.to_string())
-                    .unwrap_or_else(|| n.rpc.height());
+                let fh = n.rpc.tx_height(&txid.to_string()).unwrap_or_else(|| n.rpc.height());
                 for x in &seats {
                     since.insert(x.clone(), fh);
                 }
@@ -8551,10 +7775,7 @@ fn escalate_tier(
             secs(86_400),
             |env, _| match &env.msg {
                 Msg::VerdictCommit {
-                    case_id,
-                    tier: t,
-                    commitment,
-                    ..
+                    case_id, tier: t, commitment, ..
                 } if *case_id == cc && *t == tier && ss.contains(&env.sender) => {
                     Some((env.clone(), commitment.clone()))
                 }
@@ -8596,9 +7817,7 @@ fn escalate_tier(
         // the seats whose deadline the chain has reached without their commit
         let missing: Vec<String> = seats
             .iter()
-            .filter(|x| {
-                !committed_by.contains(*x) && tip >= since.get(*x).copied().unwrap_or(h) + cb
-            })
+            .filter(|x| !committed_by.contains(*x) && tip >= since.get(*x).copied().unwrap_or(h) + cb)
             .cloned()
             .collect();
         if missing.is_empty() {
@@ -8710,11 +7929,7 @@ fn escalate_tier(
             n.rpc.mine(1).ok();
             n.rpc.confirm(&[*ftx]);
             let Some(hf) = n.rpc.tx_height(&ftx.to_string()) else {
-                n.check(
-                    &format!("tier {tier}: the seat forfeiture confirmed"),
-                    false,
-                    "not in a block",
-                );
+                n.check(&format!("tier {tier}: the seat forfeiture confirmed"), false, "not in a block");
                 return None;
             };
             let h = hf + crate::draw_blocks();
@@ -8768,34 +7983,14 @@ fn escalate_tier(
             };
             let mut seat_h: HashMap<String, u32> = HashMap::from([(new.clone(), told)]);
             let opid = case::pool_id_full(&a.oracle_key, &a.attest_key, &a.preferred_key);
-            stake_or_replace(
-                n,
-                &c,
-                tier,
-                &mut seats,
-                &mut seat_h,
-                &ids,
-                &mut forfeited,
-                &mut stakes,
-                &offers,
-                &oxo,
-                fee,
-                seizure.as_ref(),
-                &refund_spk,
-                value,
-                &opid,
-                cb,
-            )?;
+            stake_or_replace(n, &c, tier, &mut seats, &mut seat_h, &ids, &mut forfeited, &mut stakes, &offers, &oxo, fee, seizure.as_ref(), &refund_spk, value, &opid, cb)?;
             let new = seats[pos].clone();
             let spk = offers.iter().find(|o| o.0 == new).unwrap().1.clone();
             match n.rpc.pay_many(&[(spk, fee)]) {
                 Ok(txid) => {
                     n.rpc.mine(1).ok();
                     n.rpc.confirm(&[txid]);
-                    let fh = n
-                        .rpc
-                        .tx_height(&txid.to_string())
-                        .unwrap_or_else(|| n.rpc.height());
+                    let fh = n.rpc.tx_height(&txid.to_string()).unwrap_or_else(|| n.rpc.height());
                     since.insert(new.clone(), fh);
                     n.send_case(
                         &c,
@@ -8877,10 +8072,7 @@ fn escalate_tier(
                 false,
             );
             omitted = txid.to_string();
-            n.log(&format!(
-                "(test) tier {tier}: posted a commitment that leaves the reveal of {} out",
-                crate::pre(&reveals[size - 1].0, 8)
-            ));
+            n.log(&format!("(test) tier {tier}: posted a commitment that leaves the reveal of {} out", crate::pre(&reveals[size - 1].0, 8)));
         }
     }
     let cc = c.clone();
@@ -8898,11 +8090,7 @@ fn escalate_tier(
     // the seats whose commitments arrived here by their deadline: the commitment this node posts
     // lists them, so whether a commitment was on time is read from the chain (§10.4)
     let on_time: Vec<String> = {
-        let mut v: Vec<String> = seats
-            .iter()
-            .filter(|x| committed_by.contains(*x))
-            .cloned()
-            .collect();
+        let mut v: Vec<String> = seats.iter().filter(|x| committed_by.contains(*x)).cloned().collect();
         v.sort();
         v
     };
@@ -8915,10 +8103,7 @@ fn escalate_tier(
             true,
             "",
         );
-        if let Ok(txid) = n
-            .rpc
-            .op_return(&crate::ledger::tier_record(&c, tier, &commitment_listed))
-        {
+        if let Ok(txid) = n.rpc.op_return(&crate::ledger::tier_record(&c, tier, &commitment_listed)) {
             // announced once it is confirmed: the next block can come from a template made before it
             n.rpc.confirm(&[txid]);
             n.send_case(
@@ -8937,10 +8122,7 @@ fn escalate_tier(
         }
     }
     // a commitment announced by another seat may still be waiting for its block
-    if let Some(t) = committed
-        .as_ref()
-        .and_then(|t| bitcoin::Txid::from_str(t).ok())
-    {
+    if let Some(t) = committed.as_ref().and_then(|t| bitcoin::Txid::from_str(t).ok()) {
         n.rpc.confirm(&[t]);
     }
     let on_chain = committed
@@ -9089,12 +8271,7 @@ fn watch_tier(n: &mut Node, a: &Alerted, tier: u32, until: u32) -> Option<Option
     loop {
         let decided = arb::pinned_roster(&n.history, a, &n.rpc)
             .and_then(|r| arb::Replay::build(&n.history, a, &r, &n.rpc))
-            .and_then(|rp| {
-                rp.tiers
-                    .get(&tier)
-                    .filter(|t| t.committed)
-                    .map(|t| t.verdict())
-            });
+            .and_then(|rp| rp.tiers.get(&tier).filter(|t| t.committed).map(|t| t.verdict()));
         if let Some(v) = decided {
             return Some(v);
         }
@@ -9251,12 +8428,7 @@ fn take_seat(
         k.bf,
         k.payout.clone(),
     );
-    let Some((st, _)) = arb::seizure_tree(
-        &r.archivists,
-        &oxo,
-        &case::parties_key(a, r),
-        &case::party_keys(a, r),
-    ) else {
+    let Some((st, _)) = arb::seizure_tree(&r.archivists, &oxo, &case::parties_key(a, r), &case::party_keys(a, r)) else {
         n.log("case names no archivists; no seizure output to forfeit to");
         return None;
     };
@@ -9486,16 +8658,11 @@ fn convene_review(
     }
     // diagnostics (Astra's review): where the review stands, once a minute per case, so a stop is
     // never silent
-    let diag = first_seen
-        .get(&format!("diag:{c}"))
-        .is_none_or(|t| t.elapsed() > secs(60));
+    let diag = first_seen.get(&format!("diag:{c}")).is_none_or(|t| t.elapsed() > secs(60));
     let Some(rp) = arb::Replay::build_core(&n.history, a, r, &n.rpc) else {
         if diag {
             first_seen.insert(format!("diag:{c}"), Instant::now());
-            n.log(&format!(
-                "case {}: review check: replay not built",
-                crate::pre(&c, 8)
-            ));
+            n.log(&format!("case {}: review check: replay not built", crate::pre(&c, 8)));
         }
         return false;
     };
@@ -9516,10 +8683,7 @@ fn convene_review(
             rp.review_state(a, &n.rpc),
             dr.height,
             rp.review_pool,
-            rp.flagger
-                .as_deref()
-                .map(|f| crate::pre(f, 8))
-                .unwrap_or("none"),
+            rp.flagger.as_deref().map(|f| crate::pre(f, 8)).unwrap_or("none"),
             ks.iter()
                 .map(|k| {
                     let t = &rp.reviews[k];
@@ -9562,10 +8726,7 @@ fn convene_review(
             // convened by me but no valid seating recorded by replay: after a bounded wait, log why
             // and retry (idempotent: the same draw block and the same seats); never cleared by timeout
             if let Some(at) = first_seen.get(&format!("conv:{c}:{k}")).copied() {
-                let tries = first_seen
-                    .keys()
-                    .filter(|x| x.starts_with(&format!("retry:{c}:{k}:")))
-                    .count();
+                let tries = first_seen.keys().filter(|x| x.starts_with(&format!("retry:{c}:{k}:"))).count();
                 if at.elapsed() < secs(num("--convene-retry", 90u64)) || tries >= 3 {
                     return false;
                 }
@@ -9586,9 +8747,7 @@ fn convene_review(
             // nothing back (any registered arbitrator may also open it)
             let place = r.archivists.iter().position(|x| *x == n.me()).unwrap_or(0) as u32;
             if place > 0 {
-                let due = *first_seen
-                    .entry(format!("due:{c}:{k}"))
-                    .or_insert_with(Instant::now);
+                let due = *first_seen.entry(format!("due:{c}:{k}")).or_insert_with(Instant::now);
                 if due.elapsed() < secs(place as u64 * num("--convene-grace", 120u64)) {
                     return false;
                 }
@@ -10129,10 +9288,7 @@ fn review_stage(
     );
     let commitment = arb::tier_commitment(&c, k, &seats, &reveals);
     if committed.is_none() {
-        if let Ok(txid) = n
-            .rpc
-            .op_return(&crate::ledger::tier_record(&c, k, &commitment))
-        {
+        if let Ok(txid) = n.rpc.op_return(&crate::ledger::tier_record(&c, k, &commitment)) {
             // announced once it is confirmed: the next block can come from a template made before it
             n.rpc.confirm(&[txid]);
             n.send_case(
@@ -10151,18 +9307,12 @@ fn review_stage(
         }
     }
     // a commitment announced by another seat may still be waiting for its block
-    if let Some(t) = committed
-        .as_ref()
-        .and_then(|t| bitcoin::Txid::from_str(t).ok())
-    {
+    if let Some(t) = committed.as_ref().and_then(|t| bitcoin::Txid::from_str(t).ok()) {
         n.rpc.confirm(&[t]);
     }
     let on_chain = committed
         .as_ref()
-        .map(|t| {
-            n.rpc
-                .has_op_return(t, &crate::ledger::tier_record(&c, k, &commitment))
-        })
+        .map(|t| n.rpc.has_op_return(t, &crate::ledger::tier_record(&c, k, &commitment)))
         .unwrap_or(false);
     let votes: Vec<Ballot> = reveals.iter().map(|x| x.1.clone()).collect();
     for w in seats.iter().filter(|w| !reveals.iter().any(|x| &x.0 == *w)) {
@@ -10175,14 +9325,10 @@ fn review_stage(
     let v = arb::supermajority(size, &votes);
     // every revealed finding, against the original, for diagnosis (Astra's review): the summary
     // below is a panel summary, never the clearance decision, which replay makes
-    let original = arb::Replay::build_core(&n.history, a, r, &n.rpc)
-        .and_then(|rp| rp.final_ruling().map(|x| x.1));
+    let original = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.final_ruling().map(|x| x.1));
     n.log(&format!(
         "review stage {st} detail: original {}; reveals [{}]; committed {}; size {size}",
-        original
-            .as_ref()
-            .map(verdict_classes)
-            .unwrap_or_else(|| "unknown".into()),
+        original.as_ref().map(verdict_classes).unwrap_or_else(|| "unknown".into()),
         reveals
             .iter()
             .map(|(w, b)| format!(
@@ -10190,15 +9336,7 @@ fn review_stage(
                 crate::pre(w, 8),
                 hex::encode(arb::fault_key(b)),
                 hex::encode(arb::pay_key(b)),
-                if original
-                    .as_ref()
-                    .is_some_and(|o| arb::fault_key(o) == arb::fault_key(b)
-                        && arb::pay_key(o) == arb::pay_key(b))
-                {
-                    " (upholds)"
-                } else {
-                    " (differs)"
-                }
+                if original.as_ref().is_some_and(|o| arb::fault_key(o) == arb::fault_key(b) && arb::pay_key(o) == arb::pay_key(b)) { " (upholds)" } else { " (differs)" }
             ))
             .collect::<Vec<_>>()
             .join("; "),
@@ -10356,16 +9494,11 @@ fn sign_holding_move(
         return Err("too few committee archivists signed the move".to_string());
     }
     let (osig, _, signers) = pool::cosign(n, view, c, &serialize_hex(&mv), 0, d2, session + 5)?;
-    arb::holding_witness(oxo, pref, holders, &b.cold, &mut mv, &osig, &arch)
-        .ok_or("move witness incomplete")?;
+    arb::holding_witness(oxo, pref, holders, &b.cold, &mut mv, &osig, &arch).ok_or("move witness incomplete")?;
     if mv.compute_txid() != unsigned {
         return Err("the fallback move is not the unsigned transaction".into());
     }
-    Ok(SignedMove {
-        tx: mv,
-        door: bitaid_core::stall::Door::Fallback,
-        signers,
-    })
+    Ok(SignedMove { tx: mv, door: bitaid_core::stall::Door::Fallback, signers })
 }
 
 fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered) {
@@ -10410,11 +9543,7 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
                         "forfeiture of {}'s unit: {e}; asking the pool again in a while (try {tries})",
                         crate::pre(&p.arbitrator, 8)
                     ));
-                    n.collect(
-                        Duration::from_secs(crate::slow(600).min(3_600)),
-                        |_, _| None::<()>,
-                        |_| false,
-                    );
+                    n.collect(Duration::from_secs(crate::slow(600).min(3_600)), |_, _| None::<()>, |_| false);
                 }
                 _ => break r,
             }
@@ -10450,38 +9579,18 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
             .and_then(|t| {
                 n.rpc.confirm(&[t]);
                 let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
-                sign_holding_move(
-                    n,
-                    view,
-                    &c,
-                    &w,
-                    &b,
-                    &oxo,
-                    pref.as_ref(),
-                    &holders,
-                    mv.clone(),
-                    &d2,
-                    session,
-                )
+                sign_holding_move(n, view, &c, &w, &b, &oxo, pref.as_ref(), &holders, mv.clone(), &d2, session)
             })
             .and_then(|signed| {
                 // one broadcast, whichever door signed; a relay failure is reported as such
                 n.rpc
                     .package(&signed.tx)
                     .map(|t| (t, signed.signers.clone(), signed.door))
-                    .map_err(|e| {
-                        format!(
-                            "the {:?}-door move was signed but not relayed: {e}",
-                            signed.door
-                        )
-                    })
+                    .map_err(|e| format!("the {:?}-door move was signed but not relayed: {e}", signed.door))
             });
         let res = res.map(|(t, s, door)| {
             n.check(
-                &format!(
-                    "the move of {}'s seized entry bond confirmed through the {door:?} door",
-                    crate::pre(&w, 8)
-                ),
+                &format!("the move of {}'s seized entry bond confirmed through the {door:?} door", crate::pre(&w, 8)),
                 true,
                 "",
             );
@@ -10669,11 +9778,7 @@ fn registry_payout(hist: &[wire::Envelope], who: &str) -> Option<bitcoin::Script
 /// place in the queue, and the outsider's escrow pays nobody.
 fn hostile(mut n: Node) -> i32 {
     n.subscribe("svc", vec![Filter::kinds(&[kind::ANNOUNCE]).recent(3600)]);
-    let Some(view) = pool::discover(
-        &mut n,
-        &arg("--pool").unwrap_or("bitaid".into()),
-        secs(num("--setup-wait", 600u64)),
-    ) else {
+    let Some(view) = pool::discover(&mut n, &arg("--pool").unwrap_or("bitaid".into()), secs(num("--setup-wait", 600u64))) else {
         n.log("no oracle pool found");
         return 1;
     };
@@ -10683,12 +9788,7 @@ fn hostile(mut n: Node) -> i32 {
     let end = Instant::now() + secs(crate::slow(num("--wait", 600u64)));
     let case = loop {
         n.rpc.sync();
-        if let Some(c) = n.rpc.ledger(|l| {
-            l.incidents
-                .iter()
-                .find(|i| i.height >= start && i.signed_by.contains(&oxo))
-                .map(|i| i.case.clone())
-        }) {
+        if let Some(c) = n.rpc.ledger(|l| l.incidents.iter().find(|i| i.height >= start && i.signed_by.contains(&oxo)).map(|i| i.case.clone())) {
             break c;
         }
         if Instant::now() > end {
@@ -10697,20 +9797,13 @@ fn hostile(mut n: Node) -> i32 {
         }
         let _ = n.wait(secs(1), |_, _| None::<()>);
     };
-    n.log(&format!(
-        "incident of case {} on chain; acting",
-        crate::pre(&case, 8)
-    ));
+    n.log(&format!("incident of case {} on chain; acting", crate::pre(&case, 8)));
     let fee = crate::sats(num("--fee", 20_000u64));
     let lock = n.rpc.height() + arb::post_lock() + 6;
     let back = n.rpc.new_spk().unwrap_or_default();
     let e0 = arb::escrow(&me, lock, bitcoin::OutPoint::null(), fee * 3, back);
     let post = |n: &Node, c: &[u8; 32]| {
-        n.rpc.fund_with_record(
-            &e0.tree(&oxo).script_pubkey(),
-            e0.value,
-            &crate::ledger::post_record(c, 1, fee as u32, &me, lock),
-        )
+        n.rpc.fund_with_record(&e0.tree(&oxo).script_pubkey(), e0.value, &crate::ledger::post_record(c, 1, fee as u32, &me, lock))
     };
     // 1
     let mine = post(&n, &wire::h32(&case).unwrap_or_default());
@@ -10720,25 +9813,11 @@ fn hostile(mut n: Node) -> i32 {
     n.rpc.mine(1).ok();
     let fake_post = post(&n, &fake);
     // 3
-    let t1 = n
-        .rpc
-        .record(&crate::ledger::tier_record(&case, 1, &rand::random()));
-    let t2 = n
-        .rpc
-        .record(&crate::ledger::tier_record(&case, 2, &rand::random()));
+    let t1 = n.rpc.record(&crate::ledger::tier_record(&case, 1, &rand::random()));
+    let t2 = n.rpc.record(&crate::ledger::tier_record(&case, 2, &rand::random()));
     // 4
     let _ = n.rpc.record(&crate::ledger::anchor_record(&rand::random()));
-    n.send(
-        kind::ANCHOR,
-        vec![],
-        Msg::Checkpoint {
-            leaves: vec![
-                hex::encode(rand::random::<[u8; 32]>()),
-                hex::encode(rand::random::<[u8; 32]>()),
-            ],
-        },
-        None,
-    );
+    n.send(kind::ANCHOR, vec![], Msg::Checkpoint { leaves: vec![hex::encode(rand::random::<[u8; 32]>()), hex::encode(rand::random::<[u8; 32]>())] }, None);
     // 5
     n.send_case(
         &case,
@@ -10761,15 +9840,7 @@ fn hostile(mut n: Node) -> i32 {
     n.send_case(
         &case,
         &[],
-        Msg::Escalate {
-            case_id: case.clone(),
-            tier: 1,
-            reason: "an outsider's".into(),
-            post: mine
-                .as_ref()
-                .map(|o| o.txid.to_string())
-                .unwrap_or_default(),
-        },
+        Msg::Escalate { case_id: case.clone(), tier: 1, reason: "an outsider's".into(), post: mine.as_ref().map(|o| o.txid.to_string()).unwrap_or_default() },
         false,
     );
     n.rpc.mine(1).ok();
@@ -10779,19 +9850,12 @@ fn hostile(mut n: Node) -> i32 {
         "",
     );
     // the real case is heard all the same: a tier-1 commitment that is not the outsider's
-    let forged_tiers: Vec<String> = [&t1, &t2]
-        .iter()
-        .filter_map(|t| t.as_ref().ok().map(|x| x.to_string()))
-        .collect();
+    let forged_tiers: Vec<String> = [&t1, &t2].iter().filter_map(|t| t.as_ref().ok().map(|x| x.to_string())).collect();
     let mut heard = false;
     while Instant::now() < end && !heard {
         let _ = n.wait(secs(2), |_, _| None::<()>);
         n.rpc.sync();
-        heard = n.rpc.ledger(|l| {
-            l.tiers.iter().any(|t| {
-                t.case == case && t.tier == 1 && !forged_tiers.contains(&t.txid.to_string())
-            })
-        });
+        heard = n.rpc.ledger(|l| l.tiers.iter().any(|t| t.case == case && t.tier == 1 && !forged_tiers.contains(&t.txid.to_string())));
     }
     // and a few blocks more, for the panel's payment
     let until = n.rpc.height() + 6;
@@ -10820,11 +9884,7 @@ fn hostile(mut n: Node) -> i32 {
         "",
     );
     let unspent = mine.as_ref().ok().is_some_and(|o| n.rpc.utxo(o).is_some());
-    n.check(
-        "the outsider's escrow paid nobody: it sits unspent until its lock",
-        unspent,
-        "",
-    );
+    n.check("the outsider's escrow paid nobody: it sits unspent until its lock", unspent, "");
     n.summary()
 }
 
@@ -10863,52 +9923,25 @@ fn audit(mut n: Node) -> i32 {
     while Instant::now() < end && quiet < 5 {
         let _ = n.wait(secs(1), |_, _| None::<()>);
         n.rpc.sync();
-        quiet = if n.unread_cases().is_empty() {
-            quiet + 1
-        } else {
-            0
-        };
+        quiet = if n.unread_cases().is_empty() { quiet + 1 } else { 0 };
     }
     let tip = n.rpc.height();
-    let from: u32 = crate::config::var("BITAID_INDEX_FROM")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let on_chain = n
-        .rpc
-        .ledger(|l| l.tiers.iter().filter(|t| t.height >= from).count());
+    let from: u32 = crate::config::var("BITAID_INDEX_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let on_chain = n.rpc.ledger(|l| l.tiers.iter().filter(|t| t.height >= from).count());
     let unread = n.unread_cases();
     let logs = arb::ledger(&n.history, &n.rpc, &pool_id);
     let mut who: Vec<&String> = logs.iter().flat_map(|l| l.seats.iter()).collect();
     who.sort();
     who.dedup();
     for l in &logs {
-        println!(
-            "record tier {} {} at {}: {} seats, {} committed, {} revealed",
-            crate::pre(&l.case, 8),
-            l.tier,
-            l.height,
-            l.seats.len(),
-            l.committers.len(),
-            l.reveals.len()
-        );
+        println!("record tier {} {} at {}: {} seats, {} committed, {} revealed", crate::pre(&l.case, 8), l.tier, l.height, l.seats.len(), l.committers.len(), l.reveals.len());
     }
     for w in &who {
-        println!(
-            "record momentum {} {:.6}",
-            crate::pre(w, 8),
-            arb::momentum(&logs, w, tip + 1)
-        );
+        println!("record momentum {} {:.6}", crate::pre(w, 8), arb::momentum(&logs, w, tip + 1));
     }
     let mut off: Vec<String> = arb::inactive(&n.history, tip).into_iter().collect();
     off.sort();
-    println!(
-        "record suspended {}",
-        off.iter()
-            .map(|x| crate::pre(x, 8).to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    println!("record suspended {}", off.iter().map(|x| crate::pre(x, 8).to_string()).collect::<Vec<_>>().join(","));
     n.check(
         &format!(
             "every tier commitment on the chain since block {from} is read ({on_chain} records, {} no panel made, {} tiers replayed, {} arbitrators){}",
@@ -10946,10 +9979,7 @@ fn arbitrator(mut n: Node) -> i32 {
     // the entry bond is registered on the chain, where every node counts the pool's capacity
     // from (§10.2, §10.6)
     let reg_rec = crate::ledger::register_record(&xo(&bs), &xo(&bc), bf, 0);
-    let bond = match n
-        .rpc
-        .fund_with_record(&bt.script_pubkey(), bond_value, &reg_rec)
-    {
+    let bond = match n.rpc.fund_with_record(&bt.script_pubkey(), bond_value, &reg_rec) {
         Ok(op) if op.vout == 0 => op,
         Ok(_) => {
             n.log("bond not posted: not the first output");
@@ -11002,7 +10032,14 @@ fn arbitrator(mut n: Node) -> i32 {
     );
     // ... and its seizure, pre-signed now: the whole entry bond into the holding output, for a fraud
     // a staged review confirms against this arbitrator, whenever it is found (§10.8, B.1)
-    let entry = arb::Bond::single(bond, bond_value, xo(&bs), xo(&bc), bf, payout.clone());
+    let entry = arb::Bond::single(
+        bond,
+        bond_value,
+        xo(&bs),
+        xo(&bc),
+        bf,
+        payout.clone(),
+    );
     // the archivist committee that, with the pool, may move the bond out of the holding output once
     // seized: drawn from the archivists announced now, by the hash of the current block (§10.8, B.1)
     let archs: Vec<String> = n
@@ -11016,11 +10053,7 @@ fn arbitrator(mut n: Node) -> i32 {
     // the pool's preferred key (B.1 two doors), when the pool has one: the holding output gets the
     // preferred door too, and the Forfeits record names it so every verifier rebuilds the same script
     let epref = view.preferred_hex().unwrap_or_default();
-    let Some((_, ed)) = entry.entry_seizure(
-        &wire::xonly(&okey).unwrap(),
-        wire::xonly(&epref).as_ref(),
-        &hx,
-    ) else {
+    let Some((_, ed)) = entry.entry_seizure(&wire::xonly(&okey).unwrap(), wire::xonly(&epref).as_ref(), &hx) else {
         n.log("no archivist to hold entry-bond seizures: not registered");
         return 1;
     };
@@ -11048,9 +10081,7 @@ fn arbitrator(mut n: Node) -> i32 {
         }
     ));
     let me = n.me();
-    let local_twofa_kp = arg("--twofa-key-file")
-        .as_deref()
-        .and_then(load_secret_keypair_file);
+    let local_twofa_kp = arg("--twofa-key-file").as_deref().and_then(load_secret_keypair_file);
     let flag_twofa_key = parse_flag_twofa_key();
     let mut alerts: HashMap<String, Alerted> = HashMap::new();
     let mut rosters: HashMap<String, Rostered> = HashMap::new();
@@ -11059,8 +10090,7 @@ fn arbitrator(mut n: Node) -> i32 {
     let mut appellants: HashMap<(String, u32), std::collections::HashSet<String>> = HashMap::new();
     let mut seated: HashMap<(String, u32), Vec<String>> = HashMap::new();
     let mut commits: HashMap<(String, u32), std::collections::BTreeSet<String>> = HashMap::new();
-    let mut btc_arb_commits: HashMap<(String, u32, String), Vec<crate::wire::Envelope>> =
-        HashMap::new();
+    let mut btc_arb_commits: HashMap<(String, u32, String), Vec<crate::wire::Envelope>> = HashMap::new();
     let mut reveals: HashMap<(String, u32), Vec<(String, Ballot)>> = HashMap::new();
     let mut mine: HashMap<(String, u32), (Ballot, [u8; 32])> = HashMap::new();
     let mut contested: std::collections::HashSet<(String, u32)> = Default::default();
@@ -11098,11 +10128,7 @@ fn arbitrator(mut n: Node) -> i32 {
         if last.elapsed() > secs(idle) {
             return 0;
         }
-        let tip = if challenge_at.is_empty() && reveal_due.is_empty() {
-            0
-        } else {
-            n.tip()
-        };
+        let tip = if challenge_at.is_empty() && reveal_due.is_empty() { 0 } else { n.tip() };
         let due: Vec<(String, u32)> = challenge_at
             .iter()
             .filter(|(_, h)| tip >= **h)
@@ -11149,20 +10175,12 @@ fn arbitrator(mut n: Node) -> i32 {
                 until,
                 secs(86_400),
                 |env, _| match &env.msg {
-                    Msg::AttestShare { case_id, .. }
-                        if *case_id == cc && who.insert(env.sender.clone()) =>
-                    {
-                        Some(())
-                    }
+                    Msg::AttestShare { case_id, .. } if *case_id == cc && who.insert(env.sender.clone()) => Some(()),
                     _ => None,
                 },
                 |v| v.len() >= t,
             );
-            n.check(
-                "the pool attested the final outcome",
-                got.len() >= t,
-                &format!("{} members", got.len()),
-            );
+            n.check("the pool attested the final outcome", got.len() >= t, &format!("{} members", got.len()));
             collect_seizure(&mut n, &a, &r, &view);
             n.summary();
         }
@@ -11174,12 +10192,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 let id = n.send_case(
                     &c,
                     &[],
-                    Msg::Escalate {
-                        case_id: c.clone(),
-                        tier: tier + 1,
-                        reason: "dissenter carrying the appeal".into(),
-                        post: String::new(),
-                    },
+                    Msg::Escalate { case_id: c.clone(), tier: tier + 1, reason: "dissenter carrying the appeal".into(), post: String::new() },
                     false,
                 );
                 let opened = n
@@ -11398,10 +10411,7 @@ fn arbitrator(mut n: Node) -> i32 {
             }
             Msg::Roster { ref case_id, .. } => {
                 if alerts.get(case_id).map(|a| a.caller == s).unwrap_or(false) {
-                    if let Some(r) = alerts
-                        .get(case_id)
-                        .and_then(|a| arb::pinned_roster(&n.history, a, &n.rpc))
-                    {
+                    if let Some(r) = alerts.get(case_id).and_then(|a| arb::pinned_roster(&n.history, a, &n.rpc)) {
                         rosters.insert(case_id.clone(), r);
                     }
                 }
@@ -11431,10 +10441,7 @@ fn arbitrator(mut n: Node) -> i32 {
                         let mut v: Vec<_> = l
                             .postings
                             .iter()
-                            .filter(|p| {
-                                p.case == case_id
-                                    && oracle.is_some_and(|o| arb::posting_counts(l, p, &o))
-                            })
+                            .filter(|p| p.case == case_id && oracle.is_some_and(|o| arb::posting_counts(l, p, &o)))
                             .filter(|p| {
                                 rosters.get(&case_id).is_none_or(|r| {
                                     let k = hex::encode(p.poster.serialize());
@@ -11451,26 +10458,16 @@ fn arbitrator(mut n: Node) -> i32 {
                         let posted = oracle.is_some_and(|o| {
                             let parties: Vec<&str> = rosters
                                 .get(&case_id)
-                                .map(|r| {
-                                    std::iter::once(a.caller.as_str())
-                                        .chain(r.seats.iter().map(|x| x.as_str()))
-                                        .collect()
-                                })
+                                .map(|r| std::iter::once(a.caller.as_str()).chain(r.seats.iter().map(|x| x.as_str())).collect())
                                 .unwrap_or_default();
                             arb::tier1_posters(&n.rpc, &o, &case_id, &parties, None).contains(&s)
                         });
                         if posted {
-                            appellants
-                                .entry((case_id.clone(), 1))
-                                .or_default()
-                                .insert(s.clone());
+                            appellants.entry((case_id.clone(), 1)).or_default().insert(s.clone());
                         }
                         continue;
                     }
-                    appellants
-                        .entry((case_id.clone(), 1))
-                        .or_default()
-                        .insert(s.clone());
+                    appellants.entry((case_id.clone(), 1)).or_default().insert(s.clone());
                 }
                 // a tier above the first has one escalator: the escalation anchored first (two
                 // parties may appeal the same verdict; lagged run without a transaction index,
@@ -11478,10 +10475,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 // the pool follows, was then ignored, so the seat never ruled)
                 if tier >= 2 && !arb::is_review(tier) {
                     // every appellant may carry the tier: the draw that counts may come from any
-                    appellants
-                        .entry((case_id.clone(), tier))
-                        .or_default()
-                        .insert(s.clone());
+                    appellants.entry((case_id.clone(), tier)).or_default().insert(s.clone());
                     if let Some(h0) = esc_height.get(&(case_id.clone(), tier)) {
                         if *h0 <= env.height {
                             continue;
@@ -11530,8 +10524,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     payout_spk: payout.to_hex_string(),
                     twofa_sig: None,
                 };
-                let twofa_key =
-                    enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref());
+                let twofa_key = enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref());
                 let digest = crate::twofa::action_digest(&offer_msg).unwrap_or_default();
                 let signer_req = Some(crate::twofa_signer::SignerRequest {
                     v: 1,
@@ -11560,10 +10553,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     signer_req,
                     secs(crate::reply(120)),
                 ) else {
-                    n.log(&format!(
-                        "seat offer on tier {tier} of {} cancelled (2FA not signed)",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("seat offer on tier {tier} of {} cancelled (2FA not signed)", crate::pre(&case_id, 8)));
                     continue;
                 };
                 n.send_case(&case_id, &[], signed_offer, false);
@@ -11584,10 +10574,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 // an appeal's draw counts from any appellant, the first one anchored (it reaches this
                 // node only once anchored), and its publisher carries the tier from then on
                 let key = (case_id.clone(), tier);
-                if tier >= 1
-                    && !arb::is_review(tier)
-                    && appellants.get(&key).is_some_and(|x| x.contains(&s))
-                {
+                if tier >= 1 && !arb::is_review(tier) && appellants.get(&key).is_some_and(|x| x.contains(&s)) {
                     if seated.contains_key(&key) {
                         continue;
                     }
@@ -11784,21 +10771,13 @@ fn arbitrator(mut n: Node) -> i32 {
                     // it was paid): looked at again before giving up on it
                     if tries < 240 {
                         if let Some(e) = env_again {
-                            fee_retry.push((
-                                Instant::now() + Duration::from_secs(30),
-                                e,
-                                tries + 1,
-                            ));
+                            fee_retry.push((Instant::now() + Duration::from_secs(30), e, tries + 1));
                         }
                         if tries == 0 {
-                            n.log(&format!(
-                                "fee not received yet ({got} of {fee} sats); looking again"
-                            ));
+                            n.log(&format!("fee not received yet ({got} of {fee} sats); looking again"));
                         }
                     } else {
-                        n.log(&format!(
-                            "fee not received ({got} of {fee} sats); not ruling"
-                        ));
+                        n.log(&format!("fee not received ({got} of {fee} sats); not ruling"));
                     }
                     continue;
                 }
@@ -11930,8 +10909,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     commitment: commit_hex.clone(),
                     twofa_sig: None,
                 };
-                let twofa_key =
-                    enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref());
+                let twofa_key = enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref());
                 let digest = crate::twofa::action_digest(&vc_msg).unwrap_or_default();
                 let signer_req = Some(crate::twofa_signer::SignerRequest {
                     v: 1,
@@ -11962,10 +10940,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     signer_req,
                     secs(crate::reply(120)),
                 ) else {
-                    n.log(&format!(
-                        "verdict commit on tier {tier} of {} aborted (2FA not signed)",
-                        crate::pre(&case_id, 8)
-                    ));
+                    n.log(&format!("verdict commit on tier {tier} of {} aborted (2FA not signed)", crate::pre(&case_id, 8)));
                     continue;
                 };
                 n.send_case(
@@ -11987,9 +10962,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 }
                 mine.insert(key, (verdict, salt));
             }
-            Msg::VerdictCommit {
-                ref case_id, tier, ..
-            } => {
+            Msg::VerdictCommit { ref case_id, tier, .. } => {
                 let key = (case_id.clone(), tier);
                 if !seated.get(&key).map(|x| x.contains(&s)).unwrap_or(false) {
                     continue;
@@ -12033,13 +11006,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     }
                 }
             }
-            Msg::TierCommitted {
-                case_id,
-                tier,
-                txid,
-                revealed: listed,
-                ..
-            } => {
+            Msg::TierCommitted { case_id, tier, txid, revealed: listed, .. } => {
                 let key = (case_id.clone(), tier);
                 // a commitment that leaves this seat's reveal out is answered with one that counts
                 // it: of the commitments confirmed within the escalation window, the one counting
@@ -12053,20 +11020,12 @@ fn arbitrator(mut n: Node) -> i32 {
                     if let (Some(seats), Some((my, _))) = (seated.get(&key), mine.get(&key)) {
                         let mut list: Vec<(String, Ballot)> = reveals
                             .get(&key)
-                            .map(|l| {
-                                l.iter()
-                                    .filter(|x| listed.contains(&x.0))
-                                    .cloned()
-                                    .collect()
-                            })
+                            .map(|l| l.iter().filter(|x| listed.contains(&x.0)).cloned().collect())
                             .unwrap_or_default();
                         list.push((me.clone(), my.clone()));
                         if list.len() == listed.len() + 1 {
                             let cm = crate::arb::tier_commitment(&case_id, tier, seats, &list);
-                            if let Ok(t2) = n
-                                .rpc
-                                .op_return(&crate::ledger::tier_record(&case_id, tier, &cm))
-                            {
+                            if let Ok(t2) = n.rpc.op_return(&crate::ledger::tier_record(&case_id, tier, &cm)) {
                                 n.rpc.confirm(&[t2]);
                                 n.send_case(
                                     &case_id,
@@ -12150,10 +11109,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 // the first seat posts the tier commitment once every verdict is revealed
                 if list.len() == seats.len() && seats.first() == Some(&me) {
                     let cm = crate::arb::tier_commitment(case_id, tier, &seats, list);
-                    match n
-                        .rpc
-                        .op_return(&crate::ledger::tier_record(case_id, tier, &cm))
-                    {
+                    match n.rpc.op_return(&crate::ledger::tier_record(case_id, tier, &cm)) {
                         Ok(txid) => {
                             n.rpc.confirm(&[txid]);
                             n.send_case(
@@ -12429,20 +11385,12 @@ fn caller(mut n: Node) -> i32 {
     // Android background kills instead of funding a brand-new escrow on every restart.
     let reg_secret_name = format!("caller_reg_{}.json", name_of(&n));
     let reg_secret_dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
-        format!(
-            "{}/.bitaid",
-            crate::config::var("HOME").unwrap_or(".".into())
-        )
+        format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into()))
     });
     let reg_secret_path = format!("{reg_secret_dir}/{reg_secret_name}");
-    let reused: Option<(Scalar, Scalar, bitcoin::bip32::Xpriv, OutPoint, u32)> = if flag(
-        "--ask-alert",
-    ) {
+    let reused: Option<(Scalar, Scalar, bitcoin::bip32::Xpriv, OutPoint, u32)> = if flag("--ask-alert") {
         let mut out = None;
-        if let Some(txt) = crate::secrets::read(&reg_secret_name, &reg_secret_path)
-            .ok()
-            .flatten()
-        {
+        if let Some(txt) = crate::secrets::read(&reg_secret_name, &reg_secret_path).ok().flatten() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                 let saved_oracle = v["oracle"].as_str().unwrap_or("");
                 let saved_total = v["total"].as_u64().unwrap_or(0);
@@ -12450,30 +11398,14 @@ fn caller(mut n: Node) -> i32 {
                 if saved_oracle != okey {
                     n.log("escrow not reused: oracle changed");
                 } else if saved_total != total {
-                    n.log(&format!(
-                        "escrow not reused: total changed ({saved_total} != {total})"
-                    ));
+                    n.log(&format!("escrow not reused: total changed ({saved_total} != {total})"));
                 } else if saved_fb < tip_now.saturating_add(funding_margin()).saturating_add(144) {
-                    n.log(&format!(
-                        "escrow not reused: fallback too close ({saved_fb} vs tip {tip_now})"
-                    ));
+                    n.log(&format!("escrow not reused: fallback too close ({saved_fb} vs tip {tip_now})"));
                 } else if let (Some(wb), Some(kb), Ok(sxpriv), Ok(sfop), Some(oxo)) = (
-                    v["w"]
-                        .as_str()
-                        .and_then(|s| hex::decode(s).ok())
-                        .and_then(|b| <[u8; 32]>::try_from(b).ok()),
-                    v["k"]
-                        .as_str()
-                        .and_then(|s| hex::decode(s).ok())
-                        .and_then(|b| <[u8; 32]>::try_from(b).ok()),
-                    v["xpriv"]
-                        .as_str()
-                        .ok_or(())
-                        .and_then(|s| bitcoin::bip32::Xpriv::from_str(s).map_err(|_| ())),
-                    v["fop"]
-                        .as_str()
-                        .ok_or(())
-                        .and_then(|s| OutPoint::from_str(s).map_err(|_| ())),
+                    v["w"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                    v["k"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                    v["xpriv"].as_str().ok_or(()).and_then(|s| bitcoin::bip32::Xpriv::from_str(s).map_err(|_| ())),
+                    v["fop"].as_str().ok_or(()).and_then(|s| OutPoint::from_str(s).map_err(|_| ())),
                     wire::xonly(&okey),
                 ) {
                     if let (Ok(sw), Ok(sk)) = (Scalar::from_slice(&wb), Scalar::from_slice(&kb)) {
@@ -12502,10 +11434,7 @@ fn caller(mut n: Node) -> i32 {
                                     break;
                                 }
                                 // If the light client already knows the outpoint was spent, stop immediately.
-                                if cl
-                                    .output_status(&sfop)
-                                    .is_some_and(|(spent, _, _, _)| spent)
-                                {
+                                if cl.output_status(&sfop).is_some_and(|(spent, _, _, _)| spent) {
                                     confirmed_spent = true;
                                     break;
                                 }
@@ -12556,10 +11485,7 @@ fn caller(mut n: Node) -> i32 {
         if std::env::var("BITAID_NO_AUTO_FUND").is_ok_and(|v| v == "1") {
             let text = "Restored after restart, but the previous escrow can't be reused. Open Bitaid and start Caller to fund a new one.";
             n.log(text);
-            crate::events::emit(crate::events::Event::Fatal {
-                node: n.name.clone(),
-                text: text.to_string(),
-            });
+            crate::events::emit(crate::events::Event::Fatal { node: n.name.clone(), text: text.to_string() });
             return 3;
         }
         let (nw, nk) = (random_scalar(), even(random_scalar()));
@@ -12570,7 +11496,13 @@ fn caller(mut n: Node) -> i32 {
         .unwrap();
         let nfb = tip_now + fallback_blocks();
         keep_keys("funding", &name_of(&n), &nk, &nw, &okey, nfb);
-        let ntree = outputs::funding(&secp, &xo(&nw), &xo(&nk), &wire::xonly(&okey).unwrap(), nfb);
+        let ntree = outputs::funding(
+            &secp,
+            &xo(&nw),
+            &xo(&nk),
+            &wire::xonly(&okey).unwrap(),
+            nfb,
+        );
         // Fund off the message thread so Tor wallet RPC latency never stalls incoming events.
         let nfop = {
             let rpc = n.rpc.clone();
@@ -12642,26 +11574,17 @@ fn caller(mut n: Node) -> i32 {
     for spec in args_all("--seat-class") {
         let f: Vec<&str> = spec.split(':').collect();
         let parsed = (f.len() == 3 || f.len() == 4)
-            .then(|| {
-                Some(wire::SeatClass {
-                    count: f[0].parse().ok()?,
-                    min_bond_sats: f[1].parse().ok()?,
-                    min_labor: f[2].parse().ok()?,
-                    package: match f.get(3) {
-                        Some(x) => Some(x.parse().ok()?),
-                        None => None,
-                    },
-                })
-            })
+            .then(|| Some(wire::SeatClass {
+                count: f[0].parse().ok()?,
+                min_bond_sats: f[1].parse().ok()?,
+                min_labor: f[2].parse().ok()?,
+                package: match f.get(3) { Some(x) => Some(x.parse().ok()?), None => None },
+            }))
             .flatten();
         match parsed {
             Some(c) => seat_classes.push(c),
             None => {
-                n.check(
-                    "valid --seat-class COUNT:MIN_BOND_SATS:MIN_LABOR[:PACKAGE]",
-                    false,
-                    &spec,
-                );
+                n.check("valid --seat-class COUNT:MIN_BOND_SATS:MIN_LABOR[:PACKAGE]", false, &spec);
                 return n.summary();
             }
         }
@@ -12696,16 +11619,13 @@ fn caller(mut n: Node) -> i32 {
     if !template.seat_classes.is_empty() {
         let home = cell_of(num("--lat", 13.6929f64), num("--lon", -89.2182f64)).to_string();
         let recent = |h: u32| h <= tip_now && tip_now - h < 4_320;
-        let cases: HashMap<_, _> = n
-            .history
-            .iter()
-            .filter_map(|env| match &env.msg {
-                Msg::Alert { case_id, cell, .. } if cell == &home && recent(env.height) => {
-                    Some((case_id.clone(), env.sender.clone()))
-                }
+        let cases: HashMap<_, _> = n.history.iter().filter_map(|env| {
+            match &env.msg {
+                Msg::Alert { case_id, cell, .. } if cell == &home && recent(env.height) =>
+                    Some((case_id.clone(), env.sender.clone())),
                 _ => None,
-            })
-            .collect();
+            }
+        }).collect();
         let mut seated = std::collections::HashSet::new();
         for env in &n.history {
             if let Msg::Roster { case_id, seats, .. } = &env.msg {
@@ -12719,16 +11639,9 @@ fn caller(mut n: Node) -> i32 {
         let mut values = HashMap::new();
         for env in &n.history {
             if let Msg::Accept { case_id, bond, .. } = &env.msg {
-                if !seated.contains(&(case_id.as_str(), env.sender.as_str())) || !recent(env.height)
-                {
-                    continue;
-                }
-                let Ok(op) = OutPoint::from_str(bond) else {
-                    continue;
-                };
-                let value = values
-                    .entry(op)
-                    .or_insert_with(|| n.rpc.output(&op).map(|(v, _)| v));
+                if !seated.contains(&(case_id.as_str(), env.sender.as_str())) || !recent(env.height) { continue; }
+                let Ok(op) = OutPoint::from_str(bond) else { continue };
+                let value = values.entry(op).or_insert_with(|| n.rpc.output(&op).map(|(v, _)| v));
                 if let Some(sats) = *value {
                     let best = sample.entry(env.sender.clone()).or_default();
                     *best = (*best).max(sats);
@@ -12736,20 +11649,15 @@ fn caller(mut n: Node) -> i32 {
             }
         }
         for (i, bar) in template.seat_classes.iter().enumerate() {
-            let count = sample
-                .iter()
-                .filter(|(pk, value)| {
-                    **value >= bar.min_bond_sats
-                        && scores.get(*pk).map_or(0, |(s, _)| *s) >= bar.min_labor
-                })
-                .count();
+            let count = sample.iter().filter(|(pk, value)| {
+                **value >= bar.min_bond_sats
+                    && scores.get(*pk).map_or(0, |(s, _)| *s) >= bar.min_labor
+            }).count();
             let advice = if sample.is_empty() {
                 "Insufficient local history to estimate availability."
             } else if count <= bar.count as usize {
                 "Few matches. This bar may rarely fill and can delay seating by up to 5 s."
-            } else {
-                "Recent activity does not guarantee availability."
-            };
+            } else { "Recent activity does not guarantee availability." };
             n.log(&format!(
                 "Seat class {} in {home}: {count} of {} observed roster keys match (last 4320 blocks, observed bonds and current labor). {advice}",
                 i + 1, sample.len()
@@ -12793,10 +11701,7 @@ fn caller(mut n: Node) -> i32 {
             };
             if seen {
                 if said {
-                    n.log(&format!(
-                        "funding output visible after {} s",
-                        waited.elapsed().as_secs()
-                    ));
+                    n.log(&format!("funding output visible after {} s", waited.elapsed().as_secs()));
                 }
                 break;
             }
@@ -12831,21 +11736,14 @@ fn caller(mut n: Node) -> i32 {
     std::thread::sleep(Duration::from_millis(300));
     // --ask-alert (the app): registered and ready; the alert goes when the caller presses it
     if flag("--ask-alert") {
-        crate::events::emit(crate::events::Event::ReadyToAlert {
-            node: n.name.clone(),
-        });
+        crate::events::emit(crate::events::Event::ReadyToAlert { node: n.name.clone() });
         let cmd = crate::commands::take(secs(num("--exit-after", 86_400u64)), |x| {
-            matches!(
-                x,
-                crate::commands::Command::RaiseAlert { .. } | crate::commands::Command::OffDuty
-            )
+            matches!(x, crate::commands::Command::RaiseAlert { .. } | crate::commands::Command::OffDuty)
         });
         match cmd {
             Some(crate::commands::Command::RaiseAlert { at }) => {
                 // the position when the alert is pressed, not when the app opened
-                if let Some((la, lo)) = at.filter(|(la, lo)| {
-                    la.is_finite() && lo.is_finite() && la.abs() <= 90.0 && lo.abs() <= 180.0
-                }) {
+                if let Some((la, lo)) = at.filter(|(la, lo)| la.is_finite() && lo.is_finite() && la.abs() <= 90.0 && lo.abs() <= 180.0) {
                     (lat, lon) = (la, lo);
                     cell = cell_of(lat, lon).to_string();
                 } else {
@@ -12883,12 +11781,14 @@ fn caller(mut n: Node) -> i32 {
         .map(|g| vec!["g".into(), g])
         .collect();
     alert_tags.push(vec!["c".into(), case_hex.clone()]);
-    n.send(kind::ALERT, alert_tags, alert.clone(), None);
+    n.send(
+        kind::ALERT,
+        alert_tags,
+        alert.clone(),
+        None,
+    );
     n.log(&format!("alert sent at {sent_ms}"));
-    n.log(&format!(
-        "ALERT case {} in H3 cell {cell}",
-        crate::pre(&case_hex, 8)
-    ));
+    n.log(&format!("ALERT case {} in H3 cell {cell}", crate::pre(&case_hex, 8)));
     crate::events::emit(crate::events::Event::CallerActive {
         node: n.name.clone(),
         case: case_hex.clone(),
@@ -12958,14 +11858,8 @@ fn caller(mut n: Node) -> i32 {
     // counts against any point the responders were actually sent.
     let mut caller_trail: Vec<(f64, f64)> = vec![(lat, lon)];
     let mut last_caller_pos_push: Option<Instant> = None;
-    let mut checked_bonds: std::collections::HashSet<(
-        String,
-        String,
-        Vec<String>,
-        Option<u8>,
-        String,
-        u32,
-    )> = std::collections::HashSet::new();
+    let mut checked_bonds: std::collections::HashSet<(String, String, Vec<String>, Option<u8>, String, u32)> =
+        std::collections::HashSet::new();
     let mut last_bond_miss: std::collections::HashMap<String, Instant> =
         std::collections::HashMap::new();
     let mut verify_bond = |n: &Node,
@@ -12976,14 +11870,7 @@ fn caller(mut n: Node) -> i32 {
                            bc: &str,
                            bf: u32|
      -> bool {
-        let key = (
-            bond.to_string(),
-            bs.to_string(),
-            bsk.to_vec(),
-            bst,
-            bc.to_string(),
-            bf,
-        );
+        let key = (bond.to_string(), bs.to_string(), bsk.to_vec(), bst, bc.to_string(), bf);
         if checked_bonds.contains(&key) {
             return true;
         }
@@ -13007,7 +11894,13 @@ fn caller(mut n: Node) -> i32 {
                 .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
                 .unwrap_or_else(|| n.rpc.height());
             let pol = wire::bond_policy_from_fields(bs, bsk, bst)?;
-            let t = outputs::bond_with(&secp, &pol, &wire::xonly(bc)?, &wire::xonly(&okey)?, bf);
+            let t = outputs::bond_with(
+                &secp,
+                &pol,
+                &wire::xonly(bc)?,
+                &wire::xonly(&okey)?,
+                bf,
+            );
             (val_sats >= case::exposure_bond(&a, crate::sats(BOND_FLOOR))
                 && spk == t.script_pubkey()
                 && bf >= cur_h + fallback_blocks() / 2)
@@ -13055,20 +11948,13 @@ fn caller(mut n: Node) -> i32 {
             proof: String,
         },
     }
-    let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> =
-        std::collections::HashMap::new();
-    let mut accept_bonds: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut accept_packages: std::collections::HashMap<
-        String,
-        Vec<bitaid_core::packages::PackageCode>,
-    > = std::collections::HashMap::new();
-    let mut tight_radius_accepts: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut rank_meta: std::collections::HashMap<String, (u32, String, u64)> = std::collections::HashMap::new();
+    let mut accept_bonds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut accept_packages: std::collections::HashMap<String, Vec<bitaid_core::packages::PackageCode>> = std::collections::HashMap::new();
+    let mut tight_radius_accepts: std::collections::HashSet<String> = std::collections::HashSet::new();
     const TIGHT_EARLY_CLOSE_RADIUS_M: f64 = 1_500.0;
     let mut released_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut released_proofs: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut released_proofs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Separate key for the coordination room (seated + standby responders; §5.2, PR #49).
     // Never shared with the tactical scene/case key (`case_key`, sealed only to seated units).
     let coord_key: [u8; 32] = rand::random();
@@ -13101,63 +11987,39 @@ fn caller(mut n: Node) -> i32 {
     } else {
         None
     };
-    let established_count =
-        |list: &[(String, Point, String)], tight: &std::collections::HashSet<String>| -> usize {
-            list.iter()
-                .filter(|(who, _, _)| {
-                    let ls = pre_standings.get(who).map(|(l, _)| *l).unwrap_or(0).max(
-                        if test_labor_pk.as_deref() == Some(who.as_str()) {
-                            5
-                        } else {
-                            0
-                        },
-                    );
-                    let clean = pre_standings
-                        .get(who)
-                        .map(|(_, st)| st.is_clean_at(pre_rank_h))
-                        .unwrap_or(true);
-                    ls > 0 && clean && tight.contains(who)
-                })
-                .count()
-        };
+    let established_count = |list: &[(String, Point, String)], tight: &std::collections::HashSet<String>| -> usize {
+        list.iter()
+            .filter(|(who, _, _)| {
+                let ls = pre_standings
+                    .get(who)
+                    .map(|(l, _)| *l)
+                    .unwrap_or(0)
+                    .max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                let clean = pre_standings
+                    .get(who)
+                    .map(|(_, st)| st.is_clean_at(pre_rank_h))
+                    .unwrap_or(true);
+                ls > 0 && clean && tight.contains(who)
+            })
+            .count()
+    };
     while Instant::now() < end {
         if established_count(&accepts, &tight_radius_accepts) >= max {
-            if template.seat_classes.is_empty() {
-                break;
-            }
-            let nearby: Vec<_> = accepts
-                .iter()
-                .filter_map(|(who, _, _)| {
-                    let (eta, hash, sats) = rank_meta.get(who)?;
-                    let score = pre_standings.get(who).map(|(ls, _)| *ls).unwrap_or(0).max(
-                        if test_labor_pk.as_deref() == Some(who.as_str()) {
-                            5
-                        } else {
-                            0
-                        },
-                    );
-                    if score == 0
-                        || !tight_radius_accepts.contains(who)
-                        || pre_standings
-                            .get(who)
-                            .is_some_and(|(_, st)| !st.is_clean_at(pre_rank_h))
-                    {
-                        return None;
-                    }
-                    Some(crate::seat_rank::SeatCandidate {
-                        pubkey: who.clone(),
-                        labor_score: score,
-                        clean_no_show: true,
-                        claimed_eta_secs: *eta,
-                        bond_sats: *sats,
-                        accept_hash: hash.clone(),
-                    })
+            if template.seat_classes.is_empty() { break; }
+            let nearby: Vec<_> = accepts.iter().filter_map(|(who, _, _)| {
+                let (eta, hash, sats) = rank_meta.get(who)?;
+                let score = pre_standings.get(who).map(|(ls, _)| *ls).unwrap_or(0)
+                    .max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                if score == 0 || !tight_radius_accepts.contains(who)
+                    || pre_standings.get(who).is_some_and(|(_, st)| !st.is_clean_at(pre_rank_h))
+                { return None; }
+                Some(crate::seat_rank::SeatCandidate {
+                    pubkey: who.clone(), labor_score: score, clean_no_show: true,
+                    claimed_eta_secs: *eta, bond_sats: *sats, accept_hash: hash.clone(),
                 })
-                .collect();
+            }).collect();
             let nearby = case::dedup_bond_candidates(nearby, &accept_bonds, &Default::default());
-            let elapsed = alert_t
-                .elapsed()
-                .saturating_sub(first_accept.unwrap_or_default());
+            let elapsed = alert_t.elapsed().saturating_sub(first_accept.unwrap_or_default());
             if case::can_close_class_window(&nearby, max, &template.seat_classes, elapsed) {
                 break;
             }
@@ -13196,11 +12058,9 @@ fn caller(mut n: Node) -> i32 {
             }
         }
         if let Some((nlat, nlon, acc, raw_at)) = newest_caller_fix {
-            let moved_m =
-                crate::scene::haversine_m(nlat, nlon, latest_caller_pos.0, latest_caller_pos.1);
+            let moved_m = crate::scene::haversine_m(nlat, nlon, latest_caller_pos.0, latest_caller_pos.1);
             let due = last_caller_pos_push.map_or(true, |t| {
-                t.elapsed() >= Duration::from_secs(10)
-                    || (moved_m > 10.0 && t.elapsed() >= Duration::from_secs(5))
+                t.elapsed() >= Duration::from_secs(10) || (moved_m > 10.0 && t.elapsed() >= Duration::from_secs(5))
             });
             if due {
                 latest_caller_pos = (nlat, nlon);
@@ -13209,11 +12069,7 @@ fn caller(mut n: Node) -> i32 {
                 }
                 caller_trail.push((nlat, nlon));
                 last_caller_pos_push = Some(Instant::now());
-                let at_ts = if raw_at > 0 {
-                    raw_at
-                } else {
-                    crate::nostr::now()
-                };
+                let at_ts = if raw_at > 0 { raw_at } else { crate::nostr::now() };
                 let body = serde_json::json!({
                     "lat": nlat,
                     "lon": nlon,
@@ -13231,9 +12087,7 @@ fn caller(mut n: Node) -> i32 {
                         send_update_to(&mut n, r_hex, "pos", &body);
                     }
                 }
-                n.log(&format!(
-                    "caller live pos streamed ({nlat:.5}, {nlon:.5}, ±{acc:.0} m)"
-                ));
+                n.log(&format!("caller live pos streamed ({nlat:.5}, {nlon:.5}, ±{acc:.0} m)"));
             }
         }
         // Normal-PIN cancellation (§11.5, PR #50):
@@ -13260,9 +12114,7 @@ fn caller(mut n: Node) -> i32 {
                     },
                     false,
                 );
-                n.log(&format!(
-                    "CANCEL sent before any accept ({reason}) at height {h}"
-                ));
+                n.log(&format!("CANCEL sent before any accept ({reason}) at height {h}"));
                 return n.summary();
             }
             n.log(&format!(
@@ -13272,15 +12124,10 @@ fn caller(mut n: Node) -> i32 {
             cancelled_early = Some(reason);
             break;
         }
-        let mut left = end
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(1));
+        let mut left = end.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
         if let Some(start) = first_accept.filter(|_| !template.seat_classes.is_empty()) {
-            let remaining =
-                (alert_t + start + case::BAR_HOLD).saturating_duration_since(Instant::now());
-            if !remaining.is_zero() {
-                left = left.min(remaining);
-            }
+            let remaining = (alert_t + start + case::BAR_HOLD).saturating_duration_since(Instant::now());
+            if !remaining.is_zero() { left = left.min(remaining); }
         }
         let got = n.wait(left, |env, ev| match &env.msg {
             Msg::LocationRequest {
@@ -13336,9 +12183,7 @@ fn caller(mut n: Node) -> i32 {
                 acc_lon: *acc_lon,
                 offered_packages: offered_packages.clone(),
             }),
-            Msg::Release {
-                case_id, reason, ..
-            } if *case_id == c => Some(CallerJoinMsg::Release {
+            Msg::Release { case_id, reason, .. } if *case_id == c => Some(CallerJoinMsg::Release {
                 who: env.sender.clone(),
                 reason: reason.clone(),
                 proof: ev.content.clone(),
@@ -13374,21 +12219,8 @@ fn caller(mut n: Node) -> i32 {
                 }
                 if let Some(to) = wire::xonly(&who) {
                     let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
-                    let sealed = hex::encode(wire::seal(
-                        &n.keys,
-                        &to,
-                        format!("{c}/place").as_bytes(),
-                        pt.as_bytes(),
-                    ));
-                    n.send_case(
-                        &c,
-                        std::slice::from_ref(&who),
-                        Msg::Place {
-                            case_id: c.clone(),
-                            sealed,
-                        },
-                        false,
-                    );
+                    let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                    n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
                     if !loc_recipients.contains(&who) {
                         loc_recipients.push(who.clone());
                     }
@@ -13455,8 +12287,7 @@ fn caller(mut n: Node) -> i32 {
                     .unwrap_or(0);
                 let Some(p) = point_from(&mk) else { continue };
                 // a responder's first valid Accept stands (review N3)
-                if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who)
-                {
+                if bitcoin::ScriptBuf::from_hex(&spk).is_err() || accepts.iter().any(|x| x.0 == who) {
                     continue;
                 }
                 let within_tight = match (acc_lat, acc_lon) {
@@ -13488,21 +12319,8 @@ fn caller(mut n: Node) -> i32 {
                 if sealed_bonds.insert(bond.clone()) {
                     if let Some(to) = wire::xonly(&who) {
                         let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
-                        let sealed = hex::encode(wire::seal(
-                            &n.keys,
-                            &to,
-                            format!("{c}/place").as_bytes(),
-                            pt.as_bytes(),
-                        ));
-                        n.send_case(
-                            &c,
-                            std::slice::from_ref(&who),
-                            Msg::Place {
-                                case_id: c.clone(),
-                                sealed,
-                            },
-                            false,
-                        );
+                        let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                        n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
                     }
                 }
                 // Seal the separate coordination room key to every valid accepter (seated + standby).
@@ -13614,11 +12432,7 @@ fn caller(mut n: Node) -> i32 {
                 },
                 None => (0, true),
             };
-            let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) {
-                5
-            } else {
-                0
-            });
+            let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
             let (eta, ah, bond_sats) = rank_meta
                 .get(who)
                 .cloned()
@@ -13633,15 +12447,14 @@ fn caller(mut n: Node) -> i32 {
             })
         })
         .collect();
-    let rank_cands =
-        case::dedup_bond_candidates(rank_cands, &accept_bonds, &std::collections::HashSet::new());
+    let rank_cands = case::dedup_bond_candidates(
+        rank_cands,
+        &accept_bonds,
+        &std::collections::HashSet::new(),
+    );
     let mut witness_envelopes: HashMap<u32, HashMap<String, String>> = HashMap::new();
     collect_accept_witnesses(
-        &mut n,
-        &view,
-        &c,
-        0,
-        Duration::from_secs(crate::slow(6).min(10)),
+        &mut n, &view, &c, 0, Duration::from_secs(crate::slow(6).min(10)),
         witness_envelopes.entry(0).or_default(),
     );
     let bar_votes = |lists: &HashMap<String, String>| {
@@ -13678,14 +12491,7 @@ fn caller(mut n: Node) -> i32 {
                 return n.summary();
             }
         };
-        match case::select_sp1_seats(
-            offer,
-            &sp1_rank_cands,
-            &accept_bonds,
-            &accept_packages,
-            &template.seat_classes,
-            &timely,
-        ) {
+        match case::select_sp1_seats(offer, &sp1_rank_cands, &accept_bonds, &accept_packages, &template.seat_classes, &timely) {
             Ok((seated_pks, uncovered)) => {
                 if !uncovered.is_empty() {
                     n.log(&format!(
@@ -13714,12 +12520,7 @@ fn caller(mut n: Node) -> i32 {
                 return n.summary();
             }
         };
-        let seated_pks = case::select_ordinary_seats(
-            &rank_cands,
-            template.max_signers as usize,
-            &template.seat_classes,
-            &timely,
-        );
+        let seated_pks = case::select_ordinary_seats(&rank_cands, template.max_signers as usize, &template.seat_classes, &timely);
         n.log(&format!(
             "ranked {} accept(s): {} seated, {} candidate(s)",
             accepts.len(),
@@ -13733,11 +12534,7 @@ fn caller(mut n: Node) -> i32 {
         (picked, cand_list)
     };
     if seated.is_empty() {
-        n.check(
-            "at least one eligible responder seated",
-            false,
-            "all responders released or ineligible",
-        );
+        n.check("at least one eligible responder seated", false, "all responders released or ineligible");
         return n.summary();
     }
     let mut version = 0u32;
@@ -13752,307 +12549,446 @@ fn caller(mut n: Node) -> i32 {
     keep_case_key(&n, &c, "pot", &pot_k);
     let (set, final_roster) = loop {
         let (set, roster) = loop {
-            // each version a full refund delay from now: a re-rolled set may come many blocks later
-            let cur_h = light
-                .as_ref()
-                .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
-                .unwrap_or_else(|| n.rpc.height());
-            let refund_height = cur_h + template.refund_delay;
-            let witness_lists: Vec<String> = witness_envelopes
-                .get(&version)
-                .map(|m| {
-                    let mut keys: Vec<&String> = m.keys().collect();
-                    keys.sort();
-                    keys.into_iter().map(|k| m[k].clone()).collect()
-                })
-                .unwrap_or_default();
-            let mut r = Rostered {
-                set_version: version,
-                seats: seated.iter().map(|x| x.0.clone()).collect(),
-                musig_keys: seated.iter().map(|x| x.1).collect(),
-                payout_spks: seated
-                    .iter()
-                    .map(|x| bitcoin::ScriptBuf::from_hex(&x.2).unwrap())
-                    .collect(),
-                oracle_nonces: [
-                    point_from(&nonces[0]).unwrap(),
-                    point_from(&nonces[1]).unwrap(),
-                    point_from(&nonces[2]).unwrap(),
-                ],
-                refund_height,
-                incident_txid: bitcoin::Txid::from_str(&"00".repeat(32)).unwrap(),
-                sealed_keys: vec![],
-                archivists: archivists.iter().map(|x| x.0.clone()).collect(),
-                caller_musig: Some(pot_k * G),
-                pot_slices: None,
-                slice_nonces_reward: vec![],
-                slice_nonces_bounty: vec![],
-                candidates: committed_candidates.clone(),
-                reissue,
-                dropped_faults: fault_proofs.clone(),
-                witness_lists: witness_lists.clone(),
-                answered_omissions: answered_omissions.clone(),
-            };
-            r.incident_txid = case::incident_tx(&a, &r).compute_txid();
-            let mut sealed: Vec<String> = r
-                .seats
+        // each version a full refund delay from now: a re-rolled set may come many blocks later
+        let cur_h = light
+            .as_ref()
+            .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+            .unwrap_or_else(|| n.rpc.height());
+        let refund_height = cur_h + template.refund_delay;
+        let witness_lists: Vec<String> = witness_envelopes
+            .get(&version)
+            .map(|m| {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                keys.into_iter().map(|k| m[k].clone()).collect()
+            })
+            .unwrap_or_default();
+        let mut r = Rostered {
+            set_version: version,
+            seats: seated.iter().map(|x| x.0.clone()).collect(),
+            musig_keys: seated.iter().map(|x| x.1).collect(),
+            payout_spks: seated
                 .iter()
-                .map(|s| {
-                    hex::encode(wire::seal(
-                        &n.keys,
-                        &wire::xonly(s).unwrap(),
-                        c.as_bytes(),
-                        &case_key,
-                    ))
-                })
-                .collect();
-            // the pool members, then the case's archivists, who co-sign its seizure output (§12)
-            for id in view.identities().iter().chain(r.archivists.iter()) {
-                sealed.push(hex::encode(wire::seal(
+                .map(|x| bitcoin::ScriptBuf::from_hex(&x.2).unwrap())
+                .collect(),
+            oracle_nonces: [
+                point_from(&nonces[0]).unwrap(),
+                point_from(&nonces[1]).unwrap(),
+                point_from(&nonces[2]).unwrap(),
+            ],
+            refund_height,
+            incident_txid: bitcoin::Txid::from_str(&"00".repeat(32)).unwrap(),
+            sealed_keys: vec![],
+            archivists: archivists.iter().map(|x| x.0.clone()).collect(),
+            caller_musig: Some(pot_k * G),
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
+            candidates: committed_candidates.clone(),
+            reissue,
+            dropped_faults: fault_proofs.clone(),
+            witness_lists: witness_lists.clone(),
+            answered_omissions: answered_omissions.clone(),
+        };
+        r.incident_txid = case::incident_tx(&a, &r).compute_txid();
+        let mut sealed: Vec<String> = r
+            .seats
+            .iter()
+            .map(|s| {
+                hex::encode(wire::seal(
                     &n.keys,
-                    &wire::xonly(id).unwrap(),
+                    &wire::xonly(s).unwrap(),
                     c.as_bytes(),
                     &case_key,
-                )));
+                ))
+            })
+            .collect();
+        // the pool members, then the case's archivists, who co-sign its seizure output (§12)
+        for id in view.identities().iter().chain(r.archivists.iter()) {
+            sealed.push(hex::encode(wire::seal(
+                &n.keys,
+                &wire::xonly(id).unwrap(),
+                c.as_bytes(),
+                &case_key,
+            )));
+        }
+        let msg = Msg::Roster {
+            case_id: c.clone(),
+            set_version: version,
+            seats: r.seats.clone(),
+            musig_keys: r.musig_keys.iter().map(point_hex).collect(),
+            payout_spks: seated.iter().map(|x| x.2.clone()).collect(),
+            oracle_nonces: nonces.clone(),
+            refund_height,
+            incident_txid: r.incident_txid.to_string(),
+            sealed_keys: sealed.clone(),
+            archivists: r.archivists.clone(),
+            caller_musig: point_hex(&(pot_k * G)),
+            dropped_releases: released_proofs.values().cloned().collect(),
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
+            candidates: committed_candidates.clone(),
+            reissue,
+            dropped_faults: fault_proofs.clone(),
+            witness_lists,
+            answered_omissions: answered_omissions.clone(),
+        };
+        r.sealed_keys = sealed;
+        n.send_case(&c, &r.seats.clone(), msg, false);
+        n.log(&format!(
+            "ROSTER v{version} (reissue {reissue}): {} seat(s), incident {}",
+            r.seats.len(),
+            &r.incident_txid.to_string()[..8]
+        ));
+        match wait_caller_roster_acks(&mut n, &view, &a, &r) {
+            CallerRosterWait::Confirmed(k) => {
+                n.log(&format!(
+                    "roster v{version} r{reissue} confirmed by {k} pool members"
+                ));
             }
-            let msg = Msg::Roster {
-                case_id: c.clone(),
-                set_version: version,
-                seats: r.seats.clone(),
-                musig_keys: r.musig_keys.iter().map(point_hex).collect(),
-                payout_spks: seated.iter().map(|x| x.2.clone()).collect(),
-                oracle_nonces: nonces.clone(),
-                refund_height,
-                incident_txid: r.incident_txid.to_string(),
-                sealed_keys: sealed.clone(),
-                archivists: r.archivists.clone(),
-                caller_musig: point_hex(&(pot_k * G)),
-                dropped_releases: released_proofs.values().cloned().collect(),
-                pot_slices: None,
-                slice_nonces_reward: vec![],
-                slice_nonces_bounty: vec![],
-                candidates: committed_candidates.clone(),
-                reissue,
-                dropped_faults: fault_proofs.clone(),
-                witness_lists,
-                answered_omissions: answered_omissions.clone(),
-            };
-            r.sealed_keys = sealed;
-            n.send_case(&c, &r.seats.clone(), msg, false);
-            n.log(&format!(
-                "ROSTER v{version} (reissue {reissue}): {} seat(s), incident {}",
-                r.seats.len(),
-                &r.incident_txid.to_string()[..8]
-            ));
-            match wait_caller_roster_acks(&mut n, &view, &a, &r) {
-                CallerRosterWait::Confirmed(k) => {
-                    n.log(&format!(
-                        "roster v{version} r{reissue} confirmed by {k} pool members"
-                    ));
+            CallerRosterWait::Omission {
+                missing_accepts,
+                missing_witnesses,
+                mut omission_digests,
+            } => {
+                if reissue >= case::MAX_OMISSION_REISSUES {
+                    n.check(
+                        "the pool confirmed the roster",
+                        false,
+                        "omission re-issue limit reached",
+                    );
+                    return n.summary();
                 }
-                CallerRosterWait::Omission {
-                    missing_accepts,
-                    missing_witnesses,
-                    mut omission_digests,
-                } => {
-                    if reissue >= case::MAX_OMISSION_REISSUES {
-                        n.check(
-                            "the pool confirmed the roster",
-                            false,
-                            "omission re-issue limit reached",
-                        );
-                        return n.summary();
+                let mut added_any = false;
+                let mut added_witness = false;
+                let pool_ids: std::collections::HashSet<String> = view.identities().into_iter().collect();
+                let w_map = witness_envelopes.entry(version).or_default();
+                for w_b64 in missing_witnesses {
+                    let Some(raw) = wire::unb64(&w_b64) else { continue };
+                    let Ok(w_env) = wire::verify(&raw) else { continue };
+                    let Msg::AcceptWitness {
+                        case_id,
+                        set_version,
+                        ..
+                    } = w_env.msg
+                    else {
+                        continue;
+                    };
+                    if case_id != c || set_version != version || !pool_ids.contains(&w_env.sender) {
+                        continue;
                     }
-                    let mut added_any = false;
-                    let mut added_witness = false;
-                    let pool_ids: std::collections::HashSet<String> =
-                        view.identities().into_iter().collect();
-                    let w_map = witness_envelopes.entry(version).or_default();
-                    for w_b64 in missing_witnesses {
-                        let Some(raw) = wire::unb64(&w_b64) else {
-                            continue;
-                        };
-                        let Ok(w_env) = wire::verify(&raw) else {
-                            continue;
-                        };
-                        let Msg::AcceptWitness {
-                            case_id,
-                            set_version,
-                            ..
-                        } = w_env.msg
-                        else {
-                            continue;
-                        };
-                        if case_id != c
-                            || set_version != version
-                            || !pool_ids.contains(&w_env.sender)
-                        {
-                            continue;
-                        }
-                        if !w_map.contains_key(&w_env.sender) {
-                            w_map.insert(w_env.sender, w_b64);
-                            added_witness = true;
-                        }
+                    if !w_map.contains_key(&w_env.sender) {
+                        w_map.insert(w_env.sender, w_b64);
+                        added_witness = true;
                     }
-                    let tip_h_now = n.tip();
-                    for a_b64 in missing_accepts {
-                        let Some(raw) = wire::unb64(&a_b64) else {
-                            continue;
-                        };
-                        let Ok(acc_env) = wire::verify(&raw) else {
-                            continue;
-                        };
-                        let Msg::Accept {
-                            case_id,
-                            musig_key,
-                            bond,
-                            bond_scoped,
-                            bond_cold,
-                            bond_fallback,
-                            bond_scoped_keys,
-                            bond_scoped_threshold,
-                            payout_spk,
-                            claimed_eta_secs,
-                            offered_packages,
-                            ..
-                        } = acc_env.msg.clone()
-                        else {
-                            continue;
-                        };
-                        let who = acc_env.sender.clone();
-                        if case_id != c
-                            || accepts.iter().any(|x| x.0 == who)
-                            || accept_bonds.values().any(|b| b == &bond)
-                        {
-                            continue;
-                        }
-                        if crate::twofa::verify_envelope(&n.history, &acc_env, tip_h_now).is_err() {
-                            continue;
-                        }
-                        if !verify_bond(
-                            &n,
-                            &bond,
-                            &bond_scoped,
-                            &bond_scoped_keys,
-                            bond_scoped_threshold,
-                            &bond_cold,
-                            bond_fallback,
-                        ) {
-                            continue;
-                        }
-                        let Some(p) = point_from(&musig_key) else {
-                            continue;
-                        };
-                        if bitcoin::ScriptBuf::from_hex(&payout_spk).is_err() {
-                            continue;
-                        }
-                        let bond_sats = OutPoint::from_str(&bond)
-                            .ok()
-                            .and_then(|op| n.rpc.output(&op))
-                            .map(|(v, _)| v)
-                            .unwrap_or(0);
-                        let accept_hash = {
-                            use bitcoin::hashes::Hash as _;
-                            hex::encode(bitcoin::hashes::sha256::Hash::hash(&raw).to_byte_array())
-                        };
-                        rank_meta.insert(who.clone(), (claimed_eta_secs, accept_hash, bond_sats));
-                        accept_bonds.insert(who.clone(), bond.clone());
-                        accept_packages.insert(who.clone(), offered_packages);
-                        if sealed_bonds.insert(bond.clone()) {
-                            if let Some(to) = wire::xonly(&who) {
-                                let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
-                                let s_place = hex::encode(wire::seal(
-                                    &n.keys,
-                                    &to,
-                                    format!("{c}/place").as_bytes(),
-                                    pt.as_bytes(),
-                                ));
-                                n.send_case(
-                                    &c,
-                                    std::slice::from_ref(&who),
-                                    Msg::Place {
-                                        case_id: c.clone(),
-                                        sealed: s_place,
-                                    },
-                                    false,
-                                );
-                            }
-                        }
+                }
+                let tip_h_now = n.tip();
+                for a_b64 in missing_accepts {
+                    let Some(raw) = wire::unb64(&a_b64) else { continue };
+                    let Ok(acc_env) = wire::verify(&raw) else { continue };
+                    let Msg::Accept {
+                        case_id,
+                        musig_key,
+                        bond,
+                        bond_scoped,
+                        bond_cold,
+                        bond_fallback,
+                        bond_scoped_keys,
+                        bond_scoped_threshold,
+                        payout_spk,
+                        claimed_eta_secs,
+                        offered_packages,
+                        ..
+                    } = acc_env.msg.clone()
+                    else {
+                        continue;
+                    };
+                    let who = acc_env.sender.clone();
+                    if case_id != c || accepts.iter().any(|x| x.0 == who) || accept_bonds.values().any(|b| b == &bond) {
+                        continue;
+                    }
+                    if crate::twofa::verify_envelope(&n.history, &acc_env, tip_h_now).is_err() {
+                        continue;
+                    }
+                    if !verify_bond(&n, &bond, &bond_scoped, &bond_scoped_keys, bond_scoped_threshold, &bond_cold, bond_fallback) {
+                        continue;
+                    }
+                    let Some(p) = point_from(&musig_key) else { continue };
+                    if bitcoin::ScriptBuf::from_hex(&payout_spk).is_err() {
+                        continue;
+                    }
+                    let bond_sats = OutPoint::from_str(&bond)
+                        .ok()
+                        .and_then(|op| n.rpc.output(&op))
+                        .map(|(v, _)| v)
+                        .unwrap_or(0);
+                    let accept_hash = {
+                        use bitcoin::hashes::Hash as _;
+                        hex::encode(bitcoin::hashes::sha256::Hash::hash(&raw).to_byte_array())
+                    };
+                    rank_meta.insert(who.clone(), (claimed_eta_secs, accept_hash, bond_sats));
+                    accept_bonds.insert(who.clone(), bond.clone());
+                    accept_packages.insert(who.clone(), offered_packages);
+                    if sealed_bonds.insert(bond.clone()) {
                         if let Some(to) = wire::xonly(&who) {
-                            let s_ck = hex::encode(wire::seal(
-                                &n.keys,
-                                &to,
-                                format!("{c}/coord").as_bytes(),
-                                &coord_key,
-                            ));
-                            n.send_case(
-                                &c,
-                                std::slice::from_ref(&who),
-                                Msg::CoordKey {
-                                    case_id: c.clone(),
-                                    sealed: s_ck,
-                                },
-                                false,
-                            );
+                            let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                            let s_place = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                            n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed: s_place }, false);
                         }
-                        for (uk, ub) in &pending_updates {
-                            send_update_to(&mut n, &who, uk, ub);
-                        }
-                        accepts.push((who, p, payout_spk));
-                        added_any = true;
                     }
-                    if !added_any && !added_witness {
-                        n.check(
+                    if let Some(to) = wire::xonly(&who) {
+                        let s_ck = hex::encode(wire::seal(&n.keys, &to, format!("{c}/coord").as_bytes(), &coord_key));
+                        n.send_case(&c, std::slice::from_ref(&who), Msg::CoordKey { case_id: c.clone(), sealed: s_ck }, false);
+                    }
+                    for (uk, ub) in &pending_updates {
+                        send_update_to(&mut n, &who, uk, ub);
+                    }
+                    accepts.push((who, p, payout_spk));
+                    added_any = true;
+                }
+                if !added_any && !added_witness {
+                    n.check(
                         "the pool confirmed the roster",
                         false,
                         "pool reported RosterOmission without any valid new Accept or AcceptWitness",
                     );
-                        return n.summary();
+                    return n.summary();
+                }
+                omission_digests.sort();
+                omission_digests.dedup();
+                answered_omissions = omission_digests;
+                let st_now = crate::seat_rank::replay_responder_standings(&n.history);
+                let h_now = light
+                    .as_ref()
+                    .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                    .unwrap_or_else(|| n.rpc.height());
+                let funded_sp1 = template
+                    .service_offer
+                    .as_ref()
+                    .and_then(|o| case::funded_sp1_packages(o).ok());
+                let build_cands = |exclude_pks: &[String], exclude_bonds: &std::collections::HashSet<String>| -> Vec<crate::seat_rank::SeatCandidate> {
+                    let raw_list: Vec<_> = accepts
+                        .iter()
+                        .filter(|(who, _, _)| {
+                            !released_pks.contains(who)
+                                && !faulted_pks.contains(who)
+                                && !exclude_pks.contains(who)
+                                && funded_sp1.as_ref().is_none_or(|funded| {
+                                    accept_packages
+                                        .get(who)
+                                        .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
+                                })
+                        })
+                        .filter_map(|(who, _, _)| {
+                            let (ls, clean) = match st_now.get(who) {
+                                Some((ls, st)) => match st.status_at(h_now) {
+                                    crate::seat_rank::StandingStatus::Suspended
+                                    | crate::seat_rank::StandingStatus::CooldownUntil(_) => return None,
+                                    _ => (*ls, st.is_clean_at(h_now)),
+                                },
+                                None => (0, true),
+                            };
+                            let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                            let (eta, ah, bond_sats) = rank_meta
+                                .get(who)
+                                .cloned()
+                                .unwrap_or_else(|| (0, who.clone(), 0));
+                            Some(crate::seat_rank::SeatCandidate {
+                                pubkey: who.clone(),
+                                labor_score: ls,
+                                clean_no_show: clean,
+                                claimed_eta_secs: eta,
+                                bond_sats,
+                                accept_hash: ah,
+                            })
+                        })
+                        .collect();
+                    case::dedup_bond_candidates(raw_list, &accept_bonds, exclude_bonds)
+                };
+                if version == 0 {
+                    let cands = build_cands(&[], &std::collections::HashSet::new());
+                    committed_candidates = cands.iter().map(|rc| rc.pubkey.clone()).collect();
+                    let next_pks = if let Some(ref offer) = template.service_offer {
+                        let timely = match bar_votes(&witness_envelopes[&version]) {
+                            Ok(ids) => ids,
+                            Err(e) => {
+                                n.check("pool witnessed the corrected bar cutoff", false, &e);
+                                return n.summary();
+                            }
+                        };
+                        match case::select_sp1_seats(offer, &cands, &accept_bonds, &accept_packages, &template.seat_classes, &timely) {
+                            Ok((pks, _)) => pks,
+                            Err(e) => {
+                                n.check("SP1 seat reservation succeeded", false, &e);
+                                return n.summary();
+                            }
+                        }
+                    } else {
+                        let timely = match bar_votes(&witness_envelopes[&version]) {
+                            Ok(ids) => ids,
+                            Err(e) => {
+                                n.check("pool witnessed the corrected bar cutoff", false, &e);
+                                return n.summary();
+                            }
+                        };
+                        case::select_ordinary_seats(&cands, template.max_signers as usize, &template.seat_classes, &timely)
+                    };
+                    seated = next_pks
+                        .iter()
+                        .filter_map(|pk| accepts.iter().find(|x| &x.0 == pk).cloned())
+                        .collect();
+                } else {
+                    let pinned: Vec<_> = seated
+                        .iter()
+                        .filter(|x| !released_pks.contains(&x.0) && !faulted_pks.contains(&x.0))
+                        .cloned()
+                        .collect();
+                    let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+                    let pinned_bonds: std::collections::HashSet<String> = pinned
+                        .iter()
+                        .filter_map(|p| accept_bonds.get(&p.0).cloned())
+                        .collect();
+                    let pool_cands = build_cands(&pinned_pks, &pinned_bonds);
+                    let mut next_cands = pinned_pks.clone();
+                    for rc in &pool_cands {
+                        if !next_cands.contains(&rc.pubkey) {
+                            next_cands.push(rc.pubkey.clone());
+                        }
                     }
-                    omission_digests.sort();
-                    omission_digests.dedup();
-                    answered_omissions = omission_digests;
-                    let st_now = crate::seat_rank::replay_responder_standings(&n.history);
-                    let h_now = light
-                        .as_ref()
-                        .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
-                        .unwrap_or_else(|| n.rpc.height());
-                    let funded_sp1 = template
-                        .service_offer
-                        .as_ref()
-                        .and_then(|o| case::funded_sp1_packages(o).ok());
-                    let build_cands = |exclude_pks: &[String],
-                                       exclude_bonds: &std::collections::HashSet<String>|
-                     -> Vec<crate::seat_rank::SeatCandidate> {
-                        let raw_list: Vec<_> = accepts
+                    committed_candidates = next_cands;
+                    let next_pks = if let Some(ref offer) = template.service_offer {
+                        case::select_sp1_replacement_seats(
+                            offer,
+                            &pinned_pks,
+                            &pool_cands,
+                            &accept_packages,
+                            template.max_signers as usize,
+                        )
+                        .unwrap_or(pinned_pks)
+                    } else {
+                        case::select_ordinary_replacement_seats(&pinned_pks, &pool_cands, template.max_signers as usize)
+                    };
+                    seated = next_pks
+                        .iter()
+                        .filter_map(|pk| accepts.iter().find(|x| &x.0 == pk).cloned())
+                        .collect();
+                }
+                reissue += 1;
+                cosign_session += 1;
+                n.log(&format!("re-issuing roster v{version} (reissue {reissue}) after pool RosterOmission"));
+                continue;
+            }
+            CallerRosterWait::Timeout(e) => {
+                n.check("the pool confirmed the roster", false, &e);
+                return n.summary();
+            }
+        }
+        if let Some(cl) = light.as_deref() {
+            use crate::light_client::ChainSource;
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as u32;
+            // A responder is already seated and on the way: a transient tip-source timeout must not
+            // end the case. Retry the gate (refreshing each time) before giving up, and if it still
+            // fails, tell the seats so they are released instead of waiting for an incident.
+            let mut gate_err = None;
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    n.log(&format!("sign gate attempt {} failed; retrying", attempt));
+                    n.pull(Duration::from_secs(5));
+                }
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as u32;
+                let _ = cl.sync_once_at(
+                    vec![],
+                    vec![fop.to_string()],
+                    None,
+                    0,
+                    Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
+                    now_ts,
+                );
+                match cl.sign_gate(&[], &[fop]) {
+                    Ok(_) => {
+                        gate_err = None;
+                        break;
+                    }
+                    Err(e) => gate_err = Some(e),
+                }
+            }
+            let _ = now_ts;
+            if let Some(e) = gate_err {
+                n.check("light client sign gate verified before pre-signing", false, &e);
+                let h = crate::light_client::ChainSource::height(cl);
+                n.send_case(
+                    &c,
+                    &[],
+                    Msg::Cancel {
+                        case_id: c.clone(),
+                        at_height: h,
+                        reason: "caller aborted before pre-signing (chain check failed)".into(),
+                    },
+                    true,
+                );
+                n.pull(Duration::from_secs(3));
+                return n.summary();
+            }
+        }
+        match sign_set(&mut n, &a, &r, 0, &pot_k, false) {
+            Ok(s) => break (s, r),
+            Err(err) => {
+                n.log(&format!("set v{version} failed: {}", err.message));
+                match err.signer_idx {
+                    Some(j) if j >= 1 && version < 3 => {
+                        if err.message.contains("invalid partial signature") {
+                            n.check(&format!("signer {j} caught sending an invalid partial signature; its seat is given up and the set re-signed"), true, &err.message);
+                        } else {
+                            n.log(&format!("signer {j} dropped for provable fault ({}); re-rolling set", err.message));
+                        }
+                        let dropped = seated.remove(j - 1);
+                        faulted_pks.insert(dropped.0);
+                        if let Some(fp) = err.fault {
+                            fault_proofs.push(fp);
+                        }
+                        let pinned_pks: Vec<String> = seated.iter().map(|x| x.0.clone()).collect();
+                        let pinned_bonds: std::collections::HashSet<String> = seated
+                            .iter()
+                            .filter_map(|p| accept_bonds.get(&p.0).cloned())
+                            .collect();
+                        let st_now = crate::seat_rank::replay_responder_standings(&n.history);
+                        let h_now = light
+                            .as_ref()
+                            .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+                            .unwrap_or_else(|| n.rpc.height());
+                        let funded_sp1 = template
+                            .service_offer
+                            .as_ref()
+                            .and_then(|o| case::funded_sp1_packages(o).ok());
+                        let raw_pool: Vec<_> = accepts
                             .iter()
                             .filter(|(who, _, _)| {
                                 !released_pks.contains(who)
                                     && !faulted_pks.contains(who)
-                                    && !exclude_pks.contains(who)
+                                    && !pinned_pks.contains(who)
                                     && funded_sp1.as_ref().is_none_or(|funded| {
-                                        accept_packages.get(who).is_some_and(|pkgs| {
-                                            pkgs.iter().any(|c| funded.contains(c))
-                                        })
+                                        accept_packages
+                                            .get(who)
+                                            .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
                                     })
                             })
                             .filter_map(|(who, _, _)| {
                                 let (ls, clean) = match st_now.get(who) {
                                     Some((ls, st)) => match st.status_at(h_now) {
                                         crate::seat_rank::StandingStatus::Suspended
-                                        | crate::seat_rank::StandingStatus::CooldownUntil(_) => {
-                                            return None
-                                        }
+                                        | crate::seat_rank::StandingStatus::CooldownUntil(_) => return None,
                                         _ => (*ls, st.is_clean_at(h_now)),
                                     },
                                     None => (0, true),
                                 };
-                                let ls =
-                                    ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) {
-                                        5
-                                    } else {
-                                        0
-                                    });
+                                let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
                                 let (eta, ah, bond_sats) = rank_meta
                                     .get(who)
                                     .cloned()
@@ -14067,64 +13003,7 @@ fn caller(mut n: Node) -> i32 {
                                 })
                             })
                             .collect();
-                        case::dedup_bond_candidates(raw_list, &accept_bonds, exclude_bonds)
-                    };
-                    if version == 0 {
-                        let cands = build_cands(&[], &std::collections::HashSet::new());
-                        committed_candidates = cands.iter().map(|rc| rc.pubkey.clone()).collect();
-                        let next_pks = if let Some(ref offer) = template.service_offer {
-                            let timely = match bar_votes(&witness_envelopes[&version]) {
-                                Ok(ids) => ids,
-                                Err(e) => {
-                                    n.check("pool witnessed the corrected bar cutoff", false, &e);
-                                    return n.summary();
-                                }
-                            };
-                            match case::select_sp1_seats(
-                                offer,
-                                &cands,
-                                &accept_bonds,
-                                &accept_packages,
-                                &template.seat_classes,
-                                &timely,
-                            ) {
-                                Ok((pks, _)) => pks,
-                                Err(e) => {
-                                    n.check("SP1 seat reservation succeeded", false, &e);
-                                    return n.summary();
-                                }
-                            }
-                        } else {
-                            let timely = match bar_votes(&witness_envelopes[&version]) {
-                                Ok(ids) => ids,
-                                Err(e) => {
-                                    n.check("pool witnessed the corrected bar cutoff", false, &e);
-                                    return n.summary();
-                                }
-                            };
-                            case::select_ordinary_seats(
-                                &cands,
-                                template.max_signers as usize,
-                                &template.seat_classes,
-                                &timely,
-                            )
-                        };
-                        seated = next_pks
-                            .iter()
-                            .filter_map(|pk| accepts.iter().find(|x| &x.0 == pk).cloned())
-                            .collect();
-                    } else {
-                        let pinned: Vec<_> = seated
-                            .iter()
-                            .filter(|x| !released_pks.contains(&x.0) && !faulted_pks.contains(&x.0))
-                            .cloned()
-                            .collect();
-                        let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
-                        let pinned_bonds: std::collections::HashSet<String> = pinned
-                            .iter()
-                            .filter_map(|p| accept_bonds.get(&p.0).cloned())
-                            .collect();
-                        let pool_cands = build_cands(&pinned_pks, &pinned_bonds);
+                        let pool_cands = case::dedup_bond_candidates(raw_pool, &accept_bonds, &pinned_bonds);
                         let mut next_cands = pinned_pks.clone();
                         for rc in &pool_cands {
                             if !next_cands.contains(&rc.pubkey) {
@@ -14142,584 +13021,370 @@ fn caller(mut n: Node) -> i32 {
                             )
                             .unwrap_or(pinned_pks)
                         } else {
-                            case::select_ordinary_replacement_seats(
-                                &pinned_pks,
-                                &pool_cands,
-                                template.max_signers as usize,
-                            )
+                            case::select_ordinary_replacement_seats(&pinned_pks, &pool_cands, template.max_signers as usize)
                         };
                         seated = next_pks
                             .iter()
-                            .filter_map(|pk| accepts.iter().find(|x| &x.0 == pk).cloned())
+                            .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
                             .collect();
-                    }
-                    reissue += 1;
-                    cosign_session += 1;
-                    n.log(&format!("re-issuing roster v{version} (reissue {reissue}) after pool RosterOmission"));
-                    continue;
-                }
-                CallerRosterWait::Timeout(e) => {
-                    n.check("the pool confirmed the roster", false, &e);
-                    return n.summary();
-                }
-            }
-            if let Some(cl) = light.as_deref() {
-                use crate::light_client::ChainSource;
-                let now_ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as u32;
-                // A responder is already seated and on the way: a transient tip-source timeout must not
-                // end the case. Retry the gate (refreshing each time) before giving up, and if it still
-                // fails, tell the seats so they are released instead of waiting for an incident.
-                let mut gate_err = None;
-                for attempt in 0..3u32 {
-                    if attempt > 0 {
-                        n.log(&format!("sign gate attempt {} failed; retrying", attempt));
-                        n.pull(Duration::from_secs(5));
-                    }
-                    let now_ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as u32;
-                    let _ = cl.sync_once_at(
-                        vec![],
-                        vec![fop.to_string()],
-                        None,
-                        0,
-                        Duration::from_secs(crate::light_client::REFRESH_TIMEOUT_SECS),
-                        now_ts,
-                    );
-                    match cl.sign_gate(&[], &[fop]) {
-                        Ok(_) => {
-                            gate_err = None;
-                            break;
-                        }
-                        Err(e) => gate_err = Some(e),
-                    }
-                }
-                let _ = now_ts;
-                if let Some(e) = gate_err {
-                    n.check(
-                        "light client sign gate verified before pre-signing",
-                        false,
-                        &e,
-                    );
-                    let h = crate::light_client::ChainSource::height(cl);
-                    n.send_case(
-                        &c,
-                        &[],
-                        Msg::Cancel {
-                            case_id: c.clone(),
-                            at_height: h,
-                            reason: "caller aborted before pre-signing (chain check failed)".into(),
-                        },
-                        true,
-                    );
-                    n.pull(Duration::from_secs(3));
-                    return n.summary();
-                }
-            }
-            match sign_set(&mut n, &a, &r, 0, &pot_k, false) {
-                Ok(s) => break (s, r),
-                Err(err) => {
-                    n.log(&format!("set v{version} failed: {}", err.message));
-                    match err.signer_idx {
-                        Some(j) if j >= 1 && version < 3 => {
-                            if err.message.contains("invalid partial signature") {
-                                n.check(&format!("signer {j} caught sending an invalid partial signature; its seat is given up and the set re-signed"), true, &err.message);
-                            } else {
-                                n.log(&format!(
-                                    "signer {j} dropped for provable fault ({}); re-rolling set",
-                                    err.message
-                                ));
-                            }
-                            let dropped = seated.remove(j - 1);
-                            faulted_pks.insert(dropped.0);
-                            if let Some(fp) = err.fault {
-                                fault_proofs.push(fp);
-                            }
-                            let pinned_pks: Vec<String> =
-                                seated.iter().map(|x| x.0.clone()).collect();
-                            let pinned_bonds: std::collections::HashSet<String> = seated
-                                .iter()
-                                .filter_map(|p| accept_bonds.get(&p.0).cloned())
-                                .collect();
-                            let st_now = crate::seat_rank::replay_responder_standings(&n.history);
-                            let h_now = light
-                                .as_ref()
-                                .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
-                                .unwrap_or_else(|| n.rpc.height());
-                            let funded_sp1 = template
-                                .service_offer
-                                .as_ref()
-                                .and_then(|o| case::funded_sp1_packages(o).ok());
-                            let raw_pool: Vec<_> =
-                                accepts
-                                    .iter()
-                                    .filter(|(who, _, _)| {
-                                        !released_pks.contains(who)
-                                            && !faulted_pks.contains(who)
-                                            && !pinned_pks.contains(who)
-                                            && funded_sp1.as_ref().is_none_or(|funded| {
-                                                accept_packages.get(who).is_some_and(|pkgs| {
-                                                    pkgs.iter().any(|c| funded.contains(c))
-                                                })
-                                            })
-                                    })
-                                    .filter_map(|(who, _, _)| {
-                                        let (ls, clean) = match st_now.get(who) {
-                                            Some((ls, st)) => match st.status_at(h_now) {
-                                                crate::seat_rank::StandingStatus::Suspended
-                                                | crate::seat_rank::StandingStatus::CooldownUntil(
-                                                    _,
-                                                ) => return None,
-                                                _ => (*ls, st.is_clean_at(h_now)),
-                                            },
-                                            None => (0, true),
-                                        };
-                                        let ls = ls.max(
-                                            if test_labor_pk.as_deref() == Some(who.as_str()) {
-                                                5
-                                            } else {
-                                                0
-                                            },
-                                        );
-                                        let (eta, ah, bond_sats) = rank_meta
-                                            .get(who)
-                                            .cloned()
-                                            .unwrap_or_else(|| (0, who.clone(), 0));
-                                        Some(crate::seat_rank::SeatCandidate {
-                                            pubkey: who.clone(),
-                                            labor_score: ls,
-                                            clean_no_show: clean,
-                                            claimed_eta_secs: eta,
-                                            bond_sats,
-                                            accept_hash: ah,
-                                        })
-                                    })
-                                    .collect();
-                            let pool_cands =
-                                case::dedup_bond_candidates(raw_pool, &accept_bonds, &pinned_bonds);
-                            let mut next_cands = pinned_pks.clone();
-                            for rc in &pool_cands {
-                                if !next_cands.contains(&rc.pubkey) {
-                                    next_cands.push(rc.pubkey.clone());
-                                }
-                            }
-                            committed_candidates = next_cands;
-                            let next_pks = if let Some(ref offer) = template.service_offer {
-                                case::select_sp1_replacement_seats(
-                                    offer,
-                                    &pinned_pks,
-                                    &pool_cands,
-                                    &accept_packages,
-                                    template.max_signers as usize,
-                                )
-                                .unwrap_or(pinned_pks)
-                            } else {
-                                case::select_ordinary_replacement_seats(
-                                    &pinned_pks,
-                                    &pool_cands,
-                                    template.max_signers as usize,
-                                )
-                            };
-                            seated = next_pks
-                                .iter()
-                                .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
-                                .collect();
-                            version += 1;
-                            reissue = 0;
-                            answered_omissions.clear();
-                            cosign_session += 1;
-                            if seated.is_empty() {
-                                return n.summary();
-                            }
-                        }
-                        _ => {
-                            n.check("pre-signed set completed", false, &err.message);
+                        version += 1;
+                        reissue = 0;
+                        answered_omissions.clear();
+                        cosign_session += 1;
+                        if seated.is_empty() {
                             return n.summary();
                         }
                     }
+                    _ => {
+                        n.check("pre-signed set completed", false, &err.message);
+                        return n.summary();
+                    }
                 }
             }
-        };
-        if let Some(cl) = light.as_deref() {
-            cl.set_active_case(true);
         }
-        n.check(
-            &format!(
-                "pre-signed set v{} complete and verified across machines",
-                roster.set_version
-            ),
-            set.verify_all(),
-            &format!(
-                "{} payouts + {} refunds, {} signers",
-                set.len(),
-                set.refunds.len(),
-                roster.seats.len() + 1
-            ),
-        );
+    };
+    if let Some(cl) = light.as_deref() {
+        cl.set_active_case(true);
+    }
+    n.check(
+        &format!(
+            "pre-signed set v{} complete and verified across machines",
+            roster.set_version
+        ),
+        set.verify_all(),
+        &format!(
+            "{} payouts + {} refunds, {} signers",
+            set.len(),
+            set.refunds.len(),
+            roster.seats.len() + 1
+        ),
+    );
 
-        // ------------------------------------------------ incident transaction
-        let mut inc = case::incident_tx(&a, &roster);
-        let leaf = &tree.scripts[funding_leaf::ACCEPT];
-        let dd = txbuild::scriptspend_digest(
-            &inc,
-            0,
-            &[txbuild::txout(total, tree.script_pubkey())],
-            leaf,
-        );
-        let t_co = Instant::now();
-        let osig = match pool::cosign(
-            &mut n,
-            &view,
-            &c,
-            &serialize_hex(&inc),
-            0,
-            &dd,
-            cosign_session,
-        ) {
-            Ok((sig, sessions, signers)) => {
-                n.check(
-                    &format!(
-                        "pool co-signed the incident (FROST, {} of {} members)",
-                        signers.len(),
-                        view.members.len()
-                    ),
-                    bitaid_core::oracle::verify_bip340(&view.cosign.xonly(), &dd, &sig),
-                    &format!(
-                        "{sessions} session(s), signers {signers:?}, {:.2} s",
-                        t_co.elapsed().as_secs_f64()
-                    ),
-                );
-                sig.to_vec()
-            }
-            Err(e) => {
-                n.check("pool co-signed the incident transaction", false, &e);
-                return n.summary();
-            }
-        };
-        inc.input[0].witness = Witness::from_slice(&[
-            osig,
-            sign_bip340(&k, &dd).to_vec(),
-            leaf.to_bytes(),
-            tree.control(funding_leaf::ACCEPT).serialize(),
-        ]);
-        // the incident is urgent: its fee is for the next block (bumping child fee on RBF replacements)
-        let r = n
-            .rpc
-            .package_within_bump(&inc, 1, (version as u64).saturating_mul(2_000));
-        n.check(
+    // ------------------------------------------------ incident transaction
+    let mut inc = case::incident_tx(&a, &roster);
+    let leaf = &tree.scripts[funding_leaf::ACCEPT];
+    let dd = txbuild::scriptspend_digest(
+        &inc,
+        0,
+        &[txbuild::txout(total, tree.script_pubkey())],
+        leaf,
+    );
+    let t_co = Instant::now();
+    let osig = match pool::cosign(&mut n, &view, &c, &serialize_hex(&inc), 0, &dd, cosign_session) {
+        Ok((sig, sessions, signers)) => {
+            n.check(
+                &format!(
+                    "pool co-signed the incident (FROST, {} of {} members)",
+                    signers.len(),
+                    view.members.len()
+                ),
+                bitaid_core::oracle::verify_bip340(&view.cosign.xonly(), &dd, &sig),
+                &format!(
+                    "{sessions} session(s), signers {signers:?}, {:.2} s",
+                    t_co.elapsed().as_secs_f64()
+                ),
+            );
+            sig.to_vec()
+        }
+        Err(e) => {
+            n.check("pool co-signed the incident transaction", false, &e);
+            return n.summary();
+        }
+    };
+    inc.input[0].witness = Witness::from_slice(&[
+        osig,
+        sign_bip340(&k, &dd).to_vec(),
+        leaf.to_bytes(),
+        tree.control(funding_leaf::ACCEPT).serialize(),
+    ]);
+    // the incident is urgent: its fee is for the next block (bumping child fee on RBF replacements)
+    let r = n.rpc.package_within_bump(&inc, 1, (version as u64).saturating_mul(2_000));
+    n.check(
         "incident transaction: scoped key + oracle co-signature, zero fee, accepted as a package",
         r.is_ok(),
         &r.as_ref().err().cloned().unwrap_or_default(),
     );
-        if flag("--mine") && !(flag("--hold-incident") && version == 0) {
-            n.rpc.mine(1).ok();
-        }
-        n.send_case(
-            &c,
-            &[],
-            Msg::Incident {
-                case_id: c.clone(),
-                txid: inc.compute_txid().to_string(),
-            },
-            false,
-        );
-        n.log(&format!(
-            "time from alert to a funded, fully pre-signed incident: {:.2} s",
-            alert_t.elapsed().as_secs_f64()
-        ));
-        cosign_session += 1;
+    if flag("--mine") && !(flag("--hold-incident") && version == 0) {
+        n.rpc.mine(1).ok();
+    }
+    n.send_case(
+        &c,
+        &[],
+        Msg::Incident {
+            case_id: c.clone(),
+            txid: inc.compute_txid().to_string(),
+        },
+        false,
+    );
+    n.log(&format!(
+        "time from alert to a funded, fully pre-signed incident: {:.2} s",
+        alert_t.elapsed().as_secs_f64()
+    ));
+    cosign_session += 1;
 
-        // Pre-confirmation batched roster replacement (§5.2, PR #48):
-        // While the incident tx is still unconfirmed (confirmations == 0) and version < 3, act on
-        // Msg::Release from seated responders and late Msg::Accept when seats are open/reopened.
-        // Once confirmed (confirmations >= 1), pot outputs are n-of-n MuSig2 and cannot be replaced.
-        let confirmed_now = light
+    // Pre-confirmation batched roster replacement (§5.2, PR #48):
+    // While the incident tx is still unconfirmed (confirmations == 0) and version < 3, act on
+    // Msg::Release from seated responders and late Msg::Accept when seats are open/reopened.
+    // Once confirmed (confirmations >= 1), pot outputs are n-of-n MuSig2 and cannot be replaced.
+    let confirmed_now = light
+        .as_ref()
+        .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &roster.incident_txid))
+        .is_some()
+        || n.rpc.confirmations(&roster.incident_txid) >= 1;
+    if confirmed_now || version >= 3 {
+        break (set, roster);
+    }
+    let mut changed = false;
+    let preconf_wait_secs = num("--preconf-wait-secs", 1u64);
+    let preconf_batch_secs = num("--preconf-batch-secs", 15u64);
+    let mut batch_end = Instant::now() + Duration::from_secs(preconf_wait_secs);
+    while Instant::now() < batch_end {
+        let confirmed_during = light
             .as_ref()
-            .and_then(|cl| {
-                crate::light_client::ChainSource::tx_height(cl.as_ref(), &roster.incident_txid)
-            })
+            .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &roster.incident_txid))
             .is_some()
             || n.rpc.confirmations(&roster.incident_txid) >= 1;
-        if confirmed_now || version >= 3 {
-            break (set, roster);
+        if confirmed_during {
+            changed = false;
+            break;
         }
-        let mut changed = false;
-        let preconf_wait_secs = num("--preconf-wait-secs", 1u64);
-        let preconf_batch_secs = num("--preconf-batch-secs", 15u64);
-        let mut batch_end = Instant::now() + Duration::from_secs(preconf_wait_secs);
-        while Instant::now() < batch_end {
-            let confirmed_during = light
-                .as_ref()
-                .and_then(|cl| {
-                    crate::light_client::ChainSource::tx_height(cl.as_ref(), &roster.incident_txid)
-                })
-                .is_some()
-                || n.rpc.confirmations(&roster.incident_txid) >= 1;
-            if confirmed_during {
-                changed = false;
-                break;
-            }
-            let left = batch_end
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(500));
-            let got = n.wait(left, |env, ev| match &env.msg {
-                Msg::Release {
-                    case_id, reason, ..
-                } if *case_id == c => Some(CallerJoinMsg::Release {
+        let left = batch_end
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(500));
+        let got = n.wait(left, |env, ev| match &env.msg {
+            Msg::Release { case_id, reason, .. } if *case_id == c => {
+                Some(CallerJoinMsg::Release {
                     who: env.sender.clone(),
                     reason: reason.clone(),
                     proof: ev.content.clone(),
-                }),
-                Msg::Accept {
-                    case_id,
-                    musig_key,
-                    bond,
-                    bond_scoped,
-                    bond_cold,
-                    bond_fallback,
-                    bond_scoped_keys,
-                    bond_scoped_threshold,
-                    payout_spk,
-                    claimed_eta_secs,
-                    lat: acc_lat,
-                    lon: acc_lon,
-                    offered_packages,
-                    ..
-                } if *case_id == c => Some(CallerJoinMsg::Accept {
-                    env: env.clone(),
-                    who: env.sender.clone(),
-                    mk: musig_key.clone(),
-                    bond: bond.clone(),
-                    bs: bond_scoped.clone(),
-                    bsk: bond_scoped_keys.clone(),
-                    bst: *bond_scoped_threshold,
-                    bc: bond_cold.clone(),
-                    bf: *bond_fallback,
-                    spk: payout_spk.clone(),
-                    eta_secs: *claimed_eta_secs,
-                    accept_hash: ev.id.clone(),
-                    acc_lat: *acc_lat,
-                    acc_lon: *acc_lon,
-                    offered_packages: offered_packages.clone(),
-                }),
-                _ => None,
-            });
-            match got {
-                Some(CallerJoinMsg::Release { who, reason, proof }) => {
-                    released_proofs.entry(who.clone()).or_insert(proof);
-                    if released_pks.insert(who.clone()) {
-                        n.log(&format!(
-                            "pre-confirmation RELEASE from {} ({reason})",
-                            crate::pre(&who, 8)
-                        ));
-                        if roster.seats.contains(&who) {
+                })
+            }
+            Msg::Accept {
+                case_id,
+                musig_key,
+                bond,
+                bond_scoped,
+                bond_cold,
+                bond_fallback,
+                bond_scoped_keys,
+                bond_scoped_threshold,
+                payout_spk,
+                claimed_eta_secs,
+                lat: acc_lat,
+                lon: acc_lon,
+                offered_packages,
+                ..
+            } if *case_id == c => Some(CallerJoinMsg::Accept {
+                env: env.clone(),
+                who: env.sender.clone(),
+                mk: musig_key.clone(),
+                bond: bond.clone(),
+                bs: bond_scoped.clone(),
+                bsk: bond_scoped_keys.clone(),
+                bst: *bond_scoped_threshold,
+                bc: bond_cold.clone(),
+                bf: *bond_fallback,
+                spk: payout_spk.clone(),
+                eta_secs: *claimed_eta_secs,
+                accept_hash: ev.id.clone(),
+                acc_lat: *acc_lat,
+                acc_lon: *acc_lon,
+                offered_packages: offered_packages.clone(),
+            }),
+            _ => None,
+        });
+        match got {
+            Some(CallerJoinMsg::Release { who, reason, proof }) => {
+                released_proofs.entry(who.clone()).or_insert(proof);
+                if released_pks.insert(who.clone()) {
+                    n.log(&format!(
+                        "pre-confirmation RELEASE from {} ({reason})",
+                        crate::pre(&who, 8)
+                    ));
+                    if roster.seats.contains(&who) {
+                        if !changed {
+                            batch_end = Instant::now() + Duration::from_secs(preconf_batch_secs);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            Some(CallerJoinMsg::Accept {
+                env,
+                who,
+                mk,
+                bond,
+                bs,
+                bsk,
+                bst,
+                bc,
+                bf,
+                spk,
+                eta_secs,
+                accept_hash,
+                offered_packages,
+                ..
+            }) => {
+                let tip_h = n.tip();
+                if !released_pks.contains(&who)
+                    && !accepts.iter().any(|x| x.0 == who)
+                    && !accept_bonds.values().any(|b| b == &bond)
+                    && crate::twofa::verify_envelope(&n.history, &env, tip_h).is_ok()
+                    && bitcoin::ScriptBuf::from_hex(&spk).is_ok()
+                    && verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf)
+                {
+                    if let Some(p) = point_from(&mk) {
+                        let bond_sats = OutPoint::from_str(&bond)
+                            .ok()
+                            .and_then(|op| n.rpc.output(&op))
+                            .map(|(v, _)| v)
+                            .unwrap_or(0);
+                        rank_meta.insert(who.clone(), (eta_secs, accept_hash, bond_sats));
+                        accept_bonds.insert(who.clone(), bond.clone());
+                        accept_packages.insert(who.clone(), offered_packages);
+                        if sealed_bonds.insert(bond.clone()) {
+                            if let Some(to) = wire::xonly(&who) {
+                                let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
+                                let sealed = hex::encode(wire::seal(&n.keys, &to, format!("{c}/place").as_bytes(), pt.as_bytes()));
+                                n.send_case(&c, std::slice::from_ref(&who), Msg::Place { case_id: c.clone(), sealed }, false);
+                            }
+                        }
+                        if let Some(to) = wire::xonly(&who) {
+                            let sealed_ck = hex::encode(wire::seal(
+                                &n.keys,
+                                &to,
+                                format!("{c}/coord").as_bytes(),
+                                &coord_key,
+                            ));
+                            n.send_case(
+                                &c,
+                                std::slice::from_ref(&who),
+                                Msg::CoordKey {
+                                    case_id: c.clone(),
+                                    sealed: sealed_ck,
+                                },
+                                false,
+                            );
+                        }
+                        for (uk, ub) in &pending_updates {
+                            send_update_to(&mut n, &who, uk, ub);
+                        }
+                        accepts.push((who, p, spk));
+                        if seated.len() < max {
                             if !changed {
-                                batch_end =
-                                    Instant::now() + Duration::from_secs(preconf_batch_secs);
+                                batch_end = Instant::now() + Duration::from_secs(preconf_batch_secs);
                             }
                             changed = true;
                         }
                     }
                 }
-                Some(CallerJoinMsg::Accept {
-                    env,
-                    who,
-                    mk,
-                    bond,
-                    bs,
-                    bsk,
-                    bst,
-                    bc,
-                    bf,
-                    spk,
-                    eta_secs,
-                    accept_hash,
-                    offered_packages,
-                    ..
-                }) => {
-                    let tip_h = n.tip();
-                    if !released_pks.contains(&who)
-                        && !accepts.iter().any(|x| x.0 == who)
-                        && !accept_bonds.values().any(|b| b == &bond)
-                        && crate::twofa::verify_envelope(&n.history, &env, tip_h).is_ok()
-                        && bitcoin::ScriptBuf::from_hex(&spk).is_ok()
-                        && verify_bond(&n, &bond, &bs, &bsk, bst, &bc, bf)
-                    {
-                        if let Some(p) = point_from(&mk) {
-                            let bond_sats = OutPoint::from_str(&bond)
-                                .ok()
-                                .and_then(|op| n.rpc.output(&op))
-                                .map(|(v, _)| v)
-                                .unwrap_or(0);
-                            rank_meta.insert(who.clone(), (eta_secs, accept_hash, bond_sats));
-                            accept_bonds.insert(who.clone(), bond.clone());
-                            accept_packages.insert(who.clone(), offered_packages);
-                            if sealed_bonds.insert(bond.clone()) {
-                                if let Some(to) = wire::xonly(&who) {
-                                    let pt = serde_json::json!({"lat": format!("{lat:.6}"), "lon": format!("{lon:.6}"), "salt": salt}).to_string();
-                                    let sealed = hex::encode(wire::seal(
-                                        &n.keys,
-                                        &to,
-                                        format!("{c}/place").as_bytes(),
-                                        pt.as_bytes(),
-                                    ));
-                                    n.send_case(
-                                        &c,
-                                        std::slice::from_ref(&who),
-                                        Msg::Place {
-                                            case_id: c.clone(),
-                                            sealed,
-                                        },
-                                        false,
-                                    );
-                                }
-                            }
-                            if let Some(to) = wire::xonly(&who) {
-                                let sealed_ck = hex::encode(wire::seal(
-                                    &n.keys,
-                                    &to,
-                                    format!("{c}/coord").as_bytes(),
-                                    &coord_key,
-                                ));
-                                n.send_case(
-                                    &c,
-                                    std::slice::from_ref(&who),
-                                    Msg::CoordKey {
-                                        case_id: c.clone(),
-                                        sealed: sealed_ck,
-                                    },
-                                    false,
-                                );
-                            }
-                            for (uk, ub) in &pending_updates {
-                                send_update_to(&mut n, &who, uk, ub);
-                            }
-                            accepts.push((who, p, spk));
-                            if seated.len() < max {
-                                if !changed {
-                                    batch_end =
-                                        Instant::now() + Duration::from_secs(preconf_batch_secs);
-                                }
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
-        if !changed {
-            if flag("--mine") && flag("--hold-incident") {
-                n.rpc.mine(1).ok();
-            }
-            break (set, roster);
+    }
+    if !changed {
+        if flag("--mine") && flag("--hold-incident") {
+            n.rpc.mine(1).ok();
         }
-        // Pin all non-released currently seated responders (honoring the pool's anti-swap invariant)
-        // and fill open/reopened seats from standby/late accepts via rank_seats.
-        let mut pinned: Vec<_> = seated
+        break (set, roster);
+    }
+    // Pin all non-released currently seated responders (honoring the pool's anti-swap invariant)
+    // and fill open/reopened seats from standby/late accepts via rank_seats.
+    let mut pinned: Vec<_> = seated
+        .iter()
+        .filter(|x| !released_pks.contains(&x.0) && !faulted_pks.contains(&x.0))
+        .cloned()
+        .collect();
+    let open_slots = max.saturating_sub(pinned.len());
+    if open_slots > 0 {
+        let standings_now = crate::seat_rank::replay_responder_standings(&n.history);
+        let h_now = light
+            .as_ref()
+            .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
+            .unwrap_or_else(|| n.rpc.height());
+        let funded_sp1: Option<Vec<bitaid_core::packages::PackageCode>> = template
+            .service_offer
+            .as_ref()
+            .and_then(|o| case::funded_sp1_packages(o).ok());
+        let pool_cands: Vec<crate::seat_rank::SeatCandidate> = accepts
             .iter()
-            .filter(|x| !released_pks.contains(&x.0) && !faulted_pks.contains(&x.0))
-            .cloned()
-            .collect();
-        let open_slots = max.saturating_sub(pinned.len());
-        if open_slots > 0 {
-            let standings_now = crate::seat_rank::replay_responder_standings(&n.history);
-            let h_now = light
-                .as_ref()
-                .map(|cl| crate::light_client::ChainSource::height(cl.as_ref()))
-                .unwrap_or_else(|| n.rpc.height());
-            let funded_sp1: Option<Vec<bitaid_core::packages::PackageCode>> = template
-                .service_offer
-                .as_ref()
-                .and_then(|o| case::funded_sp1_packages(o).ok());
-            let pool_cands: Vec<crate::seat_rank::SeatCandidate> = accepts
-                .iter()
-                .filter(|(who, _, _)| {
-                    !released_pks.contains(who)
-                        && !faulted_pks.contains(who)
-                        && !pinned.iter().any(|p| p.0 == *who)
-                        && funded_sp1.as_ref().is_none_or(|funded| {
-                            accept_packages
-                                .get(who)
-                                .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
-                        })
-                })
-                .filter_map(|(who, _, _)| {
-                    let (ls, clean) = match standings_now.get(who) {
-                        Some((ls, st)) => match st.status_at(h_now) {
-                            crate::seat_rank::StandingStatus::Suspended
-                            | crate::seat_rank::StandingStatus::CooldownUntil(_) => return None,
-                            _ => (*ls, st.is_clean_at(h_now)),
-                        },
-                        None => (0, true),
-                    };
-                    let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) {
-                        5
-                    } else {
-                        0
-                    });
-                    let (eta, ah, bond_sats) = rank_meta
-                        .get(who)
-                        .cloned()
-                        .unwrap_or_else(|| (0, who.clone(), 0));
-                    Some(crate::seat_rank::SeatCandidate {
-                        pubkey: who.clone(),
-                        labor_score: ls,
-                        clean_no_show: clean,
-                        claimed_eta_secs: eta,
-                        bond_sats,
-                        accept_hash: ah,
+            .filter(|(who, _, _)| {
+                !released_pks.contains(who)
+                    && !faulted_pks.contains(who)
+                    && !pinned.iter().any(|p| p.0 == *who)
+                    && funded_sp1.as_ref().is_none_or(|funded| {
+                        accept_packages
+                            .get(who)
+                            .is_some_and(|pkgs| pkgs.iter().any(|c| funded.contains(c)))
                     })
+            })
+            .filter_map(|(who, _, _)| {
+                let (ls, clean) = match standings_now.get(who) {
+                    Some((ls, st)) => match st.status_at(h_now) {
+                        crate::seat_rank::StandingStatus::Suspended
+                        | crate::seat_rank::StandingStatus::CooldownUntil(_) => return None,
+                        _ => (*ls, st.is_clean_at(h_now)),
+                    },
+                    None => (0, true),
+                };
+                let ls = ls.max(if test_labor_pk.as_deref() == Some(who.as_str()) { 5 } else { 0 });
+                let (eta, ah, bond_sats) = rank_meta
+                    .get(who)
+                    .cloned()
+                    .unwrap_or_else(|| (0, who.clone(), 0));
+                Some(crate::seat_rank::SeatCandidate {
+                    pubkey: who.clone(),
+                    labor_score: ls,
+                    clean_no_show: clean,
+                    claimed_eta_secs: eta,
+                    bond_sats,
+                    accept_hash: ah,
                 })
-                .collect();
-            let pinned_bonds: std::collections::HashSet<String> = pinned
-                .iter()
-                .filter_map(|p| accept_bonds.get(&p.0).cloned())
-                .collect();
-            let pool_cands = case::dedup_bond_candidates(pool_cands, &accept_bonds, &pinned_bonds);
-            let mut next_cands: Vec<String> = pinned.iter().map(|p| p.0.clone()).collect();
-            for rc in &pool_cands {
-                if !next_cands.contains(&rc.pubkey) {
-                    next_cands.push(rc.pubkey.clone());
-                }
+            })
+            .collect();
+        let pinned_bonds: std::collections::HashSet<String> = pinned
+            .iter()
+            .filter_map(|p| accept_bonds.get(&p.0).cloned())
+            .collect();
+        let pool_cands = case::dedup_bond_candidates(pool_cands, &accept_bonds, &pinned_bonds);
+        let mut next_cands: Vec<String> = pinned.iter().map(|p| p.0.clone()).collect();
+        for rc in &pool_cands {
+            if !next_cands.contains(&rc.pubkey) {
+                next_cands.push(rc.pubkey.clone());
             }
-            committed_candidates = next_cands;
-            let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
-            if let Some(ref offer) = template.service_offer {
-                if let Ok(next_pks) = case::select_sp1_replacement_seats(
-                    offer,
-                    &pinned_pks,
-                    &pool_cands,
-                    &accept_packages,
-                    max,
-                ) {
-                    pinned = next_pks
-                        .iter()
-                        .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
-                        .collect();
-                }
-            } else {
-                let next_pks =
-                    case::select_ordinary_replacement_seats(&pinned_pks, &pool_cands, max);
+        }
+        committed_candidates = next_cands;
+        let pinned_pks: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+        if let Some(ref offer) = template.service_offer {
+            if let Ok(next_pks) = case::select_sp1_replacement_seats(
+                offer,
+                &pinned_pks,
+                &pool_cands,
+                &accept_packages,
+                max,
+            ) {
                 pinned = next_pks
                     .iter()
                     .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
                     .collect();
             }
+        } else {
+            let next_pks = case::select_ordinary_replacement_seats(&pinned_pks, &pool_cands, max);
+            pinned = next_pks
+                .iter()
+                .filter_map(|pk| accepts.iter().find(|a| &a.0 == pk).cloned())
+                .collect();
         }
-        let new_seats: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
-        if pinned.is_empty() || new_seats == roster.seats {
-            break (set, roster);
-        }
-        seated = pinned;
-        version += 1;
-        reissue = 0;
-        answered_omissions.clear();
-        n.log(&format!(
+    }
+    let new_seats: Vec<String> = pinned.iter().map(|x| x.0.clone()).collect();
+    if pinned.is_empty() || new_seats == roster.seats {
+        break (set, roster);
+    }
+    seated = pinned;
+    version += 1;
+    reissue = 0;
+    answered_omissions.clear();
+    n.log(&format!(
         "pre-confirmation roster replacement v{version}: {} seat(s) (re-signing & replacing unconfirmed incident tx)",
         seated.len()
     ));
@@ -14751,8 +13416,9 @@ fn caller(mut n: Node) -> i32 {
     n.pump_active_channel();
 
     // ------------------------------------------------ evidence, then wait for settlement
-    let cancel_reason = cancelled_early
-        .or_else(|| flag("--cancel-after-seat").then(|| "test cancel after seat".to_string()));
+    let cancel_reason = cancelled_early.or_else(|| {
+        flag("--cancel-after-seat").then(|| "test cancel after seat".to_string())
+    });
     let was_cancelled = cancel_reason.is_some();
     if let Some(reason) = cancel_reason {
         let h = light
@@ -14769,9 +13435,7 @@ fn caller(mut n: Node) -> i32 {
             },
             false,
         );
-        n.log(&format!(
-            "CANCEL sent after seating ({reason}) at height {h}"
-        ));
+        n.log(&format!("CANCEL sent after seating ({reason}) at height {h}"));
     }
     // In non-app mode (automated regtest), upload simulated footage before settlement.
     // In interactive app mode (--ask-alert), keep `n.evidence_streamers` alive throughout the
@@ -14792,8 +13456,8 @@ fn caller(mut n: Node) -> i32 {
         }
         let ok = if let Some(cl) = light.as_deref() {
             use crate::light_client::ChainSource;
-            let deadline =
-                Instant::now() + Duration::from_secs((cl.median_block_spacing_secs() * 3).max(60));
+            let deadline = Instant::now()
+                + Duration::from_secs((cl.median_block_spacing_secs() * 3).max(60));
             while Instant::now() < deadline && cl.tx_height(&coop_txid).is_none() {
                 let now_ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -14905,24 +13569,18 @@ fn caller(mut n: Node) -> i32 {
         want.extend(
             set.payouts
                 .iter()
-                .filter(|x| {
-                    paid.iter()
-                        .any(|(p, l)| *p == x.ending.pot && *l == x.ending.label)
-                })
+                .filter(|x| paid.iter().any(|(p, l)| *p == x.ending.pot && *l == x.ending.label))
                 .map(|x| x.tx.compute_txid()),
         );
         want.extend(protected_children.iter().map(|(_, txid)| *txid));
         // Wait up to three block intervals (at least 60 s) for the payouts to confirm: four 2 s tries
         // ended the check before the next block whenever a payout was broadcast late (2026-12-05 test:
         // the bounty went out 11 s before the check, with 20 s blocks, and was confirmed a block later).
-        let deadline =
-            Instant::now() + Duration::from_secs((cl.median_block_spacing_secs() * 3).max(60));
+        let deadline = Instant::now()
+            + Duration::from_secs((cl.median_block_spacing_secs() * 3).max(60));
         while Instant::now() < deadline {
-            let missing: Vec<String> = want
-                .iter()
-                .filter(|t| cl.tx_height(t).is_none())
-                .map(|t| t.to_string())
-                .collect();
+            let missing: Vec<String> =
+                want.iter().filter(|t| cl.tx_height(t).is_none()).map(|t| t.to_string()).collect();
             if missing.is_empty() {
                 break;
             }
@@ -14994,10 +13652,7 @@ fn caller(mut n: Node) -> i32 {
     );
     for (p, child_ok, child_txid) in child_checks {
         n.check(
-            &format!(
-                "{}: protected distribution child confirmed on chain",
-                p.name()
-            ),
+            &format!("{}: protected distribution child confirmed on chain", p.name()),
             child_ok,
             &child_txid,
         );
@@ -15036,305 +13691,259 @@ fn responder(mut n: Node) -> i32 {
             .is_some_and(|v| !v.trim().is_empty())
         || (crate::events::attached()
             && !flag("--fund-bond-from-rpc")
-            && crate::config::var("BITAID_FUND_BOND_FROM_RPC")
-                .ok()
-                .as_deref()
-                != Some("1"));
+            && crate::config::var("BITAID_FUND_BOND_FROM_RPC").ok().as_deref() != Some("1"));
 
-    let (bond_scoped, bond_cold_xo, bf, bond, bond_scoped_keys, bond_scoped_threshold) =
-        if external_bond_mode {
-            let who = name_of(&n);
-            let secret_name = format!("bond_{who}");
-            let home_dir = crate::config::var("HOME")
-                .ok()
-                .map(|h| std::path::PathBuf::from(h).join(".bitaid-home"))
-                .unwrap_or_else(std::env::temp_dir);
-            let fallback_path = home_dir
-                .join(format!("bond_{who}.json"))
-                .to_string_lossy()
-                .to_string();
+    let (bond_scoped, bond_cold_xo, bf, bond, bond_scoped_keys, bond_scoped_threshold) = if external_bond_mode {
+        let who = name_of(&n);
+        let secret_name = format!("bond_{who}");
+        let home_dir = crate::config::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join(".bitaid-home"))
+            .unwrap_or_else(std::env::temp_dir);
+        let fallback_path = home_dir.join(format!("bond_{who}.json")).to_string_lossy().to_string();
 
-            let desc = match crate::external_bond::ExternalBondDescriptor::load(
-                &secret_name,
-                &fallback_path,
-            ) {
-                Ok(Some(d)) => d,
-                Ok(None) => {
-                    let sc = random_scalar();
-                    let sc_xo = xo(&sc);
-                    // The cold key must be the user's own wallet key (their fallback and withdrawal path).
-                    let cold_arg = arg("--bond-cold-key")
-                        .or_else(|| crate::config::var("BITAID_BOND_COLD_KEY").ok());
-                    let cold_hex = match cold_arg {
-                        Some(ck) => match wire::xonly(ck.trim()) {
-                            Some(x) => x.to_string(),
-                            None => {
-                                n.check(
-                                    "bond descriptor",
-                                    false,
-                                    "invalid --bond-cold-key (expected 64-hex x-only pubkey)",
-                                );
-                                return n.summary();
-                            }
-                        },
-                        None if n.rpc.network() == bitcoin::Network::Bitcoin => {
-                            n.check(
+        let desc = match crate::external_bond::ExternalBondDescriptor::load(&secret_name, &fallback_path) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                let sc = random_scalar();
+                let sc_xo = xo(&sc);
+                // The cold key must be the user's own wallet key (their fallback and withdrawal path).
+                let cold_arg = arg("--bond-cold-key").or_else(|| crate::config::var("BITAID_BOND_COLD_KEY").ok());
+                let cold_hex = match cold_arg {
+                    Some(ck) => match wire::xonly(ck.trim()) {
+                        Some(x) => x.to_string(),
+                        None => {
+                            n.check("bond descriptor", false, "invalid --bond-cold-key (expected 64-hex x-only pubkey)");
+                            return n.summary();
+                        }
+                    },
+                    None if n.rpc.network() == bitcoin::Network::Bitcoin => {
+                        n.check(
                             "bond descriptor",
                             false,
                             "no cold key: set --bond-cold-key to a key from your own wallet (refused on mainnet)",
                         );
+                        return n.summary();
+                    }
+                    None => {
+                        // Test chains only: a stand-in cold key, kept with the scoped key in the
+                        // reclaim ledger so `--role reclaim` can still take the bond back.
+                        let cold_sc = random_scalar();
+                        keep_keys("bond", &who, &sc, &cold_sc, &okey, tip_now + fallback_blocks());
+                        n.log("bond: no --bond-cold-key; test-chain stand-in cold key kept for reclaim");
+                        xo(&cold_sc).to_string()
+                    }
+                };
+                let home_arg = arg("--bond-home-key")
+                    .or_else(|| crate::config::var("BITAID_BOND_HOME_KEY").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let (scoped_keys, scoped_threshold) = match home_arg {
+                    Some(hk) => {
+                        let Some(home_xo) = wire::xonly(&hk) else {
+                            n.check("bond descriptor", false, "invalid --bond-home-key (expected 64-hex x-only pubkey)");
+                            return n.summary();
+                        };
+                        if home_xo == sc_xo {
+                            n.check("bond descriptor", false, "--bond-home-key must differ from phone bond scoped key");
                             return n.summary();
                         }
-                        None => {
-                            // Test chains only: a stand-in cold key, kept with the scoped key in the
-                            // reclaim ledger so `--role reclaim` can still take the bond back.
-                            let cold_sc = random_scalar();
-                            keep_keys(
-                                "bond",
-                                &who,
-                                &sc,
-                                &cold_sc,
-                                &okey,
-                                tip_now + fallback_blocks(),
-                            );
-                            n.log("bond: no --bond-cold-key; test-chain stand-in cold key kept for reclaim");
-                            xo(&cold_sc).to_string()
-                        }
-                    };
-                    let home_arg = arg("--bond-home-key")
-                        .or_else(|| crate::config::var("BITAID_BOND_HOME_KEY").ok())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let (scoped_keys, scoped_threshold) = match home_arg {
-                        Some(hk) => {
-                            let Some(home_xo) = wire::xonly(&hk) else {
-                                n.check(
-                                    "bond descriptor",
-                                    false,
-                                    "invalid --bond-home-key (expected 64-hex x-only pubkey)",
-                                );
-                                return n.summary();
-                            };
-                            if home_xo == sc_xo {
-                                n.check(
-                                    "bond descriptor",
-                                    false,
-                                    "--bond-home-key must differ from phone bond scoped key",
-                                );
-                                return n.summary();
-                            }
-                            (vec![sc_xo.to_string(), home_xo.to_string()], 2)
-                        }
-                        None => (vec![sc_xo.to_string()], 1),
-                    };
-                    let raw_cold_origin = arg("--bond-cold-origin")
-                        .or_else(|| crate::config::var("BITAID_BOND_COLD_ORIGIN").ok())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let cold_origin = match raw_cold_origin {
-                        Some(orig) => {
-                            if let Err(e) = crate::withdraw::parse_key_origin(&orig) {
-                                n.check(
-                                    "bond descriptor",
-                                    false,
-                                    &format!("invalid --bond-cold-origin: {e}"),
-                                );
-                                return n.summary();
-                            }
-                            let inner = orig
-                                .strip_prefix('[')
-                                .and_then(|x| x.strip_suffix(']'))
-                                .unwrap_or(&orig)
-                                .trim();
-                            Some(format!("[{inner}]"))
-                        }
-                        None => None,
-                    };
-                    let created = crate::external_bond::ExternalBondDescriptor {
-                        scoped_keys,
-                        scoped_threshold,
-                        cold_key: cold_hex,
-                        oracle_key: wire::xonly(&okey)
-                            .map(|x| x.to_string())
-                            .unwrap_or_else(|| okey.clone()),
-                        fallback_height: tip_now + fallback_blocks(),
-                        sats: amt("--bond", RESPONDER_BOND),
-                        scoped_secret_hex: Some(hex::encode(sc.serialize())),
-                        cold_origin,
-                    };
-                    if let Err(e) = created.save(&secret_name, &fallback_path) {
-                        n.check("bond descriptor", false, &format!("save failed: {e}"));
-                        return n.summary();
+                        (vec![sc_xo.to_string(), home_xo.to_string()], 2)
                     }
-                    created
-                }
-                Err(e) => {
-                    n.check("bond descriptor", false, &e);
+                    None => (vec![sc_xo.to_string()], 1),
+                };
+                let raw_cold_origin = arg("--bond-cold-origin")
+                    .or_else(|| crate::config::var("BITAID_BOND_COLD_ORIGIN").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let cold_origin = match raw_cold_origin {
+                    Some(orig) => {
+                        if let Err(e) = crate::withdraw::parse_key_origin(&orig) {
+                            n.check(
+                                "bond descriptor",
+                                false,
+                                &format!("invalid --bond-cold-origin: {e}"),
+                            );
+                            return n.summary();
+                        }
+                        let inner = orig
+                            .strip_prefix('[')
+                            .and_then(|x| x.strip_suffix(']'))
+                            .unwrap_or(&orig)
+                            .trim();
+                        Some(format!("[{inner}]"))
+                    }
+                    None => None,
+                };
+                let created = crate::external_bond::ExternalBondDescriptor {
+                    scoped_keys,
+                    scoped_threshold,
+                    cold_key: cold_hex,
+                    oracle_key: wire::xonly(&okey).map(|x| x.to_string()).unwrap_or_else(|| okey.clone()),
+                    fallback_height: tip_now + fallback_blocks(),
+                    sats: amt("--bond", RESPONDER_BOND),
+                    scoped_secret_hex: Some(hex::encode(sc.serialize())),
+                    cold_origin,
+                };
+                if let Err(e) = created.save(&secret_name, &fallback_path) {
+                    n.check("bond descriptor", false, &format!("save failed: {e}"));
                     return n.summary();
                 }
-            };
-
-            let bond_scoped = match desc.scoped_secret_hex.as_deref().and_then(scalar_from) {
-                Some(s) => s,
-                None => {
-                    n.check(
-                        "bond descriptor",
-                        false,
-                        "missing scoped_secret_hex in persisted bond descriptor",
-                    );
-                    return n.summary();
-                }
-            };
-            let bond_cold_xo = match wire::xonly(&desc.cold_key) {
-                Some(x) => x,
-                None => {
-                    n.check(
-                        "bond descriptor",
-                        false,
-                        "invalid cold_key in persisted bond descriptor",
-                    );
-                    return n.summary();
-                }
-            };
-            let bf = desc.fallback_height;
-            let net = n.rpc.network();
-            let bond_addr = match desc.address(net) {
-                Ok(a) => a.to_string(),
-                Err(e) => {
-                    n.check("bond descriptor", false, &e);
-                    return n.summary();
-                }
-            };
-            let fb_desc = desc.public_fallback_descriptor();
-            // Publish public watch-only contract metadata (never scoped_secret_hex) for Home Node dashboard
-            if let Ok(home_env) = crate::config::var("HOME") {
-                let hd = std::path::PathBuf::from(home_env).join(".bitaid-home");
-                if hd.is_dir() {
-                    let pub_meta = serde_json::json!({
-                        "address": bond_addr,
-                        "p_cold": desc.cold_key,
-                        "cold_origin": desc.cold_origin,
-                        "scoped_keys": desc.scoped_keys,
-                        "scoped_threshold": desc.scoped_threshold,
-                        "p_oracle": desc.oracle_key,
-                        "fallback_height": bf,
-                        "fallback_descriptor": fb_desc,
-                        "sats": desc.sats,
-                    });
-                    let _ = std::fs::write(hd.join("bond_external.json"), pub_meta.to_string());
-                }
+                created
             }
+            Err(e) => {
+                n.check("bond descriptor", false, &e);
+                return n.summary();
+            }
+        };
 
-            let explicit_op: Option<OutPoint> = arg("--bond-outpoint").and_then(|s| s.parse().ok());
-            let mut emitted_wait = false;
-            let wait_started = Instant::now();
-            let op = loop {
+        let bond_scoped = match desc.scoped_secret_hex.as_deref().and_then(scalar_from) {
+            Some(s) => s,
+            None => {
+                n.check("bond descriptor", false, "missing scoped_secret_hex in persisted bond descriptor");
+                return n.summary();
+            }
+        };
+        let bond_cold_xo = match wire::xonly(&desc.cold_key) {
+            Some(x) => x,
+            None => {
+                n.check("bond descriptor", false, "invalid cold_key in persisted bond descriptor");
+                return n.summary();
+            }
+        };
+        let bf = desc.fallback_height;
+        let net = n.rpc.network();
+        let bond_addr = match desc.address(net) {
+            Ok(a) => a.to_string(),
+            Err(e) => {
+                n.check("bond descriptor", false, &e);
+                return n.summary();
+            }
+        };
+        let fb_desc = desc.public_fallback_descriptor();
+        // Publish public watch-only contract metadata (never scoped_secret_hex) for Home Node dashboard
+        if let Ok(home_env) = crate::config::var("HOME") {
+            let hd = std::path::PathBuf::from(home_env).join(".bitaid-home");
+            if hd.is_dir() {
+                let pub_meta = serde_json::json!({
+                    "address": bond_addr,
+                    "p_cold": desc.cold_key,
+                    "cold_origin": desc.cold_origin,
+                    "scoped_keys": desc.scoped_keys,
+                    "scoped_threshold": desc.scoped_threshold,
+                    "p_oracle": desc.oracle_key,
+                    "fallback_height": bf,
+                    "fallback_descriptor": fb_desc,
+                    "sats": desc.sats,
+                });
+                let _ = std::fs::write(hd.join("bond_external.json"), pub_meta.to_string());
+            }
+        }
+
+        let explicit_op: Option<OutPoint> = arg("--bond-outpoint").and_then(|s| s.parse().ok());
+        let mut emitted_wait = false;
+        let wait_started = Instant::now();
+        let op = loop {
+            if crate::commands::pending(|c| matches!(c, crate::commands::Command::OffDuty)) {
+                n.log("OffDuty requested while awaiting external bond funding");
+                return 0;
+            }
+            let found = if let Some(ref ex_op) = explicit_op {
+                let res = match light.as_ref() {
+                    Some(cl) => desc.verify_outpoint_light(cl.as_ref(), ex_op),
+                    None => desc.verify_outpoint(&n.rpc, ex_op),
+                };
+                res.ok().map(|_| *ex_op)
+            } else {
+                n.rpc.find_utxo_by_address(&bond_addr, desc.sats).ok().flatten().map(|(op, _)| op)
+            };
+            if let Some(op) = found {
+                break op;
+            }
+            if !emitted_wait {
+                emitted_wait = true;
+                n.log(&format!("awaiting external Taproot bond funding at {bond_addr} ({} sats, fallback #{bf})", desc.sats));
+                crate::events::emit(crate::events::Event::BondNeedsFunding {
+                    node: n.name.clone(),
+                    address: bond_addr.clone(),
+                    sats: desc.sats,
+                    fallback_height: bf,
+                    fallback_descriptor: fb_desc.clone(),
+                });
+            }
+            // Poll every 3 s for the first minute (fast regtest UX), then back off to 30 s so
+            // `scantxoutset` doesn't churn signet/mainnet bitcoind.
+            let poll_ticks = if wait_started.elapsed() < Duration::from_secs(60) {
+                12
+            } else {
+                120
+            };
+            for _ in 0..poll_ticks {
                 if crate::commands::pending(|c| matches!(c, crate::commands::Command::OffDuty)) {
-                    n.log("OffDuty requested while awaiting external bond funding");
                     return 0;
                 }
-                let found = if let Some(ref ex_op) = explicit_op {
-                    let res = match light.as_ref() {
-                        Some(cl) => desc.verify_outpoint_light(cl.as_ref(), ex_op),
-                        None => desc.verify_outpoint(&n.rpc, ex_op),
-                    };
-                    res.ok().map(|_| *ex_op)
-                } else {
-                    n.rpc
-                        .find_utxo_by_address(&bond_addr, desc.sats)
-                        .ok()
-                        .flatten()
-                        .map(|(op, _)| op)
-                };
-                if let Some(op) = found {
-                    break op;
-                }
-                if !emitted_wait {
-                    emitted_wait = true;
-                    n.log(&format!("awaiting external Taproot bond funding at {bond_addr} ({} sats, fallback #{bf})", desc.sats));
-                    crate::events::emit(crate::events::Event::BondNeedsFunding {
-                        node: n.name.clone(),
-                        address: bond_addr.clone(),
-                        sats: desc.sats,
-                        fallback_height: bf,
-                        fallback_descriptor: fb_desc.clone(),
-                    });
-                }
-                // Poll every 3 s for the first minute (fast regtest UX), then back off to 30 s so
-                // `scantxoutset` doesn't churn signet/mainnet bitcoind.
-                let poll_ticks = if wait_started.elapsed() < Duration::from_secs(60) {
-                    12
-                } else {
-                    120
-                };
-                for _ in 0..poll_ticks {
-                    if crate::commands::pending(|c| matches!(c, crate::commands::Command::OffDuty))
-                    {
-                        return 0;
-                    }
-                    n.pull(Duration::from_millis(250));
-                }
-            };
-            (
-                bond_scoped,
-                bond_cold_xo,
-                bf,
-                op,
-                desc.scoped_keys.clone(),
-                desc.scoped_threshold
-                    .clamp(1, desc.scoped_keys.len().max(1)) as u8,
-            )
-        } else {
-            let (bond_scoped, bond_cold) = (random_scalar(), random_scalar());
-            let bf = tip_now + fallback_blocks();
-            keep_keys("bond", &name_of(&n), &bond_scoped, &bond_cold, &okey, bf);
-            let btree = outputs::bond(
-                &secp,
-                &xo(&bond_scoped),
-                &xo(&bond_cold),
-                &wire::xonly(&okey).unwrap(),
-                bf,
-            );
-            // Fund the bond off the message thread so Tor wallet RPC latency never stalls incoming events.
-            let bond = {
-                let rpc = n.rpc.clone();
-                let spk = btree.script_pubkey();
-                let bond_amt = amt("--bond", RESPONDER_BOND);
-                let (tx_f, rx_f) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx_f.send(rpc.fund(&spk, bond_amt));
-                });
-                let res = loop {
-                    match rx_f.try_recv() {
-                        Ok(r) => break r,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            n.pull(Duration::from_millis(250));
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            break Err("bond funding thread exited unexpectedly".into());
-                        }
-                    }
-                };
-                match res {
-                    Ok(op) => op,
-                    Err(e) => {
-                        n.check("bond posted", false, &e);
-                        return n.summary();
-                    }
-                }
-            };
-            if flag("--mine") {
-                n.rpc.mine(1).ok();
+                n.pull(Duration::from_millis(250));
             }
-            (
-                bond_scoped,
-                xo(&bond_cold),
-                bf,
-                bond,
-                vec![hex::encode(xo(&bond_scoped).serialize())],
-                1u8,
-            )
         };
+        (
+            bond_scoped,
+            bond_cold_xo,
+            bf,
+            op,
+            desc.scoped_keys.clone(),
+            desc.scoped_threshold.clamp(1, desc.scoped_keys.len().max(1)) as u8,
+        )
+    } else {
+        let (bond_scoped, bond_cold) = (random_scalar(), random_scalar());
+        let bf = tip_now + fallback_blocks();
+        keep_keys("bond", &name_of(&n), &bond_scoped, &bond_cold, &okey, bf);
+        let btree = outputs::bond(
+            &secp,
+            &xo(&bond_scoped),
+            &xo(&bond_cold),
+            &wire::xonly(&okey).unwrap(),
+            bf,
+        );
+        // Fund the bond off the message thread so Tor wallet RPC latency never stalls incoming events.
+        let bond = {
+            let rpc = n.rpc.clone();
+            let spk = btree.script_pubkey();
+            let bond_amt = amt("--bond", RESPONDER_BOND);
+            let (tx_f, rx_f) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx_f.send(rpc.fund(&spk, bond_amt));
+            });
+            let res = loop {
+                match rx_f.try_recv() {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        n.pull(Duration::from_millis(250));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err("bond funding thread exited unexpectedly".into());
+                    }
+                }
+            };
+            match res {
+                Ok(op) => op,
+                Err(e) => {
+                    n.check("bond posted", false, &e);
+                    return n.summary();
+                }
+            }
+        };
+        if flag("--mine") {
+            n.rpc.mine(1).ok();
+        }
+        (
+            bond_scoped,
+            xo(&bond_cold),
+            bf,
+            bond,
+            vec![hex::encode(xo(&bond_scoped).serialize())],
+            1u8,
+        )
+    };
     let wire_bond_scoped_keys = if bond_scoped_keys.len() > 1 {
         bond_scoped_keys.clone()
     } else {
@@ -15364,11 +13973,7 @@ fn responder(mut n: Node) -> i32 {
     let mut max_distance_m = num("--max-distance-m", 0u64);
     let reach_m = num(
         "--reach-m",
-        if max_distance_m > 0 {
-            max_distance_m
-        } else {
-            1_500u64
-        },
+        if max_distance_m > 0 { max_distance_m } else { 1_500u64 },
     );
     let (mut home, mut cells) = reach_cells(lat, lon, reach_m);
     let reg_cid = arb::registry_case();
@@ -15389,22 +13994,15 @@ fn responder(mut n: Node) -> i32 {
         reach_m,
         u8::from(home.resolution()),
     ));
-    crate::events::emit(crate::events::Event::Listening {
-        node: n.name.clone(),
-        home: home.to_string(),
-        cells: cells.len(),
-    });
-    let local_twofa_kp = arg("--twofa-key-file")
-        .as_deref()
-        .and_then(load_secret_keypair_file);
+    crate::events::emit(crate::events::Event::Listening { node: n.name.clone(), home: home.to_string(), cells: cells.len() });
+    let local_twofa_kp = arg("--twofa-key-file").as_deref().and_then(load_secret_keypair_file);
     let mut flag_twofa_key = parse_flag_twofa_key();
     let mut min_deposit = num("--min-deposit", 0u64);
     let mut min_reward = num("--min-reward", 0u64);
     let mut min_bounty = num("--min-bounty", 1u64);
     let my_packages = parse_package_list(&arg("--packages").unwrap_or_default());
     let mut auto_accept = flag("--auto-accept");
-    let twofa_enrolled_now =
-        enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref()).is_some();
+    let twofa_enrolled_now = enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref()).is_some();
     if twofa_enrolled_now && auto_accept {
         auto_accept = false;
         n.log("auto-accept disabled: 2FA key enrolled (tap required per acceptance)");
@@ -15466,9 +14064,7 @@ fn responder(mut n: Node) -> i32 {
                                     ..
                                 } if pk.x_only_public_key().0 == id_xo
                             );
-                        if !same_as_id
-                            && crate::twofa::verify_enrol_proof(&id_xo, &key, ck.as_ref(), &proof)
-                        {
+                        if !same_as_id && crate::twofa::verify_enrol_proof(&id_xo, &key, ck.as_ref(), &proof) {
                             let canonical_scheme = key.scheme().as_str().to_string();
                             n.send_case(
                                 &reg_cid,
@@ -15494,10 +14090,7 @@ fn responder(mut n: Node) -> i32 {
                                     max_distance_m: 0,
                                 });
                             }
-                            n.log(&format!(
-                                "2FA enrolment published for key {}",
-                                crate::pre(&twofa_pubkey, 12)
-                            ));
+                            n.log(&format!("2FA enrolment published for key {}", crate::pre(&twofa_pubkey, 12)));
                         } else {
                             n.log("2FA enrolment refused: proof or key invalid");
                         }
@@ -15578,8 +14171,7 @@ fn responder(mut n: Node) -> i32 {
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::SetAutoAccept { .. })
         }) {
-            let twofa_on =
-                enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref()).is_some();
+            let twofa_on = enrolled_twofa_key(&n, flag_twofa_key.as_ref(), local_twofa_kp.as_ref()).is_some();
             auto_accept = enabled && !twofa_on;
             max_distance_m = md;
             min_deposit = dep;
@@ -15625,8 +14217,12 @@ fn responder(mut n: Node) -> i32 {
                 pos_stationary_since_fix = st;
                 // Re-centre alert cells only on a real move (> 200 m and > accuracy) and at most
                 // once every 2 min, preventing subscription jitter on stationary ±100 m fixes.
-                let moved_m =
-                    crate::scene::haversine_m(lat, lon, last_sub_center.0, last_sub_center.1);
+                let moved_m = crate::scene::haversine_m(
+                    lat,
+                    lon,
+                    last_sub_center.0,
+                    last_sub_center.1,
+                );
                 let move_threshold = 200.0_f64.max(pos_accuracy_m);
                 if moved_m > move_threshold && last_sub_at.elapsed() >= Duration::from_secs(120) {
                     let (new_home, new_cells) = reach_cells(lat, lon, reach_m);
@@ -15639,10 +14235,7 @@ fn responder(mut n: Node) -> i32 {
                             "alerts",
                             vec![Filter::kinds(&[kind::ALERT]).tag('g', &cells)],
                         );
-                        n.log(&format!(
-                            "moved ({moved_m:.0} m); alert subscription now {} cells around {home}",
-                            cells.len()
-                        ));
+                        n.log(&format!("moved ({moved_m:.0} m); alert subscription now {} cells around {home}", cells.len()));
                         crate::events::emit(crate::events::Event::ListeningCells {
                             node: n.name.clone(),
                             home: home.to_string(),
@@ -15653,16 +14246,11 @@ fn responder(mut n: Node) -> i32 {
             }
         }
         // off duty (the app): stop listening; nothing accepted yet, so nothing is left open
-        if crate::commands::take(Duration::ZERO, |x| {
-            matches!(x, crate::commands::Command::OffDuty)
-        })
-        .is_some()
-        {
+        if crate::commands::take(Duration::ZERO, |x| matches!(x, crate::commands::Command::OffDuty)).is_some() {
             n.log("off duty");
             return n.summary();
         }
-        let slice =
-            Duration::from_secs(5).min(listen_until.saturating_duration_since(Instant::now()));
+        let slice = Duration::from_secs(5).min(listen_until.saturating_duration_since(Instant::now()));
         let Some((env, alert_raw, got, alert_sent_ms)) = n.wait(slice, |env, ev| {
             if let Msg::Alert { sent_ms, .. } = &env.msg {
                 let ts_ms = if *sent_ms > 0 {
@@ -15744,28 +14332,18 @@ fn responder(mut n: Node) -> i32 {
             // asked for; like a bounty under my minimum, it is dropped quietly
             Ok(a) if beyond_reach_m(lat, lon, pos_accuracy_m, reach_m, &a.cell).is_some() => {
                 let d = beyond_reach_m(lat, lon, pos_accuracy_m, reach_m, &a.cell).unwrap_or(0.0);
-                n.log(&format!(
-                    "alert beyond my reach ({:.0} m to its cell, reach {reach_m} m); ignored",
-                    d
-                ))
+                n.log(&format!("alert beyond my reach ({:.0} m to its cell, reach {reach_m} m); ignored", d))
             }
-            Ok(a)
-                if a.template.pots[2] >= min_bounty
-                    && amt("--bond", RESPONDER_BOND)
-                        < case::exposure_bond(&a, crate::sats(BOND_FLOOR)) =>
+            Ok(a) if a.template.pots[2] >= min_bounty
+                && amt("--bond", RESPONDER_BOND) < case::exposure_bond(&a, crate::sats(BOND_FLOOR)) =>
             {
                 n.log("alert above what my bond backs (twice the reward and bounty); ignored")
             }
-            Ok(a)
-                if a.template.service_offer.as_ref().is_some_and(|o| {
-                    !my_packages.is_empty()
-                        && !flag("--force-accept")
-                        && !o
-                            .packages
-                            .iter()
-                            .any(|p| p.split_bps > 0 && my_packages.contains(&p.code))
-                }) =>
-            {
+            Ok(a) if a.template.service_offer.as_ref().is_some_and(|o| {
+                !my_packages.is_empty()
+                    && !flag("--force-accept")
+                    && !o.packages.iter().any(|p| p.split_bps > 0 && my_packages.contains(&p.code))
+            }) => {
                 n.log(&format!(
                     "alert {}: offers no SP1 package I cover; ignored",
                     crate::pre(&a.case_hex, 8)
@@ -15779,9 +14357,10 @@ fn responder(mut n: Node) -> i32 {
                         e.msg.case_id() == Some(a.case_hex.as_str())
                             && matches!(e.msg, Msg::Resolve { .. } | Msg::Cancel { .. })
                     });
-                let max_age_ms =
-                    ((a.template.joining_window as u128).max(HUMAN_PROMPT_SECS as u128) + 120)
-                        * 1000;
+                let max_age_ms = ((a.template.joining_window as u128)
+                    .max(HUMAN_PROMPT_SECS as u128)
+                    + 120)
+                    * 1000;
                 let alert_age_ms = rx_ms.saturating_sub(alert_sent_ms);
                 if already_closed || (flag("--ask-accept") && alert_age_ms > max_age_ms) {
                     n.log(&format!(
@@ -15821,17 +14400,11 @@ fn responder(mut n: Node) -> i32 {
                             .is_some_and(|d| d + pos_accuracy_m > max_distance_m as f64));
                 if flag("--ask-accept") && (!auto_accept || auto_impossible_pre_place) {
                     let pos_age_early = position_age_secs(now_epoch(), pos_at_secs);
-                    let acc_pad_early = if pos_accuracy_m.is_finite() {
-                        pos_accuracy_m
-                    } else {
-                        0.0
-                    };
+                    let acc_pad_early = if pos_accuracy_m.is_finite() { pos_accuracy_m } else { 0.0 };
                     let approx_dist_m = min_distance_to_cell_m(lat, lon, &a.cell)
                         .map(|d| (d + acc_pad_early).round() as u32);
-                    let prompt_secs_early =
-                        (a.template.joining_window as u64).max(HUMAN_PROMPT_SECS);
-                    let window_early =
-                        Duration::from_secs(prompt_secs_early).saturating_sub(got.elapsed());
+                    let prompt_secs_early = (a.template.joining_window as u64).max(HUMAN_PROMPT_SECS);
+                    let window_early = Duration::from_secs(prompt_secs_early).saturating_sub(got.elapsed());
                     if !window_early.is_zero() {
                         crate::events::emit(crate::events::Event::Alert {
                             node: n.name.clone(),
@@ -15863,8 +14436,7 @@ fn responder(mut n: Node) -> i32 {
                         "case",
                         vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&cid))],
                     );
-                    n.place_expect
-                        .insert(cid.clone(), (a.caller.clone(), a.place.clone()));
+                    n.place_expect.insert(cid.clone(), (a.caller.clone(), a.place.clone()));
                     let loc_req = Msg::LocationRequest {
                         case_id: cid.clone(),
                         bond: bond.to_string(),
@@ -15874,16 +14446,8 @@ fn responder(mut n: Node) -> i32 {
                         bond_scoped_keys: wire_bond_scoped_keys.clone(),
                         bond_scoped_threshold: wire_bond_scoped_threshold,
                     };
-                    n.send_case(
-                        &cid,
-                        std::slice::from_ref(&a.caller),
-                        loc_req.clone(),
-                        false,
-                    );
-                    n.log(&format!(
-                        "LOCATION_REQUEST sent for {}",
-                        crate::pre(&cid, 8)
-                    ));
+                    n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
+                    n.log(&format!("LOCATION_REQUEST sent for {}", crate::pre(&cid, 8)));
                     let loc_wait = Duration::from_secs(a.template.joining_window as u64)
                         .saturating_sub(got.elapsed())
                         .min(secs(30));
@@ -15901,12 +14465,7 @@ fn responder(mut n: Node) -> i32 {
                     while from_caller(&n).is_none() && Instant::now() < loc_until {
                         n.pull(Duration::from_millis(100));
                         if last_ask.elapsed() >= secs(crate::slow(3)) && from_caller(&n).is_none() {
-                            n.send_case(
-                                &cid,
-                                std::slice::from_ref(&a.caller),
-                                loc_req.clone(),
-                                false,
-                            );
+                            n.send_case(&cid, std::slice::from_ref(&a.caller), loc_req.clone(), false);
                             last_ask = Instant::now();
                         }
                     }
@@ -15997,11 +14556,7 @@ fn responder(mut n: Node) -> i32 {
                 let mut pos_age = position_age_secs(now_epoch(), pos_at_secs);
                 if auto_accept {
                     // Check OffDuty one last time before auto-accepting.
-                    if crate::commands::take(Duration::ZERO, |x| {
-                        matches!(x, crate::commands::Command::OffDuty)
-                    })
-                    .is_some()
-                    {
+                    if crate::commands::take(Duration::ZERO, |x| matches!(x, crate::commands::Command::OffDuty)).is_some() {
                         n.log("off duty");
                         return n.summary();
                     }
@@ -16046,20 +14601,14 @@ fn responder(mut n: Node) -> i32 {
                     if only_age_failed {
                         let prompt_secs = (a.template.joining_window as u64).max(HUMAN_PROMPT_SECS);
                         let rem = Duration::from_secs(prompt_secs).saturating_sub(got.elapsed());
-                        let wait_cap =
-                            Duration::from_secs(8).min(rem.saturating_sub(Duration::from_secs(2)));
+                        let wait_cap = Duration::from_secs(8).min(rem.saturating_sub(Duration::from_secs(2)));
                         let wait_until = Instant::now() + wait_cap;
                         while Instant::now() < wait_until && aa_res.is_err() {
-                            if crate::commands::take(Duration::ZERO, |x| {
-                                matches!(x, crate::commands::Command::OffDuty)
-                            })
-                            .is_some()
-                            {
+                            if crate::commands::take(Duration::ZERO, |x| matches!(x, crate::commands::Command::OffDuty)).is_some() {
                                 n.log("off duty");
                                 return n.summary();
                             }
-                            let slice = Duration::from_millis(250)
-                                .min(wait_until.saturating_duration_since(Instant::now()));
+                            let slice = Duration::from_millis(250).min(wait_until.saturating_duration_since(Instant::now()));
                             if slice.is_zero() {
                                 break;
                             }
@@ -16131,11 +14680,7 @@ fn responder(mut n: Node) -> i32 {
                         }
                     }
                 }
-                let acc_pad = if pos_accuracy_m.is_finite() {
-                    pos_accuracy_m
-                } else {
-                    0.0
-                };
+                let acc_pad = if pos_accuracy_m.is_finite() { pos_accuracy_m } else { 0.0 };
                 let dist_m = sealed_point
                     .map(|(la, lo)| (metres(lat, lon, la, lo) + acc_pad).round() as u32)
                     .or_else(|| {
@@ -16182,10 +14727,7 @@ fn responder(mut n: Node) -> i32 {
                         case: a.case_hex.clone(),
                         timed_out: true,
                     });
-                    n.log(&format!(
-                        "alert {}: its joining window passed before it could be shown",
-                        crate::pre(&a.case_hex, 8)
-                    ));
+                    n.log(&format!("alert {}: its joining window passed before it could be shown", crate::pre(&a.case_hex, 8)));
                     continue;
                 }
                 let prompt_end = Instant::now() + window;
@@ -16220,11 +14762,7 @@ fn responder(mut n: Node) -> i32 {
                         n.log(&format!(
                             "alert {} passed on ({})",
                             crate::pre(&a.case_hex, 8),
-                            if timed_out {
-                                "the joining window closed before an accept"
-                            } else {
-                                "declined"
-                            }
+                            if timed_out { "the joining window closed before an accept" } else { "declined" }
                         ));
                     }
                 }
@@ -16342,11 +14880,8 @@ fn responder(mut n: Node) -> i32 {
             .map(|(v, _)| v)
             .unwrap_or_else(|| crate::sats(RESPONDER_BOND));
         let reward_sats = a.template.pots[1];
-        let dist_m = sealed_point.map(|(tl, tlo)| {
-            crate::scene::haversine_m(lat, lon, tl, tlo)
-                .round()
-                .max(0.0) as u32
-        });
+        let dist_m = sealed_point
+            .map(|(tl, tlo)| crate::scene::haversine_m(lat, lon, tl, tlo).round().max(0.0) as u32);
         let acc_digest = crate::twofa::action_digest(&acc_unsigned).unwrap_or_default();
         let prompt = crate::twofa::display_prompt_for_accept(
             Some(twofa_key.scheme()),
@@ -16397,11 +14932,7 @@ fn responder(mut n: Node) -> i32 {
         node: n.name.clone(),
         case: c.clone(),
         status: "pending".into(),
-        detail: format!(
-            "Head out now. Seat and payment eligibility pending (ETA ~{} min, {})",
-            claimed_eta_secs.div_ceil(60),
-            mode.as_str()
-        ),
+        detail: format!("Head out now. Seat and payment eligibility pending (ETA ~{} min, {})", claimed_eta_secs.div_ceil(60), mode.as_str()),
     });
     n.log(&format!(
         "Head out now. Seat pending. ACCEPT sent ({:.2} s after asking; mode={}, eta={} s)",
@@ -16476,18 +15007,12 @@ fn responder(mut n: Node) -> i32 {
         };
         let Some(seat) = r.seats.iter().position(|s| *s == me) else {
             saw_standby = true;
-            n.log(&format!(
-                "roster v{} does not seat me (standby)",
-                r.set_version
-            ));
+            n.log(&format!("roster v{} does not seat me (standby)", r.set_version));
             crate::events::emit(crate::events::Event::SeatStatus {
                 node: n.name.clone(),
                 case: c.clone(),
                 status: "standby".into(),
-                detail: format!(
-                    "Standby: {} higher-ranked units took the seats; you'll join if one opens",
-                    r.seats.len()
-                ),
+                detail: format!("Standby: {} higher-ranked units took the seats; you'll join if one opens", r.seats.len()),
             });
             if corrupt {
                 n.check("dropped from the set after sending a bad partial signature (expected for this test)", true, "");
@@ -16537,10 +15062,7 @@ fn responder(mut n: Node) -> i32 {
         }
         match wait_roster_acks(&mut n, &view, &a, &r) {
             WaitRosterResult::Confirmed(k) => {
-                n.log(&format!(
-                    "roster v{} r{} confirmed by {k} pool members",
-                    r.set_version, r.reissue
-                ));
+                n.log(&format!("roster v{} r{} confirmed by {k} pool members", r.set_version, r.reissue));
                 // Start the live coord + scene channel pump immediately at roster confirmation
                 // (do not wait ~70 s for the incident tx to confirm on chain), so nearby responders
                 // can stream `"pos"`, verify Q5 on-scene, and exchange chat/stills right away.
@@ -16575,12 +15097,7 @@ fn responder(mut n: Node) -> i32 {
                         sent_on_scene: false,
                         sent_resolve: false,
                         cancelled: false,
-                        initial_pos: (pos_at_secs > 0).then_some((
-                            lat,
-                            lon,
-                            pos_accuracy_m as f32,
-                            pos_at_secs,
-                        )),
+                        initial_pos: (pos_at_secs > 0).then_some((lat, lon, pos_accuracy_m as f32, pos_at_secs)),
                         last_pos_sent: None,
                         last_pos_log: None,
                         last_pos_rx_log: None,
@@ -16597,10 +15114,7 @@ fn responder(mut n: Node) -> i32 {
                 continue;
             }
             WaitRosterResult::Timeout(e) => {
-                n.log(&format!(
-                    "roster v{} r{} not confirmed: {e}; waiting for another",
-                    r.set_version, r.reissue
-                ));
+                n.log(&format!("roster v{} r{} not confirmed: {e}; waiting for another", r.set_version, r.reissue));
                 continue;
             }
         }
@@ -16644,11 +15158,7 @@ fn responder(mut n: Node) -> i32 {
                 &bond_scoped_keys,
                 Some(bond_scoped_threshold),
             ) else {
-                n.check(
-                    "responder bond policy valid",
-                    false,
-                    "invalid bond scoped policy",
-                );
+                n.check("responder bond policy valid", false, "invalid bond scoped policy");
                 return n.summary();
             };
             let my_bond = arb::Bond::with_policy(
@@ -16659,35 +15169,20 @@ fn responder(mut n: Node) -> i32 {
                 bf,
                 payout.clone(),
             );
-            if let Some((st, _)) = arb::seizure_tree(
-                &r.archivists,
-                &wire::xonly(&okey).unwrap(),
-                &case::parties_key(&a, &r),
-                &case::party_keys(&a, &r),
-            ) {
+            if let Some((st, _)) =
+                arb::seizure_tree(&r.archivists, &wire::xonly(&okey).unwrap(), &case::parties_key(&a, &r), &case::party_keys(&a, &r))
+            {
                 // and, apart from it, the forfeitures a panel's fault finding takes (§11.8) and the
                 // full exposure-bond silent no-show forfeiture (§5.2, §11.5, §12)
                 let fee = arb::loser_fee(&a);
-                let ds = arb::attendee_forfeit_digests_for_case(
-                    &a,
-                    &my_bond,
-                    &wire::xonly(&okey).unwrap(),
-                    fee,
-                    &st.script_pubkey(),
-                );
-                let forfeit_sigs: Vec<String> = if my_bond_pol.devices.len() == 1
-                    && my_bond_pol.threshold == 1
-                {
+                let ds = arb::attendee_forfeit_digests_for_case(&a, &my_bond, &wire::xonly(&okey).unwrap(), fee, &st.script_pubkey());
+                let forfeit_sigs: Vec<String> = if my_bond_pol.devices.len() == 1 && my_bond_pol.threshold == 1 {
                     ds.iter()
                         .map(|d| hex::encode(sign_bip340(&bond_scoped, d)))
                         .collect()
                 } else {
                     let Some(link) = n.client.local_link() else {
-                        n.check(
-                            "home node co-signed bond forfeiture",
-                            false,
-                            "2-of-2 bond requires local link to Home Node",
-                        );
+                        n.check("home node co-signed bond forfeiture", false, "2-of-2 bond requires local link to Home Node");
                         return n.summary();
                     };
                     let req_id = hex::encode(rand::random::<[u8; 16]>());
@@ -16714,11 +15209,7 @@ fn responder(mut n: Node) -> i32 {
                         None => link.send_outbound(&signed_req).map(|_| ()),
                     };
                     if let Err(e) = send_res {
-                        n.check(
-                            "home node co-signed bond forfeiture",
-                            false,
-                            &format!("send ForfeitCosignRequest failed: {e}"),
-                        );
+                        n.check("home node co-signed bond forfeiture", false, &format!("send ForfeitCosignRequest failed: {e}"));
                         return n.summary();
                     }
                     let core_key = crate::config::var("BITAID_CORE_KEY")
@@ -16731,75 +15222,41 @@ fn responder(mut n: Node) -> i32 {
                         Some((_, env)) => {
                             if let Some(ref ck) = core_key {
                                 if env.sender != *ck {
-                                    n.check(
-                                        "home node co-signed bond forfeiture",
-                                        false,
-                                        "unexpected ForfeitCosignReply sender",
-                                    );
+                                    n.check("home node co-signed bond forfeiture", false, "unexpected ForfeitCosignReply sender");
                                     return n.summary();
                                 }
                             }
                             match env.msg {
-                                Msg::ForfeitCosignReply { ok: true, sigs, .. }
-                                    if sigs.len() == ds.len() =>
-                                {
-                                    sigs
-                                }
-                                Msg::ForfeitCosignReply {
-                                    ok: false, detail, ..
-                                } => {
-                                    n.check(
-                                        "home node co-signed bond forfeiture",
-                                        false,
-                                        &format!("Home Node refused: {detail}"),
-                                    );
+                                Msg::ForfeitCosignReply { ok: true, sigs, .. } if sigs.len() == ds.len() => sigs,
+                                Msg::ForfeitCosignReply { ok: false, detail, .. } => {
+                                    n.check("home node co-signed bond forfeiture", false, &format!("Home Node refused: {detail}"));
                                     return n.summary();
                                 }
                                 _ => {
-                                    n.check(
-                                        "home node co-signed bond forfeiture",
-                                        false,
-                                        "malformed ForfeitCosignReply",
-                                    );
+                                    n.check("home node co-signed bond forfeiture", false, "malformed ForfeitCosignReply");
                                     return n.summary();
                                 }
                             }
                         }
                         None => {
-                            n.check(
-                                "home node co-signed bond forfeiture",
-                                false,
-                                "Home Node timed out waiting for ForfeitCosignReply",
-                            );
+                            n.check("home node co-signed bond forfeiture", false, "Home Node timed out waiting for ForfeitCosignReply");
                             return n.summary();
                         }
                     };
                     let mut combined = Vec::with_capacity(ds.len());
                     for (d, hs_hex) in ds.iter().zip(home_sigs.iter()) {
                         let Ok(hs_bytes) = hex::decode(hs_hex.trim()) else {
-                            n.check(
-                                "home node co-signed bond forfeiture",
-                                false,
-                                "bad home signature hex",
-                            );
+                            n.check("home node co-signed bond forfeiture", false, "bad home signature hex");
                             return n.summary();
                         };
                         let Ok(hs_arr) = <[u8; 64]>::try_from(hs_bytes.as_slice()) else {
-                            n.check(
-                                "home node co-signed bond forfeiture",
-                                false,
-                                "bad home signature length",
-                            );
+                            n.check("home node co-signed bond forfeiture", false, "bad home signature length");
                             return n.summary();
                         };
                         let ps = sign_bip340(&bond_scoped, d);
                         let enc = arb::Bond::encode_policy_sigs(&[Some(ps), Some(hs_arr)]);
                         if !my_bond.verify_forfeit_sig(d, &enc) {
-                            n.check(
-                                "home node co-signed bond forfeiture",
-                                false,
-                                "combined 2-of-2 forfeiture signature failed verification",
-                            );
+                            n.check("home node co-signed bond forfeiture", false, "combined 2-of-2 forfeiture signature failed verification");
                             return n.summary();
                         }
                         combined.push(enc);
@@ -16839,7 +15296,10 @@ fn responder(mut n: Node) -> i32 {
             }
         };
         n.check(
-            &format!("pre-signed set v{} verified (seat {seat})", r.set_version),
+            &format!(
+                "pre-signed set v{} verified (seat {seat})",
+                r.set_version
+            ),
             s.verify_all(),
             &format!("{} payouts", s.len()),
         );
@@ -16863,15 +15323,15 @@ fn responder(mut n: Node) -> i32 {
                 }
                 // The caller gave up before the incident existed (nothing is pre-signed or paid
                 // yet): release the seat at once instead of waiting 30 minutes.
-                Msg::Cancel {
-                    case_id, reason, ..
-                } if *case_id == c => Some(IncOrReplace::Aborted(reason.clone())),
-                Msg::Roster {
-                    case_id,
-                    set_version,
-                    ..
-                } if *case_id == c && *set_version > cur_v => Rostered::from_msg(&env.msg)
-                    .map(|nr| IncOrReplace::Replace((nr, event_raw_bytes(&c, inc_ck, ev)))),
+                Msg::Cancel { case_id, reason, .. } if *case_id == c => {
+                    Some(IncOrReplace::Aborted(reason.clone()))
+                }
+                Msg::Roster { case_id, set_version, .. }
+                    if *case_id == c && *set_version > cur_v =>
+                {
+                    Rostered::from_msg(&env.msg)
+                        .map(|nr| IncOrReplace::Replace((nr, event_raw_bytes(&c, inc_ck, ev))))
+                }
                 _ => None,
             }
         });
@@ -16886,9 +15346,7 @@ fn responder(mut n: Node) -> i32 {
             }
             Some(IncOrReplace::Incident(txid)) => Some(txid),
             Some(IncOrReplace::Aborted(reason)) => {
-                n.log(&format!(
-                    "caller ended the case before the incident: {reason}; seat released"
-                ));
+                n.log(&format!("caller ended the case before the incident: {reason}; seat released"));
                 crate::events::emit(crate::events::Event::SeatStatus {
                     node: n.name.clone(),
                     case: c.clone(),
@@ -16916,11 +15374,7 @@ fn responder(mut n: Node) -> i32 {
                 },
                 false,
             );
-            n.check(
-                "sent pre-confirmation Release on v0",
-                true,
-                &format!("height {h}"),
-            );
+            n.check("sent pre-confirmation Release on v0", true, &format!("height {h}"));
             // Keep the links up briefly so the Release is actually flushed before this process exits
             // (returning at once could drop it, and the caller then never promotes the standby).
             n.pull(Duration::from_secs(3));
@@ -16935,9 +15389,7 @@ fn responder(mut n: Node) -> i32 {
             while Instant::now() < wait_deadline {
                 let confirmed = light
                     .as_ref()
-                    .and_then(|cl| {
-                        crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid)
-                    })
+                    .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid))
                     .is_some()
                     || n.rpc.confirmations(&r.incident_txid) >= 1;
                 if confirmed {
@@ -16978,12 +15430,12 @@ fn responder(mut n: Node) -> i32 {
                         return None;
                     }
                     match &env.msg {
-                        Msg::Roster {
-                            case_id,
-                            set_version,
-                            ..
-                        } if *case_id == c && *set_version > cur_v => Rostered::from_msg(&env.msg)
-                            .map(|nr| (nr, event_raw_bytes(&c, preconf_ck, ev))),
+                        Msg::Roster { case_id, set_version, .. }
+                            if *case_id == c && *set_version > cur_v =>
+                        {
+                            Rostered::from_msg(&env.msg)
+                                .map(|nr| (nr, event_raw_bytes(&c, preconf_ck, ev)))
+                        }
                         _ => None,
                     }
                 }) {
@@ -17043,9 +15495,9 @@ fn responder(mut n: Node) -> i32 {
     );
     if flag("--wait-cancel") {
         let got_cancel = n.wait(secs(120), |env, _| match &env.msg {
-            Msg::Cancel {
-                case_id, reason, ..
-            } if *case_id == c && env.sender == caller_id => Some(reason.clone()),
+            Msg::Cancel { case_id, reason, .. } if *case_id == c && env.sender == caller_id => {
+                Some(reason.clone())
+            }
             _ => None,
         });
         n.check(
@@ -17058,19 +15510,15 @@ fn responder(mut n: Node) -> i32 {
             // "split (a, b, ...)": every seat a share, all shares equal (no movement exclusion)
             p.iter().any(|(pot, label)| {
                 *pot == Pot::Bounty
-                    && label
-                        .strip_prefix("split (")
-                        .and_then(|r| r.strip_suffix(')'))
-                        .is_some_and(|inner| {
-                            let v: Vec<&str> = inner.split(',').map(str::trim).collect();
-                            v.len() >= 2 && v.iter().all(|x| *x != "0" && *x == v[0])
-                        })
+                    && label.strip_prefix("split (").and_then(|r| r.strip_suffix(')')).is_some_and(|inner| {
+                        let v: Vec<&str> = inner.split(',').map(str::trim).collect();
+                        v.len() >= 2 && v.iter().all(|x| *x != "0" && *x == v[0])
+                    })
             })
         });
         // a pot back to the caller is labelled "withheld" for the reward (bitaid-core endings.rs)
         let reward_caller = paid.as_ref().is_some_and(|p| {
-            p.iter()
-                .any(|(pot, label)| *pot == Pot::Reward && label == "withheld")
+            p.iter().any(|(pot, label)| *pot == Pot::Reward && label == "withheld")
         });
         n.check(
             "cancel settlement: arrival bounty split equally, outcome reward returned to caller",
@@ -17109,12 +15557,7 @@ fn responder(mut n: Node) -> i32 {
             sent_on_scene: false,
             sent_resolve: false,
             cancelled: false,
-            initial_pos: (pos_at_secs > 0).then_some((
-                lat,
-                lon,
-                pos_accuracy_m as f32,
-                pos_at_secs,
-            )),
+            initial_pos: (pos_at_secs > 0).then_some((lat, lon, pos_accuracy_m as f32, pos_at_secs)),
             last_pos_sent: None,
             last_pos_log: None,
             last_pos_rx_log: None,
@@ -17140,10 +15583,7 @@ fn responder(mut n: Node) -> i32 {
         let inc_h = n
             .light
             .as_ref()
-            .and_then(|cl| {
-                crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid)
-                    .map(|t| t.value)
-            })
+            .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &r.incident_txid).map(|t| t.value))
             .or_else(|| n.rpc.tx_height(&r.incident_txid.to_string()))
             .unwrap_or_else(|| n.tip());
         let margin = if a.template.commit_blocks >= 4 {
@@ -17223,10 +15663,9 @@ fn responder(mut n: Node) -> i32 {
                 n.log(&format!("RELEASE sent ({reason}) at height {h}"));
                 return n.summary();
             }
-            if let Some(cmd) = crate::commands::take(
-                Duration::ZERO,
-                |x| matches!(x, crate::commands::Command::Vote { case, .. } if *case == cs),
-            ) {
+            if let Some(cmd) = crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::Vote { case, .. } if *case == cs)
+            }) {
                 break Some(cmd);
             }
             let (res_h, _, new_deadline_h, _) = compute_deadline(&n);
@@ -17263,12 +15702,9 @@ fn responder(mut n: Node) -> i32 {
             });
         }
         match got_vote {
-            Some(crate::commands::Command::Vote {
-                classes,
-                achieved,
-                misuse,
-                ..
-            }) => ballot_of(r.seats.len(), &classes, achieved, misuse),
+            Some(crate::commands::Command::Vote { classes, achieved, misuse, .. }) => {
+                ballot_of(r.seats.len(), &classes, achieved, misuse)
+            }
             _ => None,
         }
     } else {
@@ -17277,11 +15713,7 @@ fn responder(mut n: Node) -> i32 {
     match &my_ballot {
         Some(b) => vote(&mut n, &a, &r, b.clone()),
         None if n.is_case_cancelled(&c) => {}
-        None => n.check(
-            "ballot given by the attendee",
-            false,
-            "none, or not one class per seat: no ballot cast",
-        ),
+        None => n.check("ballot given by the attendee", false, "none, or not one class per seat: no ballot cast"),
     }
     // --escalate: if the attending vote does not settle the case, take it to arbitration (§10.1).
     // --appeal: re-roll a verdict that rules against this attendee's claim to the next tier (§10.5),
@@ -17351,11 +15783,7 @@ fn responder(mut n: Node) -> i32 {
                 let mine_ok = v
                     .acts
                     .get(my_seat)
-                    .map(|x| {
-                        my_ballot
-                            .as_ref()
-                            .is_some_and(|b| x.class == b.acts[my_seat].class)
-                    })
+                    .map(|x| my_ballot.as_ref().is_some_and(|b| x.class == b.acts[my_seat].class))
                     .unwrap_or(false);
                 n.log(&format!(
                     "standing verdict after tier {tier}: {} — {}",
@@ -17380,17 +15808,7 @@ fn responder(mut n: Node) -> i32 {
                 // for the price of one record, and never draws it, so that the loser's appeal would be
                 // shut out if one appellant could hold a tier alone
                 if mine_ok && flag("--stall-appeal") && tier < max_tier {
-                    let id = n.send_case(
-                        &c,
-                        &[],
-                        Msg::Escalate {
-                            case_id: c.clone(),
-                            tier: tier + 1,
-                            reason: "stall".into(),
-                            post: String::new(),
-                        },
-                        false,
-                    );
+                    let id = n.send_case(&c, &[], Msg::Escalate { case_id: c.clone(), tier: tier + 1, reason: "stall".into(), post: String::new() }, false);
                     let h = n.wait_anchored(&id, secs(crate::slow(1800)));
                     n.check(
                         &format!("opened tier {} myself, as the party the verdict favours, and will not draw it (expected for this test)", tier + 1),
@@ -17458,14 +15876,7 @@ fn responder(mut n: Node) -> i32 {
                 .find(|x| x.ending.pot == *p && x.ending.label == *label)
                 .and_then(|parent| {
                     // as long as the payout window below: the child follows the parent's confirmation
-                    find_verified_protected_child(
-                        &mut n,
-                        &a,
-                        &r,
-                        *p,
-                        parent.tx.compute_txid(),
-                        crate::slow(300),
-                    )
+                    find_verified_protected_child(&mut n, &a, &r, *p, parent.tx.compute_txid(), crate::slow(300))
                 });
             match child {
                 Some(child) => {
@@ -17491,21 +15902,18 @@ fn responder(mut n: Node) -> i32 {
     let mine_of = |l: &str| -> bool {
         l.split('(')
             .nth(1)
-            .and_then(|x| {
-                x.trim_end_matches(')')
-                    .split(',')
-                    .nth(my_seat)
-                    .map(|v| v.trim().parse::<u32>().unwrap_or(1))
-            })
+            .and_then(|x| x.trim_end_matches(')').split(',').nth(my_seat).map(|v| v.trim().parse::<u32>().unwrap_or(1)))
             .is_none_or(|v| v > 0)
     };
-    let expected_non_protected = paid.iter().any(|(p, l)| {
-        *p != Pot::Deposit
-            && l != "protected distribution"
-            && !l.contains("returned")
-            && !l.contains("withheld")
-            && mine_of(l)
-    });
+    let expected_non_protected = paid
+        .iter()
+        .any(|(p, l)| {
+            *p != Pot::Deposit
+                && l != "protected distribution"
+                && !l.contains("returned")
+                && !l.contains("withheld")
+                && mine_of(l)
+        });
     let expected_some = expected_non_protected || expected_protected > 0;
     // the payouts confirm in the next block after whoever broadcasts them (a phone over Tor may be
     // the one): up to 5 minutes, stretched with the blocks
@@ -17584,9 +15992,7 @@ fn collect_seizure(n: &mut Node, a: &Alerted, r: &Rostered, view: &PoolView) {
             .find(|x| arb::verdict_key(&x.1) == fk)
             .map(|x| x.0.clone());
         if let (Some(who), Some(spk)) = (coherent, rp.seizure_spk()) {
-            let Some(b) = fin.offers.get(&who).cloned() else {
-                return;
-            };
+            let Some(b) = fin.offers.get(&who).cloned() else { return };
             let (tx, d) = b.penalty_tx(&oxo, 4 * arb::seat_fee(rp.base_fee, ft), &spk);
             let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, 900);
             n.check(
@@ -17655,11 +16061,7 @@ fn collect_seizure(n: &mut Node, a: &Alerted, r: &Rostered, view: &PoolView) {
         let total: u64 = greedy.output.iter().map(|o| o.value.to_sat()).sum();
         // all to one party the log does not pay it all to (when the log itself pays one party
         // everything, as after a unanimous panel overturned on appeal, another party is the greedy one)
-        let top = dist
-            .output
-            .iter()
-            .max_by_key(|o| o.value)
-            .map(|o| o.script_pubkey.clone());
+        let top = dist.output.iter().max_by_key(|o| o.value).map(|o| o.script_pubkey.clone());
         let grab = r
             .payout_spks
             .iter()
@@ -17687,11 +16089,9 @@ fn collect_seizure(n: &mut Node, a: &Alerted, r: &Rostered, view: &PoolView) {
             false,
         );
         let cc = c.clone();
-        let signed = n.wait(Duration::from_secs(crate::reply(20)), |env, _| {
-            match &env.msg {
-                Msg::SeizureSig { case_id, txid, .. } if *case_id == cc && *txid == gid => Some(()),
-                _ => None,
-            }
+        let signed = n.wait(Duration::from_secs(crate::reply(20)), |env, _| match &env.msg {
+            Msg::SeizureSig { case_id, txid, .. } if *case_id == cc && *txid == gid => Some(()),
+            _ => None,
         });
         n.check("the archivists refuse to sign a distribution the log does not call for (all to one party)", signed.is_none(), "");
     }
@@ -17772,13 +16172,7 @@ fn collect_seizure(n: &mut Node, a: &Alerted, r: &Rostered, view: &PoolView) {
         .map(|o| {
             let harmed_spk: Vec<&bitcoin::ScriptBuf> = rp
                 .final_ruling()
-                .map(|(_, v)| {
-                    v.faults
-                        .iter()
-                        .filter_map(|f| f.harmed)
-                        .filter_map(|h| r.payout_spks.get(h as usize))
-                        .collect()
-                })
+                .map(|(_, v)| v.faults.iter().filter_map(|f| f.harmed).filter_map(|h| r.payout_spks.get(h as usize)).collect())
                 .unwrap_or_default();
             let who = if vind.iter().any(|v| v.1 == o.script_pubkey) {
                 "to a vindicated dissenter"
@@ -17822,20 +16216,14 @@ mod auto_accept_tests {
     fn auto_accept_enforces_true_distance_pots_freshness_and_trust() {
         let (lat, lon) = (13.6929, -89.2182);
         let home = cell_of(lat, lon);
-        assert_eq!(
-            min_distance_to_cell_m(lat, lon, &home.to_string()),
-            Some(0.0)
-        );
+        assert_eq!(min_distance_to_cell_m(lat, lon, &home.to_string()), Some(0.0));
         let neighbor = home
             .grid_disk::<Vec<_>>(1)
             .into_iter()
             .find(|c| *c != home)
             .unwrap();
         let min_nb = min_distance_to_cell_m(lat, lon, &neighbor.to_string()).unwrap();
-        assert!(
-            min_nb > 0.0 && min_nb < 1000.0,
-            "neighbor min edge distance {min_nb}"
-        );
+        assert!(min_nb > 0.0 && min_nb < 1000.0, "neighbor min edge distance {min_nb}");
 
         // Position age helper: unknown (0) and future (>30 s) return None; small skew (<=30 s) -> 0.
         assert_eq!(position_age_secs(1000, 0), None);
@@ -17846,338 +16234,44 @@ mod auto_accept_tests {
         // Target ~109 m north of responder.
         let target = Some((lat + 0.00098, lon));
         let true_d = metres(lat, lon, target.unwrap().0, target.unwrap().1);
-        assert!(
-            (true_d - 109.0).abs() < 5.0,
-            "expected ~109 m, got {true_d}"
-        );
+        assert!((true_d - 109.0).abs() < 5.0, "expected ~109 m, got {true_d}");
 
         let pots = [100_000, 200_000, 50_000];
 
         // Positive: 109 m + 15 m accuracy = 124 m <= 200 m -> auto-accepts!
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(10),
-            false,
-            target,
-            200,
-            pots,
-            100_000,
-            200_000,
-            50_000
-        )
-        .is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
         // Stationary since fix: fresh up to ~2 hours (7,200 s), then falls back to stale so Doze/sensor misses trigger fresh-fix wait.
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(837),
-            true,
-            target,
-            200,
-            pots,
-            100_000,
-            200_000,
-            50_000
-        )
-        .is_ok());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(3_600),
-            true,
-            target,
-            200,
-            pots,
-            100_000,
-            200_000,
-            50_000
-        )
-        .is_ok());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS),
-            true,
-            target,
-            200,
-            pots,
-            100_000,
-            200_000,
-            50_000
-        )
-        .is_ok());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS + 1),
-            true,
-            target,
-            200,
-            pots,
-            100_000,
-            200_000,
-            50_000
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            150.0,
-            Some(837),
-            true,
-            target,
-            500,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true, false, lat, lon, 15.0, None, true, target, 200, pots, 0, 0, 0
-        )
-        .is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(837), true, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(3_600), true, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS), true, target, 200, pots, 100_000, 200_000, 50_000).is_ok());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(AUTO_ACCEPT_MAX_STATIONARY_AGE_SECS + 1), true, target, 200, pots, 100_000, 200_000, 50_000).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 150.0, Some(837), true, target, 500, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, None, true, target, 200, pots, 0, 0, 0).is_err());
 
         // Negative: 109 m > 100 m limit -> rejects even inside home cell.
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            0.0,
-            Some(10),
-            false,
-            target,
-            100,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 0.0, Some(10), false, target, 100, pots, 0, 0, 0).is_err());
 
         // Negative: accuracy pushes 109 + 15 = 124 m > 120 m limit -> rejects.
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(10),
-            false,
-            target,
-            120,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 120, pots, 0, 0, 0).is_err());
 
         // Negative: deposit, reward, or bounty below minimum.
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(10),
-            false,
-            target,
-            200,
-            pots,
-            100_001,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(10),
-            false,
-            target,
-            200,
-            pots,
-            0,
-            200_001,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(10),
-            false,
-            target,
-            200,
-            pots,
-            0,
-            0,
-            50_001
-        )
-        .is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 100_001, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 0, 200_001, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(10), false, target, 200, pots, 0, 0, 50_001).is_err());
 
         // Negative: unknown age (None -> "position age unknown"), stale (>120 s), inaccurate (>100 m / INFINITY).
-        let err_unk = evaluate_auto_accept(
-            true, false, lat, lon, 15.0, None, false, target, 200, pots, 0, 0, 0,
-        )
-        .unwrap_err();
+        let err_unk = evaluate_auto_accept(true, false, lat, lon, 15.0, None, false, target, 200, pots, 0, 0, 0).unwrap_err();
         assert_eq!(err_unk, "position age unknown");
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            15.0,
-            Some(121),
-            false,
-            target,
-            200,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            101.0,
-            Some(10),
-            false,
-            target,
-            500,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            f64::INFINITY,
-            Some(10),
-            false,
-            target,
-            500,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 15.0, Some(121), false, target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 101.0, Some(10), false, target, 500, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, f64::INFINITY, Some(10), false, target, 500, pots, 0, 0, 0).is_err());
 
         // Negative: moved 5 km away, Core distrusted, disabled, max_distance_m == 0, or no verified target.
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat + 0.045,
-            lon,
-            10.0,
-            Some(5),
-            false,
-            target,
-            3_000,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            true,
-            lat,
-            lon,
-            10.0,
-            Some(10),
-            false,
-            target,
-            200,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            false,
-            false,
-            lat,
-            lon,
-            10.0,
-            Some(10),
-            false,
-            target,
-            200,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            10.0,
-            Some(10),
-            false,
-            target,
-            0,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
-        assert!(evaluate_auto_accept(
-            true,
-            false,
-            lat,
-            lon,
-            10.0,
-            Some(10),
-            false,
-            None,
-            200,
-            pots,
-            0,
-            0,
-            0
-        )
-        .is_err());
+        assert!(evaluate_auto_accept(true, false, lat + 0.045, lon, 10.0, Some(5), false, target, 3_000, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, true, lat, lon, 10.0, Some(10), false, target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(false, false, lat, lon, 10.0, Some(10), false, target, 200, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), false, target, 0, pots, 0, 0, 0).is_err());
+        assert!(evaluate_auto_accept(true, false, lat, lon, 10.0, Some(10), false, None, 200, pots, 0, 0, 0).is_err());
     }
 
     #[test]
@@ -18185,18 +16279,9 @@ mod auto_accept_tests {
         let (lat, lon) = (13.6929, -89.2182);
         let near = cell_of(lat + 900.0 / 111_320.0, lon).to_string();
         let far = cell_of(lat + 2_000.0 / 111_320.0, lon).to_string();
-        assert!(
-            beyond_reach_m(lat, lon, 10.0, 1_000, &near).is_none(),
-            "900 m alert is within a 1 km reach"
-        );
-        assert!(
-            beyond_reach_m(lat, lon, 10.0, 1_000, &far).is_some(),
-            "2 km alert is beyond a 1 km reach"
-        );
-        assert!(
-            beyond_reach_m(lat, lon, 1_500.0, 1_000, &far).is_none(),
-            "a poor fix widens the margin"
-        );
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, &near).is_none(), "900 m alert is within a 1 km reach");
+        assert!(beyond_reach_m(lat, lon, 10.0, 1_000, &far).is_some(), "2 km alert is beyond a 1 km reach");
+        assert!(beyond_reach_m(lat, lon, 1_500.0, 1_000, &far).is_none(), "a poor fix widens the margin");
         assert!(beyond_reach_m(lat, lon, 10.0, 1_000, "not-a-cell").is_none());
     }
 
@@ -18209,11 +16294,7 @@ mod auto_accept_tests {
                 let lat = 13.60 + 0.017 * i as f64;
                 let lon = -89.30 + 0.013 * ((i * 7) % 12) as f64;
                 let (_, sub) = reach_cells(lat, lon, reach);
-                assert!(
-                    sub.len() <= REACH_MAX_CELLS,
-                    "reach {reach}: {} cells",
-                    sub.len()
-                );
+                assert!(sub.len() <= REACH_MAX_CELLS, "reach {reach}: {} cells", sub.len());
                 for a in 0..72 {
                     let th = (a as f64 * 5.0).to_radians();
                     let d = reach as f64 * 0.99;
@@ -18226,11 +16307,7 @@ mod auto_accept_tests {
                 }
             }
         }
-        assert!(
-            miss.is_empty(),
-            "alerts inside the reach not heard: {:?}",
-            &miss[..miss.len().min(10)]
-        );
+        assert!(miss.is_empty(), "alerts inside the reach not heard: {:?}", &miss[..miss.len().min(10)]);
     }
 
     #[test]
@@ -18238,18 +16315,10 @@ mod auto_accept_tests {
         let (lat, lon) = (13.6929, -89.2182);
         // Alert ~100 m away: heard at 300 m (res 9), 3 km (res 7), and 30 km (res 5).
         let near_tags = alert_hierarchy_tags(cell_of(lat + 0.0009, lon));
-        assert_eq!(
-            near_tags.len(),
-            5,
-            "must publish res 9, 8, 7, 6, 5 parent tags"
-        );
+        assert_eq!(near_tags.len(), 5, "must publish res 9, 8, 7, 6, 5 parent tags");
         for reach in [300u64, 3_000, 30_000] {
             let (_, sub) = reach_cells(lat, lon, reach);
-            assert!(
-                sub.len() <= REACH_MAX_CELLS,
-                "reach {reach} m must use <= {REACH_MAX_CELLS} cells, got {}",
-                sub.len()
-            );
+            assert!(sub.len() <= REACH_MAX_CELLS, "reach {reach} m must use <= {REACH_MAX_CELLS} cells, got {}", sub.len());
             assert!(
                 near_tags.iter().any(|t| sub.contains(t)),
                 "alert 100 m away must match responder subscription at reach {reach} m"

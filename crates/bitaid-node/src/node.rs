@@ -370,10 +370,7 @@ pub fn link_verifier() -> Verify {
 /// rest made in one transaction and one confirmation.
 pub fn link_credentials(names: &[&str], rpc: &Rpc) -> Vec<Credential> {
     let dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
-        format!(
-            "{}/.bitaid",
-            crate::config::var("HOME").unwrap_or(".".into())
-        )
+        format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into()))
     });
     let _ = std::fs::create_dir_all(&dir);
     let secp = Secp256k1::new();
@@ -394,35 +391,28 @@ pub fn link_credentials(names: &[&str], rpc: &Rpc) -> Vec<Credential> {
     let mut have: Vec<Option<Credential>> = names.iter().map(|n| load(n)).collect();
     let missing: Vec<usize> = (0..names.len()).filter(|i| have[*i].is_none()).collect();
     if !missing.is_empty() {
-        let kps: Vec<Keypair> = missing
-            .iter()
-            .map(|_| Keypair::new(&secp, &mut rand::thread_rng()))
-            .collect();
-        let pay: Vec<(bitcoin::ScriptBuf, u64)> = kps
-            .iter()
-            .map(|k| (link_spk(&k.x_only_public_key().0), link_stake()))
-            .collect();
+        let kps: Vec<Keypair> = missing.iter().map(|_| Keypair::new(&secp, &mut rand::thread_rng())).collect();
+        let pay: Vec<(bitcoin::ScriptBuf, u64)> =
+            kps.iter().map(|k| (link_spk(&k.x_only_public_key().0), link_stake())).collect();
         crate::say!("gossip: locking {} link stakes of {} sats in one transaction (once; reused while unspent)", kps.len(), link_stake());
         match rpc.pay_many(&pay) {
             Err(e) => crate::say!("gossip: cannot lock the link stakes ({e})"),
             Ok(txid) => {
-                rpc.confirm(&[txid]);
-                for (i, kp) in missing.iter().zip(kps) {
-                    let spk = link_spk(&kp.x_only_public_key().0);
-                    if let Some(vout) = (0..(pay.len() as u32 + 2)).find(|v| {
-                        rpc.utxo(&bitcoin::OutPoint { txid, vout: *v })
-                            .map(|o| o.script_pubkey == spk)
-                            .unwrap_or(false)
-                    }) {
-                        let stake = format!("{txid}:{vout}");
-                        let _ = crate::secrets::write(
+            rpc.confirm(&[txid]);
+            for (i, kp) in missing.iter().zip(kps) {
+                let spk = link_spk(&kp.x_only_public_key().0);
+                if let Some(vout) = (0..(pay.len() as u32 + 2)).find(|v| {
+                    rpc.utxo(&bitcoin::OutPoint { txid, vout: *v }).map(|o| o.script_pubkey == spk).unwrap_or(false)
+                }) {
+                    let stake = format!("{txid}:{vout}");
+                    let _ = crate::secrets::write(
                         &format!("link_{}.json", names[*i]),
                         &format!("{dir}/link_{}.json", names[*i]),
                         &serde_json::json!({"secret": hex::encode(kp.secret_bytes()), "stake": stake, "who": names[*i]}).to_string(),
                     );
-                        have[*i] = Some(Credential { keys: kp, stake });
-                    }
+                    have[*i] = Some(Credential { keys: kp, stake });
                 }
+            }
             }
         }
     }
@@ -433,17 +423,11 @@ pub fn link_credentials(names: &[&str], rpc: &Rpc) -> Vec<Credential> {
 /// reused while its stake stays unspent; otherwise a new key and stake are made and confirmed (on a
 /// test chain the secret is kept, so the stake can be spent back). BITAID_LINK_STAKE=0: none.
 pub fn link_credential(name: &str, rpc: &Rpc) -> Option<Credential> {
-    if crate::config::var("BITAID_LINK_STAKE")
-        .map(|v| v == "0")
-        .unwrap_or(false)
-    {
+    if crate::config::var("BITAID_LINK_STAKE").map(|v| v == "0").unwrap_or(false) {
         return None;
     }
     let dir = crate::config::var("BITAID_LINK_DIR").unwrap_or_else(|_| {
-        format!(
-            "{}/.bitaid",
-            crate::config::var("HOME").unwrap_or(".".into())
-        )
+        format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into()))
     });
     let _ = std::fs::create_dir_all(&dir);
     let path = format!("{dir}/link_{name}.json");
@@ -482,10 +466,7 @@ pub fn link_credential(name: &str, rpc: &Rpc) -> Option<Credential> {
     }
     let kp = Keypair::new(&secp, &mut rand::thread_rng());
     let spk = link_spk(&kp.x_only_public_key().0);
-    crate::say!(
-        "[{name}] gossip: locking a link stake of {} sats (once; reused while unspent)",
-        link_stake()
-    );
+    crate::say!("[{name}] gossip: locking a link stake of {} sats (once; reused while unspent)", link_stake());
     let txid = match rpc.pay_many(&[(spk.clone(), link_stake())]) {
         Ok(t) => t,
         Err(e) => {
@@ -506,8 +487,7 @@ pub fn link_credential(name: &str, rpc: &Rpc) -> Option<Credential> {
     let _ = crate::secrets::write(
         &file,
         &path,
-        &serde_json::json!({"secret": hex::encode(kp.secret_bytes()), "stake": stake, "who": name})
-            .to_string(),
+        &serde_json::json!({"secret": hex::encode(kp.secret_bytes()), "stake": stake, "who": name}).to_string(),
     );
     Some(Credential { keys: kp, stake })
 }
@@ -555,11 +535,7 @@ impl Node {
             Some(l) if crate::config::var("BITAID_OPEN_LINKS").is_err() => {
                 let mut names = vec![l.to_string()];
                 if let Ok(v) = crate::config::var("BITAID_LINK_NAMES") {
-                    names.extend(
-                        v.split(',')
-                            .map(|x| x.trim().to_string())
-                            .filter(|x| !x.is_empty()),
-                    );
+                    names.extend(v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()));
                 }
                 Some(Demand {
                     verify: link_verifier(),
@@ -571,37 +547,17 @@ impl Node {
         // Paired device dialling its own Core (§7.1): that one dial proves with the paired identity
         // key in the Core's `own.keys` and no stake. Every other peer (tip sources, other Cores)
         // still gets the staked link key, funded only if there is such a peer.
-        let own = match (
-            crate::config::var("BITAID_OWN_CORE").ok().as_deref(),
-            secret,
-            crate::config::var("BITAID_CORE_PEER"),
-        ) {
+        let own = match (crate::config::var("BITAID_OWN_CORE").ok().as_deref(), secret, crate::config::var("BITAID_CORE_PEER")) {
             (Some("1"), Some(s), Ok(core)) if peers.iter().any(|p| *p == core) => {
-                let kp = Keypair::from_secret_key(
-                    &Secp256k1::new(),
-                    &SecretKey::from_slice(&s).unwrap(),
-                );
+                let kp = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&s).unwrap());
                 crate::say!("[{name}] gossip: own Core link proves with the paired key, no stake");
-                Some((
-                    core,
-                    Credential {
-                        keys: kp,
-                        stake: String::new(),
-                    },
-                ))
+                Some((core, Credential { keys: kp, stake: String::new() }))
             }
             _ => None,
         };
-        let others = peers
-            .iter()
-            .any(|p| own.as_ref().is_none_or(|(c, _)| c != p));
-        let cred = if others {
-            link_credential(name, &rpc)
-        } else {
-            None
-        };
-        let g =
-            Gossip::start_with_own(listen, peers, socks, demand, cred, own).expect("gossip listen");
+        let others = peers.iter().any(|p| own.as_ref().is_none_or(|(c, _)| c != p));
+        let cred = if others { link_credential(name, &rpc) } else { None };
+        let g = Gossip::start_with_own(listen, peers, socks, demand, cred, own).expect("gossip listen");
         if let Some(l) = listen {
             crate::say!("[{name}] gossip: listening on {l}");
         }
@@ -637,8 +593,7 @@ impl Node {
             Rpc::follow(&n.rpc);
         }
         // every node reads the checkpoints: they say which messages each anchor on chain timestamps
-        n.client
-            .subscribe("anchors", vec![Filter::kinds(&[kind::ANCHOR])]);
+        n.client.subscribe("anchors", vec![Filter::kinds(&[kind::ANCHOR])]);
         // Keep registry-case history (bond registrations and 2FA enrolments/removals) from eviction.
         n.keep(&crate::arb::registry_case());
         n
@@ -673,12 +628,7 @@ impl Node {
             parked: VecDeque::new(),
             listed: HashMap::new(),
             roots: Default::default(),
-            deaf: (
-                crate::config::var("BITAID_DEAF_AFTER")
-                    .ok()
-                    .filter(|v| !v.is_empty()),
-                false,
-            ),
+            deaf: (crate::config::var("BITAID_DEAF_AFTER").ok().filter(|v| !v.is_empty()), false),
             own_timed: HashMap::new(),
             anchoring: HashMap::new(),
             anchorer: None,
@@ -692,12 +642,7 @@ impl Node {
             fetched: Default::default(),
             archive_list: None,
             archives: crate::config::var("BITAID_ARCHIVES")
-                .map(|v| {
-                    v.split(',')
-                        .filter(|x| !x.is_empty())
-                        .map(String::from)
-                        .collect()
-                })
+                .map(|v| v.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
                 .unwrap_or_default(),
             follow_tiers: false,
             asked: HashMap::new(),
@@ -732,10 +677,7 @@ impl Node {
             self.name,
             self.t0.elapsed().as_secs_f64()
         );
-        crate::events::emit(crate::events::Event::Log {
-            node: self.name.clone(),
-            text: s.to_string(),
-        });
+        crate::events::emit(crate::events::Event::Log { node: self.name.clone(), text: s.to_string() });
     }
 
     pub fn check(&mut self, what: &str, ok: bool, detail: &str) {
@@ -764,7 +706,13 @@ impl Node {
     }
 
     /// Signs and publishes; `enc` encrypts with the case key (the relay then sees only tags).
-    pub fn send(&mut self, k: u16, tags: Vec<Vec<String>>, msg: Msg, enc: Option<&str>) -> String {
+    pub fn send(
+        &mut self,
+        k: u16,
+        tags: Vec<Vec<String>>,
+        msg: Msg,
+        enc: Option<&str>,
+    ) -> String {
         self.send_with_raw(k, tags, msg, enc).0
     }
 
@@ -777,13 +725,7 @@ impl Node {
     ) -> (String, Vec<u8>) {
         let name = msg.name();
         let timed = msg.timed();
-        if let Msg::TierCommitted {
-            txid,
-            case_id,
-            tier,
-            ..
-        } = &msg
-        {
+        if let Msg::TierCommitted { txid, case_id, tier, .. } = &msg {
             self.committed.insert(txid.clone());
             self.tiers_read.insert((case_id.to_string(), *tier));
         }
@@ -812,14 +754,7 @@ impl Node {
             // offers anchored up to two blocks before it, and two periods would come too late, so
             // one anchorer could keep it out of the draw (review finding)
             let p = crate::checkpoint_blocks();
-            let wait = if matches!(
-                name,
-                "seat-offer" | "seated" | "reseated" | "relock-request"
-            ) {
-                p + 2
-            } else {
-                2 * p + 2
-            };
+            let wait = if matches!(name, "seat-offer" | "seated" | "reseated" | "relock-request") { p + 2 } else { 2 * p + 2 };
             let h = self.height();
             self.own_timed.insert(e.id.clone(), (h, wait));
         }
@@ -922,31 +857,23 @@ impl Node {
         let mut leaves: Vec<String> = vec![];
         if let Some((turn, of)) = self.anchorer {
             // on this member's turn, everything parked; out of turn, what has waited two periods
-            let mine = (tip / period) % of.max(1) == turn
-                && tip.saturating_sub(self.anchored_last) >= period;
+            let mine = (tip / period) % of.max(1) == turn && tip.saturating_sub(self.anchored_last) >= period;
             for (_, e, at) in &self.parked {
-                if (mine || tip.saturating_sub(*at) >= 2 * period + 2)
-                    && !self.anchoring.contains_key(&e.id)
-                {
+                if (mine || tip.saturating_sub(*at) >= 2 * period + 2) && !self.anchoring.contains_key(&e.id) {
                     leaves.push(e.id.clone());
                 }
             }
         }
         // this node's own, left out for two periods
         for (id, (at, wait)) in &self.own_timed {
-            if tip.saturating_sub(*at) >= *wait
-                && !self.anchoring.contains_key(id)
-                && !leaves.contains(id)
-            {
+            if tip.saturating_sub(*at) >= *wait && !self.anchoring.contains_key(id) && !leaves.contains(id) {
                 leaves.push(id.clone());
             }
         }
         leaves.sort();
         leaves.dedup();
         leaves.truncate(4_096);
-        let Some(root) = crate::ledger::checkpoint_root(&leaves) else {
-            return;
-        };
+        let Some(root) = crate::ledger::checkpoint_root(&leaves) else { return };
         let Some(r32) = wire::h32(&root) else { return };
         // whether it is published or not, these are not tried again for a few blocks
         for l in &leaves {
@@ -957,20 +884,9 @@ impl Node {
             Ok(txid) => {
                 if leaves.len() > 1 {
                     self.note_checkpoint(&leaves);
-                    self.send(
-                        kind::ANCHOR,
-                        vec![],
-                        Msg::Checkpoint {
-                            leaves: leaves.clone(),
-                        },
-                        None,
-                    );
+                    self.send(kind::ANCHOR, vec![], Msg::Checkpoint { leaves: leaves.clone() }, None);
                 }
-                self.log(&format!(
-                    "anchored {} message(s) — {}",
-                    leaves.len(),
-                    crate::pre(&txid.to_string(), 16)
-                ));
+                self.log(&format!("anchored {} message(s) — {}", leaves.len(), crate::pre(&txid.to_string(), 16)));
             }
             Err(e) => self.log(&format!("anchor not published: {e}")),
         }
@@ -980,9 +896,7 @@ impl Node {
         if leaves.len() < 2 || leaves.len() > 4_096 {
             return;
         }
-        let Some(root) = crate::ledger::checkpoint_root(leaves) else {
-            return;
-        };
+        let Some(root) = crate::ledger::checkpoint_root(leaves) else { return };
         if self.listed.len() > 400_000 {
             self.listed.clear();
         }
@@ -1080,9 +994,7 @@ impl Node {
                         self.locked.push_back(e.clone());
                     }
                     let kept = &self.kept;
-                    trim(&mut self.locked, MAX_LOCKED, |x| {
-                        x.tag("c").is_some_and(|c| kept.contains_key(c))
-                    });
+                    trim(&mut self.locked, MAX_LOCKED, |x| x.tag("c").is_some_and(|c| kept.contains_key(c)));
                     return None;
                 }
             }
@@ -1092,22 +1004,13 @@ impl Node {
         let env = wire::verify(&bytes).ok()?;
         if crate::config::var("BITAID_DEBUG_RX").is_ok() {
             let mine = self.height();
-            eprintln!(
-                "[{}] rx {} from {} h={} (mine {mine})",
-                self.name,
-                env.msg.name(),
-                &env.sender[..8.min(env.sender.len())],
-                env.height
-            );
+            eprintln!("[{}] rx {} from {} h={} (mine {mine})", self.name, env.msg.name(), &env.sender[..8.min(env.sender.len())], env.height);
         }
         // the Bitaid signature and the event must be by the same key, written one way only (lower-case
         // hex): keys are compared as text, so another spelling of one key would count as another party
         if env.sender != e.pubkey
             || env.sender.len() != 64
-            || !env
-                .sender
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || !env.sender.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         {
             return None;
         }
@@ -1145,12 +1048,7 @@ impl Node {
                     self.archives.push(url.clone());
                 }
             }
-            Msg::TierCommitted {
-                txid,
-                case_id,
-                tier,
-                ..
-            } => {
+            Msg::TierCommitted { txid, case_id, tier, .. } => {
                 self.committed.insert(txid.clone());
                 self.tiers_read.insert((case_id.to_string(), *tier));
             }
@@ -1189,9 +1087,7 @@ impl Node {
                     let room = m.contains_key(&env.sender)
                         || m.len() < bound
                         || (m.len() < 4 * bound
-                            && oracle.is_some_and(|o| {
-                                crate::arb::offer_backed(&self.rpc, &o, &env.msg)
-                            }));
+                            && oracle.is_some_and(|o| crate::arb::offer_backed(&self.rpc, &o, &env.msg)));
                     if room && m.get(&env.sender).copied().unwrap_or(0) < cap {
                         *m.entry(env.sender.clone()).or_default() += 1;
                         true
@@ -1213,13 +1109,8 @@ impl Node {
 
     /// An archivist's record of a case: its open messages as signed, appended as they are read.
     fn keep_log(&mut self, e: &Event, env: &Envelope) {
-        let (Some(dir), Some(case)) = (&self.log_dir, env.msg.case_id()) else {
-            return;
-        };
-        if e.tag("enc") == Some("1")
-            || case.len() != 64
-            || !case.bytes().all(|c| c.is_ascii_hexdigit())
-        {
+        let (Some(dir), Some(case)) = (&self.log_dir, env.msg.case_id()) else { return };
+        if e.tag("enc") == Some("1") || case.len() != 64 || !case.bytes().all(|c| c.is_ascii_hexdigit()) {
             return;
         }
         use std::io::Write;
@@ -1228,10 +1119,7 @@ impl Node {
             // with the checkpoint that anchors it, unless it is anchored under its own id
             let roots = self.listed.get(&e.id).cloned().unwrap_or_default();
             let first = self.rpc.ledger(|l| {
-                roots
-                    .iter()
-                    .filter_map(|r| l.anchored(r).map(|h| (h, r.clone())))
-                    .min()
+                roots.iter().filter_map(|r| l.anchored(r).map(|h| (h, r.clone()))).min()
             });
             if let Some(cp) = first.and_then(|(_, r)| self.cp_events.get(&r)) {
                 lines.push_str(&serde_json::to_string(cp).unwrap_or_default());
@@ -1240,11 +1128,7 @@ impl Node {
         }
         lines.push_str(&serde_json::to_string(e).unwrap_or_default());
         lines.push('\n');
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(format!("log-{case}")))
-        {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("log-{case}"))) {
             let _ = f.write_all(lines.as_bytes());
         }
     }
@@ -1259,11 +1143,7 @@ impl Node {
         if self.archives.is_empty() {
             return;
         }
-        if crate::events::attached()
-            && self
-                .cases_asked
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-        {
+        if crate::events::attached() && self.cases_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return;
         }
         self.cases_asked = Some(Instant::now());
@@ -1275,9 +1155,7 @@ impl Node {
         let mut cases = self.unread_cases();
         let now = Instant::now();
         cases.retain(|c| {
-            self.asked.get(c).is_none_or(|(at, k)| {
-                *k < 6 && now.duration_since(*at) >= Duration::from_secs(15 << *k)
-            })
+            self.asked.get(c).is_none_or(|(at, k)| *k < 6 && now.duration_since(*at) >= Duration::from_secs(15 << *k))
         });
         if cases.is_empty() {
             return;
@@ -1316,13 +1194,9 @@ impl Node {
         {
             let mut got = 0;
             for url in self.archives.clone() {
-                let Ok(b) = crate::blossom::fetch_log(&url, &c) else {
-                    continue;
-                };
+                let Ok(b) = crate::blossom::fetch_log(&url, &c) else { continue };
                 for line in b.split(|x| *x == b'\n').filter(|l| !l.is_empty()) {
-                    let Ok(e) = serde_json::from_slice::<Event>(line) else {
-                        continue;
-                    };
+                    let Ok(e) = serde_json::from_slice::<Event>(line) else { continue };
                     if self.ids.contains(&e.id) || !e.verify() {
                         continue;
                     }
@@ -1330,10 +1204,7 @@ impl Node {
                         // older than any relay keeps: no link will bring it, so whoever works the case
                         // gets it from here (review finding: a node rejoining after a day lost the
                         // case's alert and roster); a younger one waits for its link, as before
-                        if deliver
-                            || e.created_at.saturating_add(crate::gossip::KEEP_SECS)
-                                < crate::nostr::now()
-                        {
+                        if deliver || e.created_at.saturating_add(crate::gossip::KEEP_SECS) < crate::nostr::now() {
                             self.push_backlog(env, e.clone());
                         } else {
                             self.arch_ids.insert(e.id.clone());
@@ -1346,10 +1217,7 @@ impl Node {
                 self.fetched.insert(c.clone(), tip);
                 self.from_archive.0 += 1;
                 self.from_archive.1 += got;
-                self.log(&format!(
-                    "case {}: {got} message(s) read from the archive",
-                    crate::pre(&c, 8)
-                ));
+                self.log(&format!("case {}: {got} message(s) read from the archive", crate::pre(&c, 8)));
             }
             got
         }
@@ -1366,18 +1234,12 @@ impl Node {
     /// verdict below may not be the last. One the archive was asked about and lacks stands for no
     /// panel (anyone may write a record).
     pub fn unread_tier_records(&self, case: &str, asked: Option<u32>) -> usize {
-        let from: u32 = crate::config::var("BITAID_INDEX_FROM")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let from: u32 = crate::config::var("BITAID_INDEX_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         self.rpc.ledger(|l| {
             l.tiers
                 .iter()
                 .filter(|t| t.case == case && t.height >= from)
-                .filter(|t| {
-                    !self.committed.contains(&t.txid.to_string())
-                        && !self.tiers_read.contains(&(case.to_string(), t.tier))
-                })
+                .filter(|t| !self.committed.contains(&t.txid.to_string()) && !self.tiers_read.contains(&(case.to_string(), t.tier)))
                 .filter(|t| !self.fetched.get(case).is_some_and(|at| t.height <= *at))
                 .filter(|t| !asked.is_some_and(|at| t.height + 3 <= at))
                 .count()
@@ -1407,12 +1269,7 @@ impl Node {
             self.listed
                 .iter()
                 .filter(|(id, _)| !ids.contains(*id) && !locked.iter().any(|x| &x.id == *id))
-                .filter(|(_, rs)| {
-                    rs.iter()
-                        .filter_map(|r| l.anchored(r))
-                        .min()
-                        .is_some_and(|h| h >= from && h <= to)
-                })
+                .filter(|(_, rs)| rs.iter().filter_map(|r| l.anchored(r)).min().is_some_and(|h| h >= from && h <= to))
                 .count()
         })
     }
@@ -1430,10 +1287,7 @@ impl Node {
     /// Cases with a tier commitment on the chain (from BITAID_INDEX_FROM on, if set) that this node
     /// holds no message for.
     pub fn unread_cases(&self) -> Vec<String> {
-        let from: u32 = crate::config::var("BITAID_INDEX_FROM")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let from: u32 = crate::config::var("BITAID_INDEX_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut cases: Vec<String> = self.rpc.ledger(|l| {
             l.tiers
                 .iter()
@@ -1446,28 +1300,15 @@ impl Node {
         // and cases whose incident is on the chain but of which this node holds nothing: a node that
         // joins, or rejoins, after the relays have let the case's first messages go reads it from
         // the archive (only nodes following cases ask: pool members, arbitrators, auditors)
-        let known: std::collections::HashSet<String> = self
-            .history
-            .iter()
-            .filter_map(|e| e.msg.case_id().map(|c| c.to_string()))
-            .collect();
+        let known: std::collections::HashSet<String> = self.history.iter().filter_map(|e| e.msg.case_id().map(|c| c.to_string())).collect();
         let fresh: Vec<String> = self.rpc.ledger(|l| {
             l.incidents
                 .iter()
-                .filter(|i| {
-                    i.height >= from
-                        && i.height + 3 <= l.tip().unwrap_or(0)
-                        && !known.contains(&i.case)
-                })
+                .filter(|i| i.height >= from && i.height + 3 <= l.tip().unwrap_or(0) && !known.contains(&i.case))
                 // nothing to read where no archivist holds the case (an incident record anyone may
                 // write for a case that never was), or where its log was read already
                 .filter(|i| !self.fetched.contains_key(&i.case))
-                .filter(|i| {
-                    !self
-                        .archive_list
-                        .as_ref()
-                        .is_some_and(|(h, at)| i.height + 3 <= *at && !h.contains(&i.case))
-                })
+                .filter(|i| !self.archive_list.as_ref().is_some_and(|(h, at)| i.height + 3 <= *at && !h.contains(&i.case)))
                 .map(|i| i.case.clone())
                 .collect()
         });
@@ -1484,28 +1325,17 @@ impl Node {
         self.committed.contains(txid)
             || self.tiers_read.contains(&(case.to_string(), tier))
             || self.fetched.get(case).is_some_and(|at| height + 3 <= *at)
-            || self.archive_list.as_ref().is_some_and(|(h, at)| {
-                height + 3 <= *at
-                    && !h.contains(case)
-                    && !self.tiers_read.iter().any(|(c, _)| c == case)
-            })
+            || self.archive_list.as_ref().is_some_and(|(h, at)| height + 3 <= *at && !h.contains(case) && !self.tiers_read.iter().any(|(c, _)| c == case))
     }
 
     /// Tier records on the chain (from BITAID_INDEX_FROM on) that no panel made, as far as this
     /// node can tell: anyone can write one, and none of them counts.
     pub fn records_no_panel(&self) -> usize {
-        let from: u32 = crate::config::var("BITAID_INDEX_FROM")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let from: u32 = crate::config::var("BITAID_INDEX_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         self.rpc.ledger(|l| {
             l.tiers
                 .iter()
-                .filter(|t| {
-                    t.height >= from
-                        && !self.committed.contains(&t.txid.to_string())
-                        && self.no_panel(&t.txid.to_string(), &t.case, t.tier, t.height)
-                })
+                .filter(|t| t.height >= from && !self.committed.contains(&t.txid.to_string()) && self.no_panel(&t.txid.to_string(), &t.case, t.tier, t.height))
                 .count()
         })
     }
@@ -1528,12 +1358,10 @@ impl Node {
             if self.history.len() <= MAX_HISTORY {
                 return;
             }
-            let oldest = self.history.iter().find_map(|x| {
-                x.msg
-                    .case_id()
-                    .filter(|c| self.kept.contains_key(*c))
-                    .map(String::from)
-            });
+            let oldest = self
+                .history
+                .iter()
+                .find_map(|x| x.msg.case_id().filter(|c| self.kept.contains_key(*c)).map(String::from));
             match oldest {
                 Some(c) => {
                     self.kept.remove(&c);
@@ -1545,10 +1373,7 @@ impl Node {
 
     pub fn add_case_key(&mut self, case: &str, key: impl AsRef<[u8]>) {
         let Ok(key) = <[u8; 32]>::try_from(key.as_ref()) else {
-            self.log(&format!(
-                "case {}: unsealed key has the wrong length; ignored",
-                crate::pre(case, 8)
-            ));
+            self.log(&format!("case {}: unsealed key has the wrong length; ignored", crate::pre(case, 8)));
             return;
         };
         self.case_keys.insert(case.into(), key);
@@ -1563,11 +1388,7 @@ impl Node {
     pub(crate) fn pull(&mut self, timeout: Duration) -> bool {
         let gap = self.last_pull.elapsed();
         if gap >= Duration::from_secs(10) {
-            crate::say!(
-                "[{}] no message read for {:.1} s: the role was busy elsewhere",
-                self.name,
-                gap.as_secs_f64()
-            );
+            crate::say!("[{}] no message read for {:.1} s: the role was busy elsewhere", self.name, gap.as_secs_f64());
         }
         let r = self.pull_inner(timeout);
         self.drain_scene_stills();
@@ -1591,11 +1412,15 @@ impl Node {
                 case_id: cc,
                 accuracy_m,
                 ..
-            } if cc == case_id && accuracy_m.is_finite() && *accuracy_m >= 0.0 => self
-                .active_channel
-                .as_ref()
-                .map(|ch| ch.seats.contains(&env.sender))
-                .unwrap_or(true),
+            } if cc == case_id
+                && accuracy_m.is_finite()
+                && *accuracy_m >= 0.0 =>
+            {
+                self.active_channel
+                    .as_ref()
+                    .map(|ch| ch.seats.contains(&env.sender))
+                    .unwrap_or(true)
+            }
             _ => false,
         })
     }
@@ -1687,11 +1512,7 @@ impl Node {
                         } else {
                             let was = ch.resolved.resolved_at().is_some();
                             let h = ch.resolved.record_resolved(&env.sender, env.height);
-                            if !was {
-                                h
-                            } else {
-                                None
-                            }
+                            if !was { h } else { None }
                         }
                     } else {
                         None
@@ -1737,12 +1558,10 @@ impl Node {
                         });
                     }
                 }
-                Msg::CoordKey {
-                    case_id: cc,
-                    sealed,
-                } if cc == &ch.case_id && env.sender == ch.caller_id && ch.coord_key.is_none() => {
-                    if let (Some(from), Ok(raw)) = (wire::xonly(&ch.caller_id), hex::decode(sealed))
-                    {
+                Msg::CoordKey { case_id: cc, sealed }
+                    if cc == &ch.case_id && env.sender == ch.caller_id && ch.coord_key.is_none() =>
+                {
+                    if let (Some(from), Ok(raw)) = (wire::xonly(&ch.caller_id), hex::decode(sealed)) {
                         if let Some(k) = wire::unseal(
                             &self.keys,
                             &from,
@@ -1761,10 +1580,7 @@ impl Node {
                     member_device_key,
                     role,
                     ..
-                } if cc == &ch.case_id
-                    && env.sender == *seat_key
-                    && ch.seats.contains(seat_key) =>
-                {
+                } if cc == &ch.case_id && env.sender == *seat_key && ch.seats.contains(seat_key) => {
                     let note_hash = format!("{}:{seat_key}:{member_device_key}:{i}", ch.case_id);
                     if ch
                         .reg
@@ -1786,10 +1602,7 @@ impl Node {
                     byte_len,
                 } if cc == &ch.case_id => {
                     if let Some(ck) = ch.coord_key.as_ref() {
-                        if ch
-                            .rl
-                            .allow_coord_post(&env.sender, true, *byte_len as usize, now_ts)
-                        {
+                        if ch.rl.allow_coord_post(&env.sender, true, *byte_len as usize, now_ts) {
                             if let Some(pt) =
                                 crate::scene::open_channel(ck, &ch.case_id, "coord", sealed)
                             {
@@ -1856,9 +1669,7 @@ impl Node {
                                         // Live caller GPS updates on the tactical scene channel: update alert_point
                                         // and emit Event::Location so responders' maps and ETA follow the caller.
                                         if env.sender == ch.caller_id && kind == "pos" {
-                                            if let Ok(v) =
-                                                serde_json::from_str::<serde_json::Value>(&body)
-                                            {
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
                                                 if let (Some(la), Some(lo)) =
                                                     (v["lat"].as_f64(), v["lon"].as_f64())
                                                 {
@@ -1868,20 +1679,16 @@ impl Node {
                                                         && (-180.0..=180.0).contains(&lo)
                                                     {
                                                         ch.note_caller_point(la, lo);
-                                                        let acc = v["accuracy_m"]
-                                                            .as_f64()
-                                                            .unwrap_or(25.0);
+                                                        let acc = v["accuracy_m"].as_f64().unwrap_or(25.0);
                                                         self.log(&format!(
                                                             "caller live pos update ({la:.5}, {lo:.5}, ±{acc:.0} m)"
                                                         ));
-                                                        crate::events::emit(
-                                                            crate::events::Event::Location {
-                                                                node: self.name.clone(),
-                                                                case: ch.case_id.clone(),
-                                                                lat: la,
-                                                                lon: lo,
-                                                            },
-                                                        );
+                                                        crate::events::emit(crate::events::Event::Location {
+                                                            node: self.name.clone(),
+                                                            case: ch.case_id.clone(),
+                                                            lat: la,
+                                                            lon: lo,
+                                                        });
                                                     }
                                                 }
                                             }
@@ -1893,25 +1700,17 @@ impl Node {
                                                 if let Ok(v) =
                                                     serde_json::from_str::<serde_json::Value>(&body)
                                                 {
-                                                    if let (
-                                                        Some(la),
-                                                        Some(lo),
-                                                        Some((alat, alon)),
-                                                    ) = (
+                                                    if let (Some(la), Some(lo), Some((alat, alon))) = (
                                                         v["lat"].as_f64(),
                                                         v["lon"].as_f64(),
-                                                        v["lat"]
-                                                            .as_f64()
-                                                            .zip(v["lon"].as_f64())
-                                                            .and_then(|(a, b)| {
-                                                                ch.arrival_anchor(a, b)
-                                                            }),
+                                                        v["lat"].as_f64().zip(v["lon"].as_f64()).and_then(|(a, b)| ch.arrival_anchor(a, b)),
                                                     ) {
                                                         let acc = v["accuracy_m"]
                                                             .as_f64()
                                                             .unwrap_or(25.0)
                                                             as f32;
-                                                        let at = v["at"].as_u64().unwrap_or(now_ts);
+                                                        let at =
+                                                            v["at"].as_u64().unwrap_or(now_ts);
                                                         let was_on =
                                                             ch.resolved.is_on_scene(&env.sender);
                                                         let now_on = ch.resolved.record_position(
@@ -1943,13 +1742,10 @@ impl Node {
                                                         }
                                                         if env.sender != ch.me {
                                                             let now_inst = Instant::now();
-                                                            if ch.last_pos_rx_log.map_or(
-                                                                true,
-                                                                |t| {
-                                                                    now_inst.duration_since(t)
-                                                                        >= Duration::from_secs(30)
-                                                                },
-                                                            ) {
+                                                            if ch.last_pos_rx_log.map_or(true, |t| {
+                                                                now_inst.duration_since(t)
+                                                                    >= Duration::from_secs(30)
+                                                            }) {
                                                                 ch.last_pos_rx_log = Some(now_inst);
                                                                 self.log(&format!(
                                                                     "scene pos received from {} ({la:.5}, {lo:.5}, ±{acc:.0} m)",
@@ -2017,14 +1813,12 @@ impl Node {
         ch.seen_hist = end;
 
         // 2. Drain outgoing CoordPost commands (seated + standby with coord_key)
-        while let Some(crate::commands::Command::CoordPost { text, .. }) = crate::commands::take(
-            Duration::ZERO,
-            |x| matches!(x, crate::commands::Command::CoordPost { case, .. } if case == &ch.case_id),
-        ) {
-            let trimmed: String = text
-                .chars()
-                .take(crate::scene::COORD_TEXT_MAX_BYTES)
-                .collect();
+        while let Some(crate::commands::Command::CoordPost { text, .. }) =
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::CoordPost { case, .. } if case == &ch.case_id)
+            })
+        {
+            let trimmed: String = text.chars().take(crate::scene::COORD_TEXT_MAX_BYTES).collect();
             if trimmed.is_empty() || trimmed.len() > crate::scene::COORD_TEXT_MAX_BYTES {
                 continue;
             }
@@ -2046,10 +1840,9 @@ impl Node {
 
         // 3. Drain outgoing SceneCall commands (other than "callback", handled by drain_scene_voice)
         while let Some(crate::commands::Command::SceneCall { call, detail, .. }) =
-            crate::commands::take(
-                Duration::ZERO,
-                |x| matches!(x, crate::commands::Command::SceneCall { case, call, .. } if case == &ch.case_id && call != "callback"),
-            )
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::SceneCall { case, call, .. } if case == &ch.case_id && call != "callback")
+            })
         {
             if let Some(sk) = ch.scene_key.as_ref() {
                 let body = if detail.is_empty() {
@@ -2102,10 +1895,9 @@ impl Node {
             accuracy_m,
             at,
             ..
-        }) = crate::commands::take(
-            Duration::ZERO,
-            |x| matches!(x, crate::commands::Command::ClaimOnScene { case, .. } if case == &ch.case_id),
-        ) {
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::ClaimOnScene { case, .. } if case == &ch.case_id)
+        }) {
             let has_fix = lat.is_finite()
                 && lon.is_finite()
                 && (-90.0..=90.0).contains(&lat)
@@ -2117,11 +1909,7 @@ impl Node {
             }
             // The manual claim follows the same Q5 rule as the automatic check (not gameable from
             // afar): a fix at most MAX_POS_ACCURACY_M wide, within 150 m of a point the caller reported.
-            let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 {
-                accuracy_m
-            } else {
-                999.0
-            };
+            let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 { accuracy_m } else { 999.0 };
             if acc > crate::scene::MAX_POS_ACCURACY_M {
                 self.log(&format!(
                     "I'm here refused: GPS too rough (±{acc:.0} m, needs ±{:.0} m or better)",
@@ -2176,15 +1964,14 @@ impl Node {
         let is_seated_me = ch.seats.contains(&ch.me);
         let is_caller_me = ch.me == ch.caller_id;
         if is_seated_me || is_caller_me {
-            let mut latest_fix: Option<(f64, f64, f32, u64)> =
-                ch.initial_pos.take().filter(|(la, lo, acc, _)| {
-                    la.is_finite()
-                        && lo.is_finite()
-                        && (-90.0..=90.0).contains(la)
-                        && (-180.0..=180.0).contains(lo)
-                        && acc.is_finite()
-                        && *acc >= 0.0
-                });
+            let mut latest_fix: Option<(f64, f64, f32, u64)> = ch.initial_pos.take().filter(|(la, lo, acc, _)| {
+                la.is_finite()
+                    && lo.is_finite()
+                    && (-90.0..=90.0).contains(la)
+                    && (-180.0..=180.0).contains(lo)
+                    && acc.is_finite()
+                    && *acc >= 0.0
+            });
             while let Some(crate::commands::Command::Position {
                 lat,
                 lon,
@@ -2210,52 +1997,52 @@ impl Node {
                     ch.note_caller_point(la, lo);
                 }
                 if is_seated_me {
-                    if let Some((alat, alon)) = ch.arrival_anchor(la, lo) {
-                        let was_on = ch.resolved.is_on_scene(&ch.me);
-                        let now_on = ch.resolved.record_position(
-                            &ch.me,
-                            crate::scene::SignedPos {
+                if let Some((alat, alon)) = ch.arrival_anchor(la, lo) {
+                    let was_on = ch.resolved.is_on_scene(&ch.me);
+                    let now_on = ch.resolved.record_position(
+                        &ch.me,
+                        crate::scene::SignedPos {
+                            lat: la,
+                            lon: lo,
+                            accuracy_m: acc,
+                            at_secs: at_ts,
+                        },
+                        now_ts,
+                        alat,
+                        alon,
+                    );
+                    if now_on && !was_on {
+                        let cnt = ch.resolved.on_scene_count();
+                        self.log(&format!(
+                            "seat {} verified on scene (local Q5, ±{acc:.0} m)",
+                            crate::pre(&ch.me, 12)
+                        ));
+                        crate::events::emit(crate::events::Event::SeatOnScene {
+                            node: self.name.clone(),
+                            case: ch.case_id.clone(),
+                            seat: ch.me.clone(),
+                            on_scene_count: cnt,
+                        });
+                    }
+                    if now_on && !ch.sent_on_scene {
+                        ch.sent_on_scene = true;
+                        self.send_case(
+                            &ch.case_id,
+                            &[],
+                            Msg::OnScene {
+                                case_id: ch.case_id.clone(),
                                 lat: la,
                                 lon: lo,
                                 accuracy_m: acc,
                                 at_secs: at_ts,
                             },
-                            now_ts,
-                            alat,
-                            alon,
+                            false,
                         );
-                        if now_on && !was_on {
-                            let cnt = ch.resolved.on_scene_count();
-                            self.log(&format!(
-                                "seat {} verified on scene (local Q5, ±{acc:.0} m)",
-                                crate::pre(&ch.me, 12)
-                            ));
-                            crate::events::emit(crate::events::Event::SeatOnScene {
-                                node: self.name.clone(),
-                                case: ch.case_id.clone(),
-                                seat: ch.me.clone(),
-                                on_scene_count: cnt,
-                            });
-                        }
-                        if now_on && !ch.sent_on_scene {
-                            ch.sent_on_scene = true;
-                            self.send_case(
-                                &ch.case_id,
-                                &[],
-                                Msg::OnScene {
-                                    case_id: ch.case_id.clone(),
-                                    lat: la,
-                                    lon: lo,
-                                    accuracy_m: acc,
-                                    at_secs: at_ts,
-                                },
-                                false,
-                            );
-                            self.log(&format!(
-                                "sent anchored OnScene attestation (Q5 within 150 m, ±{acc:.0} m)"
-                            ));
-                        }
+                        self.log(&format!(
+                            "sent anchored OnScene attestation (Q5 within 150 m, ±{acc:.0} m)"
+                        ));
                     }
+                }
                 }
                 if let Some(sk) = ch.scene_key.as_ref() {
                     let now_inst = Instant::now();
@@ -2323,10 +2110,9 @@ impl Node {
             member_device_key,
             role,
             ..
-        }) = crate::commands::take(
-            Duration::ZERO,
-            |x| matches!(x, crate::commands::Command::AddUnitMember { case, .. } if case == &ch.case_id),
-        ) {
+        }) = crate::commands::take(Duration::ZERO, |x| {
+            matches!(x, crate::commands::Command::AddUnitMember { case, .. } if case == &ch.case_id)
+        }) {
             if let (Some(sk), Some(to)) = (ch.scene_key.as_ref(), wire::xonly(&member_device_key)) {
                 let sealed_scene_key = hex::encode(wire::seal(
                     &self.keys,
@@ -2411,10 +2197,9 @@ impl Node {
         }
         // Drain opt-in off-Tor callback number shares sent on `scene_key` (seated units + caller only).
         while let Some(crate::commands::Command::SceneCall { case, call, detail }) =
-            crate::commands::take(
-                Duration::ZERO,
-                |x| matches!(x, crate::commands::Command::SceneCall { call, .. } if call == "callback"),
-            )
+            crate::commands::take(Duration::ZERO, |x| {
+                matches!(x, crate::commands::Command::SceneCall { call, .. } if call == "callback")
+            })
         {
             let Some(&sk) = self.case_keys.get(&case) else {
                 continue;
@@ -2444,7 +2229,10 @@ impl Node {
     /// feeds them to the case's background `EvidenceStreamer` once `case_key` and archivists are known.
     fn drain_evidence_segments(&mut self) {
         while let Some(crate::commands::Command::QueueEvidenceSegment {
-            case, path, camera, ..
+            case,
+            path,
+            camera,
+            ..
         }) = crate::commands::take(Duration::ZERO, |x| {
             matches!(x, crate::commands::Command::QueueEvidenceSegment { .. })
         }) {
@@ -2533,13 +2321,8 @@ impl Node {
             .cloned()
             .collect();
         for cid in ready_cases {
-            let Some(&sk) = self.case_keys.get(&cid) else {
-                continue;
-            };
-            let next = self
-                .pending_stills
-                .get(&cid)
-                .and_then(|q| q.front().cloned());
+            let Some(&sk) = self.case_keys.get(&cid) else { continue };
+            let next = self.pending_stills.get(&cid).and_then(|q| q.front().cloned());
             if let Some((camera, sha256, at_secs, jpeg_b64)) = next {
                 if self.publish_scene_still(&cid, &sk, &camera, &sha256, at_secs, &jpeg_b64) {
                     if let Some(q) = self.pending_stills.get_mut(&cid) {
@@ -2584,10 +2367,7 @@ impl Node {
             .unwrap_or_default()
             .as_secs();
         let me = self.me();
-        if !self
-            .still_rl
-            .allow_scene_event(&me, true, "still", payload.len(), 0, now_ts)
-        {
+        if !self.still_rl.allow_scene_event(&me, true, "still", payload.len(), 0, now_ts) {
             return false;
         }
         let sealed = crate::scene::seal_channel(scene_key, case_id, "scene", payload.as_bytes());
@@ -2617,21 +2397,13 @@ impl Node {
             _ if self.peeked.is_some() => self.peeked.take(),
             None if self.lagged.is_empty() => self.client.next_event(timeout),
             lag => {
-                let due = |q: &VecDeque<(Instant, String, Event)>| {
-                    q.iter().position(|x| x.0 <= Instant::now())
-                };
+                let due = |q: &VecDeque<(Instant, String, Event)>| q.iter().position(|x| x.0 <= Instant::now());
                 if due(&self.lagged).is_none() {
-                    if let Some((sub, e)) = self
-                        .client
-                        .next_event(timeout.min(Duration::from_millis(200)))
-                    {
-                        self.lagged
-                            .push_back((Instant::now() + lag.unwrap_or_default(), sub, e));
+                    if let Some((sub, e)) = self.client.next_event(timeout.min(Duration::from_millis(200))) {
+                        self.lagged.push_back((Instant::now() + lag.unwrap_or_default(), sub, e));
                     }
                 }
-                due(&self.lagged)
-                    .and_then(|i| self.lagged.remove(i))
-                    .map(|x| (x.1, x.2))
+                due(&self.lagged).and_then(|i| self.lagged.remove(i)).map(|x| (x.1, x.2))
             }
         };
         // BITAID_DEAF_AFTER: past the named kind, case messages from the links are lost
@@ -2641,9 +2413,7 @@ impl Node {
                 if let (Some(k), Some((_, e))) = (&self.deaf.0, &g) {
                     if e.tag("t") == Some(k.as_str()) && !self.deaf.1 {
                         self.deaf.1 = true;
-                        eprintln!(
-                            "test: deaf to case messages from here on (BITAID_DEAF_AFTER={k})"
-                        );
+                        eprintln!("test: deaf to case messages from here on (BITAID_DEAF_AFTER={k})");
                     }
                 }
                 g
@@ -2686,11 +2456,7 @@ impl Node {
                     self.tick();
                 }
                 if t0.elapsed() >= Duration::from_secs(5) {
-                    crate::say!(
-                        "[{}] busy {:.1} s on one message (decode and tick) while others waited",
-                        self.name,
-                        t0.elapsed().as_secs_f64()
-                    );
+                    crate::say!("[{}] busy {:.1} s on one message (decode and tick) while others waited", self.name, t0.elapsed().as_secs_f64());
                 }
                 true
             }
@@ -2715,24 +2481,13 @@ impl Node {
             // kept only from the caller this node expects it from, once it has accepted the case: a
             // forged location, from any number of throwaway keys, takes no room the caller's needs
             // (review of M4 step 1: eight forgeries filled a per-case list before the caller's came)
-            let expected = self
-                .place_expect
-                .get(case_id.as_str())
-                .cloned()
-                .filter(|x| x.0 == env.sender);
-            let have = self
-                .places
-                .get(case_id.as_str())
-                .is_some_and(|v| !v.is_empty());
+            let expected = self.place_expect.get(case_id.as_str()).cloned().filter(|x| x.0 == env.sender);
+            let have = self.places.get(case_id.as_str()).is_some_and(|v| !v.is_empty());
             if e.tag("p") == Some(self.me().as_str()) && expected.is_some() && !have {
                 // when it reached the link, not when this node got round to it (both are reported)
                 let at = crate::gossip::arrived(&e.id).unwrap_or_else(Instant::now);
                 self.places_read.insert(case_id.to_string(), Instant::now());
-                self.places.entry(case_id.to_string()).or_default().push((
-                    env.sender.clone(),
-                    sealed.clone(),
-                    at,
-                ));
+                self.places.entry(case_id.to_string()).or_default().push((env.sender.clone(), sealed.clone(), at));
                 // Event::Location (which unlocks "Open in Maps" and ACTIVE_CASE) is emitted by
                 // the responder role only once it confirms acceptance (§14.1).
                 let _ = open_place;
@@ -2759,9 +2514,7 @@ impl Node {
                         if let Ok(body) = String::from_utf8(pt) {
                             if kind == "pos" {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-                                    if let (Some(la), Some(lo)) =
-                                        (v["lat"].as_f64(), v["lon"].as_f64())
-                                    {
+                                    if let (Some(la), Some(lo)) = (v["lat"].as_f64(), v["lon"].as_f64()) {
                                         if la.is_finite()
                                             && lo.is_finite()
                                             && (-90.0..=90.0).contains(&la)
@@ -2772,24 +2525,18 @@ impl Node {
                                                     ch.note_caller_point(la, lo);
                                                 }
                                             }
-                                            self.caller_live_pos
-                                                .insert(case_id.to_string(), (la, lo));
-                                            crate::say!(
-                                                "[{}] caller live pos update ({la:.5}, {lo:.5})",
-                                                self.name
-                                            );
+                                            self.caller_live_pos.insert(case_id.to_string(), (la, lo));
+                                            crate::say!("[{}] caller live pos update ({la:.5}, {lo:.5})", self.name);
                                             // Only a responder whose acceptance is confirmed gets the
                                             // map/ACTIVE_CASE update; a requester that has not accepted
                                             // keeps the point for later but the app is not switched over.
                                             if self.location_open.contains(case_id.as_str()) {
-                                                crate::events::emit(
-                                                    crate::events::Event::Location {
-                                                        node: self.name.clone(),
-                                                        case: case_id.clone(),
-                                                        lat: la,
-                                                        lon: lo,
-                                                    },
-                                                );
+                                                crate::events::emit(crate::events::Event::Location {
+                                                    node: self.name.clone(),
+                                                    case: case_id.clone(),
+                                                    lat: la,
+                                                    lon: lo,
+                                                });
                                             }
                                         }
                                     }
@@ -2810,9 +2557,7 @@ impl Node {
         }
         self.backlog.push_back((env, e));
         let kept = &self.kept;
-        trim(&mut self.backlog, MAX_BACKLOG, |x| {
-            x.0.msg.case_id().is_some_and(|c| kept.contains_key(c))
-        });
+        trim(&mut self.backlog, MAX_BACKLOG, |x| x.0.msg.case_id().is_some_and(|c| kept.contains_key(c)));
     }
 
     /// The first message, old or new, for which `f` returns Some; others stay in the mailbox.
@@ -2947,11 +2692,7 @@ impl Node {
                 self.rpc.call_count()
             ));
         }
-        crate::events::emit(crate::events::Event::Summary {
-            node: self.name.clone(),
-            passed: self.passed,
-            failed: self.failed,
-        });
+        crate::events::emit(crate::events::Event::Summary { node: self.name.clone(), passed: self.passed, failed: self.failed });
         println!(
             "[{}] {} passed, {} failed",
             self.name, self.passed, self.failed
@@ -2986,15 +2727,8 @@ mod tests {
             trim(&mut v, 1_000, |x| x.0);
             assert!(v.len() <= 1_000 + 1_000 / 10);
         }
-        assert_eq!(
-            v.iter().filter(|x| x.0).count(),
-            100,
-            "every kept entry stays"
-        );
-        assert_eq!(
-            v.iter().take(100).map(|x| x.1).collect::<Vec<_>>(),
-            (0..100).collect::<Vec<_>>()
-        );
+        assert_eq!(v.iter().filter(|x| x.0).count(), 100, "every kept entry stays");
+        assert_eq!(v.iter().take(100).map(|x| x.1).collect::<Vec<_>>(), (0..100).collect::<Vec<_>>());
     }
 
     #[test]
@@ -3031,10 +2765,7 @@ mod tests {
             Some(&p_own),
             &[],
             None,
-            Some(Demand {
-                verify: own_verify,
-                names: vec![p_own.clone()],
-            }),
+            Some(Demand { verify: own_verify, names: vec![p_own.clone()] }),
             None,
         )
         .expect("own core listen");
@@ -3042,43 +2773,22 @@ mod tests {
             Some(&p_foreign),
             &[],
             None,
-            Some(Demand {
-                verify: foreign_verify,
-                names: vec![p_foreign.clone()],
-            }),
+            Some(Demand { verify: foreign_verify, names: vec![p_foreign.clone()] }),
             None,
         )
         .expect("foreign core listen");
 
-        let no_stake_cred = Credential {
-            keys: phone_kp,
-            stake: String::new(),
-        };
+        let no_stake_cred = Credential { keys: phone_kp, stake: String::new() };
 
         // Dialling own Core with paired identity key and empty stake MUST succeed
-        let d_own = Gossip::start_with(
-            None,
-            &[p_own.clone()],
-            None,
-            None,
-            Some(no_stake_cred.clone()),
-        )
-        .expect("dial own core");
-        assert_eq!(
-            d_own.wait_links(1, Duration::from_secs(3)),
-            1,
-            "own Core must accept paired device without stake"
-        );
+        let d_own = Gossip::start_with(None, &[p_own.clone()], None, None, Some(no_stake_cred.clone()))
+            .expect("dial own core");
+        assert_eq!(d_own.wait_links(1, Duration::from_secs(3)), 1, "own Core must accept paired device without stake");
 
         // Dialling foreign Core with the exact same empty-stake credential MUST be refused
-        let d_foreign =
-            Gossip::start_with(None, &[p_foreign.clone()], None, None, Some(no_stake_cred))
-                .expect("dial foreign core");
-        assert_eq!(
-            d_foreign.wait_links(1, Duration::from_millis(800)),
-            0,
-            "foreign Core must refuse empty stake"
-        );
+        let d_foreign = Gossip::start_with(None, &[p_foreign.clone()], None, None, Some(no_stake_cred))
+            .expect("dial foreign core");
+        assert_eq!(d_foreign.wait_links(1, Duration::from_millis(800)), 0, "foreign Core must refuse empty stake");
 
         // A phone dials its own Core AND foreign tip sources: only the own-Core dial may go without
         // a stake; the foreign one must get the staked credential, so both links come up.
@@ -3086,10 +2796,7 @@ mod tests {
             keys: Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[0x43u8; 32]).unwrap()),
             stake: format!("{}:0", "ab".repeat(32)),
         };
-        let own = Credential {
-            keys: phone_kp,
-            stake: String::new(),
-        };
+        let own = Credential { keys: phone_kp, stake: String::new() };
         let d_both = Gossip::start_with_own(
             None,
             &[p_own.clone(), p_foreign.clone()],
@@ -3099,38 +2806,17 @@ mod tests {
             Some((p_own.clone(), own)),
         )
         .expect("dial both");
-        assert_eq!(
-            d_both.wait_links(2, Duration::from_secs(3)),
-            2,
-            "own Core without stake, foreign with stake"
-        );
+        assert_eq!(d_both.wait_links(2, Duration::from_secs(3)), 2, "own Core without stake, foreign with stake");
     }
 }
 
 /// Opens a sealed exact location from `caller`, and returns it only if it is the one the alert
 /// committed to and a real place on Earth.
-pub fn open_place(
-    keys: &bitcoin::secp256k1::Keypair,
-    caller: &str,
-    case_id: &str,
-    sealed: &str,
-    commit: &str,
-) -> Option<(f64, f64)> {
-    let pt = wire::unseal(
-        keys,
-        &wire::xonly(caller)?,
-        format!("{case_id}/place").as_bytes(),
-        &hex::decode(sealed).ok()?,
-    )?;
+pub fn open_place(keys: &bitcoin::secp256k1::Keypair, caller: &str, case_id: &str, sealed: &str, commit: &str) -> Option<(f64, f64)> {
+    let pt = wire::unseal(keys, &wire::xonly(caller)?, format!("{case_id}/place").as_bytes(), &hex::decode(sealed).ok()?)?;
     let v: serde_json::Value = serde_json::from_slice(&pt).ok()?;
-    let (lat, lon) = (
-        v["lat"].as_str()?.parse::<f64>().ok()?,
-        v["lon"].as_str()?.parse::<f64>().ok()?,
-    );
+    let (lat, lon) = (v["lat"].as_str()?.parse::<f64>().ok()?, v["lon"].as_str()?.parse::<f64>().ok()?);
     let salt = v["salt"].as_str()?;
-    let real = lat.is_finite()
-        && lon.is_finite()
-        && (-90.0..=90.0).contains(&lat)
-        && (-180.0..=180.0).contains(&lon);
+    let real = lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon);
     (real && crate::case::place_commitment(case_id, lat, lon, salt) == commit).then_some((lat, lon))
 }

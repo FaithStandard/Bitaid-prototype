@@ -201,10 +201,7 @@ pub fn protected_with_delay<C: Verification>(
     source_cold: &XOnlyPublicKey,
     cold_delay: u32,
 ) -> ScriptTree {
-    assert!(
-        (1..=0xffff).contains(&cold_delay),
-        "invalid BIP68 block delay"
-    );
+    assert!((1..=0xffff).contains(&cold_delay), "invalid BIP68 block delay");
     ScriptTree::new(
         secp,
         nums(),

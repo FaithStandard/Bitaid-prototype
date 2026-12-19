@@ -38,11 +38,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 /// Opens a stream to `host:port` for the given isolation name. Arti in the app; a plain TCP connect
 /// in the tests.
 pub type Connector = Arc<
-    dyn Fn(
-            String,
-            u16,
-            String,
-        ) -> Pin<Box<dyn Future<Output = std::io::Result<Box<dyn Stream>>> + Send>>
+    dyn Fn(String, u16, String) -> Pin<Box<dyn Future<Output = std::io::Result<Box<dyn Stream>>> + Send>>
         + Send
         + Sync,
 >;
@@ -121,11 +117,7 @@ pub async fn serve_with(connect: Connector, limits: Limits) -> std::io::Result<L
     let addr = tcp.local_addr()?;
     let secret = hex::encode(rand::random::<[u8; 16]>());
     let (close, _) = watch::channel(0u64);
-    let listener = Listener {
-        addr,
-        secret: secret.clone(),
-        close: close.clone(),
-    };
+    let listener = Listener { addr, secret: secret.clone(), close: close.clone() };
     let total = Arc::new(Semaphore::new(limits.total));
     // the connections still in their handshake, oldest first, each with the means to push it out
     let pending: Arc<Mutex<VecDeque<(u64, oneshot::Sender<()>)>>> = Default::default();
@@ -141,9 +133,7 @@ pub async fn serve_with(connect: Connector, limits: Limits) -> std::io::Result<L
                 }
             };
             // over the total: closed at once, before a byte is read
-            let Ok(all) = total.clone().try_acquire_owned() else {
-                continue;
-            };
+            let Ok(all) = total.clone().try_acquire_owned() else { continue };
             let (out, evicted) = oneshot::channel();
             let id = next;
             next += 1;
@@ -156,20 +146,10 @@ pub async fn serve_with(connect: Connector, limits: Limits) -> std::io::Result<L
                 }
                 p.push_back((id, out));
             }
-            let (connect, secret, closed, pending) = (
-                connect.clone(),
-                secret.clone(),
-                close.subscribe(),
-                pending.clone(),
-            );
+            let (connect, secret, closed, pending) = (connect.clone(), secret.clone(), close.subscribe(), pending.clone());
             tokio::spawn(async move {
                 let _all = all;
-                let done = move || {
-                    pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|(i, _)| *i != id)
-                };
+                let done = move || pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|(i, _)| *i != id);
                 let _ = handle(s, &secret, connect, limits, evicted, done, closed).await;
             });
         }
@@ -192,17 +172,11 @@ fn note(f: impl FnOnce() -> String) {
 }
 
 fn refuse<T>(why: &str) -> std::io::Result<T> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        why.to_string(),
-    ))
+    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string()))
 }
 
 fn timed_out<T>(what: &str) -> std::io::Result<T> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        what.to_string(),
-    ))
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, what.to_string()))
 }
 
 /// The SOCKS handshake up to a CONNECT target: the greeting, RFC 1929 auth checked against the
@@ -235,11 +209,7 @@ async fn handshake(s: &mut TcpStream, secret: &str) -> std::io::Result<(String, 
     let ok = v[0] == 1
         && !user.is_empty()
         && pass.len() == secret.len()
-        && pass
-            .iter()
-            .zip(secret.as_bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0;
+        && pass.iter().zip(secret.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
     if !ok {
         s.write_all(&[1, 1]).await?;
         return refuse("wrong secret or no name");
@@ -340,22 +310,12 @@ async fn handle(
     let far = match attempt {
         Ok(Ok(far)) => far,
         Ok(Err(e)) => {
-            note(|| {
-                format!(
-                    "connect {what} failed after {:.1} s: {e}",
-                    t0.elapsed().as_secs_f64()
-                )
-            });
+            note(|| format!("connect {what} failed after {:.1} s: {e}", t0.elapsed().as_secs_f64()));
             let _ = s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             return Err(e);
         }
         Err(_) => {
-            note(|| {
-                format!(
-                    "connect {what} timed out after {:.1} s",
-                    t0.elapsed().as_secs_f64()
-                )
-            });
+            note(|| format!("connect {what} timed out after {:.1} s", t0.elapsed().as_secs_f64()));
             let _ = s.write_all(&[5, 6, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             return timed_out("connect");
         }
@@ -367,12 +327,7 @@ async fn handle(
         r = relay(s, far, limits) => r,
         _ = closed.changed() => Ok(()),
     };
-    note(|| {
-        format!(
-            "closed {what} after {:.1} s: {r:?}",
-            t0.elapsed().as_secs_f64()
-        )
-    });
+    note(|| format!("closed {what} after {:.1} s: {r:?}", t0.elapsed().as_secs_f64()));
     r
 }
 
@@ -437,11 +392,7 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 /// doubling up to 8 s, until `budget` would be passed. Arti gives up on an onion within a few
 /// seconds when every descriptor fetch is cut by its learned circuit-build timeout, which on a phone
 /// was 3 of 10 connects in the first device run (2026-11-26), while the next connect usually works.
-pub async fn retrying<T, E: std::fmt::Display, F, Fut>(
-    budget: Duration,
-    mut attempt: F,
-    permanent: impl Fn(&E) -> bool,
-) -> Result<T, E>
+pub async fn retrying<T, E: std::fmt::Display, F, Fut>(budget: Duration, mut attempt: F, permanent: impl Fn(&E) -> bool) -> Result<T, E>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
@@ -456,13 +407,7 @@ where
                 if permanent(&e) || start.elapsed() + wait >= budget {
                     return Err(e);
                 }
-                note(|| {
-                    format!(
-                        "attempt {n} failed after {:.1} s, again in {:.1} s: {e}",
-                        start.elapsed().as_secs_f64(),
-                        wait.as_secs_f64()
-                    )
-                });
+                note(|| format!("attempt {n} failed after {:.1} s, again in {:.1} s: {e}", start.elapsed().as_secs_f64(), wait.as_secs_f64()));
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(8));
                 n += 1;
@@ -506,10 +451,7 @@ impl Isolation {
     pub const CAP: usize = 64;
 
     pub fn new() -> Self {
-        Isolation {
-            names: HashMap::new(),
-            order: VecDeque::new(),
-        }
+        Isolation { names: HashMap::new(), order: VecDeque::new() }
     }
 
     pub fn token(&mut self, name: &str) -> arti_client::IsolationToken {
@@ -520,9 +462,7 @@ impl Isolation {
             return *t;
         }
         while self.names.len() >= Self::CAP {
-            let Some(i) = self.order.iter().position(|n| n != "main") else {
-                break;
-            };
+            let Some(i) = self.order.iter().position(|n| n != "main") else { break };
             let old = self.order.remove(i).unwrap();
             self.names.remove(&old);
         }
@@ -558,8 +498,7 @@ fn private_dir(dir: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("{dir}: {e}"))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{dir}: {e}"))?;
     }
     Ok(())
 }
@@ -592,16 +531,11 @@ impl Tor {
         let isolation: Arc<Mutex<Isolation>> = Default::default();
         let iso = isolation.clone();
         let (listener, client) = runtime.block_on(async move {
-            let mut b =
-                arti_client::config::TorClientConfigBuilder::from_directories(&state, &cache);
+            let mut b = arti_client::config::TorClientConfigBuilder::from_directories(&state, &cache);
             // said, not left to defaults: onions yes; nothing on this device or its LAN
-            b.address_filter()
-                .allow_onion_addrs(true)
-                .allow_local_addrs(false);
+            b.address_filter().allow_onion_addrs(true).allow_local_addrs(false);
             let config = b.build().map_err(|e| e.to_string())?;
-            let client = arti_client::TorClient::create_bootstrapped(config)
-                .await
-                .map_err(|e| e.to_string())?;
+            let client = arti_client::TorClient::create_bootstrapped(config).await.map_err(|e| e.to_string())?;
             let c = client.clone();
             let connect: Connector = Arc::new(move |host: String, port: u16, name: String| {
                 let client = c.clone();
@@ -623,22 +557,13 @@ impl Tor {
             let listener = serve(connect).await.map_err(|e| e.to_string())?;
             Ok::<_, String>((listener, client))
         })?;
-        Ok(Tor {
-            listener,
-            client,
-            isolation,
-            runtime: Some(runtime),
-        })
+        Ok(Tor { listener, client, isolation, runtime: Some(runtime) })
     }
 
     /// Off duty: Arti's background work sleeps (battery), and wakes by itself if a stream is asked
     /// for. On duty: normal.
     pub fn set_dormant(&self, soft: bool) {
-        self.client.set_dormant(if soft {
-            arti_client::DormantMode::Soft
-        } else {
-            arti_client::DormantMode::Normal
-        });
+        self.client.set_dormant(if soft { arti_client::DormantMode::Soft } else { arti_client::DormantMode::Normal });
     }
 
     /// For the app's network-change callback (Wi-Fi to cellular and back): every open stream is
@@ -647,10 +572,7 @@ impl Tor {
     /// reconnect as after any dropped stream.
     pub fn network_changed(&self) {
         self.client.set_dormant(arti_client::DormantMode::Normal);
-        self.isolation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .renew();
+        self.isolation.lock().unwrap_or_else(|e| e.into_inner()).renew();
         self.listener.close_streams();
     }
 }
@@ -700,11 +622,7 @@ mod tests {
         port
     }
 
-    async fn socks(
-        l: &Listener,
-        auth: Option<(&str, &str)>,
-        port: u16,
-    ) -> std::io::Result<TcpStream> {
+    async fn socks(l: &Listener, auth: Option<(&str, &str)>, port: u16) -> std::io::Result<TcpStream> {
         let mut s = TcpStream::connect(l.addr).await?;
         match auth {
             None => s.write_all(&[5, 1, 0]).await?,
@@ -747,9 +665,7 @@ mod tests {
         // no auth: refused at the greeting
         assert!(socks(&l, None, port).await.is_err());
         // a wrong secret: refused before anything is dialled
-        assert!(socks(&l, Some(("main", "not-the-secret")), port)
-            .await
-            .is_err());
+        assert!(socks(&l, Some(("main", "not-the-secret")), port).await.is_err());
         assert!(seen.lock().unwrap().is_empty());
         // the secret: through, and the stream works
         let mut s = socks(&l, Some(("main", &l.secret)), port).await.unwrap();
@@ -759,14 +675,9 @@ mod tests {
         assert_eq!(&b, b"ping");
         // a second name: the connector sees it, so it can isolate it
         let _q = socks(&l, Some(("q-1", &l.secret)), port).await.unwrap();
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec!["main".to_string(), "q-1".to_string()]
-        );
+        assert_eq!(*seen.lock().unwrap(), vec!["main".to_string(), "q-1".to_string()]);
         // the value the node is given
-        assert!(l
-            .socks("main")
-            .starts_with(&format!("main:{}@127.0.0.1:", l.secret)));
+        assert!(l.socks("main").starts_with(&format!("main:{}@127.0.0.1:", l.secret)));
     }
 
     fn quick() -> Limits {
@@ -801,32 +712,18 @@ mod tests {
         }
     }
     impl AsyncRead for Counted {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            b: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
             Pin::new(&mut self.0).poll_read(cx, b)
         }
     }
     impl AsyncWrite for Counted {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            b: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
             Pin::new(&mut self.0).poll_write(cx, b)
         }
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
             Pin::new(&mut self.0).poll_flush(cx)
         }
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
             Pin::new(&mut self.0).poll_shutdown(cx)
         }
     }
@@ -844,46 +741,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_or_flooding_client_holds_nothing_for_long() {
-        let l = serve_with(direct(Default::default()), quick())
-            .await
-            .unwrap();
+        let l = serve_with(direct(Default::default()), quick()).await.unwrap();
         let port = echo().await;
         // two silent connections fill the unauthenticated places
         let mut a = TcpStream::connect(l.addr).await.unwrap();
         let mut b = TcpStream::connect(l.addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         // the node's own connection still gets in at once: it pushes out the oldest (a)
-        let mut s = timeout(
-            Duration::from_millis(200),
-            socks(&l, Some(("main", &l.secret)), port),
-        )
-        .await
-        .expect("kept out")
-        .unwrap();
+        let mut s = timeout(Duration::from_millis(200), socks(&l, Some(("main", &l.secret)), port)).await.expect("kept out").unwrap();
         s.write_all(b"ok").await.unwrap();
         let mut r = [0u8; 2];
         s.read_exact(&mut r).await.unwrap();
         let mut x = [0u8; 1];
-        assert!(
-            matches!(
-                timeout(Duration::from_millis(200), a.read(&mut x)).await,
-                Ok(Ok(0)) | Ok(Err(_))
-            ),
-            "the oldest was not pushed out"
-        );
+        assert!(matches!(timeout(Duration::from_millis(200), a.read(&mut x)).await, Ok(Ok(0)) | Ok(Err(_))), "the oldest was not pushed out");
         // a flood reopening faster than anything else still cannot keep it out
         let mut flood = vec![];
         for _ in 0..20 {
             flood.push(TcpStream::connect(l.addr).await.unwrap());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(timeout(
-            Duration::from_millis(200),
-            socks(&l, Some(("main", &l.secret)), port)
-        )
-        .await
-        .expect("kept out")
-        .is_ok());
+        assert!(timeout(Duration::from_millis(200), socks(&l, Some(("main", &l.secret)), port)).await.expect("kept out").is_ok());
         // and a silent one is dropped when its handshake time is up
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(matches!(b.read(&mut x).await, Ok(0) | Err(_)));
@@ -937,22 +814,14 @@ mod tests {
         assert_eq!(running.load(Ordering::SeqCst), 1);
         drop(s);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            running.load(Ordering::SeqCst),
-            0,
-            "the connect outlived its client"
-        );
+        assert_eq!(running.load(Ordering::SeqCst), 0, "the connect outlived its client");
         // a network change: the attempt stops too
         let _s = connect_only(&l).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(running.load(Ordering::SeqCst), 1);
         l.close_streams();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            running.load(Ordering::SeqCst),
-            0,
-            "the connect outlived the network change"
-        );
+        assert_eq!(running.load(Ordering::SeqCst), 0, "the connect outlived the network change");
     }
 
     /// A far stream on a dead circuit: reads never return and neither does a shutdown.
@@ -963,32 +832,18 @@ mod tests {
         }
     }
     impl AsyncRead for Dead {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            _: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_read(self: Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Pending
         }
     }
     impl AsyncWrite for Dead {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            b: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
+        fn poll_write(self: Pin<&mut Self>, _: &mut std::task::Context<'_>, b: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
             std::task::Poll::Ready(Ok(b.len()))
         }
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Pending
         }
     }
@@ -1005,10 +860,7 @@ mod tests {
                 Ok(Box::new(Dead(o)) as Box<dyn Stream>)
             })
         });
-        let limits = Limits {
-            idle: Duration::from_secs(60),
-            ..quick()
-        };
+        let limits = Limits { idle: Duration::from_secs(60), ..quick() };
         let l = serve_with(dead, limits).await.unwrap();
         let mut s = socks(&l, Some(("main", &l.secret)), 80).await.unwrap();
         assert_eq!(open.load(Ordering::SeqCst), 1);
@@ -1016,11 +868,7 @@ mod tests {
         drop(s);
         // shutdown bounded by drain (0.3 s), then the other side's drain (0.3 s)
         tokio::time::sleep(Duration::from_millis(900)).await;
-        assert_eq!(
-            open.load(Ordering::SeqCst),
-            0,
-            "stuck in the far side's shutdown"
-        );
+        assert_eq!(open.load(Ordering::SeqCst), 0, "stuck in the far side's shutdown");
     }
 
     #[tokio::test]
@@ -1069,11 +917,7 @@ mod tests {
         s.shutdown().await.unwrap();
         drop(s);
         tokio::time::sleep(Duration::from_millis(800)).await;
-        assert_eq!(
-            open.load(Ordering::SeqCst),
-            0,
-            "the far stream outlived the client"
-        );
+        assert_eq!(open.load(Ordering::SeqCst), 0, "the far stream outlived the client");
         // idle both ways, client still there
         let mut s = socks(&l, Some(("main", &l.secret)), port).await.unwrap();
         tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -1099,10 +943,7 @@ mod tests {
         let mut s = socks(&l, Some(("main", &l.secret)), port).await.unwrap();
         s.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
         let mut b = [0u8; 18];
-        timeout(Duration::from_secs(3), s.read_exact(&mut b))
-            .await
-            .expect("held in the far side's buffer")
-            .unwrap();
+        timeout(Duration::from_secs(3), s.read_exact(&mut b)).await.expect("held in the far side's buffer").unwrap();
         assert_eq!(&b, b"GET / HTTP/1.0\r\n\r\n");
     }
 
@@ -1113,10 +954,7 @@ mod tests {
         let mut s = socks(&l, Some(("main", &l.secret)), port).await.unwrap();
         l.close_streams();
         let mut b = [0u8; 1];
-        assert!(matches!(
-            timeout(Duration::from_secs(2), s.read(&mut b)).await,
-            Ok(Ok(0)) | Ok(Err(_))
-        ));
+        assert!(matches!(timeout(Duration::from_secs(2), s.read(&mut b)).await, Ok(Ok(0)) | Ok(Err(_))));
         // new streams are unaffected
         let mut s = socks(&l, Some(("main", &l.secret)), port).await.unwrap();
         s.write_all(b"x").await.unwrap();
@@ -1131,11 +969,7 @@ mod tests {
         let r: Result<u32, String> = retrying(
             Duration::from_secs(10),
             || async {
-                if n.fetch_add(1, Ordering::SeqCst) < 2 {
-                    Err("cut".to_string())
-                } else {
-                    Ok(7)
-                }
+                if n.fetch_add(1, Ordering::SeqCst) < 2 { Err("cut".to_string()) } else { Ok(7) }
             },
             |_| false,
         )
@@ -1144,29 +978,13 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 3);
         // permanent: one attempt only
         let m = AtomicUsize::new(0);
-        let r: Result<u32, String> = retrying(
-            Duration::from_secs(10),
-            || async {
-                m.fetch_add(1, Ordering::SeqCst);
-                Err("bad".to_string())
-            },
-            |_| true,
-        )
-        .await;
+        let r: Result<u32, String> = retrying(Duration::from_secs(10), || async { m.fetch_add(1, Ordering::SeqCst); Err("bad".to_string()) }, |_| true).await;
         assert!(r.is_err());
         assert_eq!(m.load(Ordering::SeqCst), 1);
         // the budget ends it: 0.5 + 1 s of waits fit in 2 s, the next 2 s wait does not
         let k = AtomicUsize::new(0);
         let t = Instant::now();
-        let r: Result<u32, String> = retrying(
-            Duration::from_secs(2),
-            || async {
-                k.fetch_add(1, Ordering::SeqCst);
-                Err("cut".to_string())
-            },
-            |_| false,
-        )
-        .await;
+        let r: Result<u32, String> = retrying(Duration::from_secs(2), || async { k.fetch_add(1, Ordering::SeqCst); Err("cut".to_string()) }, |_| false).await;
         assert!(r.is_err());
         assert_eq!(k.load(Ordering::SeqCst), 3);
         assert!(t.elapsed() < Duration::from_secs(2));
@@ -1206,9 +1024,7 @@ mod tests {
                 let (mut s, _) = h.accept().await.unwrap();
                 let mut b = [0u8; 1024];
                 let _ = s.read(&mut b).await;
-                let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
             });
             hp
         };
@@ -1223,14 +1039,8 @@ mod tests {
             assert_eq!(&b, b"hi");
             assert!(bitaid_node::gossip::socks5_connect(&b2, "127.0.0.1", port).is_err());
             // ureq, as http_for builds it
-            let agent = ureq::AgentBuilder::new()
-                .proxy(ureq::Proxy::new(format!("socks5://{p2}")).unwrap())
-                .build();
-            let body = agent
-                .get(&format!("http://127.0.0.1:{http}/"))
-                .call()
-                .map_err(|e| std::io::Error::other(e.to_string()))?
-                .into_string()?;
+            let agent = ureq::AgentBuilder::new().proxy(ureq::Proxy::new(format!("socks5://{p2}")).unwrap()).build();
+            let body = agent.get(&format!("http://127.0.0.1:{http}/")).call().map_err(|e| std::io::Error::other(e.to_string()))?.into_string()?;
             assert_eq!(body, "ok");
             Ok::<_, std::io::Error>(())
         })

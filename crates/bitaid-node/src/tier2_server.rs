@@ -173,8 +173,8 @@ pub fn spawn<B: LightBackend + 'static>(
     keys: Keypair,
     cfg: Tier2Config,
 ) -> Result<Tier2Handle, String> {
-    let listener =
-        TcpListener::bind(bind_addr).map_err(|e| format!("tier2 bind {bind_addr} failed: {e}"))?;
+    let listener = TcpListener::bind(bind_addr)
+        .map_err(|e| format!("tier2 bind {bind_addr} failed: {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("tier2 local_addr failed: {e}"))?;
@@ -481,11 +481,8 @@ mod tests {
         // A signed ask still succeeds: signed asks have their own bucket, apart from anonymous ones.
         let caller_kp = Keypair::new(&secp, &mut rand::thread_rng());
         let signed_ask = wire::sign(&caller_kp, 1, ask.clone());
-        let mut stream =
-            TcpStream::connect_timeout(&handle.local_addr(), TIER2_IO_TIMEOUT).unwrap();
-        stream
-            .write_all(&(signed_ask.len() as u32).to_be_bytes())
-            .unwrap();
+        let mut stream = TcpStream::connect_timeout(&handle.local_addr(), TIER2_IO_TIMEOUT).unwrap();
+        stream.write_all(&(signed_ask.len() as u32).to_be_bytes()).unwrap();
         stream.write_all(&signed_ask).unwrap();
         stream.flush().unwrap();
         let mut lb = [0u8; 4];
@@ -500,15 +497,11 @@ mod tests {
         let other_kp = Keypair::new(&secp, &mut rand::thread_rng());
         let signed_again = wire::sign(&other_kp, 1, ask.clone());
         let mut s2 = TcpStream::connect_timeout(&handle.local_addr(), TIER2_IO_TIMEOUT).unwrap();
-        s2.write_all(&(signed_again.len() as u32).to_be_bytes())
-            .unwrap();
+        s2.write_all(&(signed_again.len() as u32).to_be_bytes()).unwrap();
         s2.write_all(&signed_again).unwrap();
         s2.flush().unwrap();
         let mut lb2 = [0u8; 4];
-        assert!(
-            s2.read_exact(&mut lb2).is_err(),
-            "a fresh key must not buy a fresh budget"
-        );
+        assert!(s2.read_exact(&mut lb2).is_err(), "a fresh key must not buy a fresh budget");
 
         let st = handle.stats();
         assert_eq!(st.served, 2);

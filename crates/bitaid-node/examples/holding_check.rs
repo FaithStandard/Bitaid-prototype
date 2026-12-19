@@ -39,12 +39,7 @@ fn main() {
         tx
     };
     let digest = |tx: &Transaction, leaf: usize| {
-        txbuild::scriptspend_digest(
-            tx,
-            0,
-            &[txbuild::txout(value, spk.clone())],
-            &t.scripts[leaf],
-        )
+        txbuild::scriptspend_digest(tx, 0, &[txbuild::txout(value, spk.clone())], &t.scripts[leaf])
     };
     let leaf_wit = |items: Vec<Vec<u8>>, leaf: usize| {
         let mut v = items;
@@ -59,89 +54,30 @@ fn main() {
     let os = sign_bip340(&o, &d).to_vec();
     // 1. the oracle alone (no archivist signature)
     tx.input[0].witness = leaf_wit(vec![os.clone(), vec![], vec![], vec![]], 0);
-    println!(
-        "oracle pool alone: {}",
-        if send(&tx).is_ok() {
-            "ACCEPTED (bad)"
-        } else {
-            "refused"
-        }
-    );
+    println!("oracle pool alone: {}", if send(&tx).is_ok() { "ACCEPTED (bad)" } else { "refused" });
     // 2. the oracle with one archivist of three
-    tx.input[0].witness = leaf_wit(
-        vec![
-            os.clone(),
-            vec![],
-            vec![],
-            sign_bip340(&arch[0], &d).to_vec(),
-        ],
-        0,
-    );
-    println!(
-        "oracle + 1 of 3 archivists: {}",
-        if send(&tx).is_ok() {
-            "ACCEPTED (bad)"
-        } else {
-            "refused"
-        }
-    );
+    tx.input[0].witness = leaf_wit(vec![os.clone(), vec![], vec![], sign_bip340(&arch[0], &d).to_vec()], 0);
+    println!("oracle + 1 of 3 archivists: {}", if send(&tx).is_ok() { "ACCEPTED (bad)" } else { "refused" });
     // 3. three archivists without the oracle
     tx.input[0].witness = leaf_wit(
-        vec![
-            vec![0u8; 64],
-            sign_bip340(&arch[2], &d).to_vec(),
-            sign_bip340(&arch[1], &d).to_vec(),
-            sign_bip340(&arch[0], &d).to_vec(),
-        ],
+        vec![vec![0u8; 64], sign_bip340(&arch[2], &d).to_vec(), sign_bip340(&arch[1], &d).to_vec(), sign_bip340(&arch[0], &d).to_vec()],
         0,
     );
-    println!(
-        "3 of 3 archivists, no oracle: {}",
-        if send(&tx).is_ok() {
-            "ACCEPTED (bad)"
-        } else {
-            "refused"
-        }
-    );
+    println!("3 of 3 archivists, no oracle: {}", if send(&tx).is_ok() { "ACCEPTED (bad)" } else { "refused" });
     // 4. the oracle with a majority (2 of 3)
     tx.input[0].witness = leaf_wit(
-        vec![
-            os.clone(),
-            vec![],
-            sign_bip340(&arch[1], &d).to_vec(),
-            sign_bip340(&arch[0], &d).to_vec(),
-        ],
+        vec![os.clone(), vec![], sign_bip340(&arch[1], &d).to_vec(), sign_bip340(&arch[0], &d).to_vec()],
         0,
     );
-    println!(
-        "oracle + 2 of 3 archivists (threshold {}): {}",
-        pol.threshold,
-        match send(&tx) {
-            Ok(_) => "accepted".to_string(),
-            Err(e) => format!("REFUSED: {e}"),
-        }
-    );
+    println!("oracle + 2 of 3 archivists (threshold {}): {}", pol.threshold, match send(&tx) { Ok(_) => "accepted".to_string(), Err(e) => format!("REFUSED: {e}") });
     // the cold key alone, before and after HOLD_RETURN
     let op2 = fresh();
     let mut tx = spend(op2, bitcoin::Sequence::from_height(HOLD_RETURN as u16));
     let d = digest(&tx, 1);
     tx.input[0].witness = leaf_wit(vec![sign_bip340(&cold, &d).to_vec()], 1);
-    println!(
-        "cold key alone, 1 block after: {}",
-        if send(&tx).is_ok() {
-            "ACCEPTED (bad)"
-        } else {
-            "refused"
-        }
-    );
+    println!("cold key alone, 1 block after: {}", if send(&tx).is_ok() { "ACCEPTED (bad)" } else { "refused" });
     for _ in 0..HOLD_RETURN.div_ceil(500) {
         rpc.mine(500).unwrap();
     }
-    println!(
-        "cold key alone, {HOLD_RETURN} blocks after: {}",
-        match send(&tx) {
-            Ok(_) => "accepted".to_string(),
-            Err(e) => format!("REFUSED: {e}"),
-        }
-    );
+    println!("cold key alone, {HOLD_RETURN} blocks after: {}", match send(&tx) { Ok(_) => "accepted".to_string(), Err(e) => format!("REFUSED: {e}") });
 }

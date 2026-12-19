@@ -70,11 +70,7 @@ pub struct CoreAppConfig {
 }
 
 /// Generates a recommended `bitcoin.conf` per `design/core_app.md`.
-pub fn recommended_bitcoin_conf(
-    profile: DeviceProfile,
-    chain: &str,
-    blocks_dir: Option<&str>,
-) -> String {
+pub fn recommended_bitcoin_conf(profile: DeviceProfile, chain: &str, blocks_dir: Option<&str>) -> String {
     let prune = profile.default_prune_mb();
     let chain_section = match chain.trim().to_ascii_lowercase().as_str() {
         "main" | "mainnet" => "",
@@ -93,20 +89,14 @@ pub fn recommended_bitcoin_conf(
     out.push_str("dbcache=300\n");
     out.push_str("maxmempool=100\n");
     out.push_str("maxuploadtarget=2000\n");
-    out.push_str(
-        "# Keep normal tx relay (never blocksonly=1): Core checks unconfirmed alerts early.\n",
-    );
+    out.push_str("# Keep normal tx relay (never blocksonly=1): Core checks unconfirmed alerts early.\n");
     out.push_str("blocksonly=0\n");
     out.push_str("# Route P2P over Tor when running a local Tor SOCKS proxy:\n");
     out.push_str("# proxy=127.0.0.1:9050\n");
     out.push_str("# listen=1\n");
     if profile == DeviceProfile::RecycledPhone {
-        out.push_str(
-            "# Recycled phone storage rule: keep chainstate/ on internal flash (LevelDB random\n",
-        );
-        out.push_str(
-            "# writes wear out microSD cards). Put blocks/ and encrypted backups on microSD:\n",
-        );
+        out.push_str("# Recycled phone storage rule: keep chainstate/ on internal flash (LevelDB random\n");
+        out.push_str("# writes wear out microSD cards). Put blocks/ and encrypted backups on microSD:\n");
         if let Some(bd) = blocks_dir.filter(|s| !s.trim().is_empty()) {
             out.push_str(&format!("blocksdir={}\n", bd.trim()));
         } else {
@@ -253,8 +243,8 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<Keypair, String> {
     let path = data_dir.join("core_identity.hex");
     let secp = Secp256k1::new();
     if path.exists() {
-        let hex_str =
-            fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let hex_str = fs::read_to_string(&path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
         let raw = hex::decode(hex_str.trim()).map_err(|e| format!("decode identity hex: {e}"))?;
         let sk = SecretKey::from_slice(&raw).map_err(|e| format!("invalid secret key: {e}"))?;
         return Ok(Keypair::from_secret_key(&secp, &sk));
@@ -397,8 +387,7 @@ impl CoreRuntime {
                     // Check if an assumeutxo snapshot chainstate is currently active.
                     if let Ok(cs) = rpc.call("getchainstates", json!([])) {
                         if let Some(arr) = cs["chainstates"].as_array() {
-                            assumeutxo_active =
-                                arr.iter().any(|s| s["snapshot_blockhash"].is_string());
+                            assumeutxo_active = arr.iter().any(|s| s["snapshot_blockhash"].is_string());
                         }
                     }
 
@@ -533,9 +522,9 @@ pub fn spawn_background(cfg: CoreAppConfig) -> Result<CoreAppHandle, String> {
         .map(|a| a.to_string())
         .unwrap_or_else(|| cfg.http_bind.clone());
     let bound_port = bound_ip.map(|a| a.port()).unwrap_or(7490);
-    let is_loopback_bind = bound_ip.map(|a| a.ip().is_loopback()).unwrap_or_else(|| {
-        cfg.http_bind.starts_with("127.0.0.1:") || cfg.http_bind.starts_with("[::1]:")
-    });
+    let is_loopback_bind = bound_ip
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or_else(|| cfg.http_bind.starts_with("127.0.0.1:") || cfg.http_bind.starts_with("[::1]:"));
 
     // Always require a per-run secret, even on loopback, to block browser CSRF, DNS rebinding,
     // and unauthorized local apps on Android.
@@ -549,10 +538,7 @@ pub fn spawn_background(cfg: CoreAppConfig) -> Result<CoreAppHandle, String> {
     let dashboard_url = format!("http://{bound}/");
     eprintln!("bitaid-core-app: dashboard at {dashboard_url}?code={auth_code}");
     eprintln!("bitaid-core-app: Core pubkey {core_pubkey}");
-    eprintln!(
-        "bitaid-core-app: BITAID_OWN_KEYS_FILE={}",
-        own_keys_path.display()
-    );
+    eprintln!("bitaid-core-app: BITAID_OWN_KEYS_FILE={}", own_keys_path.display());
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
@@ -607,10 +593,7 @@ pub fn check_host_and_origin(
     host_hdr: Option<&str>,
     origin_hdr: Option<&str>,
 ) -> Result<(), &'static str> {
-    let host = host_hdr
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("missing Host header")?;
+    let host = host_hdr.map(str::trim).filter(|s| !s.is_empty()).ok_or("missing Host header")?;
     let port_suffix = format!(":{bound_port}");
     let host_only = host
         .strip_suffix(&port_suffix)
@@ -698,33 +681,19 @@ fn handle_http(rt: &CoreRuntime, mut req: Request) {
         .iter()
         .find(|h| h.field.equiv("X-Bitaid-Code"))
         .map(|h| h.value.as_str().to_string());
-    if !check_request_auth(
-        &rt.auth_code,
-        req.method(),
-        &path,
-        req.url(),
-        x_code.as_deref(),
-    ) {
+    if !check_request_auth(&rt.auth_code, req.method(), &path, req.url(), x_code.as_deref()) {
         let _ = req.respond(
-            Response::from_string(
-                "Unauthorized: supply per-run secret via X-Bitaid-Code header (or GET /?code=...)",
-            )
-            .with_status_code(StatusCode(401)),
+            Response::from_string("Unauthorized: supply per-run secret via X-Bitaid-Code header (or GET /?code=...)")
+                .with_status_code(StatusCode(401)),
         );
         return;
     }
 
-    let query = req
-        .url()
-        .split_once('?')
-        .map(|x| x.1)
-        .unwrap_or("")
-        .to_string();
+    let query = req.url().split_once('?').map(|x| x.1).unwrap_or("").to_string();
 
     match (req.method().clone(), path.as_str()) {
         (Method::Get, "/") => {
-            let ct =
-                Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+            let ct = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
             let _ = req.respond(Response::from_string(DASHBOARD_HTML).with_header(ct));
         }
         (Method::Get, "/api/status") => {
@@ -745,8 +714,7 @@ fn handle_http(rt: &CoreRuntime, mut req: Request) {
                 }
             }
             let conf = recommended_bitcoin_conf(profile, &chain, None);
-            let ct = Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..])
-                .unwrap();
+            let ct = Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..]).unwrap();
             let _ = req.respond(Response::from_string(conf).with_header(ct));
         }
         (Method::Post, "/api/phones") => {
@@ -768,11 +736,8 @@ fn handle_http(rt: &CoreRuntime, mut req: Request) {
         (Method::Post, "/api/verify-address") => {
             let body = read_body(&mut req);
             match serde_json::from_str::<VerifyAddressRequest>(&body) {
-                Ok(vreq) => match derive_verified_address(&vreq, rt.cfg.pinned_pool_key.as_deref())
-                {
-                    Ok(res) => {
-                        respond_json(req, 200, serde_json::to_value(res).unwrap_or_default())
-                    }
+                Ok(vreq) => match derive_verified_address(&vreq, rt.cfg.pinned_pool_key.as_deref()) {
+                    Ok(res) => respond_json(req, 200, serde_json::to_value(res).unwrap_or_default()),
                     Err(e) => respond_json(req, 400, json!({ "error": e })),
                 },
                 Err(e) => respond_json(req, 400, json!({ "error": format!("bad JSON: {e}") })),
@@ -814,11 +779,7 @@ fn read_body(req: &mut Request) -> String {
 }
 
 fn respond_json(req: Request, code: u16, val: Value) {
-    let ct = Header::from_bytes(
-        &b"Content-Type"[..],
-        &b"application/json; charset=utf-8"[..],
-    )
-    .unwrap();
+    let ct = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
     let _ = req.respond(
         Response::from_string(val.to_string())
             .with_status_code(StatusCode(code))
@@ -1015,8 +976,7 @@ mod tests {
         assert!(pc.contains("blocksonly=0"));
         assert!(pc.contains("signet=1"));
 
-        let phone =
-            recommended_bitcoin_conf(DeviceProfile::RecycledPhone, "main", Some("/mnt/sd/blocks"));
+        let phone = recommended_bitcoin_conf(DeviceProfile::RecycledPhone, "main", Some("/mnt/sd/blocks"));
         assert!(phone.contains("prune=10000"));
         assert!(phone.contains("chainstate/"));
         assert!(phone.contains("blocksdir=/mnt/sd/blocks"));
@@ -1049,22 +1009,10 @@ mod tests {
     #[test]
     fn two_screen_address_derivation_and_pool_pin_check() {
         let secp = Secp256k1::new();
-        let w = Keypair::new(&secp, &mut rand::thread_rng())
-            .x_only_public_key()
-            .0
-            .to_string();
-        let s = Keypair::new(&secp, &mut rand::thread_rng())
-            .x_only_public_key()
-            .0
-            .to_string();
-        let p = Keypair::new(&secp, &mut rand::thread_rng())
-            .x_only_public_key()
-            .0
-            .to_string();
-        let evil_p = Keypair::new(&secp, &mut rand::thread_rng())
-            .x_only_public_key()
-            .0
-            .to_string();
+        let w = Keypair::new(&secp, &mut rand::thread_rng()).x_only_public_key().0.to_string();
+        let s = Keypair::new(&secp, &mut rand::thread_rng()).x_only_public_key().0.to_string();
+        let p = Keypair::new(&secp, &mut rand::thread_rng()).x_only_public_key().0.to_string();
+        let evil_p = Keypair::new(&secp, &mut rand::thread_rng()).x_only_public_key().0.to_string();
 
         let req = VerifyAddressRequest {
             kind: "funding".into(),
@@ -1110,68 +1058,20 @@ mod tests {
     fn auth_blocks_csrf_dns_rebinding_and_query_post() {
         // Loopback Host checks (DNS rebinding guard)
         assert!(check_host_and_origin(7490, true, Some("127.0.0.1:7490"), None).is_ok());
-        assert!(check_host_and_origin(
-            7490,
-            true,
-            Some("localhost:7490"),
-            Some("http://localhost:7490")
-        )
-        .is_ok());
+        assert!(check_host_and_origin(7490, true, Some("localhost:7490"), Some("http://localhost:7490")).is_ok());
         assert!(check_host_and_origin(7490, true, Some("evil.com:7490"), None).is_err());
         assert!(check_host_and_origin(7490, true, None, None).is_err());
         // Cross-origin CSRF guard
-        assert!(check_host_and_origin(
-            7490,
-            true,
-            Some("127.0.0.1:7490"),
-            Some("https://evil.com")
-        )
-        .is_err());
-        assert!(check_host_and_origin(
-            7490,
-            true,
-            Some("127.0.0.1:7490"),
-            Some("http://evil.com:7490")
-        )
-        .is_err());
+        assert!(check_host_and_origin(7490, true, Some("127.0.0.1:7490"), Some("https://evil.com")).is_err());
+        assert!(check_host_and_origin(7490, true, Some("127.0.0.1:7490"), Some("http://evil.com:7490")).is_err());
 
         // Per-run secret enforcement: query param only on GET /, never on POST/DELETE or /api/*
         let sec = "ABCDEFGH23456789";
-        assert!(check_request_auth(
-            sec,
-            &Method::Get,
-            "/",
-            "/?code=ABCDEFGH23456789",
-            None
-        ));
+        assert!(check_request_auth(sec, &Method::Get, "/", "/?code=ABCDEFGH23456789", None));
         assert!(!check_request_auth(sec, &Method::Get, "/", "/", None));
-        assert!(!check_request_auth(
-            sec,
-            &Method::Get,
-            "/api/status",
-            "/api/status?code=ABCDEFGH23456789",
-            None
-        ));
-        assert!(!check_request_auth(
-            sec,
-            &Method::Post,
-            "/api/phones",
-            "/api/phones?code=ABCDEFGH23456789",
-            None
-        ));
-        assert!(!check_request_auth(
-            sec,
-            &Method::Delete,
-            "/api/phones/aa",
-            "/api/phones/aa?code=ABCDEFGH23456789",
-            None
-        ));
-        assert!(check_request_auth(
-            sec,
-            &Method::Post,
-            "/api/phones",
-            "/api/phones",
-            Some(sec)
-        ));
+        assert!(!check_request_auth(sec, &Method::Get, "/api/status", "/api/status?code=ABCDEFGH23456789", None));
+        assert!(!check_request_auth(sec, &Method::Post, "/api/phones", "/api/phones?code=ABCDEFGH23456789", None));
+        assert!(!check_request_auth(sec, &Method::Delete, "/api/phones/aa", "/api/phones/aa?code=ABCDEFGH23456789", None));
+        assert!(check_request_auth(sec, &Method::Post, "/api/phones", "/api/phones", Some(sec)));
     }
 }

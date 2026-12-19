@@ -107,10 +107,7 @@ pub fn verify_relock_tx(
     };
     let expected_spk = new_desc.script_pubkey()?;
     if tx.output[0].script_pubkey != expected_spk {
-        return Err(
-            "re-lock output script does not preserve cold key, current oracle, and new fallback"
-                .into(),
-        );
+        return Err("re-lock output script does not preserve cold key, current oracle, and new fallback".into());
     }
     Ok(())
 }
@@ -169,13 +166,7 @@ impl ExternalBondDescriptor {
         let cold = parse_xonly(&self.cold_key, "cold_key")?;
         let oracle = parse_xonly(&self.oracle_key, "oracle_key")?;
         let secp = Secp256k1::verification_only();
-        Ok(bond_with(
-            &secp,
-            &scoped,
-            &cold,
-            &oracle,
-            self.fallback_height,
-        ))
+        Ok(bond_with(&secp, &scoped, &cold, &oracle, self.fallback_height))
     }
 
     pub fn script_pubkey(&self) -> Result<ScriptBuf, String> {
@@ -184,8 +175,7 @@ impl ExternalBondDescriptor {
 
     pub fn address(&self, network: Network) -> Result<Address, String> {
         let spk = self.script_pubkey()?;
-        Address::from_script(&spk, network)
-            .map_err(|e| format!("cannot derive Taproot address: {e}"))
+        Address::from_script(&spk, network).map_err(|e| format!("cannot derive Taproot address: {e}"))
     }
 
     /// Public Bitcoin Core miniscript descriptor (public keys only — zero secrets) for unilateral
@@ -206,14 +196,20 @@ impl ExternalBondDescriptor {
             )
         };
         let cold_expr = match &self.cold_origin {
-            Some(orig) if !orig.trim().is_empty() => {
-                format!("{}{}", orig.trim(), self.cold_key.trim())
-            }
+            Some(orig) if !orig.trim().is_empty() => format!("{}{}", orig.trim(), self.cold_key.trim()),
             _ => self.cold_key.trim().to_string(),
         };
         let leaf_scoped_oracle = format!("and_v(v:{scoped_expr},pk({}))", self.oracle_key.trim());
-        let leaf_cold_oracle = format!("and_v(v:pk({}),pk({}))", cold_expr, self.oracle_key.trim());
-        let leaf_fallback = format!("and_v(v:pk({}),after({}))", cold_expr, self.fallback_height);
+        let leaf_cold_oracle = format!(
+            "and_v(v:pk({}),pk({}))",
+            cold_expr,
+            self.oracle_key.trim()
+        );
+        let leaf_fallback = format!(
+            "and_v(v:pk({}),after({}))",
+            cold_expr,
+            self.fallback_height
+        );
         format!("tr({nums_hex},{{{{{leaf_scoped_oracle},{leaf_cold_oracle}}},{leaf_fallback}}})")
     }
 
@@ -234,10 +230,7 @@ impl ExternalBondDescriptor {
         }
         let val = out.value.to_sat();
         if val < self.sats {
-            return Err(format!(
-                "bond value {val} sats is below required {} sats",
-                self.sats
-            ));
+            return Err(format!("bond value {val} sats is below required {} sats", self.sats));
         }
         Ok(val)
     }
@@ -256,18 +249,13 @@ impl ExternalBondDescriptor {
         }
         let val = out.value.to_sat();
         if val < self.sats {
-            return Err(format!(
-                "bond value {val} sats is below required {} sats",
-                self.sats
-            ));
+            return Err(format!("bond value {val} sats is below required {} sats", self.sats));
         }
         Ok(val)
     }
 
     pub fn load(secret_name: &str, fallback_path: &str) -> Result<Option<Self>, String> {
-        let Some(raw) =
-            crate::secrets::read(secret_name, fallback_path).map_err(|e| e.to_string())?
-        else {
+        let Some(raw) = crate::secrets::read(secret_name, fallback_path).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         serde_json::from_str::<Self>(&raw)
@@ -290,10 +278,7 @@ mod tests {
     fn test_xonly(seed: u8) -> String {
         let secp = Secp256k1::new();
         let sk = SecretKey::from_slice(&[seed; 32]).unwrap();
-        Keypair::from_secret_key(&secp, &sk)
-            .x_only_public_key()
-            .0
-            .to_string()
+        Keypair::from_secret_key(&secp, &sk).x_only_public_key().0.to_string()
     }
 
     #[test]
@@ -308,12 +293,8 @@ mod tests {
             scoped_secret_hex: None,
             cold_origin: None,
         };
-        let a1 = desc
-            .address(Network::Regtest)
-            .expect("regtest p2tr address");
-        let a2 = desc
-            .address(Network::Regtest)
-            .expect("deterministic recompute");
+        let a1 = desc.address(Network::Regtest).expect("regtest p2tr address");
+        let a2 = desc.address(Network::Regtest).expect("deterministic recompute");
         assert_eq!(a1, a2);
         assert!(a1.to_string().starts_with("bcrt1p"));
         assert!(desc.script_pubkey().unwrap().is_p2tr());
@@ -355,29 +336,18 @@ mod tests {
         };
         let pub_desc = desc.public_fallback_descriptor();
         let expected_key = format!("pk({origin}{cold})");
-        assert_eq!(
-            pub_desc.matches(&expected_key).count(),
-            2,
-            "origin must appear in cold+oracle and fallback leaves"
-        );
+        assert_eq!(pub_desc.matches(&expected_key).count(), 2, "origin must appear in cold+oracle and fallback leaves");
     }
 
     fn old_op() -> bitcoin::OutPoint {
-        bitcoin::OutPoint {
-            txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([7u8; 32])),
-            vout: 0,
-        }
+        bitcoin::OutPoint { txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([7u8; 32])), vout: 0 }
     }
 
     fn dummy_relock_tx(version: i32, outs: Vec<(u64, ScriptBuf)>) -> bitcoin::Transaction {
         dummy_relock_tx_in(version, vec![old_op()], outs)
     }
 
-    fn dummy_relock_tx_in(
-        version: i32,
-        ins: Vec<bitcoin::OutPoint>,
-        outs: Vec<(u64, ScriptBuf)>,
-    ) -> bitcoin::Transaction {
+    fn dummy_relock_tx_in(version: i32, ins: Vec<bitcoin::OutPoint>, outs: Vec<(u64, ScriptBuf)>) -> bitcoin::Transaction {
         bitcoin::Transaction {
             version: bitcoin::transaction::Version(version),
             lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -427,52 +397,16 @@ mod tests {
 
         // 1-output v2 is dropped in PR #60: strictly refused.
         let tx_v2 = dummy_relock_tx(2, vec![(1_000_000, spk.clone())]);
-        assert!(verify_relock_tx(
-            &tx_v2,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &new_oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        assert!(verify_relock_tx(&tx_v2, &old_op(), &old, 1_000_000, &new_scoped, 2, &new_oracle, 1_002_560, 1_000_000, true).is_err());
 
         // Canonical v3 + 0-sat P2A accepted (both manually built and via build_relock_tx).
         let p2a = ScriptBuf::from_hex(P2A_SCRIPT_HEX).unwrap();
         let tx_v3 = dummy_relock_tx(3, vec![(1_000_000, spk), (0, p2a)]);
-        assert!(verify_relock_tx(
-            &tx_v3,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &new_oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_ok());
+        assert!(verify_relock_tx(&tx_v3, &old_op(), &old, 1_000_000, &new_scoped, 2, &new_oracle, 1_002_560, 1_000_000, true).is_ok());
 
         let built = build_relock_tx(old_op(), 1_000_000, &new_desc).unwrap();
         assert_eq!(built.compute_txid(), tx_v3.compute_txid());
-        assert!(verify_relock_tx(
-            &built,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &new_oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_ok());
+        assert!(verify_relock_tx(&built, &old_op(), &old, 1_000_000, &new_scoped, 2, &new_oracle, 1_002_560, 1_000_000, true).is_ok());
     }
 
     #[test]
@@ -502,26 +436,8 @@ mod tests {
             scoped_secret_hex: None,
             cold_origin: None,
         };
-        let tx_swap = dummy_relock_tx(
-            3,
-            vec![
-                (1_000_000, swapped.script_pubkey().unwrap()),
-                (0, p2a.clone()),
-            ],
-        );
-        assert!(verify_relock_tx(
-            &tx_swap,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        let tx_swap = dummy_relock_tx(3, vec![(1_000_000, swapped.script_pubkey().unwrap()), (0, p2a.clone())]);
+        assert!(verify_relock_tx(&tx_swap, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
 
         let valid = ExternalBondDescriptor {
             cold_key: old.cold_key.clone(),
@@ -531,122 +447,31 @@ mod tests {
 
         // Shaved value (< old_value_sats) refused
         let tx_shave = dummy_relock_tx(3, vec![(999_000, valid_spk.clone()), (0, p2a.clone())]);
-        assert!(verify_relock_tx(
-            &tx_shave,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        assert!(verify_relock_tx(&tx_shave, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
 
         // Inflated value (> old_value_sats) refused
         let tx_inflate = dummy_relock_tx(3, vec![(1_001_000, valid_spk.clone()), (0, p2a.clone())]);
-        assert!(verify_relock_tx(
-            &tx_inflate,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        assert!(verify_relock_tx(&tx_inflate, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
 
         // Open case/alert refused even with valid v3+P2A, full value, and same cold key
         let tx_open = build_relock_tx(old_op(), 1_000_000, &valid).unwrap();
-        assert!(verify_relock_tx(
-            &tx_open,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            false
-        )
-        .is_err());
+        assert!(verify_relock_tx(&tx_open, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, false).is_err());
 
         // Non-zero lock_time refused
         let mut tx_lt = tx_open.clone();
         tx_lt.lock_time = bitcoin::absolute::LockTime::from_height(960_000).unwrap();
-        assert!(verify_relock_tx(
-            &tx_lt,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        assert!(verify_relock_tx(&tx_lt, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
 
         // BIP-68 relative-timelock CSV sequence refused
         let mut tx_csv = tx_open.clone();
         tx_csv.input[0].sequence = bitcoin::Sequence::from_height(10);
-        assert!(verify_relock_tx(
-            &tx_csv,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        assert!(verify_relock_tx(&tx_csv, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
 
         // Extra input or foreign input refused
-        let other = bitcoin::OutPoint {
-            vout: 1,
-            ..old_op()
-        };
-        let tx_two = dummy_relock_tx_in(
-            3,
-            vec![old_op(), other],
-            vec![(1_000_000, valid_spk.clone()), (0, p2a.clone())],
-        );
-        assert!(verify_relock_tx(
-            &tx_two,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        let other = bitcoin::OutPoint { vout: 1, ..old_op() };
+        let tx_two = dummy_relock_tx_in(3, vec![old_op(), other], vec![(1_000_000, valid_spk.clone()), (0, p2a.clone())]);
+        assert!(verify_relock_tx(&tx_two, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
         let tx_wrong = dummy_relock_tx_in(3, vec![other], vec![(1_000_000, valid_spk), (0, p2a)]);
-        assert!(verify_relock_tx(
-            &tx_wrong,
-            &old_op(),
-            &old,
-            1_000_000,
-            &new_scoped,
-            2,
-            &oracle,
-            1_002_560,
-            1_000_000,
-            true
-        )
-        .is_err());
+        assert!(verify_relock_tx(&tx_wrong, &old_op(), &old, 1_000_000, &new_scoped, 2, &oracle, 1_002_560, 1_000_000, true).is_err());
     }
 }

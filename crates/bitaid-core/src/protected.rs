@@ -62,8 +62,7 @@ impl ProtectedTemplate {
             return Err("cold_delay must be within BIP68 block range 1..=65535".into());
         }
         let secp = Secp256k1::verification_only();
-        let tree =
-            outputs::protected_with_delay(&secp, &archivists, &oracle, &owner_cold, cold_delay);
+        let tree = outputs::protected_with_delay(&secp, &archivists, &oracle, &owner_cold, cold_delay);
         Ok(ProtectedTemplate {
             archivists,
             oracle,
@@ -94,9 +93,7 @@ pub fn build_parent_tx(
         return Err("zero draw leaves the backing input alone".into());
     }
     if protected_val < DUST {
-        return Err(format!(
-            "protected output {protected_val} below dust ({DUST})"
-        ));
+        return Err(format!("protected output {protected_val} below dust ({DUST})"));
     }
     let remaining = source_value - protected_val;
     if remaining > 0 && remaining < DUST {
@@ -164,11 +161,7 @@ pub fn build_distribution_child(
 }
 
 /// Tapscript sighash (BIP342, SIGHASH_DEFAULT) for the `DISTRIBUTE` leaf of `child`.
-pub fn child_sighash(
-    tpl: &ProtectedTemplate,
-    child: &Transaction,
-    protected_value: u64,
-) -> [u8; 32] {
+pub fn child_sighash(tpl: &ProtectedTemplate, child: &Transaction, protected_value: u64) -> [u8; 32] {
     let prev = [txbuild::txout(protected_value, tpl.script_pubkey())];
     txbuild::scriptspend_digest(
         child,
@@ -222,11 +215,7 @@ pub fn attach_distribute_witness(
             ));
         }
     }
-    items.push(
-        tpl.tree.scripts[protected_leaf::DISTRIBUTE]
-            .as_bytes()
-            .to_vec(),
-    );
+    items.push(tpl.tree.scripts[protected_leaf::DISTRIBUTE].as_bytes().to_vec());
     items.push(tpl.tree.control(protected_leaf::DISTRIBUTE).serialize());
     child.input[0].witness = Witness::from_slice(&items);
     Ok(())
@@ -257,18 +246,14 @@ pub fn verify_child_before_parent_release(
         return Err("distribution child must be v3 TRUC".into());
     }
     if child.input.len() != 1 {
-        return Err(
-            "distribution child must spend exactly one input (no external fee inputs)".into(),
-        );
+        return Err("distribution child must spend exactly one input (no external fee inputs)".into());
     }
     let expected_op = OutPoint {
         txid: parent_txid,
         vout: 0,
     };
     if child.input[0].previous_output != expected_op {
-        return Err(
-            "distribution child input does not spend parent protected output vout 0".into(),
-        );
+        return Err("distribution child input does not spend parent protected output vout 0".into());
     }
     let Some(last) = child.output.last() else {
         return Err("distribution child has no outputs".into());
@@ -310,13 +295,7 @@ pub fn verify_child_before_parent_release(
         return Err("distribution witness script does not match protected distribute leaf".into());
     }
     let ctrl_item = w.nth(n + 2).ok_or("missing witness control block")?;
-    if ctrl_item
-        != tpl
-            .tree
-            .control(protected_leaf::DISTRIBUTE)
-            .serialize()
-            .as_slice()
-    {
+    if ctrl_item != tpl.tree.control(protected_leaf::DISTRIBUTE).serialize().as_slice() {
         return Err("distribution witness control block mismatch".into());
     }
 
@@ -393,8 +372,12 @@ pub fn build_cold_recovery_tx(
         ],
     };
     let prev = [txbuild::txout(protected_value, tpl.script_pubkey())];
-    let digest =
-        txbuild::scriptspend_digest(&tx, 0, &prev, &tpl.tree.scripts[protected_leaf::RECOVERY]);
+    let digest = txbuild::scriptspend_digest(
+        &tx,
+        0,
+        &prev,
+        &tpl.tree.scripts[protected_leaf::RECOVERY],
+    );
     (tx, digest)
 }
 
@@ -402,9 +385,7 @@ pub fn build_cold_recovery_tx(
 pub fn attach_recovery_witness(tpl: &ProtectedTemplate, tx: &mut Transaction, cold_sig: [u8; 64]) {
     tx.input[0].witness = Witness::from_slice(&[
         cold_sig.to_vec(),
-        tpl.tree.scripts[protected_leaf::RECOVERY]
-            .as_bytes()
-            .to_vec(),
+        tpl.tree.scripts[protected_leaf::RECOVERY].as_bytes().to_vec(),
         tpl.tree.control(protected_leaf::RECOVERY).serialize(),
     ]);
 }
@@ -430,21 +411,14 @@ mod tests {
         let arch_pks: Vec<XOnlyPublicKey> = a_secs.iter().map(xpk).collect();
         let o_sec = random_scalar();
         let c_sec = random_scalar();
-        let tpl =
-            ProtectedTemplate::new(KeyPolicy::of(2, arch_pks), xpk(&o_sec), xpk(&c_sec)).unwrap();
+        let tpl = ProtectedTemplate::new(KeyPolicy::of(2, arch_pks), xpk(&o_sec), xpk(&c_sec)).unwrap();
 
         let src_op = OutPoint {
             txid: Txid::from_slice(&[1u8; 32]).unwrap(),
             vout: 0,
         };
-        let (parent, prot_val) = build_parent_tx(
-            src_op,
-            10_000_000,
-            &spk(10),
-            4_000_000,
-            &tpl.script_pubkey(),
-        )
-        .unwrap();
+        let (parent, prot_val) =
+            build_parent_tx(src_op, 10_000_000, &spk(10), 4_000_000, &tpl.script_pubkey()).unwrap();
         assert_eq!(prot_val, 4_000_000);
         assert_eq!(parent.output.len(), 3);
         assert_eq!(parent.output[1].value.to_sat(), 6_000_000);
@@ -465,46 +439,50 @@ mod tests {
         let osig = sign_bip340(&o_sec, &digest);
         let asig0 = sign_bip340(&a_secs[0], &digest);
         let asig2 = sign_bip340(&a_secs[2], &digest);
-        attach_distribute_witness(&tpl, &mut child, osig, &[Some(asig0), None, Some(asig2)])
-            .unwrap();
+        attach_distribute_witness(&tpl, &mut child, osig, &[Some(asig0), None, Some(asig2)]).unwrap();
 
         // Passes when replicated with expected 65,535 delay.
-        assert!(verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            prot_val,
-            &child,
-            true,
-            PROTECTED_COLD_DELAY
-        )
-        .is_ok());
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &child,
+                true,
+                PROTECTED_COLD_DELAY
+            )
+            .is_ok()
+        );
         // Rejects missing replication.
-        assert!(verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            prot_val,
-            &child,
-            false,
-            PROTECTED_COLD_DELAY
-        )
-        .is_err());
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &child,
+                false,
+                PROTECTED_COLD_DELAY
+            )
+            .is_err()
+        );
         // Rejects unexpected cold delay.
         assert!(
-            verify_child_before_parent_release(&tpl, parent_txid, prot_val, &child, true, 0)
-                .is_err()
+            verify_child_before_parent_release(&tpl, parent_txid, prot_val, &child, true, 0).is_err()
         );
         // Rejects external fee input attached to child.
         let mut bad_child = child.clone();
         bad_child.input.push(child.input[0].clone());
-        assert!(verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            prot_val,
-            &bad_child,
-            true,
-            PROTECTED_COLD_DELAY
-        )
-        .is_err());
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &bad_child,
+                true,
+                PROTECTED_COLD_DELAY
+            )
+            .is_err()
+        );
         // Rejects insufficient archivist signatures (1 of 2 needed).
         let mut under = build_distribution_child(
             parent_txid,
@@ -512,28 +490,26 @@ mod tests {
             &[(1_500_000, spk(1)), (2_500_000, spk(2))],
         )
         .unwrap();
-        assert!(
-            attach_distribute_witness(&tpl, &mut under, osig, &[Some(asig0), None, None]).is_err()
-        );
+        assert!(attach_distribute_witness(&tpl, &mut under, osig, &[Some(asig0), None, None]).is_err());
         under.input[0].witness = Witness::from_slice(&[
             osig.to_vec(),
             Vec::new(),
             Vec::new(),
             asig0.to_vec(),
-            tpl.tree.scripts[protected_leaf::DISTRIBUTE]
-                .as_bytes()
-                .to_vec(),
+            tpl.tree.scripts[protected_leaf::DISTRIBUTE].as_bytes().to_vec(),
             tpl.tree.control(protected_leaf::DISTRIBUTE).serialize(),
         ]);
-        assert!(verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            prot_val,
-            &under,
-            true,
-            PROTECTED_COLD_DELAY
-        )
-        .is_err());
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &under,
+                true,
+                PROTECTED_COLD_DELAY
+            )
+            .is_err()
+        );
 
         // Passing 3-of-3 archivist signatures to `attach_distribute_witness` caps to threshold 2
         // so `OP_NUMEQUALVERIFY` succeeds; a manually over-signed 3-of-2 witness is rejected.
@@ -551,15 +527,17 @@ mod tests {
             &[Some(asig0), Some(asig1), Some(asig2)],
         )
         .unwrap();
-        assert!(verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            prot_val,
-            &capped,
-            true,
-            PROTECTED_COLD_DELAY
-        )
-        .is_ok());
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &capped,
+                true,
+                PROTECTED_COLD_DELAY
+            )
+            .is_ok()
+        );
         let mut over = build_distribution_child(
             parent_txid,
             prot_val,
@@ -571,20 +549,20 @@ mod tests {
             asig2.to_vec(),
             asig1.to_vec(),
             asig0.to_vec(),
-            tpl.tree.scripts[protected_leaf::DISTRIBUTE]
-                .as_bytes()
-                .to_vec(),
+            tpl.tree.scripts[protected_leaf::DISTRIBUTE].as_bytes().to_vec(),
             tpl.tree.control(protected_leaf::DISTRIBUTE).serialize(),
         ]);
-        assert!(verify_child_before_parent_release(
-            &tpl,
-            parent_txid,
-            prot_val,
-            &over,
-            true,
-            PROTECTED_COLD_DELAY
-        )
-        .is_err());
+        assert!(
+            verify_child_before_parent_release(
+                &tpl,
+                parent_txid,
+                prot_val,
+                &over,
+                true,
+                PROTECTED_COLD_DELAY
+            )
+            .is_err()
+        );
 
         // Cold recovery tx verifies BIP68 sequence and cold BIP340 signature.
         let (mut rtx, rdig) = build_cold_recovery_tx(&tpl, parent_txid, prot_val, &spk(99));

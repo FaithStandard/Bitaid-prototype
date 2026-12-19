@@ -19,8 +19,8 @@ use bitaid_core::registry::{
 use bitaid_node::arb;
 use bitaid_node::asset_registry::{
     create_item, export_recovery_bundle, form_local_batch, hpke_open, import_recovery_bundle,
-    issue_and_open_live_grant_roundtrip_aad, issue_history_grant, issue_item_grant, reencrypt_item,
-    sign_release, sign_transfer, validate_non_draft, verify_and_open_item_grant,
+    issue_and_open_live_grant_roundtrip_aad, issue_history_grant, issue_item_grant,
+    reencrypt_item, sign_release, sign_transfer, validate_non_draft, verify_and_open_item_grant,
     verify_record_proofs, verify_record_proofs_with_report, AssetAttachmentInput, CiphertextStore,
     GrantRole, ItemGrant, OtsTorClient, PriorEvidenceStatus, ProofRoute, StandingDelegation,
 };
@@ -446,7 +446,10 @@ impl AuthRecordingSocks5 {
                                     return;
                                 }
                             };
-                            if client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).is_err() {
+                            if client
+                                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                                .is_err()
+                            {
                                 return;
                             }
                             let mut c_read = client.try_clone().unwrap();
@@ -468,12 +471,7 @@ impl AuthRecordingSocks5 {
                 }
             }
         });
-        Self {
-            addr,
-            creds,
-            targets,
-            stop,
-        }
+        Self { addr, creds, targets, stop }
     }
 }
 
@@ -658,8 +656,7 @@ fn a02_ots_tor_client_pending_only_submit_upgrade_and_no_clearnet_fallback() {
     let cal_c_url = format!("http://{}", cal_c_srv.server_addr());
 
     let dead_port = free_port();
-    let dead_tor =
-        OtsTorClient::new(format!("127.0.0.1:{dead_port}"), vec![cal_a_url.clone()]).unwrap();
+    let dead_tor = OtsTorClient::new(format!("127.0.0.1:{dead_port}"), vec![cal_a_url.clone()]).unwrap();
     assert!(
         dead_tor.submit_baar(&payload).is_err(),
         "must fail closed when Tor SOCKS5 is unreachable (no clearnet fallback)"
@@ -725,19 +722,13 @@ fn a02_ots_tor_client_pending_only_submit_upgrade_and_no_clearnet_fallback() {
         vec![cal_a_url.clone(), cal_b_url.clone(), cal_c_url.clone()],
     )
     .unwrap();
-    let pending_ots = client
-        .submit_baar(&payload)
-        .expect("submit over Tor SOCKS5");
+    let pending_ots = client.submit_baar(&payload).expect("submit over Tor SOCKS5");
 
     // Verify SOCKS5 saw 3 distinct circuit-isolation credential pairs
     let creds_after_submit = socks.creds.lock().unwrap().clone();
     assert_eq!(creds_after_submit.len(), 3);
     let uniq_creds: BTreeSet<(String, String)> = creds_after_submit.into_iter().collect();
-    assert_eq!(
-        uniq_creds.len(),
-        3,
-        "every request must use fresh SOCKS5 auth"
-    );
+    assert_eq!(uniq_creds.len(), 3, "every request must use fresh SOCKS5 auth");
 
     // Pending-only OTS gives PriorEvidenceStatus::Pending (never credited)
     let st_pending = verify_record_proofs(
@@ -753,9 +744,7 @@ fn a02_ots_tor_client_pending_only_submit_upgrade_and_no_clearnet_fallback() {
     assert_eq!(st_pending, PriorEvidenceStatus::Pending);
 
     // Upgrade before Bitcoin confirmation yields 0 upgrades
-    let (still_pending, n_up0) = client
-        .upgrade_ots(&payload, &pending_ots)
-        .expect("upgrade poll");
+    let (still_pending, n_up0) = client.upgrade_ots(&payload, &pending_ots).expect("upgrade poll");
     assert_eq!(n_up0, 0);
     assert_eq!(
         verify_record_proofs(
@@ -789,11 +778,7 @@ fn a02_ots_tor_client_pending_only_submit_upgrade_and_no_clearnet_fallback() {
     // That evaluates `commitment -> raw_tx -> sha256 -> sha256 (= txid) -> merkle_root` of an ACTUAL mined Bitcoin Core regtest block! Brilliant!
     let tree = ots::parse_tree(&pending_ots).unwrap();
     let pendings = ots::pending_commitments(&tree);
-    assert_eq!(
-        pendings.len(),
-        2,
-        "Calendar B (RIPEMD-160) rejected; A and C preserved"
-    );
+    assert_eq!(pendings.len(), 2, "Calendar B (RIPEMD-160) rejected; A and C preserved");
     assert!(!pendings.iter().any(|(uri, _)| uri == &cal_b_url));
     let (_, cal_a_commit) = pendings
         .iter()
@@ -801,52 +786,26 @@ fn a02_ots_tor_client_pending_only_submit_upgrade_and_no_clearnet_fallback() {
         .expect("cal_a pending branch");
     assert_eq!(cal_a_commit.len(), 32);
 
-    let anchor_txid = rt
-        .rpc
-        .op_return(cal_a_commit)
-        .expect("broadcast OTS calendar OP_RETURN tx");
+    let anchor_txid = rt.rpc.op_return(cal_a_commit).expect("broadcast OTS calendar OP_RETURN tx");
     let inc_h = rt.mine(1);
     sync_header_chain(&rt.rpc, &mut headers);
 
     let bhash = rt.rpc.block_hash_at(inc_h).unwrap();
     let blk = rt.rpc.call("getblock", json!([bhash, 1])).unwrap();
-    let tx_strs: Vec<&str> = blk["tx"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    let txids: Vec<[u8; 32]> = tx_strs
-        .iter()
-        .map(|s| Txid::from_str(s).unwrap().to_byte_array())
-        .collect();
-    let anchor_raw_hex = rt
-        .rpc
-        .call(
-            "getrawtransaction",
-            json!([anchor_txid.to_string(), false, bhash]),
-        )
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
+    let tx_strs: Vec<&str> = blk["tx"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let txids: Vec<[u8; 32]> = tx_strs.iter().map(|s| Txid::from_str(s).unwrap().to_byte_array()).collect();
+    let anchor_raw_hex = rt.rpc.call("getrawtransaction", json!([anchor_txid.to_string(), false, bhash])).unwrap().as_str().unwrap().to_string();
     let anchor_raw = hex::decode(&anchor_raw_hex).unwrap();
     // Split anchor_raw around cal_a_commit (stripped of segwit marker/flag! Wait: txid hashes non-witness serialization!).
     let mut tx_obj: bitcoin::Transaction = deserialize(&anchor_raw).unwrap();
     tx_obj.input.iter_mut().for_each(|i| i.witness.clear());
     let mut legacy_bytes = Vec::new();
     bitcoin::consensus::Encodable::consensus_encode(&tx_obj, &mut legacy_bytes).unwrap();
-    let pos = legacy_bytes
-        .windows(32)
-        .position(|w| w == cal_a_commit.as_slice())
-        .expect("commitment inside tx");
+    let pos = legacy_bytes.windows(32).position(|w| w == cal_a_commit.as_slice()).expect("commitment inside tx");
     let prefix = &legacy_bytes[..pos];
     let suffix = &legacy_bytes[pos + 32..];
 
-    let idx = txids
-        .iter()
-        .position(|t| *t == anchor_txid.to_byte_array())
-        .unwrap();
+    let idx = txids.iter().position(|t| *t == anchor_txid.to_byte_array()).unwrap();
     let branch = tx_merkle_branch(&txids, idx);
     let mut cur_idx = idx;
     let mut branch_with_dir = Vec::new();
@@ -868,9 +827,7 @@ fn a02_ots_tor_client_pending_only_submit_upgrade_and_no_clearnet_fallback() {
 
     *cal_a_upgrade.lock().unwrap() = Some((hex::encode(cal_a_commit), upgrade_frag));
 
-    let (upgraded_ots, n_up1) = client
-        .upgrade_ots(&payload, &pending_ots)
-        .expect("upgrade OTS");
+    let (upgraded_ots, n_up1) = client.upgrade_ots(&payload, &pending_ots).expect("upgrade OTS");
     assert_eq!(n_up1, 1);
 
     // 1 confirmation -> IncludedPendingConfirmations
@@ -1121,10 +1078,7 @@ fn a04_wallet_vault_hpke_grants_delegation_reencrypt_and_r1_r3_ballots() {
     let item_xo = wire::xonly(&asset.item_pubkey_hex).unwrap();
     let mbody = verify_record(RecordType::Manifest, &asset.signed_manifest, &item_xo).unwrap();
     let parsed_manifest = Manifest::parse(mbody).unwrap();
-    assert_eq!(
-        parsed_manifest.acquisition,
-        Acquisition::PriorPossessionOnly
-    );
+    assert_eq!(parsed_manifest.acquisition, Acquisition::PriorPossessionOnly);
 
     // 3. Transfer & Release records
     let item_kp = Keypair::from_seckey_slice(
@@ -1171,116 +1125,17 @@ fn a04_wallet_vault_hpke_grants_delegation_reencrypt_and_r1_r3_ballots() {
     assert!(!opened.representative_acting);
     assert_eq!(opened.disclosed_files.len(), 2);
     assert!(!opened.disclosed_files.contains_key(b"selfie".as_slice()));
-    assert_eq!(
-        opened.disclosed_files[b"serial".as_slice()].1,
-        b"SN-BITAID-99421-XY"
-    );
+    assert_eq!(opened.disclosed_files[b"serial".as_slice()].1, b"SN-BITAID-99421-XY");
 
     // Wrong height / closed / ineligible / wrong case / wrong key / wrong role / tampered AAD all fail
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &responder,
-        &case_id,
-        &xo(&caller_case),
-        GrantRole::Responder,
-        600,
-        true,
-        false,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &responder,
-        &case_id,
-        &xo(&caller_case),
-        GrantRole::Responder,
-        499,
-        true,
-        false,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &responder,
-        &case_id,
-        &xo(&caller_case),
-        GrantRole::Responder,
-        550,
-        false,
-        false,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &responder,
-        &case_id,
-        &xo(&caller_case),
-        GrantRole::Responder,
-        550,
-        true,
-        true,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &responder,
-        &[0x98u8; 32],
-        &xo(&caller_case),
-        GrantRole::Responder,
-        550,
-        true,
-        false,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &responder,
-        &case_id,
-        &xo(&kp(19)),
-        GrantRole::Responder,
-        550,
-        true,
-        false,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &responder,
-        &case_id,
-        &xo(&caller_case),
-        GrantRole::Arbitrator,
-        550,
-        true,
-        false,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
-    assert!(verify_and_open_item_grant(
-        &sealed,
-        &kp(99),
-        &case_id,
-        &xo(&caller_case),
-        GrantRole::Responder,
-        550,
-        true,
-        false,
-        &BTreeSet::new(),
-        &restored_store
-    )
-    .is_err());
+    assert!(verify_and_open_item_grant(&sealed, &responder, &case_id, &xo(&caller_case), GrantRole::Responder, 600, true, false, &BTreeSet::new(), &restored_store).is_err());
+    assert!(verify_and_open_item_grant(&sealed, &responder, &case_id, &xo(&caller_case), GrantRole::Responder, 499, true, false, &BTreeSet::new(), &restored_store).is_err());
+    assert!(verify_and_open_item_grant(&sealed, &responder, &case_id, &xo(&caller_case), GrantRole::Responder, 550, false, false, &BTreeSet::new(), &restored_store).is_err());
+    assert!(verify_and_open_item_grant(&sealed, &responder, &case_id, &xo(&caller_case), GrantRole::Responder, 550, true, true, &BTreeSet::new(), &restored_store).is_err());
+    assert!(verify_and_open_item_grant(&sealed, &responder, &[0x98u8; 32], &xo(&caller_case), GrantRole::Responder, 550, true, false, &BTreeSet::new(), &restored_store).is_err());
+    assert!(verify_and_open_item_grant(&sealed, &responder, &case_id, &xo(&kp(19)), GrantRole::Responder, 550, true, false, &BTreeSet::new(), &restored_store).is_err());
+    assert!(verify_and_open_item_grant(&sealed, &responder, &case_id, &xo(&caller_case), GrantRole::Arbitrator, 550, true, false, &BTreeSet::new(), &restored_store).is_err());
+    assert!(verify_and_open_item_grant(&sealed, &kp(99), &case_id, &xo(&caller_case), GrantRole::Responder, 550, true, false, &BTreeSet::new(), &restored_store).is_err());
 
     // 5. StandingDelegation
     let rep = kp(21);
@@ -1319,8 +1174,7 @@ fn a04_wallet_vault_hpke_grants_delegation_reencrypt_and_r1_r3_ballots() {
         disclosed_file_ids: vec![b"mark-a".to_vec()],
         ..overbroad
     };
-    let sealed_del =
-        issue_item_grant(&restored, &del_grant, &rep, Some(&del_signed)).expect("delegated grant");
+    let sealed_del = issue_item_grant(&restored, &del_grant, &rep, Some(&del_signed)).expect("delegated grant");
     let opened_del = verify_and_open_item_grant(
         &sealed_del,
         &arb_rec,
@@ -1504,27 +1358,15 @@ fn a05_ots_hostname_sent_unresolved_and_redirects_not_followed() {
         }
     });
 
-    let client = OtsTorClient::new(
-        socks.addr.clone(),
-        vec![format!("http://localhost:{cal_port}")],
-    )
-    .unwrap();
+    let client = OtsTorClient::new(socks.addr.clone(), vec![format!("http://localhost:{cal_port}")]).unwrap();
     let err = client.submit_baar(&payload).unwrap_err();
     assert!(err.contains("302"), "{err}");
     *stop.lock().unwrap() = true;
     let _ = (ht.join(), hc.join());
 
-    assert_eq!(
-        *hits.lock().unwrap(),
-        0,
-        "a calendar redirect must never be followed"
-    );
+    assert_eq!(*hits.lock().unwrap(), 0, "a calendar redirect must never be followed");
     let t = socks.targets.lock().unwrap().clone();
-    assert_eq!(
-        t,
-        vec![(3u8, "localhost".to_string())],
-        "hostname must reach SOCKS5 unresolved (ATYP 3)"
-    );
+    assert_eq!(t, vec![(3u8, "localhost".to_string())], "hostname must reach SOCKS5 unresolved (ATYP 3)");
 }
 
 #[test]
@@ -1532,8 +1374,7 @@ fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
     use bitaid_node::anchor::{AnchorPhase, AnchorPolicy, PendingAnchor};
     let rt = RegtestNode::start("a06");
     let mut headers = init_header_chain(&rt.rpc);
-    let (_root, _paths, payload) =
-        form_local_batch(&[[9u8; 32], [8u8; 32], [7u8; 32]]).expect("batch");
+    let (_root, _paths, payload) = form_local_batch(&[[9u8; 32], [8u8; 32], [7u8; 32]]).expect("batch");
 
     // A real Tor-only client whose SOCKS port is closed: every calendar fails, nothing leaks.
     let dead = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1541,10 +1382,7 @@ fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
     drop(dead);
     let cal = OtsTorClient::new(
         dead_addr,
-        vec![
-            "https://alice.btc.calendar.opentimestamps.org".into(),
-            "https://bob.btc.calendar.opentimestamps.org".into(),
-        ],
+        vec!["https://alice.btc.calendar.opentimestamps.org".into(), "https://bob.btc.calendar.opentimestamps.org".into()],
     )
     .unwrap();
 
@@ -1556,24 +1394,16 @@ fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
     };
     let f = hdr(&headers);
     let phase = a.step(1_001, &cal, &rt.rpc, &f).expect("step").clone();
-    let AnchorPhase::Direct { txid, reason } = phase else {
-        panic!("expected a direct anchor, got {phase:?}")
-    };
+    let AnchorPhase::Direct { txid, reason } = phase else { panic!("expected a direct anchor, got {phase:?}") };
     assert!(reason.contains("0 of 2"), "{reason}");
 
     // unconfirmed: still waiting, and a second step does not broadcast again
-    assert!(matches!(
-        a.step(1_002, &cal, &rt.rpc, &f).unwrap(),
-        AnchorPhase::Direct { .. }
-    ));
+    assert!(matches!(a.step(1_002, &cal, &rt.rpc, &f).unwrap(), AnchorPhase::Direct { .. }));
     // 1 confirmation: proof recorded, but phase stays Direct until 6 confirmations settle
     let inc_h = rt.mine(1);
     sync_header_chain(&rt.rpc, &mut headers);
     let f = hdr(&headers);
-    assert!(matches!(
-        a.step(1_003, &cal, &rt.rpc, &f).unwrap(),
-        AnchorPhase::Direct { .. }
-    ));
+    assert!(matches!(a.step(1_003, &cal, &rt.rpc, &f).unwrap(), AnchorPhase::Direct { .. }));
     let dp = a.direct.clone().expect("direct proof");
     assert_eq!(dp.height, inc_h);
 
@@ -1581,16 +1411,11 @@ fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
     rt.mine(5);
     sync_header_chain(&rt.rpc, &mut headers);
     let f = hdr(&headers);
-    assert_eq!(
-        a.step(1_004, &cal, &rt.rpc, &f).unwrap(),
-        &AnchorPhase::Done
-    );
+    assert_eq!(a.step(1_004, &cal, &rt.rpc, &f).unwrap(), &AnchorPhase::Done);
     let tx: bitcoin::Transaction = deserialize(&dp.raw_tx).unwrap();
     assert_eq!(tx.compute_txid().to_string(), txid);
     assert_eq!(
-        rt.rpc
-            .call("getblock", json!([rt.rpc.block_hash_at(inc_h).unwrap(), 1]))
-            .unwrap()["tx"]
+        rt.rpc.call("getblock", json!([rt.rpc.block_hash_at(inc_h).unwrap(), 1])).unwrap()["tx"]
             .as_array()
             .unwrap()
             .iter()
@@ -1600,9 +1425,7 @@ fn a06_calendars_unreachable_fall_back_to_direct_anchor_on_regtest() {
         "exactly one direct anchor broadcast"
     );
     // the same proof verifies through the registry's own check against the synced headers
-    assert!(
-        bitaid_core::registry::verify_direct(&payload, &dp, &|h| headers.raw_header_at(h)).is_ok()
-    );
+    assert!(bitaid_core::registry::verify_direct(&payload, &dp, &|h| headers.raw_header_at(h)).is_ok());
 }
 
 #[test]
@@ -1634,9 +1457,7 @@ fn a07_multi_route_skips_malformed_sibling_and_keeps_earliest_valid() {
             if let Ok(Some(req)) = cal_srv.recv_timeout(Duration::from_millis(50)) {
                 let url = req.url().to_string();
                 if req.method().as_str() == "POST" && url == "/digest" {
-                    let _ = req.respond(tiny_http::Response::from_data(encode_pending_fragment(
-                        &cal_url_cl,
-                    )));
+                    let _ = req.respond(tiny_http::Response::from_data(encode_pending_fragment(&cal_url_cl)));
                 } else if req.method().as_str() == "GET" && url.starts_with("/timestamp/") {
                     let guard = cal_up_cl.lock().unwrap();
                     if let Some((want_hex, frag)) = guard.as_ref() {
@@ -1670,10 +1491,7 @@ fn a07_multi_route_skips_malformed_sibling_and_keeps_earliest_valid() {
         .collect();
     let raw_hex = rt
         .rpc
-        .call(
-            "getrawtransaction",
-            json!([early_txid.to_string(), false, bhash]),
-        )
+        .call("getrawtransaction", json!([early_txid.to_string(), false, bhash]))
         .unwrap()
         .as_str()
         .unwrap()
@@ -1682,14 +1500,8 @@ fn a07_multi_route_skips_malformed_sibling_and_keeps_earliest_valid() {
     tx_obj.input.iter_mut().for_each(|i| i.witness.clear());
     let mut legacy = Vec::new();
     bitcoin::consensus::Encodable::consensus_encode(&tx_obj, &mut legacy).unwrap();
-    let pos = legacy
-        .windows(32)
-        .position(|w| w == commit.as_slice())
-        .unwrap();
-    let idx = txids
-        .iter()
-        .position(|t| *t == early_txid.to_byte_array())
-        .unwrap();
+    let pos = legacy.windows(32).position(|w| w == commit.as_slice()).unwrap();
+    let idx = txids.iter().position(|t| *t == early_txid.to_byte_array()).unwrap();
     let branch = tx_merkle_branch(&txids, idx);
     let mut cur_idx = idx;
     let mut branch_dir = Vec::new();
@@ -1727,10 +1539,7 @@ fn a07_multi_route_skips_malformed_sibling_and_keeps_earliest_valid() {
         &asset.signed_manifest,
         LeafKind::Item,
         &paths[0],
-        &[
-            ProofRoute::Direct(bad_direct.clone()),
-            ProofRoute::Ots(valid_ots.clone()),
-        ],
+        &[ProofRoute::Direct(bad_direct.clone()), ProofRoute::Ots(valid_ots.clone())],
         &headers,
         Some(h_late + 10),
         h_late + 12,
@@ -1752,10 +1561,7 @@ fn a07_multi_route_skips_malformed_sibling_and_keeps_earliest_valid() {
         &asset.signed_manifest,
         LeafKind::Item,
         &paths[0],
-        &[
-            ProofRoute::Ots(bad_ripemd_ots),
-            ProofRoute::Direct(valid_direct.clone()),
-        ],
+        &[ProofRoute::Ots(bad_ripemd_ots), ProofRoute::Direct(valid_direct.clone())],
         &headers,
         Some(h_late + 10),
         h_late + 12,
