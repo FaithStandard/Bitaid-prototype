@@ -8882,7 +8882,7 @@ fn convene_review(
                     match rp.review_outcome.as_ref() {
                         Some(o) if o.prelim_clear => "the 3-seat preliminary review cleared the verdict unanimously".to_string(),
                         Some(o) if o.insufficient_reviewers => format!(
-                            "insufficient reviewers: too few independent arbitrators left to seat review stage {st} of an automatic review; the verdict stands for want of reviewers, not as a finding"
+                            "insufficient reviewers: too few independent arbitrators for the stage after review stage {st} of an automatic review; the verdict stands for want of reviewers, not as a finding"
                         ),
                         _ => format!("the staged review cleared the verdict at stage {st}"),
                     }
@@ -8968,7 +8968,13 @@ fn review_stage(
     let c = a.case_hex.clone();
     let st = k.saturating_sub(arb::REVIEW_BASE);
     let lbl = review_stage_label(k);
-    let size = arb::panel_size(k);
+    // the stage's size under the review's schedule, scaled to the independent arbitrators registered
+    // at its draw block (FaithStandard): a small network gets smaller stages, or none past the
+    // preliminary
+    let size = arb::Replay::build_core(&n.history, a, r, &n.rpc).map(|rp| rp.review_size(k)).unwrap_or_else(|| arb::panel_size(k));
+    if size == 0 {
+        return StageRun::Waiting("the network is too small for this stage (its schedule has no seats)".into());
+    }
     let oxo = wire::xonly(&view.key_hex()).unwrap();
     let t0 = Instant::now();
     // the draw block is fixed by the chain (Replay::stage_draw_height), not by this convener; the
@@ -9410,7 +9416,7 @@ fn record_stage(
 ) -> StageRun {
     let c = a.case_hex.clone();
     let st = k.saturating_sub(arb::REVIEW_BASE);
-    let size = arb::panel_size(k);
+    let size = seats.len();
     let received_n = received.len();
     // wait for the record to hold what was received (anchoring lags delivery), then take replay's
     // ballots as they are, in its order
@@ -11441,7 +11447,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 want.sort();
                 let mut attempt: Option<String> = None;
                 let t_wait = Instant::now();
-                while arb::is_review(tier) && convener && want.len() == arb::panel_size(tier) && t_wait.elapsed() < secs(120) {
+                while arb::is_review(tier) && convener && !want.is_empty() && t_wait.elapsed() < secs(120) {
                     let (Some(a), Some(r)) = (alerts.get(&case_id), rosters.get(&case_id)) else { break };
                     let held = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| {
                         (rp.flagger.as_deref() == Some(me.as_str())).then_some(())?;
