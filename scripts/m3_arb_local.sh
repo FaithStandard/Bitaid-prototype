@@ -91,6 +91,9 @@ done
 # closed case 40 s after it is final (§10.3); with REVIEW_PCT=0 the draw passes it over and the flagged
 # review decides. A flag from anyone seated on the case does not count.
 [ -n "$FLAG" ] && { BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name hunter $P --tiers 99 --flag-after $FLAG --review-price 25000 --offer-window 8 --exit-after 600 >$L/hunter.out 2>$L/hunter.log & PIDS="$PIDS $!"; }
+# LATE_ARBS=N (with LATE_AFTER=seconds): N more arbitrators join that long after the start, on no
+# tier, so a flagged review waiting in a network below the floor can resume when it grows
+[ -n "$LATE_ARBS" ] && ( sleep ${LATE_AFTER:-200}; for j in $(seq 1 $LATE_ARBS); do BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name late$j $P --tiers 99 --review-price 25000 --offer-window 8 --exit-after 600 >$L/late$j.out 2>$L/late$j.log & echo $! >> $L/late.pids; done; wait ) & PIDS="$PIDS $!"
 sleep 2
 COMMON="$P --mine --archivists ${ARCHIVISTS:-1} --settle-wait ${SETTLE_WAIT:-600}"
 R3APPEAL="--appeal --greedy"; [ -n "$CHALLENGE" ] && R3APPEAL=""
@@ -191,6 +194,7 @@ if [ -n "$EXPECT" ]; then
   else { echo "[PASS] expect every expected outcome shown: $EXPECT"; echo "[expect] 1 passed, 0 failed"; } > $L/expect.out; fi
 fi
 kill $PIDS 2>/dev/null
+[ -f $L/late.pids ] && kill $(cat $L/late.pids) 2>/dev/null
 [ "$CHALLENGE" = bad ] && CHALLENGER=4
 [ -n "$CHALLENGE" ] && for i in $(seq 1 150); do grep -q "passed" $L/arb${CHALLENGER:-1}.out 2>/dev/null && break; sleep 2; done
 [ -n "$HOSTILE" ] && { for i in $(seq 1 60); do grep -q "passed" $L/hostile.out 2>/dev/null && break; sleep 2; done; kill $HP 2>/dev/null; }

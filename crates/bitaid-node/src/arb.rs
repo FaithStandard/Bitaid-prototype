@@ -1122,6 +1122,8 @@ pub struct ReviewSchedule {
     pub stage1_full: usize,
     pub stage2: usize,
     pub stage3: usize,
+    /// One full-size round at this scale (30 in production): the expulsion floor is 80% of it.
+    pub full_round: usize,
 }
 
 impl ReviewSchedule {
@@ -1130,12 +1132,14 @@ impl ReviewSchedule {
         stage1_full: 30,
         stage2: 30,
         stage3: 30,
+        full_round: 30,
     };
     pub const PROTO: Self = Self {
         prelim: 3,
         stage1_full: 5,
         stage2: 5,
         stage3: 5,
+        full_round: 5,
     };
     pub fn total_seats(self) -> usize {
         self.stage1_full + self.stage2 + self.stage3
@@ -1149,7 +1153,7 @@ impl ReviewSchedule {
     pub fn scaled(full: Self, eligible: usize) -> Self {
         let budget = (eligible * 4 / 5).min(full.total_seats());
         if eligible < REVIEW_MIN_ELIGIBLE || budget <= full.prelim {
-            return Self { prelim: full.prelim, stage1_full: full.prelim, stage2: 0, stage3: 0 };
+            return Self { prelim: full.prelim, stage1_full: full.prelim, stage2: 0, stage3: 0, full_round: full.full_round };
         }
         let shares = [full.stage1_full - full.prelim, full.stage2, full.stage3];
         let whole: usize = shares.iter().sum();
@@ -1163,7 +1167,13 @@ impl ReviewSchedule {
             *g += add;
             left -= add;
         }
-        Self { prelim: full.prelim, stage1_full: full.prelim + got[0], stage2: got[1], stage3: got[2] }
+        Self { prelim: full.prelim, stage1_full: full.prelim + got[0], stage2: got[1], stage3: got[2], full_round: full.full_round }
+    }
+
+    /// Matching fault votes expulsion needs (§10.3): max(80% of one full-size round, 80% of this
+    /// review's seats); 24 at production scale, 72 of a full 90.
+    pub fn expel_min(self) -> usize {
+        (4 * self.full_round).div_ceil(5).max((4 * self.total_seats()).div_ceil(5))
     }
 
     /// Seats in one review tier under this schedule.
@@ -1181,10 +1191,7 @@ impl ReviewSchedule {
 pub const REVIEW_FULL: ReviewSchedule = ReviewSchedule::PROTO;
 /// Below this many independent arbitrators only the 3-seat preliminary runs.
 pub const REVIEW_MIN_ELIGIBLE: usize = 12;
-/// Expulsion needs, besides 80% of the seats, at least this many fault votes: 80% of one full stage
-/// (24 in production, 4 at prototype scale), so a small network's panel can overturn and move bonds but
-/// never expel.
-pub const REVIEW_EXPEL_MIN: usize = (4 * REVIEW_FULL.stage3).div_ceil(5);
+
 
 /// Revealed votes and payment/completion state for one review group (preliminary or stage).
 #[derive(Clone, Debug, Default)]
@@ -1412,7 +1419,8 @@ pub fn evaluate_staged_review(
         let pass = |c: usize| -> bool {
             match st {
                 1 => 2 * c >= sched.stage1_full,
-                2 => c >= sched.stage1_full,
+                // half the cumulative scheduled seats (rounds differ in size once scaled)
+                2 => 2 * c >= sched.stage1_full + sched.stage2,
                 _ => 3 * c >= 2 * sched.total_seats(),
             }
         };
@@ -1461,7 +1469,9 @@ pub fn evaluate_staged_review(
             let fault_overturn = f_pass.then(|| best_fault.as_ref().unwrap().1.clone());
             let pay_overturn = p_pass.then(|| best_pay.as_ref().unwrap().1.clone());
             let merged = merge_review_ballot(fv, fault_overturn.as_ref(), pay_overturn.as_ref());
-            let fault_strong = f_pass && 5 * fc >= 4 * sched.total_seats() && fc >= REVIEW_EXPEL_MIN;
+            // expulsion: 80% of the seats and never fewer than 80% of one full-size round, so a
+            // small network's review can overturn and move bonds but never expel
+            let fault_strong = f_pass && fc >= sched.expel_min();
             return StagedReviewOutcome {
                 state: ReviewState::Confirmed(merged),
                 fault_overturn,
@@ -1584,6 +1594,9 @@ pub struct Replay {
     pub review_pool: usize,
     /// The review's schedule, sized to the independent arbitrators registered at its draw block.
     pub review_sched: Option<ReviewSchedule>,
+    /// A flagged review that waited for the network to reach the floor: the block its later rounds
+    /// were sized at, and the earliest base for its next draw.
+    pub review_resume_h: Option<u32>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
     /// dual-live tier-0 forfeiture candidates across re-lock hops: `[ (bond, oracle, sigs), ... ]`
@@ -1764,6 +1777,7 @@ impl Replay {
             released: vec![],
             review_pool: usize::MAX,
             review_sched: None,
+            review_resume_h: None,
             loser_pays: HashMap::new(),
             caller_spk: caller_restitution_spk(a),
             seat_accepts: HashMap::new(),
@@ -1989,23 +2003,48 @@ impl Replay {
                 _ => None,
             });
         }
-        let seated = rp.review_excluded();
-        rp.review_pool = reg_all.keys().filter(|w| !seated.contains(*w)).count();
-        // the schedule: independent arbitrators registered by the review's draw block (not seated or
-        // forfeited on the case's panels, not its caller, a responder or the flagger), fixed then
+        // one eligibility rule throughout (Astra's review): the case's own parties never count
+        let parties: std::collections::HashSet<String> =
+            std::iter::once(a.caller.clone()).chain(r.seats.iter().cloned()).collect();
+        let mut seated = rp.review_excluded();
+        seated.extend(parties.iter().cloned());
+        rp.review_pool = review_eligible_at(hist, rpc, &oracle, rpc.height(), &seated).len();
+        // the schedule: independent arbitrators eligible at the review's draw block (the case's
+        // panels and forfeits, its parties and the flagger excluded), fixed then
         if let Some(d) = rp.review_draw(a, rpc) {
-            let at: Vec<Envelope> = hist.iter().filter(|e| e.height <= d.height).cloned().collect();
             let mut involved: std::collections::HashSet<String> = rp
                 .tiers
                 .values()
                 .flat_map(|t| t.seats.iter().chain(t.forfeited.iter()).cloned())
                 .collect();
             involved.extend(rp.flagger.iter().cloned());
-            let eligible = registry(&at)
-                .keys()
-                .filter(|w| !involved.contains(*w) && **w != a.caller && !r.seats.contains(*w))
-                .count();
+            involved.extend(parties.iter().cloned());
+            let eligible = review_eligible_at(hist, rpc, &oracle, d.height, &involved).len();
             rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, eligible));
+            // a flagged review in a network below the floor keeps its preliminary panel and votes,
+            // and resumes once the network grows (FaithStandard: delay, never brick): its later rounds
+            // are sized once, at the first buried block from which REVIEW_MIN_ELIGIBLE independent
+            // arbitrators are eligible (the preliminary three counted, never reseated)
+            if rp.flagger.is_some() && eligible < REVIEW_MIN_ELIGIBLE {
+                let buried = rpc.height().saturating_sub(crate::draw_depth());
+                let mut cands: Vec<u32> = rpc.ledger(|l| {
+                    l.registrations
+                        .iter()
+                        .map(|x| x.at.height + 2)
+                        .filter(|h| *h > d.height && *h <= buried)
+                        .collect()
+                });
+                cands.sort();
+                cands.dedup();
+                for h in cands {
+                    let e = review_eligible_at(hist, rpc, &oracle, h, &involved).len();
+                    if e >= REVIEW_MIN_ELIGIBLE {
+                        rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, e));
+                        rp.review_resume_h = Some(h);
+                        break;
+                    }
+                }
+            }
         }
         for st in 0..=REVIEW_STAGES {
             let k = REVIEW_BASE + st;
@@ -2054,8 +2093,14 @@ impl Replay {
             t.review = true;
             // each panel independent: drawn only from arbitrators who sat on neither the case nor an
             // earlier stage of its review
-            let excluded = rp.review_excluded();
+            let mut excluded = rp.review_excluded();
+            excluded.extend(parties.iter().cloned());
             if t.listed.iter().any(|x| excluded.contains(x)) {
+                continue;
+            }
+            // exactly the scheduled number of distinct seats (a draw from too few offers returns fewer)
+            let distinct: std::collections::HashSet<&String> = t.seats.iter().collect();
+            if t.seats.is_empty() || distinct.len() != t.seats.len() || t.seats.len() != rp.review_size(k) {
                 continue;
             }
             let h = t.seat_height.values().copied().min().unwrap_or(0);
@@ -2074,12 +2119,9 @@ impl Replay {
                 let at = registry_at(hist, h.saturating_sub(2));
                 let listed: std::collections::HashSet<&String> = t.listed.iter().collect();
                 // (an entry bond is one the chain registers, unspent at the draw: read the same by
-                // every node, then and later)
-                let live = |b: &Bond| chain_registered(rpc, &oracle, b, h);
-                let complete = at
-                    .iter()
-                    .filter(|(w, _)| !excluded.contains(*w) && !off.contains(*w))
-                    .all(|(w, b)| listed.contains(w) || !live(b));
+                // every node, then and later); the same rule as the count and the pool
+                let eligible = review_eligible_at(hist, rpc, &oracle, h, &excluded);
+                let complete = eligible.keys().all(|w| listed.contains(w));
                 let inside = t.listed.iter().all(|w| at.contains_key(w));
                 if h != due || !complete || !inside {
                     continue;
@@ -2142,7 +2184,8 @@ impl Replay {
             // the next stage is drawn only once this one's full voting time has run, on its own clock
             // (a stage still pending has no start, so nothing after it is drawn)
             let prev = self.reviews.get(&(REVIEW_BASE + st - 1))?;
-            prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks
+            // never before the block a waiting review resumed at
+            (prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks).max(self.review_resume_h.unwrap_or(0))
         };
         Some(base + crate::draw_blocks())
     }
@@ -4285,6 +4328,25 @@ pub fn registry_case() -> String {
 }
 
 /// The arbitrators registered by `height`: their first seat offer stated at or before it.
+/// The one eligibility rule for verdict-review seats (Astra's review), at block `h`: registered at
+/// least two blocks before it, not suspended for inactivity, with a live entry bond the chain
+/// registers, and not in `excluded` (the case's caller, responders, panels and forfeits, earlier
+/// reviewers and the flagger). Used for the schedule's count, the pool left for a round and the check
+/// that a drawn roster listed everyone eligible.
+pub fn review_eligible_at(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    h: u32,
+    excluded: &std::collections::HashSet<String>,
+) -> HashMap<String, Bond> {
+    let off = inactive(hist, h);
+    registry_at(hist, h.saturating_sub(2))
+        .into_iter()
+        .filter(|(w, b)| !excluded.contains(w) && !off.contains(w) && chain_registered(rpc, oracle, b, h))
+        .collect()
+}
+
 pub fn registry_at(hist: &[Envelope], height: u32) -> HashMap<String, Bond> {
     let mut m: HashMap<String, Bond> = HashMap::new();
     for e in hist {
@@ -5673,7 +5735,7 @@ mod record_tests {
     #[test]
     fn a_flagged_review_too_short_to_seat_stays_pending() {
         let fv = Ballot::default();
-        let sched = ReviewSchedule { prelim: REVIEW_PRELIM, stage1_full: REVIEW_PANEL, stage2: REVIEW_PANEL, stage3: REVIEW_PANEL };
+        let sched = ReviewSchedule { prelim: REVIEW_PRELIM, stage1_full: REVIEW_PANEL, stage2: REVIEW_PANEL, stage3: REVIEW_PANEL, full_round: REVIEW_PANEL };
         // an automatic draw with two eligible reviewers left: the verdict stands
         assert_eq!(evaluate_staged_review(&fv, sched, None, [&None, &None, &None], false, 2).state, ReviewState::Cleared(0));
         // the same pool on a flagged, prepaid review: pending, never cleared by the shortfall
@@ -5734,5 +5796,59 @@ mod record_tests {
         let fv = Ballot::default();
         let o = evaluate_staged_review(&fv, s11, None, [&None, &None, &None], false, 100);
         assert_eq!(o.state, ReviewState::Pending(0));
+    }
+
+    #[test]
+    fn scaled_review_gates_use_cumulative_scheduled_seats() {
+        use crate::wire::{Act, Class};
+        let orig = Ballot {
+            acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }],
+            outcome_achieved: true,
+            ..Default::default()
+        };
+        let alt = Ballot {
+            faults: vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: None }],
+            ..orig.clone()
+        };
+        // a round of `n` seats with `a` votes for the alternative fault finding, the rest upholding
+        let round = |tag: &str, n: usize, a: usize| StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: (0..n).map(|i| (format!("{tag}{i}"), if i < a { alt.clone() } else { orig.clone() })).collect(),
+        };
+        let run = |sched: ReviewSchedule, v: [Option<usize>; 4]| {
+            let p = round("p", sched.prelim, v[0].unwrap_or(0));
+            let s1 = v[1].map(|a| round("a", sched.stage1_full - sched.prelim, a));
+            let s2 = v[2].map(|a| round("b", sched.stage2, a));
+            let s3 = v[3].map(|a| round("c", sched.stage3, a));
+            evaluate_staged_review(&orig, sched, Some(&p), [&s1, &s2, &s3], false, 1000).state
+        };
+        // E=40: 3 + 9, 10, 10. 6 of 12, then 11 of 22 advances to the last round; 10 of 22 does not
+        let e40 = ReviewSchedule::scaled(ReviewSchedule::PROD, 40);
+        assert_eq!((e40.stage1_full, e40.stage2, e40.stage3), (12, 10, 10));
+        assert_eq!(run(e40, [Some(2), Some(4), Some(5), None]), ReviewState::Pending(3));
+        assert_eq!(run(e40, [Some(2), Some(4), Some(4), None]), ReviewState::Cleared(2));
+        assert_eq!(run(e40, [Some(2), Some(3), None, None]), ReviewState::Cleared(1));
+        // E=12: 3 + 2, 2, 2. 3 of 5, 4 of 7, 6 of 9 overturns; one fewer at each gate does not
+        let e12 = ReviewSchedule::scaled(ReviewSchedule::PROD, 12);
+        assert_eq!((e12.stage1_full, e12.stage2, e12.stage3), (5, 2, 2));
+        assert_eq!(run(e12, [Some(2), Some(1), None, None]), ReviewState::Pending(2));
+        assert_eq!(run(e12, [Some(2), Some(0), None, None]), ReviewState::Cleared(1));
+        assert_eq!(run(e12, [Some(2), Some(1), Some(1), None]), ReviewState::Pending(3));
+        assert_eq!(run(e12, [Some(2), Some(1), Some(0), None]), ReviewState::Cleared(2));
+        assert!(matches!(run(e12, [Some(2), Some(1), Some(1), Some(2)]), ReviewState::Confirmed(_)));
+        assert_eq!(run(e12, [Some(2), Some(1), Some(1), Some(1)]), ReviewState::Cleared(3));
+    }
+
+    #[test]
+    fn expulsion_needs_eighty_percent_of_a_full_round_at_production_scale() {
+        let p = ReviewSchedule::PROD;
+        let e29 = ReviewSchedule::scaled(p, 29);
+        assert_eq!((e29.total_seats(), e29.expel_min()), (23, 24)); // even unanimous 23 cannot expel
+        let e30 = ReviewSchedule::scaled(p, 30);
+        assert_eq!((e30.total_seats(), e30.expel_min()), (24, 24)); // unanimous 24 can
+        let e40 = ReviewSchedule::scaled(p, 40);
+        assert_eq!((e40.total_seats(), e40.expel_min()), (32, 26));
+        assert_eq!((p.total_seats(), p.expel_min()), (90, 72));
     }
 }

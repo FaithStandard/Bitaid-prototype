@@ -9006,9 +9006,12 @@ fn review_stage(
         n.rpc.mine(1).ok();
         std::thread::sleep(Duration::from_millis(200));
     }
-    let Some(excluded) = arb::Replay::build_core(&n.history, a, r, &n.rpc).map(|rp| rp.review_excluded()) else {
+    let Some(mut excluded) = arb::Replay::build_core(&n.history, a, r, &n.rpc).map(|rp| rp.review_excluded()) else {
         return StageRun::Waiting("the case record does not replay yet".into());
     };
+    // the case's own parties never sit on its review; the rest is the one rule replay applies
+    excluded.insert(a.caller.clone());
+    excluded.extend(r.seats.iter().cloned());
     let reg = arb::registry_at(&n.history, draw_h - 2);
     // suspended for inactivity (§10.3): no review draws
     let off = arb::inactive(&n.history, draw_h);
@@ -9020,19 +9023,7 @@ fn review_stage(
             ));
         }
     }
-    let mut eligible: Vec<String> = reg
-        .iter()
-        .filter(|(w, b)| {
-            !excluded.contains(*w)
-                && !off.contains(*w)
-                && b.value >= crate::sats(ARB_BOND_FLOOR)
-                && n.rpc
-                    .utxo(&b.op)
-                    .map(|u| u.script_pubkey == b.tree(&oxo).script_pubkey())
-                    .unwrap_or(false)
-        })
-        .map(|(w, _)| w.clone())
-        .collect();
+    let mut eligible: Vec<String> = arb::review_eligible_at(&n.history, &n.rpc, &oxo, draw_h, &excluded).into_keys().collect();
     eligible.sort();
     if eligible.len() < size {
         return StageRun::Waiting(format!("{} eligible arbitrators in the pool, {size} needed", eligible.len()));
