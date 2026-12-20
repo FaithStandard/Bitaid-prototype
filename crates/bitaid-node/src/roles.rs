@@ -5086,6 +5086,7 @@ fn archivist(mut n: Node) -> i32 {
     let mut settled: std::collections::HashSet<String> = Default::default();
     let mut looked: HashMap<String, Instant> = HashMap::new();
     let mut first_seen: HashMap<String, Instant> = HashMap::new();
+    let mut relays: HashMap<(String, u32), Relay> = HashMap::new();
     let mut protected_st = ProtectedChildState::default();
     let mut idle_ran = Instant::now();
     // announced again every hour, as the pool's setup is: relays forget, and a node joining later
@@ -5144,7 +5145,7 @@ fn archivist(mut n: Node) -> i32 {
                     if let (Some(a), Some(r)) = (alerts.get(&c).cloned(), rosters.get(&c).cloned())
                     {
                         let t = Instant::now();
-                        if convene_review(&mut n, v, &a, &r, &mut first_seen) {
+                        if convene_review(&mut n, v, &a, &r, &mut first_seen, &mut relays) {
                             settled.insert(c.clone());
                         }
                         if t.elapsed() > secs(5) {
@@ -8645,6 +8646,7 @@ fn convene_review(
     a: &Alerted,
     r: &Rostered,
     first_seen: &mut HashMap<String, Instant>,
+    relays: &mut HashMap<(String, u32), Relay>,
 ) -> bool {
     let c = a.case_hex.clone();
     let attested: std::collections::HashSet<&String> = n
@@ -8746,6 +8748,14 @@ fn convene_review(
             let last = (0..).take_while(|j| rp.reviews.contains_key(&arb::review_tier(st, *j))).last();
             let k = due_supp.or(last.map(|j| arb::review_tier(st, j))).unwrap_or(arb::REVIEW_BASE + st);
             let supplementary = arb::review_supplement(k) > 0;
+            // a panel this relayer is already moving: one more step, never a wait
+            if relays.contains_key(&(c.clone(), k)) {
+                first_seen.insert(format!("conv:{c}:{k}"), Instant::now());
+                let tries = first_seen.keys().filter(|x| x.starts_with(&format!("retry:{c}:{k}:"))).count();
+                let out = review_stage(n, a, r, view, k, None, relays);
+                after_stage_run(n, first_seen, &c, k, tries, out);
+                return false;
+            }
             let lbl = review_stage_label(k);
             // seated validly already (by anyone): its panel has not committed yet. Once its reveal
             // window has closed with no commitment on record (a convener that stopped midway), any
@@ -8755,14 +8765,25 @@ fn convene_review(
                 // replacements or the payment request finished): after --relayer-takeover blocks
                 // (120) any archivist resumes it from the record, the same roster and the same
                 // payment request (the flagger pays once)
-                let seated_h = t.seat_height.values().copied().min().unwrap_or(0);
+                // the panel's last relayer activity on record (seating, a reseating, the roster
+                // declared): a relayer still moving it is never taken over
+                let seated_h = n
+                    .history
+                    .iter()
+                    .filter(|e| r.archivists.contains(&e.sender))
+                    .filter(|e| matches!(&e.msg, Msg::Seated { case_id, tier, .. } | Msg::Reseated { case_id, tier, .. } | Msg::ReviewSeats { case_id, tier, .. } if *case_id == c && *tier == k))
+                    .map(|e| e.height)
+                    .max()
+                    .unwrap_or(0)
+                    .max(t.seat_height.values().copied().min().unwrap_or(0));
                 let mine_running = first_seen.get(&format!("conv:{c}:{k}")).is_some_and(|x| x.elapsed() < secs(600));
                 let tried = first_seen.get(&format!("take:{c}:{k}")).is_some_and(|x| x.elapsed() < secs(120));
                 if t.stage_start.is_none() && !t.committed && !mine_running && !tried && n.tip() >= seated_h + num("--relayer-takeover", 120u32) {
                     first_seen.insert(format!("take:{c}:{k}"), Instant::now());
                     n.check(&format!("case {}: review {lbl} seated at block {seated_h} but its clock never started; resuming it as relayer", crate::pre(&c, 8)), true, "");
                     let flagger = if supplementary { None } else { rp.flagger.clone() };
-                    let _ = review_stage(n, a, r, view, k, flagger);
+                    let out = review_stage(n, a, r, view, k, flagger, relays);
+                    after_stage_run(n, first_seen, &c, k, 0, out);
                     return false;
                 }
                 let close = t.stage_start.map(|h| h + a.template.commit_blocks + a.template.reveal_blocks);
@@ -8872,30 +8893,8 @@ fn convene_review(
             }
             first_seen.insert(format!("conv:{c}:{k}"), Instant::now());
             // a supplementary panel is not the flagger's to pay: the no-shows owe their replacements
-            match review_stage(n, a, r, view, k, if supplementary { None } else { rp.flagger.clone() }) {
-                // the chain is not ready for it: not an attempt
-                StageRun::Waiting(why) => {
-                    n.log(&format!("case {}: review {lbl} waiting: {why}", crate::pre(&c, 8)));
-                    first_seen.remove(&format!("conv:{c}:{k}"));
-                    first_seen.insert(format!("wait:{c}:{k}"), Instant::now());
-                }
-                // a real failed attempt: counted, and retried under the backoff above
-                StageRun::SeatingFailed(why) => {
-                    n.log(&format!(
-                        "case {}: review {lbl} attempt {} failed to seat: {why}; the stage stays pending",
-                        crate::pre(&c, 8),
-                        tries + 1
-                    ));
-                    first_seen.remove(&format!("conv:{c}:{k}"));
-                    first_seen.insert(format!("retry:{c}:{k}:{tries}"), Instant::now());
-                    first_seen.insert(format!("retryh:{c}:{k}:{}", n.tip()), Instant::now());
-                }
-                // recorded (with or without a two-thirds finding): replay decides from here; a stage
-                // replay never accepts is retried by the check above
-                StageRun::Recorded => {
-                    first_seen.insert(format!("rec:{c}:{k}"), Instant::now());
-                }
-            }
+            let out = review_stage(n, a, r, view, k, if supplementary { None } else { rp.flagger.clone() }, relays);
+            after_stage_run(n, first_seen, &c, k, tries, out);
             false
         }
         arb::ReviewState::Cleared(st) => {
@@ -8976,6 +8975,36 @@ fn save_review_payments(me: &str, book: &serde_json::Map<String, serde_json::Val
     std::fs::write(&tmp, serde_json::to_vec(book).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
 }
 
+/// What the relayer does after a step of a review panel (its retry policy; replay decides the rest).
+fn after_stage_run(n: &mut Node, first_seen: &mut HashMap<String, Instant>, c: &str, k: u32, tries: usize, out: StageRun) {
+    let lbl = review_stage_label(k);
+    match out {
+        // the chain is not ready for it: not an attempt
+        StageRun::Waiting(why) => {
+            n.log(&format!("case {}: review {lbl} waiting: {why}", crate::pre(c, 8)));
+            first_seen.remove(&format!("conv:{c}:{k}"));
+            first_seen.insert(format!("wait:{c}:{k}"), Instant::now());
+        }
+        // a real failed attempt: counted, and retried under the backoff
+        StageRun::SeatingFailed(why) => {
+            n.log(&format!(
+                "case {}: review {lbl} attempt {} failed to seat: {why}; the stage stays pending",
+                crate::pre(c, 8),
+                tries + 1
+            ));
+            first_seen.remove(&format!("conv:{c}:{k}"));
+            first_seen.insert(format!("retry:{c}:{k}:{tries}"), Instant::now());
+            first_seen.insert(format!("retryh:{c}:{k}:{}", n.tip()), Instant::now());
+        }
+        // recorded (with or without a two-thirds finding): replay decides from here
+        StageRun::Recorded => {
+            first_seen.insert(format!("rec:{c}:{k}"), Instant::now());
+        }
+        // moving on: stepped again on a later pass
+        StageRun::InProgress => {}
+    }
+}
+
 /// How one attempt at a review stage ended, for the convener's retry policy (never the decision,
 /// which replay makes from the record).
 enum StageRun {
@@ -8985,8 +9014,52 @@ enum StageRun {
     SeatingFailed(String),
     /// the panel sat and its stage was recorded, with or without a two-thirds finding
     Recorded,
+    /// seated and moving on (acceptance, payment, its clock, reveals): stepped again later
+    InProgress,
 }
 
+/// One relayer's work on one review panel, kept between steps (the archivist never blocks on it).
+pub(crate) struct Relay {
+    seats: Vec<String>,
+    eligible: Vec<String>,
+    gone: Vec<String>,
+    state: HashMap<String, RelaySeat>,
+    offers: HashMap<String, Vec<String>>,
+    /// replacements to draw once their draw block is buried: (seat replaced, block, Some(fee) for a
+    /// leaver's paid replacement from its offers, None for a silent seat drawn from the pool)
+    pending: Vec<(String, u32, Option<u64>)>,
+    /// how far this relayer has read the case record for the panel's answers, payments and reveals
+    cursor: usize,
+    phase: RelayPhase,
+    since: Instant,
+    t0: Instant,
+    flagger: Option<String>,
+    size: usize,
+    received: Vec<(String, Ballot)>,
+    close: u32,
+}
+
+#[derive(Clone)]
+pub(crate) enum RelaySeat {
+    Drawn(Instant),
+    Leaving(u64),
+    AwaitPay(String, u64),
+    Keyed,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum RelayPhase {
+    Accepting,
+    AwaitPay,
+    Clock,
+    Collect,
+    Record,
+}
+
+/// One step of a review panel (§10.3), never waiting: seat it, then on each later step read what the
+/// record holds since the last one (answers, offers, payments, reveals) and move it on. Every
+/// deadline is a block or a bounded time measured between steps, so an archivist streaming, storing
+/// or relaying other cases is never held by a panel waiting on its reviewers (FaithStandard).
 fn review_stage(
     n: &mut Node,
     a: &Alerted,
@@ -8994,8 +9067,16 @@ fn review_stage(
     view: &PoolView,
     k: u32,
     flagger: Option<String>,
+    relays: &mut HashMap<(String, u32), Relay>,
 ) -> StageRun {
     let c = a.case_hex.clone();
+    if let Some(mut rl) = relays.remove(&(c.clone(), k)) {
+        let out = relay_step(n, a, r, k, &mut rl);
+        if matches!(out, StageRun::InProgress) {
+            relays.insert((c, k), rl);
+        }
+        return out;
+    }
     let st = arb::review_round(k);
     let lbl = review_stage_label(k);
     // the stage's size under the review's schedule, scaled to the independent arbitrators registered
@@ -9038,6 +9119,13 @@ fn review_stage(
     }) else {
         return StageRun::Waiting("its draw block is not fixed yet (the previous stage's clock has not run)".into());
     };
+    // the draw block buried first (no blocking: on regtest a block is mined, elsewhere the step comes back)
+    if n.rpc.height() < draw_h + crate::draw_depth() {
+        if n.rpc.is_regtest() {
+            n.rpc.mine(1).ok();
+        }
+        return StageRun::Waiting(format!("its draw block {draw_h} is not buried yet"));
+    }
     n.send_case(
         &c,
         &[],
@@ -9049,10 +9137,6 @@ fn review_stage(
         },
         false,
     );
-    while n.rpc.height() < draw_h {
-        n.rpc.mine(1).ok();
-        std::thread::sleep(Duration::from_millis(200));
-    }
     let Some(mut excluded) = arb::Replay::build_core(&n.history, a, r, &n.rpc).map(|rp| rp.review_excluded()) else {
         return StageRun::Waiting("the case record does not replay yet".into());
     };
@@ -9066,7 +9150,7 @@ fn review_stage(
         if reg.contains_key(w) {
             n.log(&format!(
                 "{} suspended for inactivity: left more than 80% of its review draws unanswered",
-                crate::pre(&w, 8)
+                crate::pre(w, 8)
             ));
         }
     }
@@ -9076,24 +9160,24 @@ fn review_stage(
         return StageRun::Waiting(format!("{} eligible arbitrators in the pool, {size} needed", eligible.len()));
     }
     let h = draw_h;
-    let bh = draw_hash(n, h);
-    let mut seats = resumed.clone().unwrap_or_else(|| arb::draw(&bh, &c, k, &eligible, size));
+    let bh = n.rpc.block_hash(h).unwrap_or_default();
+    let seats = resumed.clone().unwrap_or_else(|| arb::draw(&bh, &c, k, &eligible, size));
     if !resuming {
-    n.send_case(
-        &c,
-        &seats,
-        Msg::Seated {
-            case_id: c.clone(),
-            tier: k,
-            height: h,
-            block_hash: bh,
-            offers: eligible.clone(),
-            seats: seats.clone(),
-            sealed_keys: vec![],
-            refund_spk: String::new(),
-        },
-        false,
-    );
+        n.send_case(
+            &c,
+            &seats,
+            Msg::Seated {
+                case_id: c.clone(),
+                tier: k,
+                height: h,
+                block_hash: bh,
+                offers: eligible.clone(),
+                seats: seats.clone(),
+                sealed_keys: vec![],
+                refund_spk: String::new(),
+            },
+            false,
+        );
     }
     // test fixture (regtest only): a relayer that freshly seats the preliminary panel stops right
     // after, so another archivist must resume acceptance, replacements and payment from the record
@@ -9109,349 +9193,264 @@ fn review_stage(
         true,
         "",
     );
-    let key = n.case_keys[&c];
-    let seal = |n: &Node, who: &str| {
-        hex::encode(wire::seal(
-            &n.keys,
-            &wire::xonly(who).unwrap(),
-            c.as_bytes(),
-            &key,
-        ))
+    // the record is read from the start: a relayer resuming a panel replays what is on record
+    let rl = Relay {
+        state: seats.iter().map(|x| (x.clone(), RelaySeat::Drawn(Instant::now()))).collect(),
+        seats,
+        eligible,
+        gone: vec![],
+        offers: HashMap::new(),
+        pending: vec![],
+        cursor: 0,
+        phase: RelayPhase::Accepting,
+        since: Instant::now(),
+        t0,
+        flagger,
+        size,
+        received: vec![],
+        close: 0,
     };
-    // per seat: Drawn(since), Leaving(fee), AwaitPay(leaver, fee), Keyed
-    #[derive(Clone)]
-    enum S {
-        Drawn(Instant),
-        Leaving(u64),
-        AwaitPay(String, u64),
-        Keyed,
-    }
-    let mut state: HashMap<String, S> = seats
+    relays.insert((c, k), rl);
+    StageRun::InProgress
+}
+
+/// One non-blocking step of a seated panel (see `review_stage`).
+fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -> StageRun {
+    let c = a.case_hex.clone();
+    let st = arb::review_round(k);
+    let lbl = review_stage_label(k);
+    // what the record holds for this panel since the last step
+    let fresh: Vec<crate::wire::Envelope> = n.history[rl.cursor.min(n.history.len())..]
         .iter()
-        .map(|x| (x.clone(), S::Drawn(Instant::now())))
-        .collect();
-    let mut gone: Vec<String> = vec![];
-    // per leaver: the eligible arbitrators that offered to take its seat at its current fee
-    let mut offers: HashMap<String, Vec<String>> = HashMap::new();
-    let window = secs(num("--review-window", 30u64));
-    let end = Instant::now() + secs(600);
-    // answers already on record (a relayer taking over a stage another one seated): replayed first,
-    // through the same steps, so acceptance, replacements and the payment request resume where they
-    // stopped
-    let mut recorded: std::collections::VecDeque<crate::wire::Envelope> = n
-        .history
-        .iter()
-        .filter(|e| matches!(&e.msg, Msg::ReviewAnswer { case_id, tier, .. } | Msg::FeePaid { case_id, tier, .. } if *case_id == c && *tier == k))
+        .filter(|e| {
+            matches!(&e.msg, Msg::ReviewAnswer { case_id, tier, .. } | Msg::FeePaid { case_id, tier, .. } | Msg::VerdictReveal { case_id, tier, .. } if *case_id == c && *tier == k)
+        })
         .cloned()
         .collect();
-    while state.values().any(|x| !matches!(x, S::Keyed)) && Instant::now() < end {
-        let cc = c.clone();
-        let from_record = recorded.pop_front();
-        let got = if from_record.is_some() { from_record } else { n.wait(secs(1), |env, _| match &env.msg {
-            Msg::ReviewAnswer { case_id, tier, .. } | Msg::FeePaid { case_id, tier, .. }
-                if *case_id == cc && *tier == k =>
-            {
-                Some(env.clone())
-            }
-            _ => None,
-        }) };
-        if let Some(env) = got {
+    rl.cursor = n.history.len();
+    let key = n.case_keys[&c];
+    let seal = |n: &Node, who: &str| hex::encode(wire::seal(&n.keys, &wire::xonly(who).unwrap(), c.as_bytes(), &key));
+    let reg = arb::registry(&n.history);
+    let window = secs(num("--review-window", 30u64));
+    if rl.phase == RelayPhase::Accepting {
+        for env in &fresh {
             let w = env.sender.clone();
             match &env.msg {
                 // an offer to take a leaver's seat at the fee it posted
-                Msg::ReviewAnswer {
-                    accept: true,
-                    fee,
-                    seat,
-                    ..
-                } if !seat.is_empty() => {
-                    if matches!(state.get(seat), Some(S::Leaving(f)) if *fee <= *f)
-                        && eligible.contains(&w)
-                        && !seats.contains(&w)
-                        && !gone.contains(&w)
+                Msg::ReviewAnswer { accept: true, fee, seat, .. } if !seat.is_empty() => {
+                    if matches!(rl.state.get(seat), Some(RelaySeat::Leaving(f)) if *fee <= *f)
+                        && rl.eligible.contains(&w)
+                        && !rl.seats.contains(&w)
+                        && !rl.gone.contains(&w)
                     {
-                        let l = offers.entry(seat.clone()).or_default();
+                        let l = rl.offers.entry(seat.clone()).or_default();
                         if !l.contains(&w) {
                             l.push(w.clone());
                         }
                     }
                 }
-                Msg::ReviewAnswer { accept, fee, .. } => match state.get(&w).cloned() {
-                    Some(S::Drawn(_)) | Some(S::Leaving(_)) if *accept => {
+                Msg::ReviewAnswer { accept, fee, .. } => match rl.state.get(&w).cloned() {
+                    Some(RelaySeat::Drawn(_)) | Some(RelaySeat::Leaving(_)) if *accept => {
                         let sk = seal(n, &w);
-                        n.send_case(
-                            &c,
-                            std::slice::from_ref(&w),
-                            Msg::ReviewKey {
-                                case_id: c.clone(),
-                                tier: k,
-                                seat: w.clone(),
-                                sealed_key: sk,
-                            },
-                            false,
-                        );
-                        state.insert(w.clone(), S::Keyed);
+                        n.send_case(&c, std::slice::from_ref(&w), Msg::ReviewKey { case_id: c.clone(), tier: k, seat: w.clone(), sealed_key: sk }, false);
+                        rl.state.insert(w.clone(), RelaySeat::Keyed);
                     }
-                    Some(S::Drawn(_)) => {
-                        n.check(&format!("review stage {st}: {} would rather not serve and posted a replacement fee from {fee} sats", crate::pre(&w, 8)), true, "");
-                        state.insert(w.clone(), S::Leaving(*fee));
+                    Some(RelaySeat::Drawn(_)) => {
+                        n.check(&format!("review {lbl}: {} would rather not serve and posted a replacement fee from {fee} sats", crate::pre(&w, 8)), true, "");
+                        rl.state.insert(w.clone(), RelaySeat::Leaving(*fee));
                     }
-                    Some(S::Leaving(f)) if *fee > f => {
-                        // the fee rose: earlier offers were for less
-                        state.insert(w.clone(), S::Leaving(*fee));
+                    Some(RelaySeat::Leaving(f)) if *fee > f => {
+                        rl.state.insert(w.clone(), RelaySeat::Leaving(*fee));
                     }
                     _ => {}
                 },
                 Msg::FeePaid { txid, .. } => {
                     // a leaver paid its replacement: the replacement gets the case
-                    let paid = state.iter().find_map(|(x, v)| match v {
-                        S::AwaitPay(l, fee) if *l == w => Some((x.clone(), *fee)),
+                    let paid = rl.state.iter().find_map(|(x, v)| match v {
+                        RelaySeat::AwaitPay(l, fee) if *l == w => Some((x.clone(), *fee)),
                         _ => None,
                     });
                     if let Some((new, fee)) = paid {
-                        if n.rpc.paid_to(txid, &reg[&new].payout) >= fee {
+                        if reg.get(&new).is_some_and(|o| n.rpc.paid_to(txid, &o.payout) >= fee) {
                             let sk = seal(n, &new);
-                            n.send_case(
-                                &c,
-                                std::slice::from_ref(&new),
-                                Msg::ReviewKey {
-                                    case_id: c.clone(),
-                                    tier: k,
-                                    seat: new.clone(),
-                                    sealed_key: sk,
-                                },
-                                false,
-                            );
-                            n.check(&format!("review stage {st}: the leaver paid its replacement {} the {fee} sats on chain; the case disclosed to the replacement", crate::pre(&new, 8)), true, &txid[..16.min(txid.len())]);
-                            state.insert(new, S::Keyed);
+                            n.send_case(&c, std::slice::from_ref(&new), Msg::ReviewKey { case_id: c.clone(), tier: k, seat: new.clone(), sealed_key: sk }, false);
+                            n.check(&format!("review {lbl}: the leaver paid its replacement {} the {fee} sats on chain; the case disclosed to the replacement", crate::pre(&new, 8)), true, &txid[..16.min(txid.len())]);
+                            rl.state.insert(new, RelaySeat::Keyed);
                         }
                     }
                 }
                 _ => {}
             }
         }
-        // silent past the window: one declined assignment; the seat is drawn again from the pool
-        let silent: Vec<String> = state
+        // silent past the window, or a leaver with offers: a replacement drawn from a block taken
+        // now and used once buried (never waited on here)
+        let tip = n.rpc.height();
+        let silent: Vec<String> = rl
+            .state
             .iter()
-            .filter(|(_, v)| matches!(v, S::Drawn(t) if t.elapsed() > window))
+            .filter(|(x, v)| matches!(v, RelaySeat::Drawn(t) if t.elapsed() > window) && !rl.pending.iter().any(|p| &p.0 == *x))
             .map(|(x, _)| x.clone())
             .collect();
         for m in silent {
-            n.rpc.mine(1).ok();
-            let h = n.rpc.height();
-            let bh = draw_hash(n, h);
-            let left: Vec<String> = eligible
-                .iter()
-                .filter(|o| !seats.contains(o) && !gone.contains(o))
-                .cloned()
-                .collect();
-            let Some(new) = arb::draw(&bh, &c, k, &left, 1).pop() else {
-                n.check(
-                    &format!(
-                        "review stage {st}: someone left to draw in place of a silent reviewer"
-                    ),
-                    false,
-                    "none",
-                );
-                return StageRun::SeatingFailed("no one left to draw in place of a silent reviewer".into());
-            };
-            let pos = seats.iter().position(|x| *x == m).unwrap();
-            seats[pos] = new.clone();
-            gone.push(m.clone());
-            state.remove(&m);
-            state.insert(new.clone(), S::Drawn(Instant::now()));
-            for l in offers.values_mut() {
-                l.retain(|x| *x != new);
-            }
-            n.send_case(
-                &c,
-                std::slice::from_ref(&new),
-                Msg::Reseated {
-                    case_id: c.clone(),
-                    tier: k,
-                    height: h,
-                    block_hash: bh,
-                    replaced: m.clone(),
-                    seat: new.clone(),
-                    sealed_key: String::new(),
-                    from: vec![],
-                },
-                false,
-            );
-            n.check(&format!("review stage {st}: {} silent past the window — one declined assignment toward the inactivity rule, no momentum; {} drawn in its place", crate::pre(&m, 8), crate::pre(&new, 8)), true, "");
+            rl.pending.push((m, tip, None));
         }
-        // a leaver with offers for its seat: one replacement drawn blind from them
-        let leavers: Vec<(String, u64)> = state
+        let leavers: Vec<(String, u64)> = rl
+            .state
             .iter()
             .filter_map(|(x, v)| match v {
-                S::Leaving(f) => Some((x.clone(), *f)),
+                RelaySeat::Leaving(f) if !rl.pending.iter().any(|p| &p.0 == x) => Some((x.clone(), *f)),
                 _ => None,
             })
             .collect();
         for (m, fee) in leavers {
-            let from: Vec<String> = offers
-                .get(&m)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|w| !seats.contains(w) && !gone.contains(w))
-                .collect();
-            if from.is_empty() {
+            if rl.offers.get(&m).is_some_and(|l| l.iter().any(|w| !rl.seats.contains(w) && !rl.gone.contains(w))) {
+                rl.pending.push((m, tip, Some(fee)));
+            }
+        }
+        if n.rpc.is_regtest() && !rl.pending.is_empty() {
+            n.rpc.mine(1).ok();
+        }
+        let ready: Vec<(String, u32, Option<u64>)> = rl.pending.iter().filter(|p| n.rpc.height() >= p.1 + crate::draw_depth()).cloned().collect();
+        rl.pending.retain(|p| n.rpc.height() < p.1 + crate::draw_depth());
+        for (m, h, fee) in ready {
+            if !rl.state.contains_key(&m) {
                 continue;
             }
-            n.rpc.mine(1).ok();
-            let h = n.rpc.height();
-            let bh = draw_hash(n, h);
-            let new = arb::draw(&bh, &c, k, &from, 1).pop().unwrap();
-            let pos = seats.iter().position(|x| *x == m).unwrap();
-            seats[pos] = new.clone();
-            gone.push(m.clone());
-            for l in offers.values_mut() {
+            let bh = n.rpc.block_hash(h).unwrap_or_default();
+            let from: Vec<String> = match fee {
+                None => rl.eligible.iter().filter(|o| !rl.seats.contains(o) && !rl.gone.contains(o)).cloned().collect(),
+                Some(_) => rl.offers.get(&m).cloned().unwrap_or_default().into_iter().filter(|w| !rl.seats.contains(w) && !rl.gone.contains(w)).collect(),
+            };
+            let Some(new) = arb::draw(&bh, &c, k, &from, 1).pop() else {
+                if fee.is_none() {
+                    n.check(&format!("review {lbl}: someone left to draw in place of a silent reviewer"), false, "none");
+                    return StageRun::SeatingFailed("no one left to draw in place of a silent reviewer".into());
+                }
+                continue;
+            };
+            let pos = rl.seats.iter().position(|x| *x == m).unwrap();
+            rl.seats[pos] = new.clone();
+            rl.gone.push(m.clone());
+            rl.state.remove(&m);
+            for l in rl.offers.values_mut() {
                 l.retain(|x| *x != new);
             }
-            state.remove(&m);
-            state.insert(new.clone(), S::AwaitPay(m.clone(), fee));
-            n.send_case(
-                &c,
-                &[],
-                Msg::Reseated {
-                    case_id: c.clone(),
-                    tier: k,
-                    height: h,
-                    block_hash: bh,
-                    replaced: m.clone(),
-                    seat: new.clone(),
-                    sealed_key: String::new(),
-                    from: from.clone(),
-                },
-                false,
-            );
-            n.check(&format!("review stage {st}: {} replaced at {fee} sats by {}, drawn blind from the {} arbitrator(s) who offered at that fee — not chosen by the leaver", crate::pre(&m, 8), crate::pre(&new, 8), from.len()), true, "");
+            match fee {
+                None => {
+                    rl.state.insert(new.clone(), RelaySeat::Drawn(Instant::now()));
+                    n.send_case(
+                        &c,
+                        std::slice::from_ref(&new),
+                        Msg::Reseated { case_id: c.clone(), tier: k, height: h, block_hash: bh, replaced: m.clone(), seat: new.clone(), sealed_key: String::new(), from: vec![] },
+                        false,
+                    );
+                    n.check(&format!("review {lbl}: {} silent past the window — one declined assignment toward the inactivity rule, no momentum; {} drawn in its place", crate::pre(&m, 8), crate::pre(&new, 8)), true, "");
+                }
+                Some(fee) => {
+                    rl.state.insert(new.clone(), RelaySeat::AwaitPay(m.clone(), fee));
+                    n.send_case(
+                        &c,
+                        &[],
+                        Msg::Reseated { case_id: c.clone(), tier: k, height: h, block_hash: bh, replaced: m.clone(), seat: new.clone(), sealed_key: String::new(), from: from.clone() },
+                        false,
+                    );
+                    n.check(&format!("review {lbl}: {} replaced at {fee} sats by {}, drawn blind from the {} arbitrator(s) who offered at that fee — not chosen by the leaver", crate::pre(&m, 8), crate::pre(&new, 8), from.len()), true, "");
+                }
+            }
         }
+        if rl.state.values().any(|x| !matches!(x, RelaySeat::Keyed)) {
+            if rl.since.elapsed() > secs(600) {
+                n.check(&format!("review {lbl}: every seat accepted or replaced"), false, "timed out");
+                return StageRun::SeatingFailed("not every seat accepted or was replaced in time".into());
+            }
+            return StageRun::InProgress;
+        }
+        // every seat in: the relayer declares the final roster (which starts the clock once
+        // anchored); a flagged review's flagger is asked to pay the seats, a random review's seats
+        // are told to vote
+        n.send_case(&c, &[], Msg::ReviewSeats { case_id: c.clone(), tier: k, seats: rl.seats.clone() }, false);
+        if rl.flagger.is_none() {
+            for w in rl.seats.clone() {
+                n.send_case(&c, std::slice::from_ref(&w), Msg::FeePaid { case_id: c.clone(), tier: k, txid: String::new() }, false);
+            }
+            rl.phase = RelayPhase::Clock;
+        } else {
+            // test fixture (regtest only): the request sent twice, as a second relayer or a repeated
+            // stage would; the flagger must pay once and answer the repeat with the same receipt
+            if flag("--repeat-review-seats") && n.rpc.is_regtest() {
+                n.send_case(&c, &[], Msg::ReviewSeats { case_id: c.clone(), tier: k, seats: rl.seats.clone() }, false);
+            }
+            rl.phase = RelayPhase::AwaitPay;
+        }
+        rl.since = Instant::now();
+        return StageRun::InProgress;
     }
-    if state.values().any(|x| !matches!(x, S::Keyed)) {
-        n.check(
-            &format!("review stage {st}: every seat accepted or replaced"),
-            false,
-            "timed out",
-        );
-        return StageRun::SeatingFailed("not every seat accepted or was replaced in time".into());
-    }
-    // a random review: the relayer declares the final roster (every replacement in), which starts
-    // the round's clock once anchored, and tells the seats to vote (Astra's review: a seat never
-    // votes before its roster is final)
-    if flagger.is_none() {
-        n.send_case(&c, &[], Msg::ReviewSeats { case_id: c.clone(), tier: k, seats: seats.clone() }, false);
-        for w in &seats {
-            n.send_case(
-                &c,
-                std::slice::from_ref(w),
-                Msg::FeePaid { case_id: c.clone(), tier: k, txid: String::new() },
-                false,
-            );
-        }
-    }
-    // a flagged review: the flagger pays each seat the case fee before the panel sits (§10.3)
-    if let Some(fl) = &flagger {
-        // test fixture (regtest only): the request sent twice, as a second convener or a repeated
-        // stage would; the flagger must pay once and answer the repeat with the same receipt
-        let times = if flag("--repeat-review-seats") && n.rpc.is_regtest() { 2 } else { 1 };
-        for _ in 0..times {
-            n.send_case(
-                &c,
-                &[],
-                Msg::ReviewSeats {
-                    case_id: c.clone(),
-                    tier: k,
-                    seats: seats.clone(),
-                },
-                false,
-            );
-        }
-        let (cc, f2) = (c.clone(), fl.clone());
-        let paid = n.wait(secs(180), |env, _| match &env.msg {
-            Msg::FeePaid {
-                case_id,
-                tier,
-                txid,
-            } if *case_id == cc && *tier == k && env.sender == f2 => Some(txid.clone()),
-            _ => None,
-        });
-        let ok = paid.as_ref().is_some_and(|t| {
-            seats
-                .iter()
-                .all(|w| n.rpc.paid_to(t, &reg[w].payout) >= a.template.arb_fee)
-        });
-        n.check(
-            &format!(
-                "review stage {st}: the flagger paid the {size} seats {} sats each before the panel sat",
-                a.template.arb_fee
-            ),
-            ok,
-            &paid.unwrap_or_default(),
-        );
-        if !ok {
-            return StageRun::SeatingFailed("the flagger's payment of the seats was not seen".into());
-        }
-        for w in &seats {
-            n.send_case(
-                &c,
-                std::slice::from_ref(w),
-                Msg::FeePaid {
-                    case_id: c.clone(),
-                    tier: k,
-                    txid: String::new(),
-                },
-                false,
-            );
-        }
-    }
-    // the stage's one clock (Astra's review): nothing is collected or recorded until the chain
-    // fixes it (final roster, confirmed payment); a payment notice alone is not a confirmation
-    let t_clock = Instant::now();
-    let start = loop {
-        if let Some(h) = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.reviews.get(&k).and_then(|t| t.stage_start)) {
-            break Some(h);
-        }
-        if t_clock.elapsed() > secs(180) {
-            break None;
-        }
-        n.wait(Duration::from_secs(2), |_, _| None::<()>);
-    };
-    let Some(start) = start else {
-        return StageRun::SeatingFailed("the stage clock never started (no final roster and confirmed payment on record)".into());
-    };
-    let (cb, rb) = (a.template.commit_blocks, a.template.reveal_blocks);
-    let close = start + cb + rb;
-    n.log(&format!(
-        "review stage {st} clock: starts at block {start}; commitments before {}, reveals before {close}",
-        start + cb
-    ));
-    // the findings, by commit-reveal: every reveal received until the reveal window closes (or
-    // all are in); what counts is what replay validates, below
-    let (cc, ss) = (c.clone(), seats.clone());
-    let mut seen = std::collections::HashSet::new();
-    let received: Vec<(String, Ballot)> = n.collect_until(
-        close,
-        secs(86_400),
-        |env, _| match &env.msg {
-            Msg::VerdictReveal {
-                case_id,
-                tier: t,
-                verdict,
-                ..
-            } if *case_id == cc
-                && *t == k
-                && ss.contains(&env.sender)
-                && seen.insert(env.sender.clone()) =>
-            {
-                Some((env.sender.clone(), verdict.clone()))
+    if rl.phase == RelayPhase::AwaitPay {
+        let fl = rl.flagger.clone().unwrap_or_default();
+        let fee = a.template.arb_fee;
+        let paid = n.history.iter().find_map(|e| match &e.msg {
+            Msg::FeePaid { case_id, tier, txid } if e.sender == fl && *case_id == c && *tier == k && !txid.is_empty() => {
+                let ok = rl.seats.iter().all(|w| reg.get(w).is_some_and(|o| n.rpc.paid_to(txid, &o.payout) >= fee));
+                ok.then(|| txid.clone())
             }
             _ => None,
-        },
-        |v| v.len() >= size,
-    );
-    record_stage(n, a, r, k, &seats, received, close, t0)
+        });
+        let Some(txid) = paid else {
+            if rl.since.elapsed() > secs(180) {
+                n.check(&format!("review {lbl}: the flagger paid the {} seats {fee} sats each before the panel sat", rl.seats.len()), false, "not seen");
+                return StageRun::SeatingFailed("the flagger's payment of the seats was not seen".into());
+            }
+            return StageRun::InProgress;
+        };
+        n.check(&format!("review {lbl}: the flagger paid the {} seats {fee} sats each before the panel sat", rl.seats.len()), true, &txid);
+        for w in rl.seats.clone() {
+            n.send_case(&c, std::slice::from_ref(&w), Msg::FeePaid { case_id: c.clone(), tier: k, txid: String::new() }, false);
+        }
+        rl.phase = RelayPhase::Clock;
+        rl.since = Instant::now();
+        return StageRun::InProgress;
+    }
+    if rl.phase == RelayPhase::Clock {
+        // the round's one clock, from the record (final roster declared and paid)
+        match arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.reviews.get(&k).and_then(|t| t.stage_start)) {
+            Some(h) => {
+                rl.close = h + a.template.commit_blocks + a.template.reveal_blocks;
+                n.log(&format!("review {lbl} clock: starts at block {h}; commitments before {}, reveals before {}", h + a.template.commit_blocks, rl.close));
+                rl.phase = RelayPhase::Collect;
+                rl.since = Instant::now();
+            }
+            None => {
+                if rl.since.elapsed() > secs(180) {
+                    return StageRun::SeatingFailed("the stage clock never started (no final roster and confirmed payment on record)".into());
+                }
+                return StageRun::InProgress;
+            }
+        }
+    }
+    if rl.phase == RelayPhase::Collect {
+        for env in &fresh {
+            if let Msg::VerdictReveal { verdict, .. } = &env.msg {
+                if rl.seats.contains(&env.sender) && !rl.received.iter().any(|x| x.0 == env.sender) {
+                    rl.received.push((env.sender.clone(), verdict.clone()));
+                }
+            }
+        }
+        // until the reveal window closes, or every seat has revealed
+        if rl.received.len() < rl.seats.len() && n.rpc.height() < rl.close {
+            return StageRun::InProgress;
+        }
+        rl.phase = RelayPhase::Record;
+        rl.since = Instant::now();
+    }
+    // record once the record holds what was received (anchoring lags), or two blocks after the window
+    let held = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.reviews.get(&k).map(|t| t.reveals.len()));
+    if held.is_none_or(|v| v < rl.received.len()) && n.rpc.height() < rl.close + 2 && rl.since.elapsed() < secs(120) {
+        return StageRun::InProgress;
+    }
+    let _ = (st, rl.size);
+    let seats = rl.seats.clone();
+    let received = std::mem::take(&mut rl.received);
+    record_stage(n, a, r, k, &seats, received, rl.close, rl.t0)
 }
 
 /// Records a review stage from exactly the ballots replay validates (Astra's review): every
@@ -9473,18 +9472,10 @@ fn record_stage(
     let received_n = received.len();
     // wait for the record to hold what was received (anchoring lags delivery), then take replay's
     // ballots as they are, in its order
-    let t_rec = Instant::now();
-    let mut counted: Option<Vec<(String, Ballot)>> = None;
-    while t_rec.elapsed() < secs(120) {
-        if let Some(v) = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.reviews.get(&k).map(|t| t.reveals.clone())) {
-            let done = v.len() >= received_n || n.tip() >= close + 2;
-            counted = Some(v);
-            if done {
-                break;
-            }
-        }
-        n.wait(Duration::from_secs(2), |_, _| None::<()>);
-    }
+    // one look (the relayer's steps waited for the record already; never a wait here)
+    let _ = close;
+    let counted: Option<Vec<(String, Ballot)>> =
+        arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| rp.reviews.get(&k).map(|t| t.reveals.clone()));
     let Some(reveals) = counted else {
         return StageRun::SeatingFailed("the case record would not replay; nothing recorded".into());
     };
@@ -9497,19 +9488,11 @@ fn record_stage(
         ));
     }
     let received = received_n;
-    let cc = c.clone();
-    let mut committed = n.wait(
-        Duration::from_secs(crate::reply(if reveals.len() < size { 20 } else { 180 })),
-        |env, _| match &env.msg {
-            Msg::TierCommitted {
-                case_id,
-                tier: t,
-                txid,
-                ..
-            } if *case_id == cc && *t == k => Some(txid.clone()),
-            _ => None,
-        },
-    );
+    // another relayer's commitment already on record is used as is (never waited for)
+    let mut committed = n.history.iter().find_map(|e| match &e.msg {
+        Msg::TierCommitted { case_id, tier: t, txid, .. } if *case_id == c && *t == k && r.archivists.contains(&e.sender) => Some(txid.clone()),
+        _ => None,
+    });
     let commitment = arb::tier_commitment(&c, k, &seats, &reveals);
     if committed.is_none() {
         if let Ok(txid) = n.rpc.op_return(&crate::ledger::tier_record(&c, k, &commitment)) {
