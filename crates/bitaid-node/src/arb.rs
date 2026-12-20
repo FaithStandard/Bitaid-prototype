@@ -1343,11 +1343,6 @@ pub fn evaluate_staged_review(
         sched.stage2,
         sched.stage3,
     ];
-    let cum_sizes = [
-        sched.stage1_full,
-        sched.stage1_full + sched.stage2,
-        sched.total_seats(),
-    ];
 
     let mut stage1_all: Vec<(String, Ballot)> = prelim.map(|p| p.reveals.clone()).unwrap_or_default();
     let mut best_fault: Option<(Vec<u8>, Ballot)> = None;
@@ -1357,7 +1352,9 @@ pub fn evaluate_staged_review(
         let Some(t) = stages[st - 1] else {
             // a pool too small for the stage, or a network small enough that the schedule has no
             // such stage
-            if (review_pool < cum_sizes[st - 1] || stage_sizes[st - 1] == 0) && !flagged {
+            // the pool left (earlier reviewers already excluded) against this round's own seats;
+            // cumulative sizes are only for the voting thresholds (Astra's review)
+            if (review_pool < stage_sizes[st - 1] || stage_sizes[st - 1] == 0) && !flagged {
                 return StagedReviewOutcome {
                     state: ReviewState::Cleared((st - 1) as u32),
                     fault_overturn: None,
@@ -1976,6 +1973,7 @@ impl Replay {
                 a.template.commit_blocks,
                 a.template.reveal_blocks,
                 panel_size(k),
+                &[],
                 &oracle,
                 anchor.or(first_h),
                 a.template.dispute_blocks,
@@ -2085,6 +2083,7 @@ impl Replay {
                 a.template.commit_blocks,
                 a.template.reveal_blocks,
                 rp.review_size(k),
+                &r.archivists,
                 &oracle,
                 None,
                 a.template.dispute_blocks,
@@ -3590,6 +3589,7 @@ fn read_tier(
     commit_blocks: u32,
     reveal_blocks: u32,
     seats_n: usize,
+    relayers: &[String],
     oracle: &XOnlyPublicKey,
     // tier 1: the height the chain gives its opening (the market took the case up), in place of the
     // height its escalator stated
@@ -3853,7 +3853,10 @@ fn read_tier(
             ..
         } = &e.msg
         {
-            if *tier != k || e.sender != escalator {
+            // a review stage's replacements come from whichever relayer of the case is running it
+            // (one may resume a stage another seated); an arbitration tier's from its escalator
+            let by_relayer = is_review && relayers.contains(&e.sender);
+            if *tier != k || (e.sender != escalator && !by_relayer) {
                 continue;
             }
             let Some(pos) = t.seats.iter().position(|x| x == replaced) else {
@@ -3943,8 +3946,28 @@ fn read_tier(
         } else {
             Some(vec![])
         };
+        // the roster is final only once a relayer of the case has declared it so (ReviewSeats naming
+        // exactly the seats replay holds, after every replacement): until then a later replacement
+        // could still move the start, so none exists (random reviews have no payment to mark it)
+        let mut want = t.seats.clone();
+        want.sort();
+        let declared = mine
+            .iter()
+            .filter(|e| relayers.contains(&e.sender))
+            .filter_map(|e| match &e.msg {
+                Msg::ReviewSeats { tier, seats, .. } if *tier == k => {
+                    let mut got = seats.clone();
+                    got.sort();
+                    (got == want).then_some(e.height)
+                }
+                _ => None,
+            })
+            .min();
         t.stage_start = (roster.len() == t.seats.len() && !roster.is_empty())
-            .then(|| paid.map(|p| review_stage_start(&roster, &p)))
+            .then(|| declared.and_then(|d| paid.map(|mut p| {
+                p.push(d);
+                review_stage_start(&roster, &p)
+            })))
             .flatten();
         let start = t.stage_start;
         // each seat's first commitment inside the window counts (an early one does not mask it)
@@ -4224,18 +4247,31 @@ pub fn assignments(hist: &[Envelope], height: u32) -> HashMap<String, Vec<bool>>
         }
     }
     drawn.sort();
-    drawn.dedup();
+    // one assignment per seat of a stage, at its first seating
+    let mut once = std::collections::HashSet::new();
+    drawn.retain(|(_, c, k, w)| once.insert((c.clone(), *k, w.clone())));
     let mut out: HashMap<String, Vec<bool>> = HashMap::new();
-    for (_, c, k, w) in drawn {
+    for (hd, c, k, w) in drawn {
+        // as of `height` only (Astra's review): an answer anchored by the deadline and before the
+        // snapshot counts; a later answer never rewrites an earlier snapshot; an assignment whose
+        // deadline has not passed yet is not counted either way
         let answered = hist.iter().any(|e| {
             e.sender == w
+                && e.height < height
+                && e.height <= hd + REVIEW_ANSWER_BLOCKS
                 && matches!(&e.msg, Msg::ReviewAnswer { case_id, tier, seat, .. }
                     if *case_id == c && *tier == k && seat.is_empty())
         });
+        if !answered && hd + REVIEW_ANSWER_BLOCKS >= height {
+            continue;
+        }
         out.entry(w).or_default().push(answered);
     }
     out
 }
+
+/// Blocks a drawn reviewer has to answer its assignment (accept or post a replacement fee).
+pub const REVIEW_ANSWER_BLOCKS: u32 = 18;
 
 /// The arbitrators suspended for inactivity as of `height`.
 pub fn inactive(hist: &[Envelope], height: u32) -> std::collections::HashSet<String> {
@@ -4379,6 +4415,15 @@ pub fn eligibility_checkpoints(hist: &[Envelope], rpc: &Rpc, after: u32, buried:
             c.push(x.at.height + 2);
         }
     });
+    // reinstatement: an answer, or an assignment's deadline passing, can lift a suspension at the
+    // next block
+    for e in hist {
+        match &e.msg {
+            Msg::ReviewAnswer { .. } => c.push(e.height + 1),
+            Msg::Seated { tier, .. } | Msg::Reseated { tier, .. } if is_review(*tier) => c.push(e.height + REVIEW_ANSWER_BLOCKS + 1),
+            _ => {}
+        }
+    }
     c.retain(|h| *h > after && *h <= buried);
     c.sort();
     c.dedup();
@@ -5906,5 +5951,27 @@ mod record_tests {
         let e40 = ReviewSchedule::scaled(p, 40);
         assert_eq!((e40.total_seats(), e40.expel_min()), (32, 26));
         assert_eq!((p.total_seats(), p.expel_min()), (90, 72));
+    }
+
+    #[test]
+    fn a_random_review_needs_only_the_next_round_from_those_left() {
+        use crate::wire::{Act, Class};
+        let orig = Ballot { acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }], outcome_achieved: true, ..Default::default() };
+        let alt = Ballot { faults: vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: None }], ..orig.clone() };
+        let round = |tag: &str, n: usize, a: usize| StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: (0..n).map(|i| (format!("{tag}{i}"), if i < a { alt.clone() } else { orig.clone() })).collect(),
+        };
+        let sched = ReviewSchedule::PROTO; // 3 + 2, 5, 5
+        let p = round("p", 3, 2);
+        let s1 = Some(round("a", 2, 1));
+        let s2 = Some(round("b", 5, 3));
+        // two rounds seated (10 seats), the third needs 5: exactly 5 left is enough, 4 is not
+        let left5 = evaluate_staged_review(&orig, sched, Some(&p), [&s1, &s2, &None], false, 5).state;
+        assert_eq!(left5, ReviewState::Pending(3));
+        let left4 = evaluate_staged_review(&orig, sched, Some(&p), [&s1, &s2, &None], false, 4);
+        assert_eq!(left4.state, ReviewState::Cleared(2));
+        assert!(left4.insufficient_reviewers);
     }
 }

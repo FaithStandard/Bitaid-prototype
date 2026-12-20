@@ -43,7 +43,7 @@ for i in $(seq 1 ${ARCHIVISTS:-1}); do
   aname="archivist"; [ $i -gt 1 ] && aname="archivist$i"
   aout="$L/archivist.out"; alog="$L/archivist.log"
   [ $i -gt 1 ] && { aout="$L/archivist$i.out"; alog="$L/archivist$i.log"; }
-  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P ${REPEAT_SEATS:+--repeat-review-seats} --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
+  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P ${REPEAT_SEATS:+--repeat-review-seats} ${CRASH_RELAYER:+--stop-after-seating} --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
 done
 # MISCONDUCT=1: r3 (seat 0) finds r1-liar (seat 1) at fault, having harmed it; so does the panel's
 # footage. r1-liar's whole bond is forfeited and r3 repaid its pot share from it first (§11.8, §12)
@@ -149,7 +149,7 @@ done
 # of them and fails if any is missing, instead of passing on the absence of FAIL
 seen() { p="${1%#*}"; want=1; [ "$p" != "$1" ] && want="${1##*#}"; got=$(grep -hF -- "$p" $L/*.out 2>/dev/null | sed 's/^\[[^]]*\] *//' | sort -u | wc -l); [ "$got" -ge "$want" ]; }
 expect_all() { [ -z "$EXPECT" ] && return 1; echo "$EXPECT" | tr '|' '\n' | while IFS= read -r pat; do seen "$pat" || exit 1; done; }
-[ -n "$FLAG" ] && for i in $(seq 1 400); do
+[ -n "$FLAG" ] && for i in $(seq 1 ${FLAG_WAIT:-400}); do
   if [ -n "$EXPECT" ]; then expect_all && break; else grep -q "seizure distributed\|cleared the verdict\|FAIL" $L/archivist.out 2>/dev/null && break; fi
   grep -q "FAIL" $L/archivist.out 2>/dev/null && break; sleep 2
 done
