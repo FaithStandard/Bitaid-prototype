@@ -48,6 +48,50 @@ pub fn review_reveal_window(
     (open, close)
 }
 
+/// Whether round `r`, with `missing` of its scheduled votes absent, decides (§10.3): every completion
+/// of the missing seats, each filled with the original verdict or any ballot revealed so far, gives
+/// the same state, the same overturned findings, the same expulsion and the same preliminary clearance.
+pub fn round_decided(
+    fv: &Ballot,
+    sched: ReviewSchedule,
+    rounds: &[Option<StageVotes>; 4],
+    r: usize,
+    missing: usize,
+    flagged: bool,
+    pool: usize,
+) -> bool {
+    let mut rs = rounds.clone();
+    for x in rs.iter_mut().skip(r + 1) {
+        *x = None;
+    }
+    // the completions: the original verdict, every ballot revealed so far, and a fresh dissent on
+    // each question (a missing vote may disagree in a way nobody revealed yet)
+    let mut fills: Vec<Ballot> = vec![fv.clone()];
+    let mut pay_dissent = fv.clone();
+    pay_dissent.outcome_achieved = !fv.outcome_achieved;
+    let mut fault_dissent = fv.clone();
+    fault_dissent.faults.push(wire::Fault { seat: u8::MAX, severity: wire::Severity::Misconduct, harmed: None });
+    for b in rs.iter().flatten().flat_map(|x| x.reveals.iter().map(|y| &y.1)).chain([&pay_dissent, &fault_dissent]) {
+        if !fills.contains(b) {
+            fills.push(b.clone());
+        }
+    }
+    let outcomes: std::collections::HashSet<_> = fills
+        .iter()
+        .map(|b| {
+            let mut c = rs.clone();
+            if let Some(cv) = c[r].as_mut() {
+                for i in 0..missing {
+                    cv.reveals.push((format!("\u{0}missing{i}"), b.clone()));
+                }
+            }
+            let o = evaluate_staged_review(fv, sched, c[0].as_ref(), [&c[1], &c[2], &c[3]], flagged, pool);
+            (format!("{:?}", o.state), o.fault_overturn.as_ref().map(fault_key), o.pay_overturn.as_ref().map(pay_key), o.fault_strong, o.prelim_clear)
+        })
+        .collect();
+    outcomes.len() == 1
+}
+
 /// A commitment counts when anchored at or after the stage start and strictly before start + window.
 pub fn commit_in_window(start: u32, window: u32, anchored: u32) -> bool {
     anchored >= start && anchored < start.saturating_add(window)
@@ -64,6 +108,41 @@ pub const RETENTION_SATS: u64 = 200_000;
 
 pub fn is_review(tier: u32) -> bool {
     tier >= REVIEW_BASE
+}
+
+/// A verdict review's tiers: round `r` (0 the preliminary panel, 1–3 the review rounds) is tier
+/// REVIEW_BASE + r; its supplementary panels, drawn in place of seats whose votes went missing, are
+/// REVIEW_BASE + 10·j + r for j = 1, 2, …
+pub fn review_round(tier: u32) -> u32 {
+    tier.saturating_sub(REVIEW_BASE) % 10
+}
+
+/// 0 for a round's own panel, j for its j-th supplementary panel.
+pub fn review_supplement(tier: u32) -> u32 {
+    tier.saturating_sub(REVIEW_BASE) / 10
+}
+
+/// The tier of round `r`'s `j`-th supplementary panel (j = 0: the round's own panel).
+pub fn review_tier(r: u32, j: u32) -> u32 {
+    REVIEW_BASE + 10 * j + r
+}
+
+/// How many fees a seat that accepted and then left its vote missing owes its replacement (FaithStandard).
+pub const NO_SHOW_MULTIPLE: u64 = 3;
+/// Blocks a no-show has to pay its bill, counted from the later of the confirmed miss and the
+/// replacement's seating; unpaid from the next block on, the entry bond answers for it.
+pub const NO_SHOW_DUE_BLOCKS: u32 = 144;
+
+/// A no-show's bill (§10.3): owed by `debtor`, whose accepted seat left its vote missing, to
+/// `payee`, the replacement whose valid vote took its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoShowBill {
+    pub debtor: String,
+    pub payee: String,
+    pub tier: u32,
+    pub amount: u64,
+    pub due: u32,
+    pub paid: bool,
 }
 
 pub fn panel_size(tier: u32) -> usize {
@@ -1178,7 +1257,7 @@ impl ReviewSchedule {
 
     /// Seats in one review tier under this schedule.
     pub fn size(self, tier: u32) -> usize {
-        match tier.saturating_sub(REVIEW_BASE) {
+        match review_round(tier) {
             0 => self.prelim,
             1 => self.stage1_full.saturating_sub(self.prelim),
             2 => self.stage2,
@@ -1596,6 +1675,8 @@ pub struct Replay {
     pub review_resume_h: Option<u32>,
     /// The case's caller and responders: never on its review.
     pub case_parties: std::collections::HashSet<String>,
+    /// The verdict review's no-show bills (§10.3), with whether each is paid by its due block.
+    pub noshow_bills: Vec<NoShowBill>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
     /// dual-live tier-0 forfeiture candidates across re-lock hops: `[ (bond, oracle, sigs), ... ]`
@@ -1778,6 +1859,7 @@ impl Replay {
             review_sched: None,
             review_resume_h: None,
             case_parties: Default::default(),
+            noshow_bills: vec![],
             loser_pays: HashMap::new(),
             caller_spk: caller_restitution_spk(a),
             seat_accepts: HashMap::new(),
@@ -2054,7 +2136,8 @@ impl Replay {
             // the stage's draw block is fixed by the chain, not by whoever convenes it (review): the
             // first valid seating by any of the case's archivists or any registered arbitrator counts,
             // so an opening never seated holds nothing back and no convener chooses a block
-            let Some(due) = rp.stage_draw_height(a, rpc, hist, st) else { break };
+            // a valid seating of review tier `k` drawn at `due` with `size` seats (§10.3)
+            let seat_tier = |k: u32, due: u32, size: usize, payer: Option<&str>, base_fee: u64, excluded_now: &std::collections::HashSet<String>| -> Option<Tier> {
             let mut convs: Vec<&String> = vec![];
             for e in &mine {
                 if matches!(&e.msg, Msg::Seated { tier, .. } if *tier == k)
@@ -2065,7 +2148,6 @@ impl Replay {
                 }
             }
             let reg = registry(hist);
-            let payer = rp.flagger.clone();
             let mut found = None;
             for conv in convs {
             let mut t = read_tier(
@@ -2076,13 +2158,13 @@ impl Replay {
                 conv,
                 false,
                 &[(conv.to_string(), false)],
-                rp.base_fee,
+                base_fee,
                 rpc,
                 Some(&reg),
-                payer.as_deref(),
+                payer,
                 a.template.commit_blocks,
                 a.template.reveal_blocks,
-                rp.review_size(k),
+                size,
                 &r.archivists,
                 &oracle,
                 None,
@@ -2094,14 +2176,14 @@ impl Replay {
             t.review = true;
             // each panel independent: drawn only from arbitrators who sat on neither the case nor an
             // earlier stage of its review
-            let mut excluded = rp.review_excluded();
+            let mut excluded = excluded_now.clone();
             excluded.extend(parties.iter().cloned());
             if t.listed.iter().any(|x| excluded.contains(x)) {
                 continue;
             }
             // exactly the scheduled number of distinct seats (a draw from too few offers returns fewer)
             let distinct: std::collections::HashSet<&String> = t.seats.iter().collect();
-            if t.seats.is_empty() || distinct.len() != t.seats.len() || t.seats.len() != rp.review_size(k) {
+            if t.seats.is_empty() || distinct.len() != t.seats.len() || t.seats.len() != size {
                 continue;
             }
             let h = t.seat_height.values().copied().min().unwrap_or(0);
@@ -2133,10 +2215,28 @@ impl Replay {
             found = Some(t);
             break;
             }
-            let Some(t) = found else { break };
+            found
+            };
+            let Some(due) = rp.stage_draw_height(a, rpc, hist, st) else { break };
+            let excl = rp.review_excluded();
+            let flg = rp.flagger.clone();
+            let Some(t) = seat_tier(k, due, rp.review_size(k), flg.as_deref(), rp.base_fee, &excl) else { break };
             rp.reviews.insert(k, t);
+            // the round's supplementary panels, each in place of the seats whose votes went missing
+            // while those votes could still change its result (unpaid by the flagger: the no-shows
+            // owe their replacements)
+            while let Some((sk, m)) = rp.supplement_due(a, rpc) {
+                if review_round(sk) != st {
+                    break;
+                }
+                let Some(sdue) = rp.supplement_draw_height(a, sk) else { break };
+                let excl = rp.review_excluded();
+                let Some(t) = seat_tier(sk, sdue, m, None, rp.base_fee, &excl) else { break };
+                rp.reviews.insert(sk, t);
+            }
         }
         rp.review_outcome = rp.review_outcome(a, rpc);
+        rp.noshow_bills = rp.no_show_bills(a, hist, rpc);
         rp.review = rp
             .review_outcome
             .as_ref()
@@ -2186,7 +2286,9 @@ impl Replay {
         } else {
             // the next stage is drawn only once this one's full voting time has run, on its own clock
             // (a stage still pending has no start, so nothing after it is drawn)
-            let prev = self.reviews.get(&(REVIEW_BASE + st - 1))?;
+            // the previous round's last panel (its own, or its last supplementary one)
+            let last = (0..).take_while(|j| self.reviews.contains_key(&review_tier(st - 1, *j))).last()?;
+            let prev = self.reviews.get(&review_tier(st - 1, last))?;
             // never before the block a waiting review resumed at
             (prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks).max(self.review_resume_h.unwrap_or(0))
         };
@@ -2237,37 +2339,133 @@ impl Replay {
         })
     }
 
-    /// Full two-key gated staged review evaluation for this replay (§10.3, PR #63–#65).
-    pub fn review_outcome(&self, a: &Alerted, rpc: &Rpc) -> Option<StagedReviewOutcome> {
+    /// Round `r`'s votes: its own panel and every supplementary panel merged, each seat's valid
+    /// vote once (a superseded seat never votes again: later panels draw from others).
+    pub fn round_votes(&self, r: u32) -> Option<StageVotes> {
+        let first = self.reviews.get(&review_tier(r, 0))?;
+        let mut v = StageVotes { fee_paid: first.fee_paid, committed: first.committed, reveals: first.reveals.clone() };
+        for j in 1.. {
+            let Some(t) = self.reviews.get(&review_tier(r, j)) else { break };
+            v.committed &= t.committed;
+            for x in &t.reveals {
+                if !v.reveals.iter().any(|y| y.0 == x.0) {
+                    v.reveals.push(x.clone());
+                }
+            }
+        }
+        Some(v)
+    }
+
+    /// The staged review and, if a recorded round's missing votes could still change its binding
+    /// result, the supplementary panel it needs: (round, missing seats, its supplement number).
+    /// A round decides only if every completion of its missing seats (each filled with the
+    /// original verdict or any ballot revealed so far) gives the same state, the same overturned
+    /// findings and the same expulsion; otherwise it waits for its supplementary panel (Astra's
+    /// wording, FaithStandard: an outage delays a review, it never ends it). The denominator stays
+    /// the round's scheduled seats.
+    pub fn review_eval(&self, a: &Alerted, rpc: &Rpc) -> Option<(StagedReviewOutcome, Option<(u32, usize, u32)>)> {
         let dr = self.review_draw(a, rpc)?;
         let (_, fv) = self.final_ruling()?;
         if !dr.drawn && self.flagger.is_none() {
             return None;
         }
         let flagged = self.flagger.is_some();
-        let to_votes = |t: &Tier| StageVotes {
-            fee_paid: t.fee_paid,
-            committed: t.committed,
-            reveals: t.reveals.clone(),
-        };
-        let prelim_v = self.reviews.get(&REVIEW_BASE).map(&to_votes);
-        let s1_v = self.reviews.get(&(REVIEW_BASE + 1)).map(&to_votes);
-        let s2_v = self.reviews.get(&(REVIEW_BASE + 2)).map(&to_votes);
-        let s3_v = self.reviews.get(&(REVIEW_BASE + 3)).map(&to_votes);
         let base = self.review_sched.unwrap_or(REVIEW_FULL);
-        let sched = if prelim_v.is_none() && s1_v.is_some() {
+        let mut rounds: [Option<StageVotes>; 4] = [0, 1, 2, 3].map(|r| self.round_votes(r));
+        let sched = if rounds[0].is_none() && rounds[1].is_some() {
             ReviewSchedule { prelim: 0, ..base }
         } else {
             base
         };
-        Some(evaluate_staged_review(
-            &fv,
-            sched,
-            prelim_v.as_ref(),
-            [&s1_v, &s2_v, &s3_v],
-            flagged,
-            self.review_pool,
-        ))
+        let eval = |rs: &[Option<StageVotes>; 4]| {
+            evaluate_staged_review(&fv, sched, rs[0].as_ref(), [&rs[1], &rs[2], &rs[3]], flagged, self.review_pool)
+        };
+        let mut due = None;
+        for r in 0..4usize {
+            let Some(v) = rounds[r].clone() else { break };
+            let missing = sched.size(review_tier(r as u32, 0)).saturating_sub(v.reveals.len());
+            if !v.committed || missing == 0 {
+                continue;
+            }
+            if !round_decided(&fv, sched, &rounds, r, missing, flagged, self.review_pool) {
+                let next = (1..).find(|j| !self.reviews.contains_key(&review_tier(r as u32, *j))).unwrap_or(1);
+                due = Some((r as u32, missing, next));
+                for x in rounds.iter_mut().skip(r) {
+                    *x = None;
+                }
+                break;
+            }
+        }
+        Some((eval(&rounds), due))
+    }
+
+    /// Full two-key gated staged review evaluation for this replay (§10.3, PR #63–#65).
+    pub fn review_outcome(&self, a: &Alerted, rpc: &Rpc) -> Option<StagedReviewOutcome> {
+        self.review_eval(a, rpc).map(|x| x.0)
+    }
+
+    /// The supplementary panel a recorded round still needs: (its tier, its seats).
+    pub fn supplement_due(&self, a: &Alerted, rpc: &Rpc) -> Option<(u32, usize)> {
+        self.review_eval(a, rpc).and_then(|x| x.1).map(|(r, m, j)| (review_tier(r, j), m))
+    }
+
+    /// The no-show bills (FaithStandard, §10.3): a seat that accepted and left its vote missing, where
+    /// a supplementary panel replaced it, owes NO_SHOW_MULTIPLE times the round's recorded seat fee to
+    /// the replacement whose valid vote took its place, due NO_SHOW_DUE_BLOCKS after the later of the
+    /// confirmed miss and that replacement's seating. Only a replacement that voted earns a claim: if
+    /// it went missing too, the bill passes to the next replacement in its place and it owes its own.
+    /// A miss no supplementary panel replaced (it could not change the result) owes nothing here.
+    pub fn no_show_bills(&self, a: &Alerted, hist: &[Envelope], rpc: &Rpc) -> Vec<NoShowBill> {
+        let reg = registry(hist);
+        let amount = self.base_fee.saturating_mul(NO_SHOW_MULTIPLE);
+        let voted = |t: &Tier, w: &String| t.reveals.iter().any(|x| &x.0 == w);
+        let mut bills = vec![];
+        for r in 0..4u32 {
+            let mut carry: Vec<String> = vec![];
+            let mut prev_close = 0u32;
+            for j in 0.. {
+                let Some(t) = self.reviews.get(&review_tier(r, j)) else { break };
+                if j > 0 {
+                    let mut seats = t.seats.clone();
+                    seats.sort();
+                    let mut owed = std::mem::take(&mut carry);
+                    owed.sort();
+                    for (i, d) in owed.into_iter().enumerate() {
+                        match seats.get(i) {
+                            Some(p) if voted(t, p) => {
+                                let h = prev_close.max(t.seat_height.get(p).copied().unwrap_or(0));
+                                let due = h + NO_SHOW_DUE_BLOCKS;
+                                let tier = review_tier(r, j);
+                                // paid: the debtor's FeePaid for this panel naming a transaction that
+                                // pays the replacement's payout the full bill, confirmed by the due block
+                                let paid = reg.get(p).is_some_and(|o| {
+                                    hist.iter().any(|e| {
+                                        e.sender == d
+                                            && matches!(&e.msg, Msg::FeePaid { case_id, tier: tt, txid }
+                                                if *case_id == a.case_hex && *tt == tier
+                                                    && rpc.paid_to(txid, &o.payout) >= amount
+                                                    && rpc.tx_height(txid).is_some_and(|h| h <= due))
+                                    })
+                                });
+                                bills.push(NoShowBill { debtor: d, payee: p.clone(), tier, amount, due, paid });
+                            }
+                            _ => carry.push(d),
+                        }
+                    }
+                }
+                carry.extend(t.seats.iter().filter(|w| !voted(t, w)).cloned());
+                prev_close = t.stage_start.map(|st| st + a.template.commit_blocks + a.template.reveal_blocks).unwrap_or(prev_close);
+            }
+        }
+        bills
+    }
+
+    /// A supplementary panel's draw block: its previous panel's reveal window closed, then the
+    /// normal draw delay; never before that panel's clock exists.
+    pub fn supplement_draw_height(&self, a: &Alerted, sk: u32) -> Option<u32> {
+        let (r, j) = (review_round(sk), review_supplement(sk));
+        let prev = self.reviews.get(&review_tier(r, j.checked_sub(1)?))?;
+        Some(prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks + crate::draw_blocks())
     }
 
     /// Seats in review tier `k`, under the review's scaled schedule (the full one before it is known).
@@ -5973,5 +6171,31 @@ mod record_tests {
         let left4 = evaluate_staged_review(&orig, sched, Some(&p), [&s1, &s2, &None], false, 4);
         assert_eq!(left4.state, ReviewState::Cleared(2));
         assert!(left4.insufficient_reviewers);
+    }
+
+    #[test]
+    fn a_round_decides_only_when_its_missing_votes_cannot_change_it() {
+        use crate::wire::{Act, Class};
+        let orig = Ballot { acts: vec![Act { seat: 0, class: Class::Documentation, footage: None }], outcome_achieved: true, ..Default::default() };
+        let alt = Ballot { faults: vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: None }], ..orig.clone() };
+        let sv = |v: Vec<&Ballot>| StageVotes {
+            fee_paid: true,
+            committed: true,
+            reveals: v.into_iter().enumerate().map(|(i, b)| (format!("s{i}"), b.clone())).collect(),
+        };
+        let sched = ReviewSchedule::PROTO;
+        // preliminary: two upholding, one missing: the missing vote decides unanimity -> undecided
+        let rounds = [Some(sv(vec![&orig, &orig])), None, None, None];
+        assert!(!round_decided(&orig, sched, &rounds, 0, 1, true, 100));
+        // preliminary: one each way, one missing: never unanimous whatever it says -> decided
+        let rounds = [Some(sv(vec![&orig, &alt])), None, None, None];
+        assert!(round_decided(&orig, sched, &rounds, 0, 1, true, 100));
+        // round 1 (5 cumulative): 2 alt of 3 prelim + 1 alt of 2, one missing: 3 of 5 passes the
+        // half gate whatever the missing seat says -> decided
+        let rounds = [Some(sv(vec![&alt, &alt, &orig])), Some(sv(vec![&alt])), None, None];
+        assert!(round_decided(&orig, sched, &rounds, 1, 1, true, 100));
+        // round 1: 1 alt of 3 prelim + 1 alt of 2, one missing: 2 or 3 of 5 -> undecided
+        let rounds = [Some(sv(vec![&alt, &orig, &orig])), Some(sv(vec![&alt])), None, None];
+        assert!(!round_decided(&orig, sched, &rounds, 1, 1, true, 100));
     }
 }

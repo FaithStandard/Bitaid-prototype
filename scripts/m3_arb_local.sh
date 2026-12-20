@@ -75,6 +75,9 @@ for i in $(seq 1 ${ARBS:-10}); do
   extra="$extra --review-price 25000"
   { [ $i -ge 21 ] && [ $i -le 24 ]; } && extra="$extra --review-leave"
   { [ $i = 25 ] || [ $i = 26 ]; } && extra="$extra --review-silent"
+  # NOVOTE=1: arb9..arb14 accept review seats and never vote, so rounds come back with votes
+  # missing and need supplementary panels (no-show bills)
+  [ -n "$NOVOTE" ] && [ $i -ge 9 ] && [ $i -le $((8 + ${NOVOTE_N:-6})) ] && extra="$extra --no-vote"
   [ -n "$STALL" ] && { [ $i = 9 ] || [ $i = 10 ]; } && extra="--tiers 2 --no-vote"
   # UNSTAKED=1 (with ARBS=12): arb9 and arb10 offer for tier 2 and, once drawn, never put up their
   # stake; each is replaced unpaid by a draw from the offers left (§10.4), arb11 and arb12 serve tier 2

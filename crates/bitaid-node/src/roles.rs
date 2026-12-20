@@ -8740,7 +8740,12 @@ fn convene_review(
             false
         }
         arb::ReviewState::Pending(st) => {
-            let k = arb::REVIEW_BASE + st;
+            // the round's panel to work on: a supplementary panel it needs, or its latest panel
+            // (its own or a supplementary one still running), or its own panel to seat
+            let due_supp = rp.supplement_due(a, &n.rpc).filter(|(sk, _)| arb::review_round(*sk) == st).map(|x| x.0);
+            let last = (0..).take_while(|j| rp.reviews.contains_key(&arb::review_tier(st, *j))).last();
+            let k = due_supp.or(last.map(|j| arb::review_tier(st, j))).unwrap_or(arb::REVIEW_BASE + st);
+            let supplementary = arb::review_supplement(k) > 0;
             let lbl = review_stage_label(k);
             // seated validly already (by anyone): its panel has not committed yet. Once its reveal
             // window has closed with no commitment on record (a convener that stopped midway), any
@@ -8756,7 +8761,7 @@ fn convene_review(
                 if t.stage_start.is_none() && !t.committed && !mine_running && !tried && n.tip() >= seated_h + num("--relayer-takeover", 120u32) {
                     first_seen.insert(format!("take:{c}:{k}"), Instant::now());
                     n.check(&format!("case {}: review {lbl} seated at block {seated_h} but its clock never started; resuming it as relayer", crate::pre(&c, 8)), true, "");
-                    let flagger = rp.flagger.clone();
+                    let flagger = if supplementary { None } else { rp.flagger.clone() };
                     let _ = review_stage(n, a, r, view, k, flagger);
                     return false;
                 }
@@ -8866,7 +8871,8 @@ fn convene_review(
                 return false;
             }
             first_seen.insert(format!("conv:{c}:{k}"), Instant::now());
-            match review_stage(n, a, r, view, k, rp.flagger.clone()) {
+            // a supplementary panel is not the flagger's to pay: the no-shows owe their replacements
+            match review_stage(n, a, r, view, k, if supplementary { None } else { rp.flagger.clone() }) {
                 // the chain is not ready for it: not an attempt
                 StageRun::Waiting(why) => {
                     n.log(&format!("case {}: review {lbl} waiting: {why}", crate::pre(&c, 8)));
@@ -8936,10 +8942,13 @@ fn convene_review(
 /// counted as declining and its seat drawn again. Then the findings, by commit-reveal, at two thirds
 /// (80% at every stage is needed only to take an entry bond or expel).
 fn review_stage_label(tier: u32) -> String {
-    if tier == arb::REVIEW_BASE {
-        "preliminary (3-seat)".to_string()
-    } else {
-        format!("stage {}", tier.saturating_sub(arb::REVIEW_BASE))
+    let base = match arb::review_round(tier) {
+        0 => "preliminary panel".to_string(),
+        r => format!("round {r}"),
+    };
+    match arb::review_supplement(tier) {
+        0 => base,
+        j => format!("{base}, supplementary panel {j}"),
     }
 }
 
@@ -8987,12 +8996,21 @@ fn review_stage(
     flagger: Option<String>,
 ) -> StageRun {
     let c = a.case_hex.clone();
-    let st = k.saturating_sub(arb::REVIEW_BASE);
+    let st = arb::review_round(k);
     let lbl = review_stage_label(k);
     // the stage's size under the review's schedule, scaled to the independent arbitrators registered
     // at its draw block (FaithStandard): a small network gets smaller stages, or none past the
     // preliminary
-    let size = arb::Replay::build_core(&n.history, a, r, &n.rpc).map(|rp| rp.review_size(k)).unwrap_or_else(|| arb::panel_size(k));
+    let size = arb::Replay::build_core(&n.history, a, r, &n.rpc)
+        .map(|rp| {
+            if arb::review_supplement(k) > 0 {
+                // a supplementary panel: as many seats as the round's votes went missing
+                rp.supplement_due(a, &n.rpc).filter(|x| x.0 == k).map(|x| x.1).or_else(|| rp.reviews.get(&k).map(|t| t.seats.len())).unwrap_or(0)
+            } else {
+                rp.review_size(k)
+            }
+        })
+        .unwrap_or_else(|| arb::panel_size(k));
     if size == 0 {
         return StageRun::Waiting("the network is too small for this stage (its schedule has no seats)".into());
     }
@@ -9010,7 +9028,13 @@ fn review_stage(
         rp.reviews
             .get(&k)
             .and_then(|t| t.seat_height.values().copied().min())
-            .or_else(|| rp.stage_draw_height(a, &n.rpc, &n.history, st))
+            .or_else(|| {
+                if arb::review_supplement(k) > 0 {
+                    rp.supplement_draw_height(a, k)
+                } else {
+                    rp.stage_draw_height(a, &n.rpc, &n.history, st)
+                }
+            })
     }) else {
         return StageRun::Waiting("its draw block is not fixed yet (the previous stage's clock has not run)".into());
     };
@@ -9444,7 +9468,7 @@ fn record_stage(
     t0: Instant,
 ) -> StageRun {
     let c = a.case_hex.clone();
-    let st = k.saturating_sub(arb::REVIEW_BASE);
+    let st = arb::review_round(k);
     let size = seats.len();
     let received_n = received.len();
     // wait for the record to hold what was received (anchoring lags delivery), then take replay's
@@ -10356,9 +10380,67 @@ fn arbitrator(mut n: Node) -> i32 {
     let mut last = Instant::now();
     let mut esc_height: HashMap<(String, u32), u32> = HashMap::new();
     let mut fee_retry: Vec<(Instant, wire::Envelope, u32)> = Vec::new();
+    let mut bills_looked = Instant::now();
     loop {
         if last.elapsed() > secs(idle) {
             return 0;
+        }
+        // no-show bills this arbitrator owes (§10.3): paid to the replacement before the due block,
+        // once each (the wallet labels the payment), rather than lose the entry bond; every half
+        // minute, only on cases whose verdict review seated it
+        if bills_looked.elapsed() > secs(30) {
+            bills_looked = Instant::now();
+            let me1 = n.me();
+            let mut cases: Vec<String> = n
+                .history
+                .iter()
+                .filter_map(|e| match &e.msg {
+                    Msg::Seated { case_id, tier, seats, .. } if arb::is_review(*tier) && seats.contains(&me1) => Some(case_id.clone()),
+                    Msg::Reseated { case_id, tier, seat, .. } if arb::is_review(*tier) && *seat == me1 => Some(case_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            cases.sort();
+            cases.dedup();
+            for cid in cases {
+                let (Some(a), Some(r)) = (alerts.get(&cid), rosters.get(&cid)) else { continue };
+                let Some(rp) = arb::Replay::build_core(&n.history, a, r, &n.rpc) else { continue };
+                for b in rp.noshow_bills.iter().filter(|b| b.debtor == me1 && !b.paid) {
+                    let tag = format!("bitaid-noshow:{cid}:{}:{}", b.tier, b.payee);
+                    let txid = match n.rpc.find_tagged(&tag) {
+                        Ok(Some(t)) => t,
+                        Ok(None) => {
+                            let Some(payout) = registry_payout(&n.history, &b.payee) else { continue };
+                            match n.rpc.pay_many_tagged(&[(payout, b.amount)], &tag) {
+                                Ok(t) => {
+                                    n.rpc.mine(1).ok();
+                                    t.to_string()
+                                }
+                                Err(e) => {
+                                    n.log(&format!("no-show bill of {} sats to {}: payment failed ({e})", b.amount, crate::pre(&b.payee, 8)));
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            n.log(&format!("no-show bill: cannot tell whether it was paid ({e}); not paying until the wallet answers"));
+                            continue;
+                        }
+                    };
+                    n.send_case(&cid, &[], Msg::FeePaid { case_id: cid.clone(), tier: b.tier, txid: txid.clone() }, false);
+                    n.check(
+                        &format!(
+                            "no-show bill paid: {} sats ({}x the seat fee) to {}, my replacement on {}",
+                            b.amount,
+                            arb::NO_SHOW_MULTIPLE,
+                            crate::pre(&b.payee, 8),
+                            review_stage_label(b.tier)
+                        ),
+                        true,
+                        &crate::pre(&txid, 16),
+                    );
+                }
+            }
         }
         let tip = if challenge_at.is_empty() && reveal_due.is_empty() { 0 } else { n.tip() };
         let due: Vec<(String, u32)> = challenge_at
@@ -11460,7 +11542,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 case_id,
                 tier,
                 seats,
-            } if flagged.contains(&case_id) => {
+            } if flagged.contains(&case_id) && arb::review_supplement(tier) == 0 => {
                 let fee = alerts
                     .get(&case_id)
                     .map(|a| a.template.arb_fee)
