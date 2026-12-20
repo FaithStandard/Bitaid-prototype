@@ -1597,6 +1597,8 @@ pub struct Replay {
     /// A flagged review that waited for the network to reach the floor: the block its later rounds
     /// were sized at, and the earliest base for its next draw.
     pub review_resume_h: Option<u32>,
+    /// The case's caller and responders: never on its review.
+    pub case_parties: std::collections::HashSet<String>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
     /// dual-live tier-0 forfeiture candidates across re-lock hops: `[ (bond, oracle, sigs), ... ]`
@@ -1778,6 +1780,7 @@ impl Replay {
             review_pool: usize::MAX,
             review_sched: None,
             review_resume_h: None,
+            case_parties: Default::default(),
             loser_pays: HashMap::new(),
             caller_spk: caller_restitution_spk(a),
             seat_accepts: HashMap::new(),
@@ -2006,9 +2009,7 @@ impl Replay {
         // one eligibility rule throughout (Astra's review): the case's own parties never count
         let parties: std::collections::HashSet<String> =
             std::iter::once(a.caller.clone()).chain(r.seats.iter().cloned()).collect();
-        let mut seated = rp.review_excluded();
-        seated.extend(parties.iter().cloned());
-        rp.review_pool = review_eligible_at(hist, rpc, &oracle, rpc.height(), &seated).len();
+        rp.case_parties = parties.clone();
         // the schedule: independent arbitrators eligible at the review's draw block (the case's
         // panels and forfeits, its parties and the flagger excluded), fixed then
         if let Some(d) = rp.review_draw(a, rpc) {
@@ -2027,16 +2028,7 @@ impl Replay {
             // arbitrators are eligible (the preliminary three counted, never reseated)
             if rp.flagger.is_some() && eligible < REVIEW_MIN_ELIGIBLE {
                 let buried = rpc.height().saturating_sub(crate::draw_depth());
-                let mut cands: Vec<u32> = rpc.ledger(|l| {
-                    l.registrations
-                        .iter()
-                        .map(|x| x.at.height + 2)
-                        .filter(|h| *h > d.height && *h <= buried)
-                        .collect()
-                });
-                cands.sort();
-                cands.dedup();
-                for h in cands {
+                for h in eligibility_checkpoints(hist, rpc, d.height, buried) {
                     let e = review_eligible_at(hist, rpc, &oracle, h, &involved).len();
                     if e >= REVIEW_MIN_ELIGIBLE {
                         rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, e));
@@ -2048,6 +2040,16 @@ impl Replay {
         }
         for st in 0..=REVIEW_STAGES {
             let k = REVIEW_BASE + st;
+            // the pool left for this stage, at its own (buried) draw block: a recorded history never
+            // changes as arbitrators later join or leave (Astra's review); not yet buried, not short
+            rp.review_pool = match rp.stage_draw_height(a, rpc, hist, st) {
+                Some(h) if h + crate::draw_depth() <= rpc.height() => {
+                    let mut ex = rp.review_excluded();
+                    ex.extend(rp.case_parties.iter().cloned());
+                    review_eligible_at(hist, rpc, &oracle, h, &ex).len()
+                }
+                _ => usize::MAX,
+            };
             if rp.review_state(a, rpc) != ReviewState::Pending(st) {
                 break;
             }
@@ -2120,9 +2122,11 @@ impl Replay {
                 let listed: std::collections::HashSet<&String> = t.listed.iter().collect();
                 // (an entry bond is one the chain registers, unspent at the draw: read the same by
                 // every node, then and later); the same rule as the count and the pool
+                // exactly the eligible arbitrators, once each: none missing, no extra (a spent bond,
+                // a suspended or excluded name), no duplicate
                 let eligible = review_eligible_at(hist, rpc, &oracle, h, &excluded);
                 let complete = eligible.keys().all(|w| listed.contains(w));
-                let inside = t.listed.iter().all(|w| at.contains_key(w));
+                let inside = listed.len() == t.listed.len() && listed.len() == eligible.len() && t.listed.iter().all(|w| at.contains_key(w));
                 if h != due || !complete || !inside {
                     continue;
                 }
@@ -2187,7 +2191,19 @@ impl Replay {
             // never before the block a waiting review resumed at
             (prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks).max(self.review_resume_h.unwrap_or(0))
         };
-        Some(base + crate::draw_blocks())
+        let due = base + crate::draw_blocks();
+        // a flagged review whose fixed draw block, once buried, has too few eligible arbitrators for
+        // the stage moves to the first buried recovery checkpoint with enough, plus the normal draw
+        // delay (Astra's review); an already valid draw is never moved, and none moves on a timeout
+        let size = self.review_size(REVIEW_BASE + st);
+        if self.flagger.is_some() && size > 0 && !self.reviews.contains_key(&(REVIEW_BASE + st)) && due + crate::draw_depth() <= rpc.height() {
+            let mut ex = self.review_excluded();
+            ex.extend(self.case_parties.iter().cloned());
+            if review_eligible_at(hist, rpc, &self.oracle, due, &ex).len() < size {
+                return eligibility_recovery(hist, rpc, &self.oracle, due, crate::draw_blocks(), size, &ex).map(|r| r + crate::draw_blocks());
+            }
+        }
+        Some(due)
     }
 
     pub fn review_draw(&self, a: &Alerted, rpc: &Rpc) -> Option<ReviewDraw> {
@@ -4345,6 +4361,46 @@ pub fn review_eligible_at(
         .into_iter()
         .filter(|(w, b)| !excluded.contains(w) && !off.contains(w) && chain_registered(rpc, oracle, b, h))
         .collect()
+}
+
+/// Every block after `after` (and buried at `buried`) at which review eligibility can grow: an offer
+/// anchored at h counts from h + 2, a chain registration from its block (and + 2 for the two-block
+/// cutoff), and suspensions lapse at block boundaries the record names (Astra's review: every
+/// transition, not only chain registrations).
+pub fn eligibility_checkpoints(hist: &[Envelope], rpc: &Rpc, after: u32, buried: u32) -> Vec<u32> {
+    let mut c: Vec<u32> = hist
+        .iter()
+        .filter(|e| matches!(e.msg, Msg::SeatOffer { .. }))
+        .map(|e| e.height + 2)
+        .collect();
+    rpc.ledger(|l| {
+        for x in &l.registrations {
+            c.push(x.at.height);
+            c.push(x.at.height + 2);
+        }
+    });
+    c.retain(|h| *h > after && *h <= buried);
+    c.sort();
+    c.dedup();
+    c
+}
+
+/// The first buried block after `after` from which a draw `delay` blocks later finds at least `need`
+/// eligible arbitrators (the recovery checkpoint of a review stage whose fixed draw came up short).
+#[allow(clippy::too_many_arguments)]
+pub fn eligibility_recovery(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    after: u32,
+    delay: u32,
+    need: usize,
+    excluded: &std::collections::HashSet<String>,
+) -> Option<u32> {
+    let buried = rpc.height().saturating_sub(crate::draw_depth());
+    eligibility_checkpoints(hist, rpc, after, buried.saturating_sub(delay))
+        .into_iter()
+        .find(|h| review_eligible_at(hist, rpc, oracle, h + delay, excluded).len() >= need)
 }
 
 pub fn registry_at(hist: &[Envelope], height: u32) -> HashMap<String, Bond> {
