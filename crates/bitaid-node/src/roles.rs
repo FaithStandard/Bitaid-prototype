@@ -8767,7 +8767,12 @@ fn convene_review(
                 .filter(|(x, _)| x.starts_with(&format!("retry:{c}:{k}:")))
                 .map(|(_, t)| t.elapsed())
                 .min();
-            let backed_off = tries >= 3 && last_try.is_some_and(|e| e < secs(num("--convene-backoff", 600u64)));
+            // after three quick tries, one attempt every --convene-backoff-blocks blocks (6, about an
+            // hour on mainnet): an outage only delays the stage until the network is back
+            let last_h = first_seen.keys().filter_map(|x| x.strip_prefix(&format!("retryh:{c}:{k}:")).and_then(|h| h.parse::<u32>().ok())).max();
+            let backed_off = tries >= 3
+                && last_try.is_some()
+                && last_h.is_some_and(|h| n.tip() < h + num("--convene-backoff-blocks", 6u32));
             // waiting on the chain (its draw block, enough eligible reviewers): look again a minute on
             if first_seen.get(&format!("wait:{c}:{k}")).is_some_and(|t| t.elapsed() < secs(60)) {
                 return false;
@@ -8786,6 +8791,7 @@ fn convene_review(
                     tries + 1
                 ));
                 first_seen.insert(format!("retry:{c}:{k}:{tries}"), Instant::now());
+                first_seen.insert(format!("retryh:{c}:{k}:{}", n.tip()), Instant::now());
                 first_seen.remove(&format!("conv:{c}:{k}"));
             }
             // the first archivist convenes; each later one only once the stage has been due for a
@@ -8862,6 +8868,7 @@ fn convene_review(
                     ));
                     first_seen.remove(&format!("conv:{c}:{k}"));
                     first_seen.insert(format!("retry:{c}:{k}:{tries}"), Instant::now());
+                    first_seen.insert(format!("retryh:{c}:{k}:{}", n.tip()), Instant::now());
                 }
                 // recorded (with or without a two-thirds finding): replay decides from here; a stage
                 // replay never accepts is retried by the check above
