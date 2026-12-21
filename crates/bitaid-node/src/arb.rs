@@ -1310,8 +1310,8 @@ pub struct StagedReviewOutcome {
     pub fault_strong: bool,
     /// Closed via unanimous 3/3 valid upholds on both questions (never grants future immunity against fresh flags).
     pub prelim_clear: bool,
-    /// Ended because too few independent arbitrators were left to seat an automatic review: the
-    /// verdict stands for want of reviewers, never as a finding that it was right.
+    /// Waiting because too few independent arbitrators are eligible for its next panel: pending, with
+    /// no finding either way, and drawn again once enough are.
     pub insufficient_reviewers: bool,
     pub paid_seats: usize,
     pub fault_result: Option<QuestionResult>,
@@ -1352,18 +1352,13 @@ pub fn evaluate_staged_review(
     let pk0 = pay_key(fv);
     let mut paid_seats = 0usize;
 
-    // a pool too small to seat the next stage: an automatic draw lets the verdict stand (its units
-    // would otherwise be held forever); a flagged review is prepaid, so it stays pending and keeps
-    // drawing blind replacements, with no clearance from delay alone (§10.3 Funding)
+    // a pool too small to seat the next stage only delays the review, random or flagged
+    // (FaithStandard): it stays pending, marked as short of reviewers, and is drawn again once enough
+    // are eligible; it never clears the verdict (`Replay::review_short` says what it holds meanwhile)
     if sched.prelim > 0 && prelim.is_none() {
-        let state = if review_pool < sched.prelim && !flagged {
-            ReviewState::Cleared(0)
-        } else {
-            ReviewState::Pending(0)
-        };
-        let short = matches!(state, ReviewState::Cleared(0));
+        let short = review_pool < sched.prelim;
         return StagedReviewOutcome {
-            state,
+            state: ReviewState::Pending(0),
             fault_overturn: None,
             pay_overturn: None,
             fault_strong: false,
@@ -1437,26 +1432,14 @@ pub fn evaluate_staged_review(
             // such stage
             // the pool left (earlier reviewers already excluded) against this round's own seats;
             // cumulative sizes are only for the voting thresholds (Astra's review)
-            if (review_pool < stage_sizes[st - 1] || stage_sizes[st - 1] == 0) && !flagged {
-                return StagedReviewOutcome {
-                    state: ReviewState::Cleared((st - 1) as u32),
-                    fault_overturn: None,
-                    pay_overturn: None,
-                    fault_strong: false,
-                    prelim_clear: false,
-                    insufficient_reviewers: true,
-                    paid_seats,
-                    fault_result: None,
-                    pay_result: None,
-                };
-            }
+            let short = review_pool < stage_sizes[st - 1] || stage_sizes[st - 1] == 0;
             return StagedReviewOutcome {
                 state: ReviewState::Pending(st as u32),
                 fault_overturn: None,
                 pay_overturn: None,
                 fault_strong: false,
                 prelim_clear: false,
-                insufficient_reviewers: false,
+                insufficient_reviewers: short,
                 paid_seats,
                 fault_result: None,
                 pay_result: None,
@@ -1677,6 +1660,9 @@ pub struct Replay {
     /// A flagged review that waited for the network to reach the floor: the block its later rounds
     /// were sized at, and the earliest base for its next draw.
     pub review_resume_h: Option<u32>,
+    /// The review's next panel cannot be drawn yet for want of eligible reviewers: it waits and is
+    /// drawn again when enough are eligible (FaithStandard: delay, never brick).
+    pub review_short: bool,
     /// The case's caller and responders: never on its review.
     pub case_parties: std::collections::HashSet<String>,
     /// The verdict review's no-show bills (§10.3), with whether each is paid by its due block.
@@ -1862,6 +1848,7 @@ impl Replay {
             review_pool: usize::MAX,
             review_sched: None,
             review_resume_h: None,
+            review_short: false,
             case_parties: Default::default(),
             noshow_bills: vec![],
             loser_pays: HashMap::new(),
@@ -2106,11 +2093,11 @@ impl Replay {
             involved.extend(parties.iter().cloned());
             let eligible = review_eligible_at(hist, rpc, &oracle, d.height, &involved).len();
             rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, eligible));
-            // a flagged review in a network below the floor keeps its preliminary panel and votes,
+            // a review, random or flagged, in a network below the floor keeps its preliminary panel and votes,
             // and resumes once the network grows (FaithStandard: delay, never brick): its later rounds
             // are sized once, at the first buried block from which REVIEW_MIN_ELIGIBLE independent
             // arbitrators are eligible (the preliminary three counted, never reseated)
-            if rp.flagger.is_some() && eligible < REVIEW_MIN_ELIGIBLE {
+            if (d.drawn || rp.flagger.is_some()) && eligible < REVIEW_MIN_ELIGIBLE {
                 let buried = rpc.height().saturating_sub(crate::draw_depth());
                 for h in eligibility_checkpoints(hist, rpc, d.height, buried) {
                     let e = review_eligible_at(hist, rpc, &oracle, h, &involved).len();
@@ -2127,14 +2114,20 @@ impl Replay {
             // the pool left for this stage, at its own (buried) draw block: a recorded history never
             // changes as arbitrators later join or leave (Astra's review); not yet buried, not short
             rp.review_pool = match rp.stage_draw_height(a, rpc, hist, st) {
-                Some(h) if h + crate::draw_depth() <= rpc.height() => {
-                    let mut ex = rp.review_excluded();
-                    ex.extend(rp.case_parties.iter().cloned());
-                    review_eligible_at(hist, rpc, &oracle, h, &ex).len()
-                }
-                _ => usize::MAX,
+                Some(h) if h + crate::draw_depth() <= rpc.height() => rp.eligible_left(hist, rpc, h),
+                Some(_) => usize::MAX,
+                // its fixed block came up short and no recovery block exists yet
+                None => match rp.stage_due(a, rpc, hist, st) {
+                    Some(h) if h + crate::draw_depth() <= rpc.height() => rp.eligible_left(hist, rpc, h),
+                    _ => usize::MAX,
+                },
             };
             if rp.review_state(a, rpc) != ReviewState::Pending(st) {
+                break;
+            }
+            let need = rp.review_size(k);
+            if need == 0 || rp.review_pool < need {
+                rp.review_short = true;
                 break;
             }
             // the stage's draw block is fixed by the chain, not by whoever convenes it (review): the
@@ -2233,7 +2226,10 @@ impl Replay {
                 if review_round(sk) != st {
                     break;
                 }
-                let Some(sdue) = rp.supplement_draw_height(a, sk) else { break };
+                let Some(sdue) = rp.supplement_draw_height(a, rpc, hist, sk, m) else {
+                    rp.review_short = rp.supplement_due_height(a, sk).is_some();
+                    break;
+                };
                 let excl = rp.review_excluded();
                 let Some(t) = seat_tier(sk, sdue, m, None, rp.base_fee, &excl) else { break };
                 rp.reviews.insert(sk, t);
@@ -2275,7 +2271,34 @@ impl Replay {
     /// The block a review stage is drawn from, fixed by the chain: stage 1 draw_blocks() after the
     /// review draw (or after the flag, for a flagged case the draw passed over); each later stage
     /// draw_blocks() after the one before had its full commit and reveal windows.
+    /// A block that came up short of eligible arbitrators gives way to a later one (`redrawn`).
     pub fn stage_draw_height(&self, a: &Alerted, rpc: &Rpc, hist: &[Envelope], st: u32) -> Option<u32> {
+        let due = self.stage_due(a, rpc, hist, st)?;
+        self.redrawn(hist, rpc, REVIEW_BASE + st, due, self.review_size(REVIEW_BASE + st))
+    }
+
+    /// The independent arbitrators still free to sit on this review at block `h`.
+    fn eligible_left(&self, hist: &[Envelope], rpc: &Rpc, h: u32) -> usize {
+        let mut ex = self.review_excluded();
+        ex.extend(self.case_parties.iter().cloned());
+        review_eligible_at(hist, rpc, &self.oracle, h, &ex).len()
+    }
+
+    /// The block panel `k` of `size` seats is drawn from: `due`, unless that block, once buried, has
+    /// too few eligible arbitrators; then the first buried recovery checkpoint with enough, plus the
+    /// normal draw delay, or None while there is none. Random and flagged reviews alike. An already
+    /// valid draw is never moved, and none moves on a timeout.
+    fn redrawn(&self, hist: &[Envelope], rpc: &Rpc, k: u32, due: u32, size: usize) -> Option<u32> {
+        if size == 0 || self.reviews.contains_key(&k) || due + crate::draw_depth() > rpc.height() || self.eligible_left(hist, rpc, due) >= size {
+            return Some(due);
+        }
+        let mut ex = self.review_excluded();
+        ex.extend(self.case_parties.iter().cloned());
+        eligibility_recovery(hist, rpc, &self.oracle, due, crate::draw_blocks(), size, &ex).map(|r| r + crate::draw_blocks())
+    }
+
+    /// A stage's own draw block, before any shortage moves it.
+    fn stage_due(&self, a: &Alerted, rpc: &Rpc, hist: &[Envelope], st: u32) -> Option<u32> {
         let base = if st == 0 || (st == 1 && !self.reviews.contains_key(&REVIEW_BASE)) {
             let d = self.review_draw(a, rpc)?;
             if d.drawn {
@@ -2296,19 +2319,7 @@ impl Replay {
             // never before the block a waiting review resumed at
             (prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks).max(self.review_resume_h.unwrap_or(0))
         };
-        let due = base + crate::draw_blocks();
-        // a flagged review whose fixed draw block, once buried, has too few eligible arbitrators for
-        // the stage moves to the first buried recovery checkpoint with enough, plus the normal draw
-        // delay (Astra's review); an already valid draw is never moved, and none moves on a timeout
-        let size = self.review_size(REVIEW_BASE + st);
-        if self.flagger.is_some() && size > 0 && !self.reviews.contains_key(&(REVIEW_BASE + st)) && due + crate::draw_depth() <= rpc.height() {
-            let mut ex = self.review_excluded();
-            ex.extend(self.case_parties.iter().cloned());
-            if review_eligible_at(hist, rpc, &self.oracle, due, &ex).len() < size {
-                return eligibility_recovery(hist, rpc, &self.oracle, due, crate::draw_blocks(), size, &ex).map(|r| r + crate::draw_blocks());
-            }
-        }
-        Some(due)
+        Some(base + crate::draw_blocks())
     }
 
     pub fn review_draw(&self, a: &Alerted, rpc: &Rpc) -> Option<ReviewDraw> {
@@ -2466,7 +2477,12 @@ impl Replay {
 
     /// A supplementary panel's draw block: its previous panel's reveal window closed, then the
     /// normal draw delay; never before that panel's clock exists.
-    pub fn supplement_draw_height(&self, a: &Alerted, sk: u32) -> Option<u32> {
+    /// Moved like a stage's when that block came up short of its `size` seats.
+    pub fn supplement_draw_height(&self, a: &Alerted, rpc: &Rpc, hist: &[Envelope], sk: u32, size: usize) -> Option<u32> {
+        self.redrawn(hist, rpc, sk, self.supplement_due_height(a, sk)?, size)
+    }
+
+    fn supplement_due_height(&self, a: &Alerted, sk: u32) -> Option<u32> {
         let (r, j) = (review_round(sk), review_supplement(sk));
         let prev = self.reviews.get(&review_tier(r, j.checked_sub(1)?))?;
         Some(prev.stage_start? + a.template.commit_blocks + a.template.reveal_blocks + crate::draw_blocks())
@@ -2528,6 +2544,12 @@ impl Replay {
         v
     }
 
+    /// Whether an open review still holds the collateral of the case: every pending review, except a
+    /// random one waiting for enough eligible reviewers, which releases it until it resumes.
+    pub fn review_holds(&self, a: &Alerted, rpc: &Rpc) -> bool {
+        matches!(self.review_state(a, rpc), ReviewState::Pending(_)) && !(self.review_short && self.flagger.is_none())
+    }
+
     /// The units the oracle may release now: the case is closed, the draw passed it over, and the seat
     /// owes no penalty (a penalised unit's remainder is already returned under the bond's script by
     /// its forfeiture) and was not forfeit for a missed deadline. Each with its release digest.
@@ -2541,8 +2563,10 @@ impl Replay {
         };
         // drawn: held until the staged review clears the case, or, if it confirms a different
         // verdict, released except for those who voted for the overturned one (§10.3)
+        // a random review waiting for enough eligible reviewers holds no unit meanwhile: it could wait
+        // for long, and it still reaches what stays collectible when it resumes
         let state = self.review_state(a, rpc);
-        if dr.drawn && !matches!(state, ReviewState::Cleared(_) | ReviewState::Confirmed(_)) {
+        if self.review_holds(a, rpc) || (dr.drawn && state == ReviewState::NotDrawn) {
             return vec![];
         }
         let seized: Vec<(u32, String)> = match state {
@@ -6036,13 +6060,16 @@ mod record_tests {
     }
 
     #[test]
-    fn a_flagged_review_too_short_to_seat_stays_pending() {
+    fn a_review_too_short_to_seat_waits_random_or_flagged() {
         let fv = Ballot::default();
         let sched = ReviewSchedule { prelim: REVIEW_PRELIM, stage1_full: REVIEW_PANEL, stage2: REVIEW_PANEL, stage3: REVIEW_PANEL, full_round: REVIEW_PANEL };
-        // an automatic draw with two eligible reviewers left: the verdict stands
-        assert_eq!(evaluate_staged_review(&fv, sched, None, [&None, &None, &None], false, 2).state, ReviewState::Cleared(0));
-        // the same pool on a flagged, prepaid review: pending, never cleared by the shortfall
-        assert_eq!(evaluate_staged_review(&fv, sched, None, [&None, &None, &None], true, 2).state, ReviewState::Pending(0));
+        // two eligible reviewers left: random or flagged, it waits, short, and never clears the verdict
+        for flagged in [false, true] {
+            let o = evaluate_staged_review(&fv, sched, None, [&None, &None, &None], flagged, 2);
+            assert_eq!((o.state, o.insufficient_reviewers), (ReviewState::Pending(0), true));
+            let o = evaluate_staged_review(&fv, sched, None, [&None, &None, &None], flagged, 3);
+            assert_eq!((o.state, o.insufficient_reviewers), (ReviewState::Pending(0), false));
+        }
     }
 
     #[test]
@@ -6094,8 +6121,7 @@ mod record_tests {
         // prototype scale: 15 eligible -> 12 seats; never above a stage's full size
         let q = ReviewSchedule::scaled(ReviewSchedule::PROTO, 15);
         assert_eq!((q.stage1_full, q.stage2, q.stage3), (5, 4, 3));
-        // a schedule with no stage past the preliminary: an automatic review that does not clear
-        // there ends for want of reviewers; a flagged one waits
+        // a schedule with no stage past the preliminary: its preliminary is still drawn
         let fv = Ballot::default();
         let o = evaluate_staged_review(&fv, s11, None, [&None, &None, &None], false, 100);
         assert_eq!(o.state, ReviewState::Pending(0));
@@ -6173,7 +6199,7 @@ mod record_tests {
         let left5 = evaluate_staged_review(&orig, sched, Some(&p), [&s1, &s2, &None], false, 5).state;
         assert_eq!(left5, ReviewState::Pending(3));
         let left4 = evaluate_staged_review(&orig, sched, Some(&p), [&s1, &s2, &None], false, 4);
-        assert_eq!(left4.state, ReviewState::Cleared(2));
+        assert_eq!(left4.state, ReviewState::Pending(3));
         assert!(left4.insufficient_reviewers);
     }
 

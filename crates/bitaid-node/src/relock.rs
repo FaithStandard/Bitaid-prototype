@@ -932,7 +932,7 @@ fn verify_pending_forfeitures_moved(
         };
         let in_hold = req_height <= close_h + arb::HOLD_RETURN;
         let review_st = rp.review_state(&a, rpc);
-        let review_active = matches!(review_st, arb::ReviewState::Pending(_) | arb::ReviewState::Confirmed(_));
+        let review_active = rp.review_holds(&a, rpc) || matches!(review_st, arb::ReviewState::Confirmed(_));
         // No re-lock while a review of a case this stake backed is open, or while that case's review
         // draw is not yet settled (B.1): the stake would move just when a finding is most likely.
         let review_unsettled = review_active || (rp.final_ruling().is_some() && rp.review_draw(&a, rpc).is_none());
@@ -1781,7 +1781,7 @@ pub fn prepare_relock_request_with_signers(
         };
         let in_hold = tip <= close_h + arb::HOLD_RETURN;
         let review_st = rp.review_state(&a, rpc);
-        let review_active = matches!(review_st, arb::ReviewState::Pending(_) | arb::ReviewState::Confirmed(_));
+        let review_active = rp.review_holds(&a, rpc) || matches!(review_st, arb::ReviewState::Confirmed(_));
         if !in_hold && !review_active {
             continue;
         }

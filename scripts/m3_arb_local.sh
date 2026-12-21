@@ -145,7 +145,7 @@ for i in $(seq 1 ${RELEASE_WAIT:-90}); do
   [ $n = 0 ] && break; sleep 2
 done
 # with a review, wait for it to settle before the next case
-[ -n "$REVIEW_PCT" ] && for i in $(seq 1 300); do [ $(grep -c "cleared the verdict\|seizure distributed\|passed it over\|verdict stands" $L/archivist.out 2>/dev/null) -ge $c ] && break; sleep 2; done
+[ -n "$REVIEW_PCT" ] && for i in $(seq 1 ${REVIEW_WAIT:-300}); do [ $(grep -c "cleared the verdict\|seizure distributed\|passed it over\|verdict stands" $L/archivist.out 2>/dev/null) -ge $c ] && break; sleep 2; done
 done
 # EXPECT="a|b#2|...": the exact outcomes this run must show (substrings in the nodes' output); "#N"
 # asks for N distinct lines (two seized bonds: two moves, not one seen twice). The run waits for all

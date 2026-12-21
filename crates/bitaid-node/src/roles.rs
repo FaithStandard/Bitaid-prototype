@@ -8527,7 +8527,8 @@ fn release_units(
     let state = rp.review_state(a, &n.rpc);
     // releases wait for the case's own penalties to be distributed (up to --release-wait s), so the
     // pool is not asked for a dozen releases while it co-signs the case's forfeitures
-    if !matches!(state, arb::ReviewState::Pending(_)) {
+    let held = rp.review_holds(a, &n.rpc);
+    if !held {
         let since = *release_seen.entry(c.clone()).or_insert_with(Instant::now);
         if since.elapsed() < secs(num("--release-wait", 600u64)) {
             let pens = rp.penalties();
@@ -8538,7 +8539,7 @@ fn release_units(
             }
         }
     }
-    if let arb::ReviewState::Pending(_) = state {
+    if held {
         // --greedy-release: ask for the release anyway; every pool member's replay must refuse
         if first && flag("--greedy-release") {
             if let Some((_, _, b, tx, d)) = rp
@@ -8596,12 +8597,16 @@ fn release_units(
         }
         arb::ReviewState::Cleared(st) => n.check(
             &format!(
-                "case {}: the staged review cleared the verdict at stage {st} (0: too few to draw a panel, the verdict stands); units released",
+                "case {}: the staged review cleared the verdict at stage {st}; units released",
                 crate::pre(&c, 8)
             ),
             true,
             "",
         ),
+        arb::ReviewState::Pending(_) => n.log(&format!(
+            "case {}: its random review waits for enough eligible reviewers; units released meanwhile",
+            crate::pre(&c, 8)
+        )),
         _ => {}
     }
     let mut ok = true;
@@ -8911,14 +8916,10 @@ fn convene_review(
                 &format!(
                     "case {}: {}",
                     crate::pre(&c, 8),
-                    // the recorded reason, from replay: a unanimous preliminary clearance, a pool too
-                    // small for an automatic review (the verdict stands for want of reviewers, not as
-                    // a finding), or a stage that did not pass its gate
+                    // the recorded reason, from replay: a unanimous preliminary clearance, or a stage
+                    // that did not pass its gate
                     match rp.review_outcome.as_ref() {
                         Some(o) if o.prelim_clear => "the 3-seat preliminary review cleared the verdict unanimously".to_string(),
-                        Some(o) if o.insufficient_reviewers => format!(
-                            "insufficient reviewers: too few independent arbitrators for the stage after review stage {st} of an automatic review; the verdict stands for want of reviewers, not as a finding"
-                        ),
                         _ => format!("the staged review cleared the verdict at stage {st}"),
                     }
                 ),
@@ -9154,13 +9155,18 @@ fn review_stage(
             .and_then(|t| t.seat_height.values().copied().min())
             .or_else(|| {
                 if arb::review_supplement(k) > 0 {
-                    rp.supplement_draw_height(a, k)
+                    rp.supplement_due(a, &n.rpc).filter(|x| x.0 == k).and_then(|x| rp.supplement_draw_height(a, &n.rpc, &n.history, k, x.1))
                 } else {
                     rp.stage_draw_height(a, &n.rpc, &n.history, st)
                 }
             })
     }) else {
-        return StageRun::Waiting("its draw block is not fixed yet (the previous stage's clock has not run)".into());
+        let short = arb::Replay::build_core(&n.history, a, r, &n.rpc).is_some_and(|rp| rp.review_short);
+        return StageRun::Waiting(if short {
+            "too few eligible reviewers at its draw block; drawn again once enough are eligible".into()
+        } else {
+            "its draw block is not fixed yet (the previous stage's clock has not run)".into()
+        });
     };
     // the draw block buried first (no blocking: on regtest a block is mined, elsewhere the step comes back)
     if n.rpc.height() < draw_h + crate::draw_depth() {
