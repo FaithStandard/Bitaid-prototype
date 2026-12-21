@@ -534,7 +534,7 @@ pub fn seizure_tree(
 pub const HOLD_RETURN: u32 = 12_960;
 
 /// Where an entry bond's seizure goes first (B.1). Two leaves, no key path: the oracle pool together
-/// with a majority of the archivist committee named when the arbitrator joined, who move it into the
+/// with half (rounded up) of the archivist committee named when the arbitrator joined, who move it into the
 /// seizure output of the case a confirmed review found against the arbitrator, each only after its
 /// own replay; or the arbitrator's cold key alone, HOLD_RETURN blocks after the seizure confirmed. A
 /// captured pool alone can push an entry bond in here, but not take it out.
@@ -550,7 +550,7 @@ pub fn holding_tree(
 pub const HOLDING_PREFERRED_LEAF: usize = 2;
 
 /// The holding output with the two-door distribution (FaithStandard 2026-12-18): leaf 0, the
-/// ordinary pool key with a majority of the archivist committee (the fallback door); leaf 1, the
+/// ordinary pool key with half (rounded up) of the archivist committee (the fallback door); leaf 1, the
 /// owner's cold key after HOLD_RETURN (unchanged recovery); leaf 2, when `preferred` is given, the
 /// pool's preferred key alone (⌈3N/4⌉), tried first by honest software. It grants no new authority
 /// to start a seizure: it only spends what is already held, under the same review the log requires.
@@ -561,7 +561,9 @@ pub fn holding_tree_with(
     cold: &XOnlyPublicKey,
 ) -> Option<(ScriptTree, KeyPolicy)> {
     let _first = *holders.first()?;
-    let pol = KeyPolicy::of(holders.len() / 2 + 1, holders.to_vec());
+    // half the archivist committee, rounded up (FaithStandard): a few offline or refusing cannot
+    // stall the fallback door
+    let pol = KeyPolicy::of(holders.len().div_ceil(2), holders.to_vec());
     let secp = Secp256k1::verification_only();
     let mut leaves = vec![
         bitaid_core::scripts::policy_and(&pol, oracle),

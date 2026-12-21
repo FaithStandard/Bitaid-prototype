@@ -9627,7 +9627,7 @@ fn holding_sigs(
     d: &[u8; 32],
     holders: &[bitcoin::XOnlyPublicKey],
 ) -> HashMap<bitcoin::XOnlyPublicKey, Vec<u8>> {
-    let need = holders.len() / 2 + 1;
+    let need = holders.len().div_ceil(2);
     let secp = Secp256k1::new();
     let me = n.keys.x_only_public_key().0;
     let mut got: HashMap<bitcoin::XOnlyPublicKey, Vec<u8>> = HashMap::new();
@@ -9737,7 +9737,7 @@ fn sign_holding_move(
     // out of the holding output only with a majority of its archivist committee, each signing after
     // its own replay (this archivist's own signature among them if it sits on the committee)
     let arch = holding_sigs(n, c, &mv, d2, holders);
-    let need = holders.len() / 2 + 1;
+    let need = holders.len().div_ceil(2);
     n.check(
         &format!(
             "the move of {}'s seized entry bond signed by {} of its {} committee archivist(s) after their own replay",

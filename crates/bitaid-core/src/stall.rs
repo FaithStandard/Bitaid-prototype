@@ -54,8 +54,9 @@ pub fn ordinary_threshold(n: usize) -> usize {
 pub const SENIOR_LAG: u32 = 12_960;
 /// Committee size m, fixed for this version: no caller selection or shrinking.
 pub const COMMITTEE_SIZE: usize = 5;
-/// Signatures the leaf takes: exactly a majority of m.
-pub const THRESHOLD: usize = COMMITTEE_SIZE / 2 + 1;
+/// Signatures the leaf takes: half of m, rounded up (FaithStandard: a few senior archivists offline
+/// or refusing cannot stall it; 3 of 5).
+pub const THRESHOLD: usize = COMMITTEE_SIZE.div_ceil(2);
 /// Correction rounds owed before a reissue can be an offence (template `stall_corrections`).
 pub const CORRECTIONS: u8 = 2;
 /// Provisional freshness window for archivist availability (inclusive), in blocks.
