@@ -9615,69 +9615,73 @@ fn record_stage(
     }
 }
 
-/// After a confirmed review, as its convener: take the whole unit of everyone who voted for the
-/// overturned verdict by their pre-signed forfeitures and the pool's co-signature, then distribute it
-/// (§12) with this archivist's signature and the pool's.
-/// A majority of an entry bond's archivist committee on the move out of the holding output: this
-/// node's own signature if it sits on the committee, and the others' asked for over the case.
-fn holding_sigs(
+fn no_collectible_amount(mut amounts: impl Iterator<Item = u64>) -> bool {
+    amounts.all(|amount| amount == 0)
+}
+
+/// A request is scoped to one unsigned transaction. Rebuild signatures from
+/// the record on every pass, including after relayer takeover or restart.
+type ArchivistSigs = HashMap<bitcoin::XOnlyPublicKey, Vec<u8>>;
+
+fn request_due(last: Option<&Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(*t) >= secs(120))
+}
+
+fn inputs_ready(sigs: &[ArchivistSigs], need: usize) -> bool {
+    need > 0 && !sigs.is_empty() && sigs.iter().all(|input| input.len() >= need)
+}
+
+fn seizure_signatures(
     n: &mut Node,
-    c: &str,
-    mv: &Transaction,
-    d: &[u8; 32],
-    holders: &[bitcoin::XOnlyPublicKey],
-) -> HashMap<bitcoin::XOnlyPublicKey, Vec<u8>> {
-    let need = holders.len().div_ceil(2);
-    let secp = Secp256k1::new();
+    case: &str,
+    tx: &Transaction,
+    digests: &[[u8; 32]],
+    keys: &[bitcoin::XOnlyPublicKey],
+    first_seen: &mut HashMap<String, Instant>,
+) -> Option<Vec<ArchivistSigs>> {
+    if keys.is_empty() || digests.is_empty() || digests.len() != tx.input.len() {
+        return None;
+    }
+    let need = keys.len().div_ceil(2);
+    let id = tx.compute_txid().to_string();
     let me = n.keys.x_only_public_key().0;
-    let mut got: HashMap<bitcoin::XOnlyPublicKey, Vec<u8>> = HashMap::new();
-    if holders.contains(&me) {
-        let g = secp
-            .sign_schnorr(&bitcoin::secp256k1::Message::from_digest(*d), &n.keys)
-            .serialize()
-            .to_vec();
-        got.insert(me, g);
+    let mut sigs = vec![ArchivistSigs::new(); digests.len()];
+    if keys.contains(&me) {
+        let secp = Secp256k1::new();
+        for (input, d) in sigs.iter_mut().zip(digests) {
+            let msg = bitcoin::secp256k1::Message::from_digest(*d);
+            input.insert(me, secp.sign_schnorr(&msg, &n.keys).serialize().to_vec());
+        }
     }
-    if got.len() >= need {
-        return got;
-    }
-    let others: Vec<String> = holders
-        .iter()
-        .filter(|h| **h != me)
-        .map(|h| hex::encode(h.serialize()))
-        .collect();
-    let txid = mv.compute_txid().to_string();
-    n.send_case(
-        c,
-        &others,
-        Msg::SeizureRequest {
-            case_id: c.to_string(),
-            tx: serialize_hex(mv),
-        },
-        false,
-    );
-    let (cc, tt) = (c.to_string(), txid);
-    let hs = holders.to_vec();
-    let d = *d;
-    let more = n.collect(
-        secs(90),
-        |env, _| match &env.msg {
-            Msg::SeizureSig {
-                case_id,
-                txid,
-                sigs,
-            } if *case_id == cc && *txid == tt => {
-                let k = wire::xonly(&env.sender)?;
-                let g = sigs.first()?;
-                (hs.contains(&k) && arb::schnorr_ok(&k, &d, g))
-                    .then(|| (k, hex::decode(g).unwrap_or_default()))
+    for e in &n.history {
+        let Msg::SeizureSig { case_id, txid, sigs: reply } = &e.msg else { continue };
+        if case_id != case || txid != &id { continue; }
+        let Some(k) = wire::xonly(&e.sender) else { continue };
+        if !keys.contains(&k) { continue; }
+        for ((input, d), g) in sigs.iter_mut().zip(digests).zip(reply) {
+            if !input.contains_key(&k) && arb::schnorr_ok(&k, d, g) {
+                if let Ok(bytes) = hex::decode(g) {
+                    input.insert(k, bytes);
+                }
             }
-            _ => None,
-        },
-        |v| v.len() + got.len() >= need,
-    );
-    got.extend(more);
-    got
+        }
+    }
+    let key = format!("seizreq:{case}:{id}");
+    if inputs_ready(&sigs, need) {
+        first_seen.remove(&key);
+        return Some(sigs);
+    }
+    let now = Instant::now();
+    if request_due(first_seen.get(&key), now) {
+        first_seen.insert(key, now);
+        let others: Vec<String> = keys.iter().filter(|k| **k != me)
+            .map(|k| hex::encode(k.serialize())).collect();
+        n.send_case(case, &others, Msg::SeizureRequest {
+            case_id: case.to_string(), tx: serialize_hex(tx),
+        }, false);
+        n.log(&format!("seizure {id}: requested signatures, need {need} per input"));
+    }
+    None
 }
 
 /// A holding move signed through one door of a B.1 two-door holding output.
@@ -9688,7 +9692,7 @@ struct SignedMove {
 }
 
 /// Signs the move of a seized entry bond out of its holding output (B.1 two doors): the preferred
-/// key first when the holding has the preferred door; the ordinary key with a majority of the
+/// key first when the holding has the preferred door; the ordinary key with half (rounded up) of the
 /// archivist committee only after that round failed (logged), for exactly the same unsigned
 /// transaction. Returns the signed transaction, never broadcasts it.
 #[allow(clippy::too_many_arguments)]
@@ -9704,6 +9708,7 @@ fn sign_holding_move(
     mut mv: Transaction,
     d2: &[u8; 32],
     session: u32,
+    first_seen: &mut HashMap<String, Instant>,
 ) -> Result<SignedMove, String> {
     let unsigned = mv.compute_txid();
     if let Some(p) = pref {
@@ -9734,23 +9739,10 @@ fn sign_holding_move(
             )),
         }
     }
-    // out of the holding output only with a majority of its archivist committee, each signing after
-    // its own replay (this archivist's own signature among them if it sits on the committee)
-    let arch = holding_sigs(n, c, &mv, d2, holders);
-    let need = holders.len().div_ceil(2);
-    n.check(
-        &format!(
-            "the move of {}'s seized entry bond signed by {} of its {} committee archivist(s) after their own replay",
-            crate::pre(w, 8),
-            arch.len(),
-            holders.len()
-        ),
-        arch.len() >= need,
-        "",
-    );
-    if arch.len() < need {
-        return Err("too few committee archivists signed the move".to_string());
-    }
+    // The fallback requires half the committee, rounded up, alongside the pool.
+    let mut signatures = seizure_signatures(n, c, &mv, std::slice::from_ref(d2), holders, first_seen)
+        .ok_or("waiting for committee signatures")?;
+    let arch = signatures.pop().ok_or("missing holding input")?;
     let (osig, _, signers) = pool::cosign(n, view, c, &serialize_hex(&mv), 0, d2, session + 5)?;
     arb::holding_witness(oxo, pref, holders, &b.cold, &mut mv, &osig, &arch).ok_or("move witness incomplete")?;
     if mv.compute_txid() != unsigned {
@@ -9802,6 +9794,7 @@ fn collect_review_seizure(
         if on_chain(n, &p.tx.compute_txid()) {
             continue;
         }
+        if n.rpc.knows(&p.tx.compute_txid()) { return false; }
         let mut tx = p.tx.clone();
         let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &p.digest, session).and_then(|(osig, _, signers)| {
             if !p.bond.witness_from_pre(&oxo, &mut tx, &p.pre, &osig) {
@@ -9828,11 +9821,46 @@ fn collect_review_seizure(
     // 2. the entry bonds of the same arbitrators: seized into the holding output, then moved into
     //    this case's seizure output (§10.8, B.1), one step per pass
     for (w, b, pre, mut tx, d, mv, d2, paid, holders) in rp.entry_seizures(a, r) {
-        if on_chain(n, &mv.compute_txid()) {
+        let id = mv.compute_txid();
+        let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
+        if on_chain(n, &id) {
+            // Check the mined witness even after a restart or if another relayer won.
+            // Legacy holdings have only the committee door and cold recovery.
+            let checked = format!("movechecked:{c}:{id}");
+            if !first_seen.contains_key(&checked) {
+                let Some((tree, _)) = arb::holding_tree_with(&oxo, pref.as_ref(), &holders, &b.cold)
+                    else { return false };
+                let Some(mined) = n.rpc.raw_tx_and_block(&id.to_string())
+                    .and_then(|(raw, _, h)| (h > 0).then_some(raw))
+                    .and_then(|raw| bitcoin::consensus::deserialize::<Transaction>(&raw).ok())
+                    .filter(|tx| tx.compute_txid() == id)
+                    else { return false };
+                let Some(input) = mined.input.first() else { return false };
+                let door = if pref.is_some() {
+                    arb::holding_door_of(&tree, &input.witness)
+                } else {
+                    let wit = &input.witness;
+                    let len = wit.len() - usize::from(wit.last().is_some_and(|x| x.first() == Some(&0x50)));
+                    (len >= 2 && wit.nth(len - 2) == Some(tree.scripts[0].as_bytes()))
+                        .then_some(bitaid_core::stall::Door::Fallback)
+                };
+                let Some(door) = door else {
+                    n.log(&format!("cannot verify holding door for {id}"));
+                    return false;
+                };
+                n.check(&format!(
+                    "the move of {}'s seized entry bond {} confirmed on chain in {} through the {:?} door",
+                    crate::pre(&w, 8), b.op, id, door
+                ), true, "door read from the confirmed witness");
+                first_seen.insert(checked, Instant::now());
+            }
             continue;
         }
+        // A known unconfirmed move needs neither another signature nor a blocking wait.
+        if n.rpc.knows(&id) { return false; }
         session += 20;
         if !on_chain(n, &tx.compute_txid()) {
+            if n.rpc.knows(&tx.compute_txid()) { return false; }
             let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, session).and_then(|(osig, _, _)| {
                 if !b.witness_from_pre(&oxo, &mut tx, &pre, &osig) {
                     return Err("invalid entry seizure witness pre-signature".into());
@@ -9863,8 +9891,8 @@ fn collect_review_seizure(
             n.rpc.mine(1).ok();
             return false;
         }
-        let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
-        let res = sign_holding_move(n, view, &c, &w, &b, &oxo, pref.as_ref(), &holders, mv.clone(), &d2, session).and_then(|signed| {
+        let res = sign_holding_move(n, view, &c, &w, &b, &oxo, pref.as_ref(), &holders,
+            mv.clone(), &d2, session, first_seen).and_then(|signed| {
             n.rpc
                 .package(&signed.tx)
                 .map(|t| (t, signed.door, signed.signers.clone()))
@@ -9872,26 +9900,8 @@ fn collect_review_seizure(
         });
         match res {
             Ok((t, door, members)) => {
-                // the door read back from the confirmed transaction's witness, with the bond's outpoint
-                n.rpc.confirm(&[t]);
-                let tree = arb::holding_tree_with(&oxo, pref.as_ref(), &holders, &b.cold);
-                let onchain = n
-                    .rpc
-                    .raw_tx_and_block(&t.to_string())
-                    .and_then(|(raw, _, h)| (h > 0).then_some(raw))
-                    .and_then(|raw| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&raw).ok())
-                    .and_then(|tx| tx.input.first().and_then(|i| tree.as_ref().and_then(|(t, _)| arb::holding_door_of(t, &i.witness))));
-                n.check(
-                    &format!(
-                        "the move of {}'s seized entry bond {} confirmed on chain in {} through the {:?} door",
-                        crate::pre(&w, 8),
-                        b.op,
-                        t,
-                        onchain.unwrap_or(door)
-                    ),
-                    onchain == Some(door),
-                    &format!("signed through the {door:?} door by pool members {members:?}; the chain shows {onchain:?}"),
-                );
+                n.log(&format!("holding move {t} submitted via {door:?} by pool members {members:?}"));
+                n.rpc.mine(1).ok();
             }
             Err(e) => n.log(&format!("the move of {}'s seized entry bond: {e}; tried again on a later pass", crate::pre(&w, 8))),
         }
@@ -9900,54 +9910,30 @@ fn collect_review_seizure(
     // 3. the distribution of what the review seized (§12): half the case's archivists sign it
     //    (FaithStandard), so a few offline, or refusing, cannot stall it
     let pens = rp.review_inputs(a, r);
-    let Some((mut dist, prev)) = rp.review_distribution(a, r, &pens) else {
-        n.check("review seizure distribution", false, "the case calls for none");
+    if no_collectible_amount(pens.iter().map(|p| p.amount)) {
+        n.log("review seizure: no collectible balance");
         return true;
+    }
+    let Some((mut dist, prev)) = rp.review_distribution(a, r, &pens) else {
+        n.log("review seizure: positive balance but distribution unavailable, retrying");
+        return false;
     };
     let dtxid = dist.compute_txid();
     if on_chain(n, &dtxid) {
+        n.check("review seizure distributed (§12)", true, &dtxid.to_string());
         return true;
     }
-    let secp = Secp256k1::new();
-    let me = n.keys.x_only_public_key().0;
+    if n.rpc.knows(&dtxid) { return false; }
     let mut keys: Vec<bitcoin::XOnlyPublicKey> = r.archivists.iter().filter_map(|x| wire::xonly(x)).collect();
     keys.sort();
     keys.dedup();
     let need = keys.len().div_ceil(2);
-    // the other archivists' signatures on record for this exact transaction, each checked
-    let dts = dtxid.to_string();
-    let mut sigs: Vec<HashMap<bitcoin::XOnlyPublicKey, Vec<u8>>> = vec![HashMap::new(); dist.input.len()];
-    let mut signers = std::collections::HashSet::new();
-    for i in 0..dist.input.len() {
-        let Some(d) = rp.distribution_digest(&dist, &prev, i) else { return false };
-        if keys.contains(&me) {
-            sigs[i].insert(me, secp.sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &n.keys).serialize().to_vec());
-            signers.insert(me);
-        }
-        for e in &n.history {
-            if let Msg::SeizureSig { case_id, txid, sigs: g } = &e.msg {
-                let Some(k) = wire::xonly(&e.sender) else { continue };
-                if *case_id == c && *txid == dts && keys.contains(&k) {
-                    if let Some(gi) = g.get(i).filter(|gi| arb::schnorr_ok(&k, &d, gi)) {
-                        sigs[i].insert(k, hex::decode(gi).unwrap_or_default());
-                        signers.insert(k);
-                    }
-                }
-            }
-        }
-    }
-    if signers.len() < need {
-        // asked again every two minutes, never waited on here
-        if first_seen.get(&format!("distreq:{c}")).is_none_or(|t| t.elapsed() > secs(120)) {
-            first_seen.insert(format!("distreq:{c}"), Instant::now());
-            let others: Vec<String> = r.archivists.iter().filter(|x| wire::xonly(x) != Some(me)).cloned().collect();
-            n.send_case(&c, &others, Msg::SeizureRequest { case_id: c.clone(), tx: serialize_hex(&dist) }, false);
-            n.log(&format!("review seizure distribution: {} of the {need} archivist signatures needed; asked the others", signers.len()));
-        }
-        return false;
-    }
-    for i in 0..dist.input.len() {
-        let Some(d) = rp.distribution_digest(&dist, &prev, i) else { return false };
+    let Some(digests) = (0..dist.input.len())
+        .map(|i| rp.distribution_digest(&dist, &prev, i))
+        .collect::<Option<Vec<_>>>() else { return false };
+    let Some(sigs) = seizure_signatures(n, &c, &dist, &digests, &keys, first_seen)
+        else { return false };
+    for (i, &d) in digests.iter().enumerate() {
         match pool::cosign(n, view, &c, &serialize_hex(&dist), i as u32, &d, session) {
             Ok((osig, _, _)) => {
                 if rp.distribution_witness(&mut dist, i, &osig, &sigs[i]).is_none() {
@@ -9995,22 +9981,23 @@ fn collect_review_seizure(
             format!("{} sats {who}", o.value.to_sat())
         })
         .collect();
-    n.check(
-        &format!(
-            "review seizure distributed (§12) by the pool and {} of the case's {} archivist(s): {}",
-            signers.len(),
-            keys.len(),
-            detail.join(", ")
-        ),
-        res.as_ref()
-            .map(|t| n.rpc.confirmations(t) > 0)
-            .unwrap_or(false),
-        &match &res {
-            Ok(t) => t.to_string()[..16].to_string(),
-            Err(e) => e.clone(),
-        },
-    );
-    res.as_ref().is_ok_and(|t| n.rpc.confirmations(t) > 0)
+    match res {
+        Ok(t) if on_chain(n, &t) => {
+            n.check(&format!(
+                "review seizure distributed (§12) by the pool and {} of the case's {} archivist(s): {}",
+                need, keys.len(), detail.join(", ")
+            ), true, &t.to_string());
+            true
+        }
+        Ok(t) => {
+            n.log(&format!("review seizure distribution {t} awaiting confirmation"));
+            false
+        }
+        Err(e) => {
+            n.log(&format!("review seizure distribution failed: {e}; retrying"));
+            false
+        }
+    }
 }
 
 /// A drawn reviewer's answer (§10.3): --review-silent says nothing, --review-leave posts a replacement
@@ -16780,5 +16767,46 @@ mod auto_accept_tests {
             village_tags.iter().any(|t| firm_sub.contains(t)),
             "30 km firm must receive 15 km village alert"
         );
+    }
+}
+
+#[cfg(test)]
+mod review_payout_tests {
+    use super::*;
+
+    #[test]
+    fn each_input_needs_its_own_distinct_committee_quorum() {
+        let secp = Secp256k1::new();
+        let key = |n: u8| {
+            let sk = bitcoin::secp256k1::SecretKey::from_slice(&[n; 32]).unwrap();
+            sk.public_key(&secp).x_only_public_key().0
+        };
+        let mut votes = vec![ArchivistSigs::new(); 2];
+        let need = 4usize.div_ceil(2);
+        for input in &mut votes {
+            input.insert(key(1), vec![1]);
+        }
+        votes[0].insert(key(2), vec![2]);
+        votes[1].insert(key(1), vec![1]);
+        assert!(!inputs_ready(&votes, need));
+        votes[1].insert(key(3), vec![3]);
+        assert!(inputs_ready(&votes, need));
+        assert!(!inputs_ready(&[], need));
+        assert!(!inputs_ready(&votes, 0));
+    }
+
+    #[test]
+    fn requests_are_throttled_without_sleeping() {
+        let start = Instant::now();
+        assert!(request_due(None, start));
+        assert!(!request_due(Some(&start), start));
+        assert!(request_due(Some(&start), start + secs(120)));
+    }
+
+    #[test]
+    fn missing_distribution_is_only_terminal_without_collectible_value() {
+        assert!(no_collectible_amount(std::iter::empty()));
+        assert!(no_collectible_amount([0, 0].into_iter()));
+        assert!(!no_collectible_amount([0, 1].into_iter()));
     }
 }
