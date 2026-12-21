@@ -3600,13 +3600,14 @@ fn pool_member(mut n: Node) -> i32 {
                                     later!();
                                 }
                             }
-                            match crate::relock::verify_relock_cosign(
+                            match crate::relock::verify_relock_cosign_with_preferred(
                                 &n.history,
                                 &n.rpc,
                                 &t,
                                 &okey,
                                 &exit_store.relocked,
                                 n.rpc.height() + fallback_blocks() / 2,
+                                m.view.preferred_hex().as_deref(),
                             ) {
                                 Ok((d, relocked_msg)) => {
                                     let old_op = t.input[0].previous_output;
@@ -9828,13 +9829,14 @@ fn collect_review_seizure(
     //    this case's seizure output (§10.8, B.1), one step per pass
     for (w, b, pre, mut tx, d, mv, d2, paid, holders) in rp.entry_seizures(a, r) {
         let id = mv.compute_txid();
-        let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
+        let bo = rp.bond_oracle(&b.op);
+        let pref = rp.entry_preferred(a, &w, &b.op, &bo);
         if on_chain(n, &id) {
             // Check the mined witness even after a restart or if another relayer won.
             // Legacy holdings have only the committee door and cold recovery.
             let checked = format!("movechecked:{c}:{id}");
             if !first_seen.contains_key(&checked) {
-                let Some((tree, _)) = arb::holding_tree_with(&oxo, pref.as_ref(), &holders, &b.cold)
+                let Some((tree, _)) = arb::holding_tree_with(&bo, pref.as_ref(), &holders, &b.cold)
                     else { return false };
                 let Some(mined) = n.rpc.raw_tx_and_block(&id.to_string())
                     .and_then(|(raw, _, h)| (h > 0).then_some(raw))
@@ -9868,7 +9870,7 @@ fn collect_review_seizure(
         if !on_chain(n, &tx.compute_txid()) {
             if n.rpc.knows(&tx.compute_txid()) { return false; }
             let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, session).and_then(|(osig, _, _)| {
-                if !b.witness_from_pre(&oxo, &mut tx, &pre, &osig) {
+                if !b.witness_from_pre(&bo, &mut tx, &pre, &osig) {
                     return Err("invalid entry seizure witness pre-signature".into());
                 }
                 n.rpc.package(&tx)
@@ -9897,7 +9899,7 @@ fn collect_review_seizure(
             n.rpc.mine(1).ok();
             return false;
         }
-        let res = sign_holding_move(n, view, &c, &w, &b, &oxo, pref.as_ref(), &holders,
+        let res = sign_holding_move(n, view, &c, &w, &b, &bo, pref.as_ref(), &holders,
             mv.clone(), &d2, session, first_seen).and_then(|signed| {
             n.rpc
                 .package(&signed.tx)

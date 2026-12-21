@@ -13,7 +13,8 @@ use bitaid_node::external_bond::{build_relock_tx, ExternalBondDescriptor};
 use bitaid_node::relock::{
     attach_oracle_sig_to_relock_psbt, build_relock_psbt, complete_relock_witness,
     extract_cold_sig_from_relock_psbt, finalize_relock_psbt, prepare_relock_request,
-    sign_forfeit_leaf_digest, verify_relock_cosign, RelockChain,
+    prepare_relock_request_with_preferred, sign_forfeit_leaf_digest, verify_relock_cosign,
+    verify_relock_cosign_with_preferred, RelockChain,
 };
 use bitaid_node::wire::{
     self, Act, Ballot, Class, Envelope, Fault, Msg, RelockBondDesc, Severity, Template,
@@ -1728,4 +1729,418 @@ fn t12_cold_wallet_psbt_relock_and_hot_hijacker_refused() {
     rt.mine(1);
     assert!(rt.rpc.tx_height(&pen_txid.to_string()).is_some());
     assert!(rt.rpc.received(&fx.seizure_spk) >= pens[0].amount);
+}
+
+#[test]
+fn t13_relocked_entry_bond_two_door_holding_preferred_fallback_and_legacy() {
+    let rt = RegtestNode::start("t13");
+    let (oracle1, oracle2, pref2, evil_pref, attest2) = (kp(121), kp(122), kp(123), kp(124), kp(125));
+    let (caller_kp, resp_kp, resp_sc, resp_cold) = (kp(126), kp(127), kp(128), kp(129));
+    let archs = [kp(131), kp(132), kp(133)];
+    let holders: Vec<String> = archs.iter().map(h32).collect();
+    let hx: Vec<XOnlyPublicKey> = archs.iter().map(xo).collect();
+    let reg = arb::registry_case();
+    let val = bitaid_node::sats(arb::ENTRY_BOND);
+    let tip = rt.rpc.height();
+
+    let mut history: Vec<Envelope> = archs
+        .iter()
+        .enumerate()
+        .map(|(i, ak)| {
+            env_at(
+                ak,
+                tip,
+                Msg::Announce {
+                    role: "archivist".into(),
+                    key: h32(ak),
+                    url: format!("http://127.0.0.1:748{}", i + 1),
+                },
+            )
+        })
+        .collect();
+
+    // Helper: register an entry bond under one-door `oracle1`, re-lock to `oracle2` with optional `new_pref`.
+    let register_and_relock = |hist: &mut Vec<Envelope>,
+                               arb_id: &Keypair,
+                               s0: &Keypair,
+                               s1: &Keypair,
+                               cold: &Keypair,
+                               new_pref: Option<&str>| {
+        let fb0 = rt.rpc.height() + 900;
+        let desc0 = ExternalBondDescriptor {
+            scoped_keys: vec![h32(s0)],
+            scoped_threshold: 1,
+            cold_key: h32(cold),
+            oracle_key: h32(&oracle1),
+            fallback_height: fb0,
+            sats: val,
+            scoped_secret_hex: None,
+            cold_origin: None,
+        };
+        let op0 = rt.rpc.fund(&desc0.script_pubkey().unwrap(), val).unwrap();
+        let h_reg = rt.mine(1);
+        let entry0 = Bond::single(op0, val, xo(s0), xo(cold), fb0, p2tr_spk(arb_id));
+        let (_, ed0) = entry0.entry_seizure(&xo(&oracle1), None, &hx).unwrap();
+        hist.push(env_at(
+            arb_id,
+            h_reg,
+            Msg::SeatOffer {
+                case_id: reg.clone(),
+                tier: 0,
+                bond: op0.to_string(),
+                bond_scoped: h32(s0),
+                bond_cold: h32(cold),
+                bond_fallback: fb0,
+                bond_scoped_keys: vec![],
+                bond_scoped_threshold: None,
+                bond_value: val,
+                payout_spk: p2tr_spk(arb_id).to_hex_string(),
+                twofa_sig: None,
+            },
+        ));
+        hist.push(env_at(
+            arb_id,
+            h_reg,
+            Msg::Forfeits {
+                case_id: reg.clone(),
+                tier: 0,
+                stake: op0.to_string(),
+                value: val,
+                sigs: vec![hex::encode(sign_forfeit_leaf_digest(s0, &ed0))],
+                holders: holders.clone(),
+                preferred: String::new(),
+            },
+        ));
+        let desc1 = ExternalBondDescriptor {
+            scoped_keys: vec![h32(s1)],
+            oracle_key: h32(&oracle2),
+            fallback_height: fb0 + 20_000,
+            ..desc0.clone()
+        };
+        let (rtx, _, req) = prepare_relock_request_with_preferred(
+            hist,
+            &rt.rpc,
+            &h32(arb_id),
+            op0,
+            &desc0,
+            val,
+            &desc1,
+            s1,
+            Some(cold),
+            None,
+            new_pref,
+        )
+        .unwrap();
+        (desc0, desc1, rtx, req)
+    };
+
+    // 1. Re-locked entry bond to two-door (oracle2, pref2) -> seized & moved through PREFERRED door.
+    let (arb1, a1_s0, a1_s1, a1_cold) = (kp(141), kp(142), kp(143), kp(144));
+    let (d1_0, d1_1, mut rtx1, req1) =
+        register_and_relock(&mut history, &arb1, &a1_s0, &a1_s1, &a1_cold, Some(&h32(&pref2)));
+    let h_req1 = rt.mine(1);
+
+    // Anti-spoofing: one-door verifier (expected_preferred = None) and mismatched preferred key both refuse.
+    let mut h_check1 = history.clone();
+    h_check1.push(env_at(&arb1, h_req1, req1.clone()));
+    let cosigned = HashMap::new();
+    assert!(
+        verify_relock_cosign(&h_check1, &rt.rpc, &rtx1, &h32(&oracle2), &cosigned, h_req1 + 100)
+            .is_err(),
+        "one-door verifier must reject non-empty preferred_key"
+    );
+    assert!(
+        verify_relock_cosign_with_preferred(
+            &h_check1,
+            &rt.rpc,
+            &rtx1,
+            &h32(&oracle2),
+            &cosigned,
+            h_req1 + 100,
+            Some(&h32(&evil_pref)),
+        )
+        .is_err(),
+        "mismatched preferred_key must be rejected"
+    );
+    // preferred_key == oracle_key must be rejected.
+    let bad_same_key = match req1.clone() {
+        Msg::RelockRequest {
+            case_id,
+            old_op,
+            new_op,
+            old_desc,
+            mut new_desc,
+            moved_forfeits,
+            entry_seizure,
+            holders,
+            cold_auth_sig,
+        } => {
+            new_desc.preferred_key = h32(&oracle2);
+            Msg::RelockRequest {
+                case_id,
+                old_op,
+                new_op,
+                old_desc,
+                new_desc,
+                moved_forfeits,
+                entry_seizure,
+                holders,
+                cold_auth_sig,
+            }
+        }
+        _ => unreachable!(),
+    };
+    let mut h_same = history.clone();
+    h_same.push(env_at(&arb1, h_req1, bad_same_key));
+    assert!(
+        verify_relock_cosign_with_preferred(
+            &h_same,
+            &rt.rpc,
+            &rtx1,
+            &h32(&oracle2),
+            &cosigned,
+            h_req1 + 100,
+            Some(&h32(&oracle2)),
+        )
+        .is_err(),
+        "preferred_key equal to oracle_key must be rejected"
+    );
+
+    history.push(env_at(&arb1, h_req1, req1.clone()));
+    let (d1, rl1) = verify_relock_cosign_with_preferred(
+        &history,
+        &rt.rpc,
+        &rtx1,
+        &h32(&oracle2),
+        &cosigned,
+        h_req1 + 100,
+        Some(&h32(&pref2)),
+    )
+    .expect("valid two-door relock accepted");
+    history.push(env_at(&oracle1, h_req1, rl1));
+    complete_relock_witness(&d1_0, &mut rtx1, &schnorr_sign(&a1_cold, &d1), &schnorr_sign(&oracle1, &d1)).unwrap();
+    rt.rpc.package(&rtx1).expect("broadcast relock 1");
+    rt.mine(1);
+    let op1 = OutPoint::new(rtx1.compute_txid(), 0);
+
+    // 2. Second re-locked entry bond to (oracle2, pref2) -> seized & moved through FALLBACK door.
+    let (arb2, a2_s0, a2_s1, a2_cold) = (kp(151), kp(152), kp(153), kp(154));
+    let (d2_0, d2_1, mut rtx2, req2) =
+        register_and_relock(&mut history, &arb2, &a2_s0, &a2_s1, &a2_cold, Some(&h32(&pref2)));
+    let h_req2 = rt.mine(1);
+    history.push(env_at(&arb2, h_req2, req2.clone()));
+    let (d2, rl2) = verify_relock_cosign_with_preferred(
+        &history,
+        &rt.rpc,
+        &rtx2,
+        &h32(&oracle2),
+        &cosigned,
+        h_req2 + 100,
+        Some(&h32(&pref2)),
+    )
+    .unwrap();
+    history.push(env_at(&oracle1, h_req2, rl2));
+    complete_relock_witness(&d2_0, &mut rtx2, &schnorr_sign(&a2_cold, &d2), &schnorr_sign(&oracle1, &d2)).unwrap();
+    rt.rpc.package(&rtx2).expect("broadcast relock 2");
+    rt.mine(1);
+    let op2 = OutPoint::new(rtx2.compute_txid(), 0);
+
+    // 3. Third re-locked entry bond WITHOUT preferred_key -> one-door holding still works.
+    let (arb3, a3_s0, a3_s1, a3_cold) = (kp(161), kp(162), kp(163), kp(164));
+    let (d3_0, d3_1, mut rtx3, req3) =
+        register_and_relock(&mut history, &arb3, &a3_s0, &a3_s1, &a3_cold, None);
+    let h_req3 = rt.mine(1);
+    history.push(env_at(&arb3, h_req3, req3.clone()));
+    let (d3, rl3) =
+        verify_relock_cosign(&history, &rt.rpc, &rtx3, &h32(&oracle2), &cosigned, h_req3 + 100)
+            .unwrap();
+    history.push(env_at(&oracle1, h_req3, rl3));
+    complete_relock_witness(&d3_0, &mut rtx3, &schnorr_sign(&a3_cold, &d3), &schnorr_sign(&oracle1, &d3)).unwrap();
+    rt.rpc.package(&rtx3).expect("broadcast relock 3 (no preferred_key)");
+    rt.mine(1);
+    let op3 = OutPoint::new(rtx3.compute_txid(), 0);
+
+    // 4. Fourth entry bond attempting a rogue preferred_key under oracle2 is rejected by Replay::build.
+    let (arb4, a4_s0, a4_s1, a4_cold) = (kp(171), kp(172), kp(173), kp(174));
+    let (_d4_0, _d4_1, _rtx4, req4) =
+        register_and_relock(&mut history, &arb4, &a4_s0, &a4_s1, &a4_cold, Some(&h32(&evil_pref)));
+    let h_req4 = rt.mine(1);
+    history.push(env_at(&arb4, h_req4, req4));
+
+    // Build a case Alerted + Rostered under the two-door pool (oracle2, pref2) and verify Replay::build.
+    let mut fx_case = setup_closed_responder_case(
+        &rt,
+        0xD3,
+        &caller_kp,
+        &resp_kp,
+        &resp_sc,
+        &resp_cold,
+        &oracle2,
+        &attest2,
+        &archs[0],
+        None,
+        false,
+        true,
+    );
+    fx_case.alerted.preferred_key = h32(&pref2);
+    let mut full_hist = history.clone();
+    full_hist.extend(fx_case.history.clone());
+    let rp = Replay::build(&full_hist, &fx_case.alerted, &fx_case.rostered, &rt.rpc)
+        .expect("replay succeeds with re-locked entry bonds");
+
+    assert_eq!(rp.bond_oracle(&op1), xo(&oracle2));
+    assert_eq!(
+        rp.entry_preferred(&fx_case.alerted, &h32(&arb1), &op1, &xo(&oracle2)),
+        Some(xo(&pref2))
+    );
+    assert_eq!(rp.entries[&h32(&arb1)].0.op, op1);
+
+    assert_eq!(rp.bond_oracle(&op2), xo(&oracle2));
+    assert_eq!(
+        rp.entry_preferred(&fx_case.alerted, &h32(&arb2), &op2, &xo(&oracle2)),
+        Some(xo(&pref2))
+    );
+    assert_eq!(rp.entries[&h32(&arb2)].0.op, op2);
+
+    assert_eq!(rp.bond_oracle(&op3), xo(&oracle2));
+    assert_eq!(
+        rp.entry_preferred(&fx_case.alerted, &h32(&arb3), &op3, &xo(&oracle2)),
+        None
+    );
+    assert_eq!(rp.entries[&h32(&arb3)].0.op, op3);
+
+    assert_eq!(
+        rp.entry_preferred(&fx_case.alerted, &h32(&arb4), &OutPoint::new(_rtx4.compute_txid(), 0), &xo(&oracle2)),
+        None,
+        "rogue preferred_key under case oracle must be ignored by replay"
+    );
+
+    // Spend 1: seize op1 -> two-door holding -> move via PREFERRED door on regtest.
+    let es_sig1 = match req1 {
+        Msg::RelockRequest { entry_seizure: Some(s), .. } => s,
+        _ => unreachable!(),
+    };
+    let entry1 = Bond::single(op1, val, xo(&a1_s1), xo(&a1_cold), d1_1.fallback_height, p2tr_spk(&arb1));
+    let (mut es_tx1, es_d1) = entry1.entry_seizure(&xo(&oracle2), Some(&xo(&pref2)), &hx).unwrap();
+    entry1.witness(&xo(&oracle2), &mut es_tx1, &hex::decode(&es_sig1).unwrap(), &schnorr_sign(&oracle2, &es_d1));
+    rt.rpc.package(&es_tx1).expect("broadcast two-door entry seizure 1");
+    rt.mine(1);
+
+    let seize1_spk = p2tr_spk(&kp(181));
+    let (mut mv1, _mv1_fb_d) =
+        arb::holding_move(&xo(&oracle2), Some(&xo(&pref2)), &hx, &xo(&a1_cold), &es_tx1, val, &seize1_spk, None)
+            .unwrap();
+    let mv1_pd =
+        arb::holding_preferred_digest(&xo(&oracle2), &xo(&pref2), &hx, &xo(&a1_cold), &mv1, val)
+            .unwrap();
+    // Ordinary key alone must fail on preferred door leaf.
+    let mut mv1_bad = mv1.clone();
+    arb::holding_preferred_witness(
+        &xo(&oracle2),
+        &xo(&pref2),
+        &hx,
+        &xo(&a1_cold),
+        &mut mv1_bad,
+        &schnorr_sign(&oracle2, &mv1_pd),
+    )
+    .unwrap();
+    assert!(rt.rpc.package(&mv1_bad).is_err(), "ordinary key alone refused on preferred door");
+
+    arb::holding_preferred_witness(
+        &xo(&oracle2),
+        &xo(&pref2),
+        &hx,
+        &xo(&a1_cold),
+        &mut mv1,
+        &schnorr_sign(&pref2, &mv1_pd),
+    )
+    .unwrap();
+    let (tree1, _) = arb::holding_tree_with(&xo(&oracle2), Some(&xo(&pref2)), &hx, &xo(&a1_cold)).unwrap();
+    assert_eq!(
+        arb::holding_door_of(&tree1, &mv1.input[0].witness),
+        Some(bitaid_core::stall::Door::Preferred)
+    );
+    let mv1_id = rt.rpc.package(&mv1).expect("move via preferred door on regtest");
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&mv1_id.to_string()).is_some());
+    assert!(rt.rpc.received(&seize1_spk) >= val);
+
+    // Spend 2: seize op2 -> two-door holding -> move via FALLBACK door (oracle2 + 2 of 3 archivists).
+    let es_sig2 = match req2 {
+        Msg::RelockRequest { entry_seizure: Some(s), .. } => s,
+        _ => unreachable!(),
+    };
+    let entry2 = Bond::single(op2, val, xo(&a2_s1), xo(&a2_cold), d2_1.fallback_height, p2tr_spk(&arb2));
+    let (mut es_tx2, es_d2) = entry2.entry_seizure(&xo(&oracle2), Some(&xo(&pref2)), &hx).unwrap();
+    entry2.witness(&xo(&oracle2), &mut es_tx2, &hex::decode(&es_sig2).unwrap(), &schnorr_sign(&oracle2, &es_d2));
+    rt.rpc.package(&es_tx2).expect("broadcast two-door entry seizure 2");
+    rt.mine(1);
+
+    let seize2_spk = p2tr_spk(&kp(182));
+    let (mut mv2, mv2_d) =
+        arb::holding_move(&xo(&oracle2), Some(&xo(&pref2)), &hx, &xo(&a2_cold), &es_tx2, val, &seize2_spk, None)
+            .unwrap();
+    let os2 = schnorr_sign(&oracle2, &mv2_d);
+    let mut mv2_short = mv2.clone();
+    let one_arch = HashMap::from([(xo(&archs[0]), schnorr_sign(&archs[0], &mv2_d).to_vec())]);
+    assert!(
+        arb::holding_witness(&xo(&oracle2), Some(&xo(&pref2)), &hx, &xo(&a2_cold), &mut mv2_short, &os2, &one_arch).is_none(),
+        "oracle + 1 of 3 archivists must be refused by holding_witness"
+    );
+    // Also prove on regtest consensus that a raw 1-of-3 fallback witness stack is rejected.
+    let (tree2, pol2) = arb::holding_tree_with(&xo(&oracle2), Some(&xo(&pref2)), &hx, &xo(&a2_cold)).unwrap();
+    let mut stack = vec![os2.to_vec()];
+    for pk in pol2.devices.iter().rev() {
+        let sig = if *pk == xo(&archs[0]) {
+            schnorr_sign(&archs[0], &mv2_d).to_vec()
+        } else {
+            vec![]
+        };
+        stack.push(sig);
+    }
+    stack.push(tree2.scripts[0].to_bytes());
+    stack.push(tree2.control(0).serialize());
+    mv2_short.input[0].witness = Witness::from_slice(&stack);
+    assert!(rt.rpc.package(&mv2_short).is_err(), "oracle + 1 of 3 archivists must be refused on regtest");
+
+    let two_arch = HashMap::from([
+        (xo(&archs[0]), schnorr_sign(&archs[0], &mv2_d).to_vec()),
+        (xo(&archs[1]), schnorr_sign(&archs[1], &mv2_d).to_vec()),
+    ]);
+    arb::holding_witness(&xo(&oracle2), Some(&xo(&pref2)), &hx, &xo(&a2_cold), &mut mv2, &os2, &two_arch).unwrap();
+    assert_eq!(
+        arb::holding_door_of(&tree2, &mv2.input[0].witness),
+        Some(bitaid_core::stall::Door::Fallback)
+    );
+    let mv2_id = rt.rpc.package(&mv2).expect("move via fallback door on regtest");
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&mv2_id.to_string()).is_some());
+    assert!(rt.rpc.received(&seize2_spk) >= val);
+
+    // Spend 3: seize op3 -> one-door holding (no preferred_key) -> move via oracle2 + 2 of 3 archivists.
+    let es_sig3 = match req3 {
+        Msg::RelockRequest { entry_seizure: Some(s), .. } => s,
+        _ => unreachable!(),
+    };
+    let entry3 = Bond::single(op3, val, xo(&a3_s1), xo(&a3_cold), d3_1.fallback_height, p2tr_spk(&arb3));
+    let (mut es_tx3, es_d3) = entry3.entry_seizure(&xo(&oracle2), None, &hx).unwrap();
+    entry3.witness(&xo(&oracle2), &mut es_tx3, &hex::decode(&es_sig3).unwrap(), &schnorr_sign(&oracle2, &es_d3));
+    rt.rpc.package(&es_tx3).expect("broadcast one-door entry seizure 3");
+    rt.mine(1);
+
+    let seize3_spk = p2tr_spk(&kp(183));
+    let (mut mv3, mv3_d) =
+        arb::holding_move(&xo(&oracle2), None, &hx, &xo(&a3_cold), &es_tx3, val, &seize3_spk, None)
+            .unwrap();
+    let arch3_sigs = HashMap::from([
+        (xo(&archs[0]), schnorr_sign(&archs[0], &mv3_d).to_vec()),
+        (xo(&archs[1]), schnorr_sign(&archs[1], &mv3_d).to_vec()),
+    ]);
+    arb::holding_witness(&xo(&oracle2), None, &hx, &xo(&a3_cold), &mut mv3, &schnorr_sign(&oracle2, &mv3_d), &arch3_sigs).unwrap();
+    let (plain3, _) = arb::holding_tree(&xo(&oracle2), &hx, &xo(&a3_cold)).unwrap();
+    assert_eq!(arb::holding_door_of(&plain3, &mv3.input[0].witness), None);
+    let mv3_id = rt.rpc.package(&mv3).expect("move one-door holding on regtest");
+    rt.mine(1);
+    assert!(rt.rpc.tx_height(&mv3_id.to_string()).is_some());
+    assert!(rt.rpc.received(&seize3_spk) >= val);
 }

@@ -429,6 +429,8 @@ pub struct RelockBondDesc {
     pub scoped_threshold: usize,
     pub cold_key: Hex32,
     pub oracle_key: Hex32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preferred_key: Hex32,
     pub fallback_height: u32,
 }
 
