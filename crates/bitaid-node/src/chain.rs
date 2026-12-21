@@ -1000,47 +1000,52 @@ impl Rpc {
         Txid::from_str(txid.as_str().unwrap_or("")).map_err(|e| e.to_string())
     }
 
-    /// `pay_many`, labelled in this node's own wallet with `tag` (the wallet keeps it across restarts),
-    /// so a payment can be found again instead of made twice (`find_tagged`).
-    pub fn pay_many_tagged(&self, to: &[(ScriptBuf, u64)], tag: &str) -> Result<Txid, String> {
+    /// A payment to `to` built and signed by this wallet but not yet broadcast: its raw hex and its
+    /// txid, so a caller can record its intent (with the txid) before any money moves and send the
+    /// same transaction again after a restart, never a second one.
+    pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)]) -> Result<(String, Txid), String> {
         let net = self.network();
-        let mut m = serde_json::Map::new();
+        let mut outs = serde_json::Map::new();
         for (spk, sats) in to {
             let a = Address::from_script(spk, net).map_err(|e| e.to_string())?;
-            let prev = m.get(&a.to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            m.insert(a.to_string(), json!(prev + *sats as f64 / 1e8));
+            let prev = outs.get(&a.to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            outs.insert(a.to_string(), json!(((prev * 1e8).round() as u64 + *sats) as f64 / 1e8));
         }
-        let params = match self.wallet_fee_rate() {
-            Some(r) => json!(["", m, null, tag, null, true, null, "unset", r]),
-            None => json!(["", m, null, tag]),
+        let raw = self.call("createrawtransaction", json!([[], outs]))?;
+        let mut opts = match self.wallet_fee_rate() {
+            Some(r) => json!({"fee_rate": r}),
+            None => json!({}),
         };
-        let txid = self.wcall("sendmany", params)?;
-        self.note_sent(txid.as_str());
-        Txid::from_str(txid.as_str().unwrap_or("")).map_err(|e| e.to_string())
+        // its inputs reserved, so nothing else this wallet sends can spend them meanwhile
+        opts["lockUnspents"] = json!(true);
+        let funded = self.wcall("fundrawtransaction", json!([raw, opts]))?;
+        let signed = self.wcall("signrawtransactionwithwallet", json!([funded["hex"]]))?;
+        let hex = signed["hex"].as_str().ok_or("unsigned")?.to_string();
+        let tx: Transaction = bitcoin::consensus::deserialize(&hex::decode(&hex).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        Ok((hex, tx.compute_txid()))
     }
 
-    /// A payment this wallet made under `tag` (`pay_many_tagged`), not abandoned or conflicted:
-    /// `Ok(Some(txid))` found, `Ok(None)` proven absent (the whole wallet history read), `Err` unknown
-    /// (a wallet error or a malformed answer: never read as absent, so never a reason to pay again).
-    pub fn find_tagged(&self, tag: &str) -> Result<Option<String>, String> {
-        const PAGE: usize = 1000;
-        let mut skip = 0usize;
-        loop {
-            let v = self.wcall("listtransactions", json!(["*", PAGE, skip, true]))?;
-            let page = v.as_array().ok_or("malformed listtransactions answer")?;
-            for x in page {
-                if x["category"] == "send"
-                    && x["comment"] == tag
-                    && x["abandoned"] != true
-                    && x["confirmations"].as_i64().ok_or("malformed listtransactions entry")? >= 0
-                {
-                    return Ok(Some(x["txid"].as_str().ok_or("malformed listtransactions entry")?.to_string()));
-                }
-            }
-            if page.len() < PAGE {
-                return Ok(None);
-            }
-            skip += PAGE;
+    /// Broadcasts a prepared payment; one already in the mempool or a block counts as sent.
+    pub fn broadcast_hex(&self, hex: &str) -> Result<Txid, String> {
+        let tx: Transaction = bitcoin::consensus::deserialize(&hex::decode(hex).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let txid = tx.compute_txid();
+        match self.call("sendrawtransaction", json!([hex])) {
+            Ok(_) => {}
+            Err(e) if e.contains("already") || e.contains("txn-already-known") => {}
+            Err(e) => return Err(e),
+        }
+        self.note_sent(Some(&txid.to_string()));
+        Ok(txid)
+    }
+
+    /// What this wallet knows of `txid`: `Ok(Some(true))` sent and not conflicted, `Ok(Some(false))`
+    /// conflicted (its inputs spent by another transaction), `Ok(None)` unknown to the wallet,
+    /// `Err` the wallet did not answer (never read as unknown).
+    pub fn payment_state(&self, txid: &str) -> Result<Option<bool>, String> {
+        match self.wcall("gettransaction", json!([txid])) {
+            Ok(v) => Ok(Some(v["confirmations"].as_i64().ok_or("malformed gettransaction answer")? >= 0)),
+            Err(e) if e.contains("Invalid or non-wallet transaction id") => Ok(None),
+            Err(e) => Err(e),
         }
     }
 

@@ -8669,8 +8669,17 @@ fn convene_review(
         return false;
     };
     if rp.final_ruling().is_none() {
-        // never arbitrated: nothing for a review panel to check in the prototype
-        return true;
+        // no final ruling on record (yet, or for now): looked at again later, never settled on it -
+        // settling here once stopped a review midway for good when a pass momentarily saw none
+        if first_seen.get(&format!("noruling:{c}")).is_none_or(|t| t.elapsed() > secs(60)) {
+            first_seen.insert(format!("noruling:{c}"), Instant::now());
+            n.log(&format!(
+                "case {}: no final ruling in this pass ({} tiers on record); looking again later",
+                crate::pre(&c, 8),
+                rp.tiers.len()
+            ));
+        }
+        return false;
     }
     let Some(dr) = rp.review_draw(a, &n.rpc) else {
         return false;
@@ -8953,26 +8962,61 @@ fn review_stage_label(tier: u32) -> String {
 
 /// The flagger's durable record of review payments: tag -> {roster, amounts, txid}. Kept next to the
 /// link keys (test chains), written whole through a temporary file and a rename.
-fn review_payments_path(me: &str) -> String {
+fn payments_path(name: &str, me: &str) -> String {
     let dir = crate::config::var("BITAID_LINK_DIR")
         .unwrap_or_else(|_| format!("{}/.bitaid", crate::config::var("HOME").unwrap_or(".".into())));
-    format!("{dir}/review_payments_{}.json", crate::pre(me, 8))
+    format!("{dir}/{name}_{}.json", crate::pre(me, 8))
 }
 
-fn review_payments(me: &str) -> serde_json::Map<String, serde_json::Value> {
-    std::fs::read_to_string(review_payments_path(me))
+fn payments_book(name: &str, me: &str) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(payments_path(name, me))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
 
-fn save_review_payments(me: &str, book: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let path = review_payments_path(me);
+fn save_payments_book(name: &str, me: &str, book: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let path = payments_path(name, me);
     if let Some(d) = std::path::Path::new(&path).parent() {
         let _ = std::fs::create_dir_all(d);
     }
     let tmp = format!("{path}.tmp");
     std::fs::write(&tmp, serde_json::to_vec(book).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+}
+
+/// Pays `to` at most once under `tag` (Astra's review). The signed transaction and its txid are
+/// written to a durable intent, bound to `bind` (a roster, a bill), before it is broadcast; a later
+/// call asks the wallet about that one transaction (no wallet-wide scan): known and not conflicted,
+/// it is the payment (sent again if needed, same bytes); unknown, it was never broadcast and is sent
+/// now; conflicted, a new one replaces it. A wallet that does not answer pays nothing. Returns the
+/// txid and whether it had been paid before.
+fn pay_once(n: &mut Node, book_name: &str, tag: &str, bind: serde_json::Value, to: &[(bitcoin::ScriptBuf, u64)]) -> Result<(String, bool), String> {
+    let me = n.me();
+    let mut book = payments_book(book_name, &me);
+    if let Some(p) = book.get(tag).cloned() {
+        if p["bind"] != bind {
+            return Err("this payment is bound to another roster or bill".into());
+        }
+        let (txid, hex) = (p["txid"].as_str().unwrap_or("").to_string(), p["hex"].as_str().unwrap_or("").to_string());
+        match n.rpc.payment_state(&txid)? {
+            Some(true) => {
+                let _ = n.rpc.broadcast_hex(&hex);
+                return Ok((txid, true));
+            }
+            None => {
+                n.rpc.broadcast_hex(&hex)?;
+                return Ok((txid, false));
+            }
+            Some(false) => {}
+        }
+    }
+    let (hex, txid) = n.rpc.prepare_payment(to)?;
+    book.insert(tag.to_string(), serde_json::json!({ "bind": bind, "txid": txid.to_string(), "hex": hex }));
+    if !save_payments_book(book_name, &me, &book) {
+        return Err("could not record the payment intent".into());
+    }
+    n.rpc.broadcast_hex(&hex)?;
+    Ok((txid.to_string(), false))
 }
 
 /// What the relayer does after a step of a review panel (its retry policy; replay decides the rest).
@@ -9181,7 +9225,9 @@ fn review_stage(
     }
     // test fixture (regtest only): a relayer that freshly seats the preliminary panel stops right
     // after, so another archivist must resume acceptance, replacements and payment from the record
-    if flag("--stop-after-seating") && n.rpc.is_regtest() && st == 0 && !resuming {
+    // (only the first relayer to do so: a marker file next to the link keys records it)
+    let mark = format!("{}/crash-relayer-{}", crate::config::var("BITAID_LINK_DIR").unwrap_or(".".into()), crate::pre(&c, 8));
+    if flag("--stop-after-seating") && n.rpc.is_regtest() && st == 0 && !resuming && std::fs::OpenOptions::new().write(true).create_new(true).open(&mark).is_ok() {
         n.log(&format!("review {lbl}: seated; stopping here (test: relayer failover)"));
         std::process::exit(0);
     }
@@ -10390,23 +10436,16 @@ fn arbitrator(mut n: Node) -> i32 {
                 let Some(rp) = arb::Replay::build_core(&n.history, a, r, &n.rpc) else { continue };
                 for b in rp.noshow_bills.iter().filter(|b| b.debtor == me1 && !b.paid) {
                     let tag = format!("bitaid-noshow:{cid}:{}:{}", b.tier, b.payee);
-                    let txid = match n.rpc.find_tagged(&tag) {
-                        Ok(Some(t)) => t,
-                        Ok(None) => {
-                            let Some(payout) = registry_payout(&n.history, &b.payee) else { continue };
-                            match n.rpc.pay_many_tagged(&[(payout, b.amount)], &tag) {
-                                Ok(t) => {
-                                    n.rpc.mine(1).ok();
-                                    t.to_string()
-                                }
-                                Err(e) => {
-                                    n.log(&format!("no-show bill of {} sats to {}: payment failed ({e})", b.amount, crate::pre(&b.payee, 8)));
-                                    continue;
-                                }
+                    let Some(payout) = registry_payout(&n.history, &b.payee) else { continue };
+                    let txid = match pay_once(&mut n, "noshow_payments", &tag, serde_json::json!([b.payee, b.amount]), &[(payout, b.amount)]) {
+                        Ok((t, fresh_send)) => {
+                            if !fresh_send {
+                                n.rpc.mine(1).ok();
                             }
+                            t
                         }
                         Err(e) => {
-                            n.log(&format!("no-show bill: cannot tell whether it was paid ({e}); not paying until the wallet answers"));
+                            n.log(&format!("no-show bill of {} sats to {}: not paid now ({e})", b.amount, crate::pre(&b.payee, 8)));
                             continue;
                         }
                     };
@@ -11601,55 +11640,20 @@ fn arbitrator(mut n: Node) -> i32 {
                         false,
                     );
                 };
-                // the durable intent: written before any spend, bound to this roster and these amounts
-                let mut book = review_payments(&me);
-                let prior = book.get(&tag).cloned();
-                if let Some(p) = &prior {
-                    if p["roster"] != serde_json::json!(want) {
-                        n.log(&format!("review {lbl}: refused a request for a different roster; this stage's payment is bound to another"));
-                        continue;
-                    }
-                    if let Some(txid) = p["txid"].as_str() {
-                        n.check(&format!("review {lbl} of the flagged case already paid; receipt sent again, nothing paid twice"), true, &crate::pre(txid, 16));
-                        receipt(&mut n, txid);
-                        continue;
-                    }
-                }
-                // no receipt on record (never tried, or a send whose outcome was not known): the
-                // wallet's label decides, and only a proven absence allows a payment
-                match n.rpc.find_tagged(&tag) {
-                    Ok(Some(txid)) => {
-                        book.insert(tag.clone(), serde_json::json!({ "roster": want, "txid": txid }));
-                        save_review_payments(&me, &book);
-                        n.check(&format!("review {lbl} of the flagged case already paid (found in the wallet); receipt sent again, nothing paid twice"), true, &crate::pre(&txid, 16));
+                // at most once: a durable intent bound to this roster holds the signed transaction
+                // before it is broadcast (pay_once)
+                match pay_once(&mut n, "review_payments", &tag, serde_json::json!(want), &pay) {
+                    Ok((txid, true)) => {
+                        n.check(&format!("review {lbl} of the flagged case already paid; receipt sent again, nothing paid twice"), true, &crate::pre(&txid, 16));
                         receipt(&mut n, &txid);
-                        continue;
                     }
-                    Err(e) => {
-                        n.log(&format!("review {lbl}: cannot tell whether this stage was paid ({e}); not paying until the wallet answers"));
-                        continue;
+                    Ok((txid, false)) => {
+                        n.rpc.mine(1).ok();
+                        receipt(&mut n, &txid);
+                        n.check(&format!("review {lbl} of the flagged case: paid {} seats {fee} sats each", seats.len()), true, &crate::pre(&txid, 16));
                     }
-                    Ok(None) => {}
+                    Err(e) => n.log(&format!("review {lbl}: not paying now ({e})")),
                 }
-                book.insert(tag.clone(), serde_json::json!({ "roster": want, "amounts": pay.iter().map(|(p, v)| (p.to_hex_string(), *v)).collect::<Vec<_>>(), "txid": null }));
-                if !save_review_payments(&me, &book) {
-                    n.log(&format!("review {lbl}: could not record the payment intent; not paying"));
-                    continue;
-                }
-                let res = n.rpc.pay_many_tagged(&pay, &tag);
-                if let Ok(txid) = &res {
-                    book.insert(tag.clone(), serde_json::json!({ "roster": want, "txid": txid.to_string() }));
-                    save_review_payments(&me, &book);
-                    n.rpc.mine(1).ok();
-                    receipt(&mut n, &txid.to_string());
-                }
-                // a failed send stays an intent with no receipt: the next request reconciles it
-                // through the wallet's label before anything is paid
-                n.check(
-                    &format!("review {lbl} of the flagged case: paid {} seats {fee} sats each", seats.len()),
-                    res.is_ok(),
-                    &res.map(|t| t.to_string()[..16].to_string()).unwrap_or_else(|e| e),
-                );
             }
             // the pool attested the final outcome: the case's units wait for its review draw
             Msg::AttestShare { case_id, .. } if pool_ids.contains(&s) => {
