@@ -2144,3 +2144,106 @@ fn t13_relocked_entry_bond_two_door_holding_preferred_fallback_and_legacy() {
     assert!(rt.rpc.tx_height(&mv3_id.to_string()).is_some());
     assert!(rt.rpc.received(&seize3_spk) >= val);
 }
+
+/// Bonds that already had two doors under an earlier pool `(oracle1, pref1)`, seen by a case of the
+/// later pool `(oracle2, pref2)`: once re-locked, the seizure uses the later pool's preferred key; and
+/// an arbitrator that named a key of its own under the earlier pool, then asked for a re-lock it never
+/// completed, gets no preferred door out of it.
+#[test]
+fn t14_earlier_pool_preferred_key_never_comes_from_the_arbitrator_alone() {
+    let rt = RegtestNode::start("t14");
+    let (oracle1, pref1, oracle2, pref2, own) = (kp(121), kp(122), kp(123), kp(124), kp(125));
+    let arch = kp(131);
+    let hx = vec![xo(&arch)];
+    let reg = arb::registry_case();
+    let val = bitaid_node::sats(arb::ENTRY_BOND);
+    let mut hist = vec![env_at(&arch, rt.rpc.height(), Msg::Announce { role: "archivist".into(), key: h32(&arch), url: "http://127.0.0.1:7481".into() })];
+    let cosigned = HashMap::new();
+
+    let mut relock = |hist: &mut Vec<Envelope>, base: u8, named: &Keypair, complete: bool| -> (Keypair, OutPoint, OutPoint) {
+        let (who, s0, s1, cold) = (kp(base), kp(base + 1), kp(base + 2), kp(base + 3));
+        let fb = rt.rpc.height() + 900;
+        let d0 = ExternalBondDescriptor {
+            scoped_keys: vec![h32(&s0)],
+            scoped_threshold: 1,
+            cold_key: h32(&cold),
+            oracle_key: h32(&oracle1),
+            fallback_height: fb,
+            sats: val,
+            scoped_secret_hex: None,
+            cold_origin: None,
+        };
+        let op0 = rt.rpc.fund(&d0.script_pubkey().unwrap(), val).unwrap();
+        let h = rt.mine(1);
+        let b0 = Bond::single(op0, val, xo(&s0), xo(&cold), fb, p2tr_spk(&who));
+        let (_, ed) = b0.entry_seizure(&xo(&oracle1), Some(&xo(named)), &hx).unwrap();
+        hist.push(env_at(&who, h, Msg::SeatOffer {
+            case_id: reg.clone(),
+            tier: 0,
+            bond: op0.to_string(),
+            bond_scoped: h32(&s0),
+            bond_cold: h32(&cold),
+            bond_fallback: fb,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
+            bond_value: val,
+            payout_spk: p2tr_spk(&who).to_hex_string(),
+            twofa_sig: None,
+        }));
+        hist.push(env_at(&who, h, Msg::Forfeits {
+            case_id: reg.clone(),
+            tier: 0,
+            stake: op0.to_string(),
+            value: val,
+            sigs: vec![hex::encode(sign_forfeit_leaf_digest(&s0, &ed))],
+            holders: vec![h32(&arch)],
+            preferred: h32(named),
+        }));
+        let d1 = ExternalBondDescriptor { scoped_keys: vec![h32(&s1)], oracle_key: h32(&oracle2), fallback_height: fb + 20_000, ..d0.clone() };
+        let (mut tx, _, req) = prepare_relock_request_with_preferred(
+            hist, &rt.rpc, &h32(&who), op0, &d0, val, &d1, &s1, Some(&cold), None, Some(&h32(&pref2)),
+        )
+        .unwrap();
+        let h = rt.mine(1);
+        hist.push(env_at(&who, h, req));
+        if complete {
+            let (d, done) = verify_relock_cosign_with_preferred(hist, &rt.rpc, &tx, &h32(&oracle2), &cosigned, h + 100, Some(&h32(&pref2)))
+                .expect("a two-door bond re-locks to the later pool");
+            hist.push(env_at(&oracle1, h, done));
+            complete_relock_witness(&d0, &mut tx, &schnorr_sign(&cold, &d), &schnorr_sign(&oracle1, &d)).unwrap();
+            rt.rpc.package(&tx).unwrap();
+            rt.mine(1);
+        }
+        (who, op0, OutPoint::new(tx.compute_txid(), 0))
+    };
+    let (honest, _, honest_new) = relock(&mut hist, 141, &pref1, true);
+    let (rogue, rogue_old, _) = relock(&mut hist, 151, &own, false);
+
+    let mut fx = setup_closed_responder_case(
+        &rt, 0xD4, &kp(126), &kp(127), &kp(128), &kp(129), &oracle2, &kp(130), &arch, None, false, true,
+    );
+    fx.alerted.preferred_key = h32(&pref2);
+    hist.extend(fx.history.clone());
+    let rp = Replay::build(&hist, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+
+    assert_eq!(rp.entries[&h32(&honest)].0.op, honest_new);
+    assert_eq!(rp.entry_preferred(&fx.alerted, &h32(&honest), &honest_new, &xo(&oracle2)), Some(xo(&pref2)));
+
+    assert_eq!(
+        rp.entry_preferred(&fx.alerted, &h32(&rogue), &rogue_old, &xo(&oracle1)),
+        None,
+        "a preferred key only the arbitrator named, under an earlier pool, must never open a door"
+    );
+
+    // A case of the earlier pool itself: that pool co-signed the honest move, so the later pool's key
+    // counts; the arbitrator that named its own key is not on this pool's record at all.
+    let mut fx1 = setup_closed_responder_case(
+        &rt, 0xD5, &kp(161), &kp(162), &kp(163), &kp(164), &oracle1, &kp(165), &arch, None, false, true,
+    );
+    fx1.alerted.preferred_key = h32(&pref1);
+    hist.extend(fx1.history.clone());
+    let rp1 = Replay::build(&hist, &fx1.alerted, &fx1.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp1.entries[&h32(&honest)].0.op, honest_new);
+    assert_eq!(rp1.entry_preferred(&fx1.alerted, &h32(&honest), &honest_new, &xo(&oracle2)), Some(xo(&pref2)));
+    assert!(!rp1.entries.contains_key(&h32(&rogue)));
+}

@@ -1772,16 +1772,20 @@ impl Replay {
                             rpc,
                         );
                         let case_pref = wire::xonly(&a.preferred_key);
+                        // Under the case's own pool, only that pool's preferred key. Under another
+                        // pool, a named key counts only on a re-lock the chain confirmed out of a bond
+                        // this pool guarded: its co-signers checked the key first. What the arbitrator
+                        // alone recorded about an earlier pool proves nothing.
                         let cands: Vec<_> = raw_cands
                             .into_iter()
-                            .filter(|(_, co, cpref, _, _)| {
+                            .filter(|(cb, co, cpref, _, _)| {
                                 if *cpref == Some(*co) {
                                     return false;
                                 }
-                                if hex::encode(co.serialize()) == a.oracle_key {
+                                if *co == oracle {
                                     return cpref.is_none() || *cpref == case_pref;
                                 }
-                                true
+                                cpref.is_none() || rc.vouched_by(&cb.op, &oracle, case_pref.as_ref(), rpc)
                             })
                             .collect();
                         if cands.is_empty() {

@@ -1546,6 +1546,35 @@ impl RelockChain {
         }
     }
 
+    /// Whether the bond at `op` came, through re-locks the chain confirmed, from one held under
+    /// `oracle` with that pool's own preferred key or none. Every such move was co-signed by the pool
+    /// before it, starting with `oracle`, so the preferred key it names was checked by that pool and
+    /// not only by the bond's owner.
+    pub fn vouched_by(
+        &self,
+        op: &OutPoint,
+        oracle: &XOnlyPublicKey,
+        preferred: Option<&XOnlyPublicKey>,
+        rpc: &Rpc,
+    ) -> bool {
+        let mut cur = *op;
+        let mut seen = HashSet::new();
+        while let Some(hop) = self.hops_by_new.get(&cur) {
+            if !seen.insert(cur) || rpc.tx_height(&cur.txid.to_string()).is_none() {
+                return false;
+            }
+            if hop.old_desc.oracle_xonly().ok().as_ref() == Some(oracle) {
+                return match hop.old_desc.preferred_xonly() {
+                    Ok(None) => true,
+                    Ok(Some(p)) => Some(&p) == preferred,
+                    Err(_) => false,
+                };
+            }
+            cur = hop.old_op;
+        }
+        false
+    }
+
     /// Resolves all live `(Bond, oracle_key, preferred_key, entry_sig, holders)` candidates for an arbitrator entry bond.
     pub fn active_entry_candidates(
         &self,
