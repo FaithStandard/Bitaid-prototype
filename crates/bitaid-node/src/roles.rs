@@ -9228,7 +9228,7 @@ fn review_stage(
     // (only the first relayer to do so: a marker file next to the link keys records it)
     let mark = format!("{}/crash-relayer-{}", crate::config::var("BITAID_LINK_DIR").unwrap_or(".".into()), crate::pre(&c, 8));
     if flag("--stop-after-seating") && n.rpc.is_regtest() && st == 0 && !resuming && std::fs::OpenOptions::new().write(true).create_new(true).open(&mark).is_ok() {
-        n.log(&format!("review {lbl}: seated; stopping here (test: relayer failover)"));
+        n.check(&format!("review {lbl}: seated; stopping here (test: relayer failover)"), true, "");
         std::process::exit(0);
     }
     n.check(
