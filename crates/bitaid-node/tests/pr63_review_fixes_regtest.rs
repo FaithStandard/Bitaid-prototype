@@ -1117,7 +1117,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         t
     };
 
-    let sched = ReviewSchedule { prelim: 0, stage1_full: 5, stage2: 5, stage3: 5 };
+    let sched = ReviewSchedule { prelim: 0, stage1_full: 5, stage2: 5, stage3: 5, full_round: 5 };
     let votes = |p: &str, n: usize, b: &Ballot| -> Vec<(String, Ballot)> {
         (0..n).map(|i| (format!("{p}-{i}"), b.clone())).collect()
     };
@@ -1179,6 +1179,11 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         ballots: HashMap::new(),
         released: vec![],
         review_pool: 20,
+        review_sched: None,
+        review_resume_h: None,
+        review_short: false,
+        case_parties: Default::default(),
+        noshow_bills: vec![],
         bond_oracles: HashMap::new(),
         loser_pays_alts: HashMap::new(),
         entry_alts: HashMap::new(),

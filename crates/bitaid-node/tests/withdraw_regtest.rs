@@ -939,31 +939,57 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     ));
     fx.close_height = h_commit;
 
-    // Register >= 2*REVIEW_PANEL arbitrators so review draw settles as Pending(1) instead of Cleared(0).
+    // Wait well past the 12-block hold AND draw_depth.
+    rt.mine(25);
+    // nobody eligible for its panel: the review waits, and holds no collateral meanwhile
+    let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::Pending(0));
+    assert!(rp.review_short && !rp.review_holds(&fx.alerted, &rt.rpc), "a review short of reviewers waits without holding the bond");
+
+    // enough other arbitrators, each with a real entry bond the chain registers: the only ones eligible
     let h_pool = rt.rpc.height();
-    for i in 0..(2 * arb::REVIEW_PANEL as u8) {
-        let k = kp(0x90 + i);
-        fx.history.push(env_at(&k, h_pool, Msg::SeatOffer {
+    let mut pool_offers = vec![];
+    for i in 0..(arb::REVIEW_MIN_ELIGIBLE as u8 + 1) {
+        let (k, bk) = (kp(0x90 + i), kp(0xb0 + i));
+        let fallback = h_pool + 20_000;
+        let desc = ExternalBondDescriptor {
+            scoped_keys: vec![h32(&k)],
+            scoped_threshold: 1,
+            cold_key: h32(&bk),
+            oracle_key: pool.oracle_hex.clone(),
+            fallback_height: fallback,
+            sats: bitaid_node::sats(arb::ENTRY_BOND),
+            scoped_secret_hex: None,
+            cold_origin: None,
+        };
+        let rec = bitaid_node::ledger::register_record(&xo(&k), &xo(&bk), fallback, 0);
+        let op = rt.rpc.fund_with_record(&desc.script_pubkey().unwrap(), desc.sats, &rec).unwrap();
+        rt.mine(1);
+        pool_offers.push((k, bk, op, fallback));
+    }
+    let h_offer = rt.rpc.height();
+    for (k, bk, op, fallback) in &pool_offers {
+        fx.history.push(env_at(k, h_offer, Msg::SeatOffer {
             case_id: "ee".repeat(32),
             tier: 1,
-            bond: format!("{}:{}", "dd".repeat(32), i),
-            bond_scoped: h32(&k),
-            bond_cold: h32(&kp(0xb0 + i)),
-            bond_fallback: h_pool + 60_000,
+            bond: op.to_string(),
+            bond_scoped: h32(k),
+            bond_cold: h32(bk),
+            bond_fallback: *fallback,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
             bond_value: bitaid_node::sats(arb::ENTRY_BOND),
-            payout_spk: p2tr_spk(&k).to_hex_string(),
+            payout_spk: p2tr_spk(k).to_hex_string(),
             twofa_sig: None,
         }));
     }
-    // Wait well past the 12-block hold AND draw_depth.
-    rt.mine(25);
+    rt.mine(40);
     let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
     assert!(
         matches!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::Pending(_)),
         "case must be under active Pending review"
     );
+    assert!(!rp.review_short && rp.review_holds(&fx.alerted, &rt.rpc), "resumed once enough are eligible, the review holds the bond");
 
     let tx = build_withdrawal_tx(fx.responder_bond_op, 1_000_000, p2tr_spk(&dest), 500).unwrap();
     fx.history.push(env_at(
