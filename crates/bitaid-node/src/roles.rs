@@ -8937,8 +8937,7 @@ fn convene_review(
                 true,
                 "",
             );
-            collect_review_seizure(n, view, a, r);
-            true
+            collect_review_seizure(n, view, a, r, first_seen)
         }
     }
 }
@@ -9760,53 +9759,56 @@ fn sign_holding_move(
     Ok(SignedMove { tx: mv, door: bitaid_core::stall::Door::Fallback, signers })
 }
 
-fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered) {
+/// The seizure a confirmed review calls for (§10.8, §12), one step per pass of the relayer's loop
+/// (FaithStandard: an archivist never blocks on it): each pass does the next thing not yet on chain -
+/// a unit's forfeiture, an entry bond's seizure, its move out of the holding output, then the
+/// distribution - and returns. True once the distribution is on chain.
+fn collect_review_seizure(
+    n: &mut Node,
+    view: &PoolView,
+    a: &Alerted,
+    r: &Rostered,
+    first_seen: &mut HashMap<String, Instant>,
+) -> bool {
     let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else {
-        return;
+        return false;
     };
     let c = a.case_hex.clone();
     let oxo = wire::xonly(&view.key_hex()).unwrap();
     let pens = rp.review_penalties();
     let voters = rp.overturned_voters();
-    n.check(
-        &format!(
-            "case {}: {} arbitrator(s) voted for the overturned verdict; {} unit(s) still held, {} already released",
-            crate::pre(&c, 8),
-            voters.len(),
-            pens.len(),
-            rp.released.iter().filter(|x| voters.contains(x)).count()
-        ),
-        !voters.is_empty(),
-        "",
-    );
-    let mut session = 300_000u32;
+    let on_chain = |n: &Node, t: &bitcoin::Txid| n.rpc.confirmations(t) > 0;
+    if !first_seen.contains_key(&format!("seiz:{c}")) {
+        first_seen.insert(format!("seiz:{c}"), Instant::now());
+        n.check(
+            &format!(
+                "case {}: {} arbitrator(s) voted for the overturned verdict; {} unit(s) still held, {} already released",
+                crate::pre(&c, 8),
+                voters.len(),
+                pens.len(),
+                rp.released.iter().filter(|x| voters.contains(x)).count()
+            ),
+            !voters.is_empty(),
+            "",
+        );
+    }
+    // a session range per pass, never reused
+    let pass = first_seen.keys().filter(|x| x.starts_with(&format!("seizpass:{c}:"))).count() as u32;
+    first_seen.insert(format!("seizpass:{c}:{pass}"), Instant::now());
+    let mut session = 300_000u32 + pass * 1_000;
+    // 1. the units still held: forfeited one at a time, one co-signing round per pass (too few pool
+    //    members answering is simply tried again on a later pass)
     for p in &pens {
-        // a forfeiture stays due until it is co-signed: too few pool members answering (asleep,
-        // offline) is waited out, asking again every ten minutes (stretched) for up to a day
-        let mut tries = 0u32;
-        let res = loop {
-            let mut tx = p.tx.clone();
-            let r = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &p.digest, session).and_then(
-                |(osig, _, signers)| {
-                    if !p.bond.witness_from_pre(&oxo, &mut tx, &p.pre, &osig) {
-                        return Err("invalid forfeiture witness pre-signature".into());
-                    }
-                    n.rpc.package(&tx).map(|t| (t, signers))
-                },
-            );
-            session += 10;
-            tries += 1;
-            match &r {
-                Err(e) if e.contains("members committed") && tries < 144 => {
-                    n.log(&format!(
-                        "forfeiture of {}'s unit: {e}; asking the pool again in a while (try {tries})",
-                        crate::pre(&p.arbitrator, 8)
-                    ));
-                    n.collect(Duration::from_secs(crate::slow(600).min(3_600)), |_, _| None::<()>, |_| false);
-                }
-                _ => break r,
+        if on_chain(n, &p.tx.compute_txid()) {
+            continue;
+        }
+        let mut tx = p.tx.clone();
+        let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &p.digest, session).and_then(|(osig, _, signers)| {
+            if !p.bond.witness_from_pre(&oxo, &mut tx, &p.pre, &osig) {
+                return Err("invalid forfeiture witness pre-signature".into());
             }
-        };
+            n.rpc.package(&tx).map(|t| (t, signers))
+        });
         n.check(
             &format!(
                 "tier {} arbitrator {}: its whole unit ({} sats) forfeited into the case's seizure output by its pre-signed forfeiture and the pool's co-signature",
@@ -9817,123 +9819,145 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
             res.is_ok(),
             &match &res {
                 Ok((t, s)) => format!("{} (pool members {s:?})", &t.to_string()[..16]),
-                Err(e) => e.clone(),
+                Err(e) => format!("{e}; tried again on a later pass"),
             },
         );
-        if res.is_err() {
-            return;
-        }
+        n.rpc.mine(1).ok();
+        return false;
     }
-    n.rpc.mine(1).ok();
-    // the entry bonds of the same arbitrators, by the seizure each pre-signed when it joined: into the
-    // holding output, then into this case's seizure output (§10.8, B.1)
+    // 2. the entry bonds of the same arbitrators: seized into the holding output, then moved into
+    //    this case's seizure output (§10.8, B.1), one step per pass
     for (w, b, pre, mut tx, d, mv, d2, paid, holders) in rp.entry_seizures(a, r) {
-        let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, session)
-            .and_then(|(osig, _, _)| {
+        if on_chain(n, &mv.compute_txid()) {
+            continue;
+        }
+        session += 20;
+        if !on_chain(n, &tx.compute_txid()) {
+            let res = pool::cosign(n, view, &c, &serialize_hex(&tx), 0, &d, session).and_then(|(osig, _, _)| {
                 if !b.witness_from_pre(&oxo, &mut tx, &pre, &osig) {
                     return Err("invalid entry seizure witness pre-signature".into());
                 }
                 n.rpc.package(&tx)
-            })
-            .and_then(|t| {
-                n.rpc.confirm(&[t]);
-                let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
-                sign_holding_move(n, view, &c, &w, &b, &oxo, pref.as_ref(), &holders, mv.clone(), &d2, session)
-            })
-            .and_then(|signed| {
-                // one broadcast, whichever door signed; a relay failure is reported as such
-                n.rpc
-                    .package(&signed.tx)
-                    .map(|t| (t, signed.signers.clone(), signed.door))
-                    .map_err(|e| format!("the {:?}-door move was signed but not relayed: {e}", signed.door))
             });
-        let res = res.map(|(t, s, door)| {
-            // the door read back from the confirmed transaction's witness, never from this node's
-            // own note, with the bond's outpoint, so a test can check each bond moved once and how
-            n.rpc.confirm(&[t]);
-            let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
-            let tree = arb::holding_tree_with(&oxo, pref.as_ref(), &holders, &b.cold);
-            let onchain = n
-                .rpc
-                .raw_tx_and_block(&t.to_string())
-                .and_then(|(raw, _, h)| (h > 0).then_some(raw))
-                .and_then(|raw| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&raw).ok())
-                .and_then(|tx| tx.input.first().and_then(|i| tree.as_ref().and_then(|(t, _)| arb::holding_door_of(t, &i.witness))));
             n.check(
-                &format!(
-                    "the move of {}'s seized entry bond {} confirmed on chain in {} through the {:?} door",
-                    crate::pre(&w, 8),
-                    b.op,
-                    t,
-                    onchain.unwrap_or(door)
-                ),
-                onchain == Some(door),
-                &format!("signed through the {door:?} door; the chain shows {onchain:?}"),
+                &if paid < b.value {
+                    format!(
+                        "arbitrator {}: its unit already released, a first offense: its entry bond seized by the forfeiture it pre-signed when it joined, {} sats of it moved into the case's seizure output and {} returned under its bond's script, both co-signed by the pool",
+                        crate::pre(&w, 8),
+                        paid,
+                        b.value - paid
+                    )
+                } else {
+                    format!(
+                        "arbitrator {}: a second confirmed overturn: its whole entry bond ({} sats) seized by the forfeiture it pre-signed when it joined, and moved into the case's seizure output, both co-signed by the pool",
+                        crate::pre(&w, 8),
+                        b.value
+                    )
+                },
+                res.is_ok(),
+                &match &res {
+                    Ok(t) => t.to_string()[..16].to_string(),
+                    Err(e) => format!("{e}; tried again on a later pass"),
+                },
             );
-            (t, s)
-        });
-        session += 20;
-        n.check(
-            &if paid < b.value {
-                format!(
-                    "arbitrator {}: its unit already released, a first offense: its entry bond seized by the forfeiture it pre-signed when it joined, {} sats of it moved into the case's seizure output and {} returned under its bond's script, both co-signed by the pool",
-                    crate::pre(&w, 8),
-                    paid,
-                    b.value - paid
-                )
-            } else {
-                format!(
-                    "arbitrator {}: a second confirmed overturn: its whole entry bond ({} sats) seized by the forfeiture it pre-signed when it joined, and moved into the case's seizure output, both co-signed by the pool",
-                    crate::pre(&w, 8),
-                    b.value
-                )
-            },
-            res.is_ok(),
-            &match &res {
-                Ok((t, s)) => format!("{} (pool members {s:?})", &t.to_string()[..16]),
-                Err(e) => e.clone(),
-            },
-        );
-        if res.is_err() {
-            return;
+            n.rpc.mine(1).ok();
+            return false;
         }
+        let pref = rp.entry_preferred(a, &w, &b.op, &oxo);
+        let res = sign_holding_move(n, view, &c, &w, &b, &oxo, pref.as_ref(), &holders, mv.clone(), &d2, session).and_then(|signed| {
+            n.rpc
+                .package(&signed.tx)
+                .map(|t| (t, signed.door, signed.signers.clone()))
+                .map_err(|e| format!("the {:?}-door move was signed but not relayed: {e}", signed.door))
+        });
+        match res {
+            Ok((t, door, members)) => {
+                // the door read back from the confirmed transaction's witness, with the bond's outpoint
+                n.rpc.confirm(&[t]);
+                let tree = arb::holding_tree_with(&oxo, pref.as_ref(), &holders, &b.cold);
+                let onchain = n
+                    .rpc
+                    .raw_tx_and_block(&t.to_string())
+                    .and_then(|(raw, _, h)| (h > 0).then_some(raw))
+                    .and_then(|raw| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&raw).ok())
+                    .and_then(|tx| tx.input.first().and_then(|i| tree.as_ref().and_then(|(t, _)| arb::holding_door_of(t, &i.witness))));
+                n.check(
+                    &format!(
+                        "the move of {}'s seized entry bond {} confirmed on chain in {} through the {:?} door",
+                        crate::pre(&w, 8),
+                        b.op,
+                        t,
+                        onchain.unwrap_or(door)
+                    ),
+                    onchain == Some(door),
+                    &format!("signed through the {door:?} door by pool members {members:?}; the chain shows {onchain:?}"),
+                );
+            }
+            Err(e) => n.log(&format!("the move of {}'s seized entry bond: {e}; tried again on a later pass", crate::pre(&w, 8))),
+        }
+        return false;
     }
+    // 3. the distribution of what the review seized (§12): half the case's archivists sign it
+    //    (FaithStandard), so a few offline, or refusing, cannot stall it
     let pens = rp.review_inputs(a, r);
-    let ids: Vec<bitcoin::Txid> = pens.iter().map(|p| p.tx.compute_txid()).collect();
-    n.rpc.confirm(&ids);
     let Some((mut dist, prev)) = rp.review_distribution(a, r, &pens) else {
-        n.check(
-            "review seizure distribution",
-            false,
-            "the case calls for none",
-        );
-        return;
+        n.check("review seizure distribution", false, "the case calls for none");
+        return true;
     };
+    let dtxid = dist.compute_txid();
+    if on_chain(n, &dtxid) {
+        return true;
+    }
     let secp = Secp256k1::new();
     let me = n.keys.x_only_public_key().0;
+    let mut keys: Vec<bitcoin::XOnlyPublicKey> = r.archivists.iter().filter_map(|x| wire::xonly(x)).collect();
+    keys.sort();
+    keys.dedup();
+    let need = keys.len().div_ceil(2);
+    // the other archivists' signatures on record for this exact transaction, each checked
+    let dts = dtxid.to_string();
+    let mut sigs: Vec<HashMap<bitcoin::XOnlyPublicKey, Vec<u8>>> = vec![HashMap::new(); dist.input.len()];
+    let mut signers = std::collections::HashSet::new();
     for i in 0..dist.input.len() {
-        let Some(d) = rp.distribution_digest(&dist, &prev, i) else {
-            return;
-        };
-        let mine = secp
-            .sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &n.keys)
-            .serialize()
-            .to_vec();
-        let m: HashMap<bitcoin::XOnlyPublicKey, Vec<u8>> = [(me, mine)].into_iter().collect();
+        let Some(d) = rp.distribution_digest(&dist, &prev, i) else { return false };
+        if keys.contains(&me) {
+            sigs[i].insert(me, secp.sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &n.keys).serialize().to_vec());
+            signers.insert(me);
+        }
+        for e in &n.history {
+            if let Msg::SeizureSig { case_id, txid, sigs: g } = &e.msg {
+                let Some(k) = wire::xonly(&e.sender) else { continue };
+                if *case_id == c && *txid == dts && keys.contains(&k) {
+                    if let Some(gi) = g.get(i).filter(|gi| arb::schnorr_ok(&k, &d, gi)) {
+                        sigs[i].insert(k, hex::decode(gi).unwrap_or_default());
+                        signers.insert(k);
+                    }
+                }
+            }
+        }
+    }
+    if signers.len() < need {
+        // asked again every two minutes, never waited on here
+        if first_seen.get(&format!("distreq:{c}")).is_none_or(|t| t.elapsed() > secs(120)) {
+            first_seen.insert(format!("distreq:{c}"), Instant::now());
+            let others: Vec<String> = r.archivists.iter().filter(|x| wire::xonly(x) != Some(me)).cloned().collect();
+            n.send_case(&c, &others, Msg::SeizureRequest { case_id: c.clone(), tx: serialize_hex(&dist) }, false);
+            n.log(&format!("review seizure distribution: {} of the {need} archivist signatures needed; asked the others", signers.len()));
+        }
+        return false;
+    }
+    for i in 0..dist.input.len() {
+        let Some(d) = rp.distribution_digest(&dist, &prev, i) else { return false };
         match pool::cosign(n, view, &c, &serialize_hex(&dist), i as u32, &d, session) {
             Ok((osig, _, _)) => {
-                if rp.distribution_witness(&mut dist, i, &osig, &m).is_none() {
-                    n.check(
-                        "review seizure distribution witness",
-                        false,
-                        "more archivist signatures needed than this one",
-                    );
-                    return;
+                if rp.distribution_witness(&mut dist, i, &osig, &sigs[i]).is_none() {
+                    n.check("review seizure distribution witness", false, "too few archivist signatures");
+                    return false;
                 }
             }
             Err(e) => {
-                n.check("pool co-signed the review seizure distribution", false, &e);
-                return;
+                n.log(&format!("pool co-signing the review seizure distribution: {e}; tried again on a later pass"));
+                return false;
             }
         }
         session += 10;
@@ -9973,7 +9997,9 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
         .collect();
     n.check(
         &format!(
-            "review seizure distributed (§12) by the pool and the archivist: {}",
+            "review seizure distributed (§12) by the pool and {} of the case's {} archivist(s): {}",
+            signers.len(),
+            keys.len(),
             detail.join(", ")
         ),
         res.as_ref()
@@ -9984,6 +10010,7 @@ fn collect_review_seizure(n: &mut Node, view: &PoolView, a: &Alerted, r: &Roster
             Err(e) => e.clone(),
         },
     );
+    res.as_ref().is_ok_and(|t| n.rpc.confirmations(t) > 0)
 }
 
 /// A drawn reviewer's answer (§10.3): --review-silent says nothing, --review-leave posts a replacement
@@ -16471,7 +16498,7 @@ fn collect_seizure(n: &mut Node, a: &Alerted, r: &Rostered, view: &PoolView) {
         return;
     };
     let arch = rp.archivists.clone();
-    let need = arch.len() / 2 + 1;
+    let need = arch.len().div_ceil(2); // half the case's archivists (FaithStandard)
     if flag("--greedy") {
         let mut greedy = dist.clone();
         let total: u64 = greedy.output.iter().map(|o| o.value.to_sat()).sum();

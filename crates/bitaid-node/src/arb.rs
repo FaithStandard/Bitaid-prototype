@@ -495,7 +495,7 @@ pub fn max_step(d: f64) -> u64 {
 /// Relative timelock of the seizure output's fallback leaf: one year of blocks (§12, B.1).
 pub const SEIZURE_LOCK: u32 = 52_560;
 
-/// The case's seizure output: a majority of its archivists and the oracle pool distribute it; after a
+/// The case's seizure output: half its archivists and the oracle pool distribute it; after a
 /// year the first archivist alone (the prototype stands one key in for the harmed parties' aggregate).
 pub fn seizure_tree(
     archivists: &[String],
@@ -509,7 +509,9 @@ pub fn seizure_tree(
     if ks.is_empty() {
         return None;
     }
-    let pol = KeyPolicy::of(ks.len() / 2 + 1, ks);
+    // half the case's archivists (FaithStandard): a few offline, or refusing on purpose, cannot stall
+    // the distribution
+    let pol = KeyPolicy::of(ks.len().div_ceil(2), ks);
     let secp = Secp256k1::verification_only();
     // after the lock, the pool with a majority of the parties; last, the parties together (their
     // aggregate key), never one archivist, and never the pool alone
