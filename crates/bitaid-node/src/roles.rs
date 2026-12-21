@@ -9711,7 +9711,10 @@ fn sign_holding_move(
     first_seen: &mut HashMap<String, Instant>,
 ) -> Result<SignedMove, String> {
     let unsigned = mv.compute_txid();
-    if let Some(p) = pref {
+    // the preferred round is tried once per unsigned move; after its logged failure later passes go
+    // straight to the fallback (honest ordering), rather than re-running a pool round every pass
+    let pref_failed = format!("preffail:{c}:{unsigned}");
+    if let Some(p) = pref.filter(|_| !first_seen.contains_key(&pref_failed)) {
         let pd = arb::holding_preferred_digest(oxo, p, holders, &b.cold, &mv, b.value)
             .ok_or("cannot build the preferred-door digest")?;
         // sessions: seizure +0..4, ordinary move +5..9, preferred move +10..11
@@ -9733,10 +9736,13 @@ fn sign_holding_move(
                 );
                 return Ok(SignedMove { tx: mv, door: bitaid_core::stall::Door::Preferred, signers });
             }
-            Err(e) => n.log(&format!(
-                "preferred door failed for the move of {}'s seized entry bond ({e}); falling back to the ordinary key and its archivist committee for the same transaction",
-                crate::pre(w, 8)
-            )),
+            Err(e) => {
+                n.log(&format!(
+                    "preferred door failed for the move of {}'s seized entry bond ({e}); falling back to the ordinary key and its archivist committee for the same transaction",
+                    crate::pre(w, 8)
+                ));
+                first_seen.insert(pref_failed, Instant::now());
+            }
         }
     }
     // The fallback requires half the committee, rounded up, alongside the pool.
