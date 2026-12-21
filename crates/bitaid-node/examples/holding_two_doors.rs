@@ -1,6 +1,6 @@
 //! The §10.8 seizure holding output with two doors on regtest (FaithStandard 2026-12-18): the pool's
-//! preferred key alone, or the ordinary key with a majority of the archivist committee. The ordinary
-//! key alone, a minority of archivists, or another key generation cannot move the bond; the owner's
+//! preferred key alone, or the ordinary key with half the archivist committee, rounded up. The ordinary
+//! key alone, fewer than half the archivists, or another key generation cannot move the bond; the owner's
 //! cold-key recovery (leaf 1) is unchanged.
 //!   BITAID_RPC=http://u:p@127.0.0.1:18543 BITAID_WALLET=w cargo run --example holding_two_doors
 use bitaid_core::oracle::{random_scalar, sign_bip340};
@@ -24,8 +24,16 @@ fn main() {
             println!("[FAIL] {name} — {detail}");
         }
     };
+    for count in [3, 4] {
+        exercise(&rpc, count, &mut check);
+    }
+    println!("{pass} passed, {fail} failed");
+    std::process::exit(if fail == 0 { 0 } else { 1 });
+}
+
+fn exercise(rpc: &Rpc, count: usize, check: &mut impl FnMut(&str, bool, String)) {
     let (ordinary, preferred, cold) = (random_scalar(), random_scalar(), random_scalar());
-    let arch: Vec<_> = (0..3).map(|_| random_scalar()).collect();
+    let arch: Vec<_> = (0..count).map(|_| random_scalar()).collect();
     let holders: Vec<_> = arch.iter().map(xo).collect();
     let (t, pol) = holding_tree_with(&xo(&ordinary), Some(&xo(&preferred)), &holders, &xo(&cold)).unwrap();
     let (plain, _) = holding_tree(&xo(&ordinary), &holders, &xo(&cold)).unwrap();
@@ -83,19 +91,27 @@ fn main() {
     check("Classified as the preferred door", holding_door_of(&t, &tx.input[0].witness) == Some(bitaid_core::stall::Door::Preferred), String::new());
     rpc.mine(1).unwrap();
 
-    // fallback door: ordinary key with 1 of 3 refused, with 2 of 3 (a majority) pays
+    // Both 3 and 4 archivists require exactly 2 signatures alongside the pool.
     let op2 = fresh();
     let mut tx = spend(op2, rbf);
     let d0 = digest(&tx, 0);
     let os = sign_bip340(&ordinary, &d0).to_vec();
-    tx.input[0].witness = wit(vec![os.clone(), vec![], vec![], vec![]], 0);
+    let fallback = |pool_sig: Vec<u8>, signed: usize| {
+        let mut stack = vec![pool_sig];
+        for (i, key) in arch.iter().enumerate().rev() {
+            stack.push(if i < signed { sign_bip340(key, &d0).to_vec() } else { vec![] });
+        }
+        wit(stack, 0)
+    };
+    tx.input[0].witness = fallback(os.clone(), 0);
     check("Fallback door: the ordinary key alone is refused", send(&tx).is_err(), String::new());
-    tx.input[0].witness = wit(vec![os.clone(), vec![], vec![], sign_bip340(&arch[0], &d0).to_vec()], 0);
-    check("Fallback door: ordinary key + 1 of 3 archivists is refused", send(&tx).is_err(), String::new());
-    tx.input[0].witness =
-        wit(vec![os.clone(), vec![], sign_bip340(&arch[1], &d0).to_vec(), sign_bip340(&arch[0], &d0).to_vec()], 0);
+    tx.input[0].witness = fallback(os.clone(), 1);
+    check(&format!("Fallback door: pool + 1 of {count} is refused"), send(&tx).is_err(), String::new());
+    tx.input[0].witness = fallback(vec![], 2);
+    check(&format!("Fallback door: 2 of {count} without pool refused"), send(&tx).is_err(), String::new());
+    tx.input[0].witness = fallback(os, 2);
     let r = send(&tx);
-    check("Fallback door: ordinary key + 2 of 3 archivists moves the held bond", r.is_ok(), format!("{:?}", r.err()));
+    check(&format!("Fallback door: pool + 2 of {count} succeeds"), r.is_ok(), format!("{:?}", r.err()));
     check("Classified as the fallback door", holding_door_of(&t, &tx.input[0].witness) == Some(bitaid_core::stall::Door::Fallback), String::new());
     check("A holding without the preferred door is never classified", holding_door_of(&plain, &tx.input[0].witness).is_none(), String::new());
     rpc.mine(1).unwrap();
@@ -106,7 +122,4 @@ fn main() {
     let d1 = digest(&tx, 1);
     tx.input[0].witness = wit(vec![sign_bip340(&cold, &d1).to_vec()], 1);
     check("Cold recovery unchanged: refused before HOLD_RETURN", send(&tx).is_err(), String::new());
-
-    println!("{pass} passed, {fail} failed");
-    std::process::exit(if fail == 0 { 0 } else { 1 });
 }
