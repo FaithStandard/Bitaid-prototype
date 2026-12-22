@@ -341,6 +341,10 @@ enum WireEvent {
         rp_id: Option<String>,
         signer_request_json: Option<String>,
     },
+    PoolHealth {
+        node: String,
+        report_json: String,
+    },
     RoleExited {
         code: i32,
     },
@@ -555,6 +559,9 @@ impl From<Event> for WireEvent {
                 rp_id,
                 signer_request_json,
             },
+            Event::PoolHealth { node, report_json } => {
+                WireEvent::PoolHealth { node, report_json }
+            }
             // an event this build does not know yet (Event is non_exhaustive): shown as a log line
             other => WireEvent::Log { node: String::new(), text: format!("{other:?}") },
         }

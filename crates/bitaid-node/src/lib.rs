@@ -259,6 +259,7 @@ pub fn http_for(url: &str) -> ureq::Agent {
 pub mod arb;
 pub mod asset_registry;
 pub mod anchor;
+pub mod pool_health;
 
 /// A node on the same machine as a service reaches it locally rather than through its own onion
 /// address: `BITAID_SELF_ONION` names this machine's onion, and URLs on it become 127.0.0.1.

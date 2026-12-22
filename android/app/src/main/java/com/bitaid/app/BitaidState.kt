@@ -141,6 +141,154 @@ data class RecordingState(
     val merkleRoot: String = "",
 )
 
+data class PoolHealthRow(
+    val keyGeneration: Int,
+    val epoch: Int,
+    val purpose: String,
+    val preferred: Int,
+    val fallback: Int,
+    val sampleSize: Int,
+    val fallbackShare: Double?,
+)
+
+data class PoolGenTrend(
+    val keyGeneration: Int,
+    val latestEpoch: Int,
+    val rollingFallbackShare: Double?,
+    val sampleInWindow: Int,
+    val fallbackInWindow: Int,
+    val trend: String,
+    val insurerWarning: Boolean,
+)
+
+data class PoolHealthSnapshot(
+    val preferredState: String = "unknown",
+    val preferredDetail: String = "Nothing received from the pool yet.",
+    val fallbackState: String = "unknown",
+    val fallbackDetail: String = "Nothing received about the backup committee yet.",
+    val stallExitState: String = "unknown",
+    val stallExitLabel: String = "Not known yet",
+    val committeeActive: Int? = null,
+    val committeeThreshold: Int? = null,
+    val committeeTotal: Int? = null,
+    val needsRefreshBeforeNextAlert: Boolean = false,
+    val ordinaryIncidentIntact: Boolean = true,
+    val recoveryFallbackHeight: Long? = null,
+    val blocksUntilRecovery: Long? = null,
+    val recoveryNote: String = "Wallet recovery maturity unknown. Early cooperative withdrawal still requires the pool.",
+    val hasData: Boolean = false,
+    val totalSpends: Int = 0,
+    val rows: List<PoolHealthRow> = emptyList(),
+    val generations: List<PoolGenTrend> = emptyList(),
+    val caveats: List<String> = DEFAULT_CAVEATS,
+) {
+    companion object {
+        private val DEFAULT_CAVEATS = listOf(
+            "Using the backup proves neither a fault in the pool nor a dishonest member.",
+            "If the whole pool is down, there may be no payments to count.",
+            "A pool taken over by dishonest members may give no warning here.",
+            "Withdrawal tests are not counted here.",
+            "Withdrawing early still needs the pool, until your wallet's own recovery time arrives.",
+        )
+
+        fun emptyUnknown(): PoolHealthSnapshot = PoolHealthSnapshot()
+
+        private fun normalizeAvailability(raw: String): String = when (raw.lowercase(Locale.US)) {
+            "available" -> "available"
+            "unavailable" -> "unavailable"
+            else -> "unknown"
+        }
+
+        fun fromJson(raw: String): PoolHealthSnapshot {
+            return runCatching {
+                val obj = JSONObject(raw)
+                val bd = obj.optJSONObject("backup_doors")
+                val rowsArr = obj.optJSONArray("rows")
+                val rows = buildList {
+                    if (rowsArr != null) {
+                        for (i in 0 until rowsArr.length()) {
+                            val r = rowsArr.optJSONObject(i) ?: continue
+                            val share = if (r.has("fallback_share") && !r.isNull("fallback_share")) {
+                                r.optDouble("fallback_share")
+                            } else {
+                                null
+                            }
+                            add(
+                                PoolHealthRow(
+                                    keyGeneration = r.optInt("key_generation", 0),
+                                    epoch = r.optInt("epoch", 0),
+                                    purpose = r.optString("purpose", ""),
+                                    preferred = r.optInt("preferred", 0),
+                                    fallback = r.optInt("fallback", 0),
+                                    sampleSize = r.optInt("sample_size", 0),
+                                    fallbackShare = share?.takeIf { it.isFinite() },
+                                ),
+                            )
+                        }
+                    }
+                }
+                val gensArr = obj.optJSONArray("generations")
+                val gens = buildList {
+                    if (gensArr != null) {
+                        for (i in 0 until gensArr.length()) {
+                            val g = gensArr.optJSONObject(i) ?: continue
+                            val share = if (g.has("rolling_fallback_share") && !g.isNull("rolling_fallback_share")) {
+                                g.optDouble("rolling_fallback_share")
+                            } else {
+                                null
+                            }
+                            add(
+                                PoolGenTrend(
+                                    keyGeneration = g.optInt("key_generation", 0),
+                                    latestEpoch = g.optInt("latest_epoch", 0),
+                                    rollingFallbackShare = share?.takeIf { it.isFinite() },
+                                    sampleInWindow = g.optInt("sample_in_window", 0),
+                                    fallbackInWindow = g.optInt("fallback_in_window", 0),
+                                    trend = g.optString("trend", "no_data"),
+                                    insurerWarning = g.optBoolean("insurer_warning", false),
+                                ),
+                            )
+                        }
+                    }
+                }
+                val cavArr = obj.optJSONArray("caveats")
+                val caveats = if (cavArr != null && cavArr.length() > 0) {
+                    buildList {
+                        for (i in 0 until cavArr.length()) {
+                            val s = cavArr.optString(i).trim()
+                            if (s.isNotEmpty()) add(s)
+                        }
+                    }.ifEmpty { DEFAULT_CAVEATS }
+                } else {
+                    DEFAULT_CAVEATS
+                }
+                val totalSpends = obj.optInt("total_spends", 0)
+                PoolHealthSnapshot(
+                    preferredState = normalizeAvailability(bd?.optString("preferred", "unknown") ?: "unknown"),
+                    preferredDetail = bd?.optString("preferred_detail", "Nothing received from the pool yet.") ?: "Nothing received from the pool yet.",
+                    fallbackState = normalizeAvailability(bd?.optString("fallback", "unknown") ?: "unknown"),
+                    fallbackDetail = bd?.optString("fallback_detail", "Nothing received about the backup committee yet.") ?: "Nothing received about the backup committee yet.",
+                    stallExitState = bd?.optString("stall_exit_state", "unknown") ?: "unknown",
+                    stallExitLabel = bd?.optString("stall_exit_label", "Not known yet") ?: "Not known yet",
+                    committeeActive = bd?.takeIf { it.has("committee_active") && !it.isNull("committee_active") }?.optInt("committee_active"),
+                    committeeThreshold = bd?.takeIf { it.has("committee_threshold") && !it.isNull("committee_threshold") }?.optInt("committee_threshold"),
+                    committeeTotal = bd?.takeIf { it.has("committee_total") && !it.isNull("committee_total") }?.optInt("committee_total"),
+                    needsRefreshBeforeNextAlert = bd?.optBoolean("needs_refresh_before_next_alert", false) ?: false,
+                    ordinaryIncidentIntact = bd?.optBoolean("ordinary_incident_intact", true) ?: true,
+                    recoveryFallbackHeight = bd?.takeIf { it.has("recovery_fallback_height") && !it.isNull("recovery_fallback_height") }?.optLong("recovery_fallback_height"),
+                    blocksUntilRecovery = bd?.takeIf { it.has("blocks_until_recovery") && !it.isNull("blocks_until_recovery") }?.optLong("blocks_until_recovery"),
+                    recoveryNote = bd?.optString("recovery_note", "Early cooperative withdrawal still requires the pool.") ?: "Early cooperative withdrawal still requires the pool.",
+                    hasData = obj.optBoolean("has_data", false) && totalSpends > 0 && rows.isNotEmpty(),
+                    totalSpends = totalSpends,
+                    rows = rows,
+                    generations = gens,
+                    caveats = caveats,
+                )
+            }.getOrElse { emptyUnknown() }
+        }
+    }
+}
+
 data class AppSnapshot(
     val status: ServiceStatus = ServiceStatus.OFF_DUTY,
     val statusDetail: String = "Off duty",
@@ -183,6 +331,7 @@ data class AppSnapshot(
     val fiatQuote: FiatQuote? = null,
     val offlineMap: OfflineMapState = OfflineMapState(),
     val recording: RecordingState = RecordingState(),
+    val poolHealth: PoolHealthSnapshot = PoolHealthSnapshot.emptyUnknown(),
     val passed: Int = 0,
     val failed: Int = 0,
     val checks: List<CheckLine> = emptyList(),
@@ -901,6 +1050,11 @@ object BitaidState {
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }
+                "PoolHealth" -> {
+                    val raw = obj.optString("report_json", "")
+                    val ph = if (raw.isNotBlank()) PoolHealthSnapshot.fromJson(raw) else PoolHealthSnapshot.emptyUnknown()
+                    cur.copy(poolHealth = ph)
+                }
                 "RoleExited" -> {
                     val code = obj.optInt("code")
                     val line = "[app] role exited with code $code"
@@ -932,6 +1086,7 @@ object BitaidState {
                         listeningCells = 0,
                         nodeAutoAcceptEnabled = null,
                         nodeAutoAcceptMaxM = 0L,
+                        poolHealth = PoolHealthSnapshot.emptyUnknown(),
                         logs = (cur.logs + line).takeLast(MAX_LOGS),
                     )
                 }

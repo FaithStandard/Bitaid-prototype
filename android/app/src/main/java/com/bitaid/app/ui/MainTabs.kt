@@ -2287,6 +2287,23 @@ private fun SettingsTabBody(
         }
     }
 
+    // 3b. Pool health & backup doors (Spec B.1)
+    val phSummary = if (snap.poolHealth.hasData) {
+        "${snap.poolHealth.stallExitLabel} · ${snap.poolHealth.totalSpends} spend(s)"
+    } else {
+        "${snap.poolHealth.stallExitLabel} · No data"
+    }
+    SettingsCategoryCard(
+        title = "Pool health & backup doors",
+        summary = phSummary,
+        expanded = openCategory == "pool_health",
+        onToggle = { openCategory = if (openCategory == "pool_health") "" else "pool_health" },
+    ) {
+        BackupDoorStatusCard(snap.poolHealth)
+        HorizontalDivider(color = BitaidBorder)
+        PoolHealthCard(snap.poolHealth)
+    }
+
     // 4. Caller safety & optional state emergency call
     val stateCallSummary = if (form.stateEmergencyEnabled && form.stateEmergencyNumber.isNotBlank()) {
         "Auto-dial ${form.stateEmergencyNumber}"
