@@ -5143,6 +5143,22 @@ fn archivist(mut n: Node) -> i32 {
                     })
                     .map(|(c, _)| c.clone())
                     .collect();
+                // unused flags are returned whatever the case's review is doing, finished or not: the
+                // chain says which cases have one, so nothing is replayed for the rest
+                let flagged: Vec<String> = n.rpc.ledger(|l| l.flags.iter().map(|f| f.case.clone()).collect());
+                let back = flagged.into_iter().find(|c| {
+                    rosters.get(c).is_some_and(|r| r.archivists.contains(&me))
+                        && first_seen.get(&format!("flagdone:{c}")).is_none_or(|t| t.elapsed() > secs(600))
+                        && first_seen.get(&format!("flaglook:{c}")).is_none_or(|t| t.elapsed() > secs(30))
+                });
+                if let Some(c) = back {
+                    first_seen.insert(format!("flaglook:{c}"), Instant::now());
+                    if let (Some(a), Some(r)) = (alerts.get(&c).cloned(), rosters.get(&c).cloned()) {
+                        if settle_flags(&mut n, v, &a, &r, &mut first_seen) && settled.contains(&c) {
+                            first_seen.insert(format!("flagdone:{c}"), Instant::now());
+                        }
+                    }
+                }
                 // one case per idle second, so a slow replay never starves the archive's own work
                 if let Some(c) = due.into_iter().next() {
                     looked.insert(c.clone(), Instant::now());
@@ -5297,6 +5313,12 @@ fn archivist(mut n: Node) -> i32 {
                             pens = rpens;
                             called = Some(d);
                         }
+                    }
+                }
+                // or one that settles a flag's budget (§10.3)
+                if called.as_ref().map(|d| d.0.compute_txid()) != Some(t.compute_txid()) {
+                    if let Some((d, prev, _)) = rp.flag_settlements().into_iter().find(|x| x.0.compute_txid() == t.compute_txid()) {
+                        called = Some((d, prev));
                     }
                 }
                 let Some((dist, prev)) = called else {
@@ -8765,12 +8787,11 @@ fn convene_review(
             let due_supp = rp.supplement_due(a, &n.rpc).filter(|(sk, _)| arb::review_round(*sk) == st).map(|x| x.0);
             let last = (0..).take_while(|j| rp.reviews.contains_key(&arb::review_tier(st, *j))).last();
             let k = due_supp.or(last.map(|j| arb::review_tier(st, j))).unwrap_or(arb::REVIEW_BASE + st);
-            let supplementary = arb::review_supplement(k) > 0;
             // a panel this relayer is already moving: one more step, never a wait
             if relays.contains_key(&(c.clone(), k)) {
                 first_seen.insert(format!("conv:{c}:{k}"), Instant::now());
                 let tries = first_seen.keys().filter(|x| x.starts_with(&format!("retry:{c}:{k}:"))).count();
-                let out = review_stage(n, a, r, view, k, None, relays);
+                let out = review_stage(n, a, r, view, k, relays);
                 after_stage_run(n, first_seen, &c, k, tries, out);
                 return false;
             }
@@ -8780,9 +8801,8 @@ fn convene_review(
             // archivist records it from replay's ballots, at most every two minutes
             if let Some(t) = rp.reviews.get(&k) {
                 // seated, but its clock never started (the relayer stopped before acceptance,
-                // replacements or the payment request finished): after --relayer-takeover blocks
-                // (120) any archivist resumes it from the record, the same roster and the same
-                // payment request (the flagger pays once)
+                // replacements or the final roster): after --relayer-takeover blocks (120) any
+                // archivist resumes it from the record, the same roster
                 // the panel's last relayer activity on record (seating, a reseating, the roster
                 // declared): a relayer still moving it is never taken over
                 let seated_h = n
@@ -8799,8 +8819,7 @@ fn convene_review(
                 if t.stage_start.is_none() && !t.committed && !mine_running && !tried && n.tip() >= seated_h + num("--relayer-takeover", 120u32) {
                     first_seen.insert(format!("take:{c}:{k}"), Instant::now());
                     n.check(&format!("case {}: review {lbl} seated at block {seated_h} but its clock never started; resuming it as relayer", crate::pre(&c, 8)), true, "");
-                    let flagger = if supplementary { None } else { rp.flagger.clone() };
-                    let out = review_stage(n, a, r, view, k, flagger, relays);
+                    let out = review_stage(n, a, r, view, k, relays);
                     after_stage_run(n, first_seen, &c, k, 0, out);
                     return false;
                 }
@@ -8890,7 +8909,7 @@ fn convene_review(
                 n.check(
                     &match &rp.flagger {
                         Some(f) => format!(
-                            "case {}: passed over by the draw, flagged by {}; convening the staged review at the flagger's expense",
+                            "case {}: passed over by the draw, flagged by {}; its whole budget is on chain; convening the staged review",
                             crate::pre(&c, 8),
                             crate::pre(&f, 8)
                         ),
@@ -8910,8 +8929,7 @@ fn convene_review(
                 return false;
             }
             first_seen.insert(format!("conv:{c}:{k}"), Instant::now());
-            // a supplementary panel is not the flagger's to pay: the no-shows owe their replacements
-            let out = review_stage(n, a, r, view, k, if supplementary { None } else { rp.flagger.clone() }, relays);
+            let out = review_stage(n, a, r, view, k, relays);
             after_stage_run(n, first_seen, &c, k, tries, out);
             false
         }
@@ -8930,7 +8948,8 @@ fn convene_review(
                 true,
                 "",
             );
-            true
+            // a flagged review's budget pays its reviewers now; looked at again until that is on chain
+            rp.budget.is_none() || settle_flags(n, view, a, r, first_seen)
         }
         arb::ReviewState::Confirmed(v) => {
             n.check(
@@ -8994,7 +9013,7 @@ fn save_payments_book(name: &str, me: &str, book: &serde_json::Map<String, serde
 /// it is the payment (sent again if needed, same bytes); unknown, it was never broadcast and is sent
 /// now; conflicted, a new one replaces it. A wallet that does not answer pays nothing. Returns the
 /// txid and whether it had been paid before.
-fn pay_once(n: &mut Node, book_name: &str, tag: &str, bind: serde_json::Value, to: &[(bitcoin::ScriptBuf, u64)]) -> Result<(String, bool), String> {
+fn pay_once(n: &mut Node, book_name: &str, tag: &str, bind: serde_json::Value, to: &[(bitcoin::ScriptBuf, u64)], record: Option<&[u8]>) -> Result<(String, bool), String> {
     let me = n.me();
     let mut book = payments_book(book_name, &me);
     if let Some(p) = book.get(tag).cloned() {
@@ -9014,13 +9033,47 @@ fn pay_once(n: &mut Node, book_name: &str, tag: &str, bind: serde_json::Value, t
             Some(false) => {}
         }
     }
-    let (hex, txid) = n.rpc.prepare_payment(to)?;
+    let (hex, txid) = n.rpc.prepare_payment(to, record)?;
     book.insert(tag.to_string(), serde_json::json!({ "bind": bind, "txid": txid.to_string(), "hex": hex }));
     if !save_payments_book(book_name, &me, &book) {
         return Err("could not record the payment intent".into());
     }
     n.rpc.broadcast_hex(&hex)?;
     Ok((txid.to_string(), false))
+}
+
+/// Flags a closed case (§10.3): the whole review budget, sized on the network now, paid once into the
+/// case's seizure script with its record. Ok(None) while the review draw is not known or the wallet
+/// did not answer; Err when the case can't be flagged. Returns the transaction, its sats and seats.
+fn fund_flag(n: &mut Node, a: &Alerted, r: &Rostered) -> Result<Option<(String, u64, usize)>, String> {
+    let c = a.case_hex.clone();
+    let me = n.me();
+    let Some(rp) = arb::Replay::build_core(&n.history, a, r, &n.rpc) else { return Ok(None) };
+    if rp.review_draw(a, &n.rpc).is_none() {
+        return Ok(None);
+    }
+    let tag = format!("bitaid-flag:{c}");
+    // one already on its way keeps its own size and block: only a payment the chain can no longer
+    // take is quoted again
+    let known = payments_book("review_budgets", &me).contains_key(&tag);
+    let (sats, quoted) = match rp.quote_flag(a, r, &n.history, &n.rpc, &me) {
+        Ok(q) => q,
+        Err(e) if known => return Err(format!("{e}; the budget already sent comes back whole if it was not first")),
+        Err(e) => return Err(e),
+    };
+    let spk = rp.seizure_spk().ok_or("no seizure script")?;
+    let case: [u8; 32] = wire::h32(&c).ok_or("malformed case")?;
+    let record = crate::ledger::flag_record(&case, &n.keys.x_only_public_key().0, quoted);
+    match pay_once(n, "review_budgets", &tag, serde_json::json!(c), &[(spk, sats)], Some(&record)) {
+        Ok((txid, _)) => {
+            n.rpc.mine(1).ok();
+            Ok(Some((txid, sats, (sats / (arb::FLAGGED_SEAT_FEES * rp.base_fee.max(1))) as usize)))
+        }
+        Err(e) => {
+            n.log(&format!("case {}: flag budget not sent: {e}; tried again", crate::pre(&c, 8)));
+            Ok(None)
+        }
+    }
 }
 
 /// What the relayer does after a step of a review panel (its retry policy; replay decides the rest).
@@ -9070,6 +9123,9 @@ enum StageRun {
 pub(crate) struct Relay {
     seats: Vec<String>,
     eligible: Vec<String>,
+    /// who may never take a seat of this panel: the case's parties and panels, earlier reviewers and
+    /// the flagger
+    excluded: Vec<String>,
     gone: Vec<String>,
     state: HashMap<String, RelaySeat>,
     offers: HashMap<String, Vec<String>>,
@@ -9081,10 +9137,11 @@ pub(crate) struct Relay {
     phase: RelayPhase,
     since: Instant,
     t0: Instant,
-    flagger: Option<String>,
     size: usize,
     received: Vec<(String, Ballot)>,
     close: u32,
+    /// said once: a silent seat found nobody left to replace it
+    short: bool,
 }
 
 #[derive(Clone)]
@@ -9098,7 +9155,6 @@ pub(crate) enum RelaySeat {
 #[derive(Clone, PartialEq)]
 pub(crate) enum RelayPhase {
     Accepting,
-    AwaitPay,
     Clock,
     Collect,
     Record,
@@ -9114,7 +9170,6 @@ fn review_stage(
     r: &Rostered,
     view: &PoolView,
     k: u32,
-    flagger: Option<String>,
     relays: &mut HashMap<(String, u32), Relay>,
 ) -> StageRun {
     let c = a.case_hex.clone();
@@ -9253,17 +9308,20 @@ fn review_stage(
         state: seats.iter().map(|x| (x.clone(), RelaySeat::Drawn(Instant::now()))).collect(),
         seats,
         eligible,
-        gone: vec![],
+        excluded: excluded.into_iter().collect(),
+        gone: arb::Replay::build_core(&n.history, a, r, &n.rpc)
+            .and_then(|rp| rp.reviews.get(&k).map(|t| t.forfeited.clone()))
+            .unwrap_or_default(),
         offers: HashMap::new(),
         pending: vec![],
         cursor: 0,
         phase: RelayPhase::Accepting,
         since: Instant::now(),
         t0,
-        flagger,
         size,
         received: vec![],
         close: 0,
+        short: false,
     };
     relays.insert((c, k), rl);
     StageRun::InProgress
@@ -9286,6 +9344,7 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
     let key = n.case_keys[&c];
     let seal = |n: &Node, who: &str| hex::encode(wire::seal(&n.keys, &wire::xonly(who).unwrap(), c.as_bytes(), &key));
     let reg = arb::registry(&n.history);
+    let oxo = wire::xonly(&a.oracle_key).unwrap();
     let window = secs(num("--review-window", 30u64));
     if rl.phase == RelayPhase::Accepting {
         for env in &fresh {
@@ -9294,7 +9353,7 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
                 // an offer to take a leaver's seat at the fee it posted
                 Msg::ReviewAnswer { accept: true, fee, seat, .. } if !seat.is_empty() => {
                     if matches!(rl.state.get(seat), Some(RelaySeat::Leaving(f)) if *fee <= *f)
-                        && rl.eligible.contains(&w)
+                        && !rl.excluded.contains(&w)
                         && !rl.seats.contains(&w)
                         && !rl.gone.contains(&w)
                     {
@@ -9373,13 +9432,21 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
             }
             let bh = n.rpc.block_hash(h).unwrap_or_default();
             let from: Vec<String> = match fee {
-                None => rl.eligible.iter().filter(|o| !rl.seats.contains(o) && !rl.gone.contains(o)).cloned().collect(),
-                Some(_) => rl.offers.get(&m).cloned().unwrap_or_default().into_iter().filter(|w| !rl.seats.contains(w) && !rl.gone.contains(w)).collect(),
+                None => {
+                    let gone = |o: &String| rl.seats.contains(o) || rl.gone.contains(o);
+                    arb::review_replacements(&rl.eligible, gone, &n.history, &n.rpc, &oxo, h, &rl.excluded)
+                }
+                Some(_) => rl.offers.get(&m).cloned().unwrap_or_default().into_iter()
+                    .filter(|w| !rl.seats.contains(w) && !rl.gone.contains(w))
+                    .filter(|w| arb::review_may_replace(std::slice::from_ref(w), &rl.eligible, &n.history, &n.rpc, &oxo, h, &rl.excluded))
+                    .collect(),
             };
             let Some(new) = arb::draw(&bh, &c, k, &from, 1).pop() else {
-                if fee.is_none() {
-                    n.check(&format!("review {lbl}: someone left to draw in place of a silent reviewer"), false, "none");
-                    return StageRun::SeatingFailed("no one left to draw in place of a silent reviewer".into());
+                // nobody left yet: the seat stays open, drawn again from a later block once someone
+                // registers or comes back; the other seats keep what they have
+                if fee.is_none() && !rl.short {
+                    rl.short = true;
+                    n.log(&format!("review {lbl}: nobody left to draw in place of a silent reviewer; the panel waits for one"));
                 }
                 continue;
             };
@@ -9421,43 +9488,9 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
             return StageRun::InProgress;
         }
         // every seat in: the relayer declares the final roster (which starts the clock once
-        // anchored); a flagged review's flagger is asked to pay the seats, a random review's seats
-        // are told to vote
+        // anchored) and tells the seats to vote. Nobody waits for a payment: a flagged review's whole
+        // budget was on chain before its first draw, and pays the served seats when it settles
         n.send_case(&c, &[], Msg::ReviewSeats { case_id: c.clone(), tier: k, seats: rl.seats.clone() }, false);
-        if rl.flagger.is_none() {
-            for w in rl.seats.clone() {
-                n.send_case(&c, std::slice::from_ref(&w), Msg::FeePaid { case_id: c.clone(), tier: k, txid: String::new() }, false);
-            }
-            rl.phase = RelayPhase::Clock;
-        } else {
-            // test fixture (regtest only): the request sent twice, as a second relayer or a repeated
-            // stage would; the flagger must pay once and answer the repeat with the same receipt
-            if flag("--repeat-review-seats") && n.rpc.is_regtest() {
-                n.send_case(&c, &[], Msg::ReviewSeats { case_id: c.clone(), tier: k, seats: rl.seats.clone() }, false);
-            }
-            rl.phase = RelayPhase::AwaitPay;
-        }
-        rl.since = Instant::now();
-        return StageRun::InProgress;
-    }
-    if rl.phase == RelayPhase::AwaitPay {
-        let fl = rl.flagger.clone().unwrap_or_default();
-        let fee = a.template.arb_fee;
-        let paid = n.history.iter().find_map(|e| match &e.msg {
-            Msg::FeePaid { case_id, tier, txid } if e.sender == fl && *case_id == c && *tier == k && !txid.is_empty() => {
-                let ok = rl.seats.iter().all(|w| reg.get(w).is_some_and(|o| n.rpc.paid_to(txid, &o.payout) >= fee));
-                ok.then(|| txid.clone())
-            }
-            _ => None,
-        });
-        let Some(txid) = paid else {
-            if rl.since.elapsed() > secs(180) {
-                n.check(&format!("review {lbl}: the flagger paid the {} seats {fee} sats each before the panel sat", rl.seats.len()), false, "not seen");
-                return StageRun::SeatingFailed("the flagger's payment of the seats was not seen".into());
-            }
-            return StageRun::InProgress;
-        };
-        n.check(&format!("review {lbl}: the flagger paid the {} seats {fee} sats each before the panel sat", rl.seats.len()), true, &txid);
         for w in rl.seats.clone() {
             n.send_case(&c, std::slice::from_ref(&w), Msg::FeePaid { case_id: c.clone(), tier: k, txid: String::new() }, false);
         }
@@ -9476,7 +9509,7 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
             }
             None => {
                 if rl.since.elapsed() > secs(180) {
-                    return StageRun::SeatingFailed("the stage clock never started (no final roster and confirmed payment on record)".into());
+                    return StageRun::SeatingFailed("the stage clock never started (no final roster on record)".into());
                 }
                 return StageRun::InProgress;
             }
@@ -9767,6 +9800,76 @@ fn sign_holding_move(
     Ok(SignedMove { tx: mv, door: bitaid_core::stall::Door::Fallback, signers })
 }
 
+/// The pool's co-signature and half the case's archivists' signatures on a transaction spending the
+/// case's seizure script, whatever has come in so far; None until it is complete. Returns how many
+/// archivists had to sign, of how many.
+#[allow(clippy::too_many_arguments)]
+fn sign_distribution(
+    n: &mut Node,
+    view: &PoolView,
+    rp: &arb::Replay,
+    r: &Rostered,
+    dist: &mut Transaction,
+    prev: &[bitcoin::TxOut],
+    mut session: u32,
+    first_seen: &mut HashMap<String, Instant>,
+) -> Option<(usize, usize)> {
+    let c = rp.case.clone();
+    let mut keys: Vec<bitcoin::XOnlyPublicKey> = r.archivists.iter().filter_map(|x| wire::xonly(x)).collect();
+    keys.sort();
+    keys.dedup();
+    let digests = (0..dist.input.len()).map(|i| rp.distribution_digest(dist, prev, i)).collect::<Option<Vec<_>>>()?;
+    let sigs = seizure_signatures(n, &c, dist, &digests, &keys, first_seen)?;
+    for (i, &d) in digests.iter().enumerate() {
+        match pool::cosign(n, view, &c, &serialize_hex(dist), i as u32, &d, session) {
+            Ok((osig, _, _)) => {
+                if rp.distribution_witness(dist, i, &osig, &sigs[i]).is_none() {
+                    n.check("distribution witness", false, "too few archivist signatures");
+                    return None;
+                }
+            }
+            Err(e) => {
+                n.log(&format!("pool co-signing the distribution: {e}; tried again on a later pass"));
+                return None;
+            }
+        }
+        session += 10;
+    }
+    Some((keys.len().div_ceil(2), keys.len()))
+}
+
+/// Settles the case's flags that no distribution settles (§10.3), one step per pass: unused flags go
+/// back whole, and a cleared review's budget pays its reviewers and the arbitrators it cleared. True
+/// once nothing is left to do.
+fn settle_flags(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered, first_seen: &mut HashMap<String, Instant>) -> bool {
+    let c = a.case_hex.clone();
+    let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { return false };
+    for (mut tx, prev, what) in rp.flag_settlements() {
+        let id = tx.compute_txid();
+        if n.rpc.confirmations(&id) > 0 {
+            if first_seen.insert(format!("flagpaid:{id}"), Instant::now()).is_none() {
+                n.check(&format!("case {}: {what}", crate::pre(&c, 8)), true, &id.to_string());
+            }
+            continue;
+        }
+        if n.rpc.knows(&id) {
+            n.rpc.mine(1).ok();
+            return false;
+        }
+        // a session range per pass, never reused, apart from the seizure's
+        let pass = first_seen.keys().filter(|x| x.starts_with(&format!("flagpass:{c}:"))).count() as u32;
+        first_seen.insert(format!("flagpass:{c}:{pass}"), Instant::now());
+        if sign_distribution(n, view, &rp, r, &mut tx, &prev, 600_000 + pass * 100, first_seen).is_some() {
+            match n.rpc.package(&tx) {
+                Ok(_) => n.rpc.mine(1).ok(),
+                Err(e) => { n.log(&format!("case {}: {what}: not relayed: {e}; tried again", crate::pre(&c, 8))); None }
+            };
+        }
+        return false;
+    }
+    true
+}
+
 /// The seizure a confirmed review calls for (§10.8, §12), one step per pass of the relayer's loop
 /// (FaithStandard: an archivist never blocks on it): each pass does the next thing not yet on chain -
 /// a unit's forfeiture, an entry bond's seizure, its move out of the holding output, then the
@@ -9833,6 +9936,14 @@ fn collect_review_seizure(
         );
         n.rpc.mine(1).ok();
         return false;
+    }
+    for (w, op) in &rp.entry_gone {
+        if first_seen.insert(format!("entrygone:{c}:{w}"), Instant::now()).is_none() {
+            n.log(&format!(
+                "arbitrator {}: its entry bond {op} was already spent another way; nothing left to collect from it",
+                crate::pre(w, 8)
+            ));
+        }
     }
     // 2. the entry bonds of the same arbitrators: seized into the holding output, then moved into
     //    this case's seizure output (§10.8, B.1), one step per pass
@@ -9927,7 +10038,7 @@ fn collect_review_seizure(
     // 3. the distribution of what the review seized (§12): half the case's archivists sign it
     //    (FaithStandard), so a few offline, or refusing, cannot stall it
     let pens = rp.review_inputs(a, r);
-    if no_collectible_amount(pens.iter().map(|p| p.amount)) {
+    if rp.budget.is_none() && no_collectible_amount(pens.iter().map(|p| p.amount)) {
         n.log("review seizure: no collectible balance");
         return true;
     }
@@ -9941,30 +10052,9 @@ fn collect_review_seizure(
         return true;
     }
     if n.rpc.knows(&dtxid) { return false; }
-    let mut keys: Vec<bitcoin::XOnlyPublicKey> = r.archivists.iter().filter_map(|x| wire::xonly(x)).collect();
-    keys.sort();
-    keys.dedup();
-    let need = keys.len().div_ceil(2);
-    let Some(digests) = (0..dist.input.len())
-        .map(|i| rp.distribution_digest(&dist, &prev, i))
-        .collect::<Option<Vec<_>>>() else { return false };
-    let Some(sigs) = seizure_signatures(n, &c, &dist, &digests, &keys, first_seen)
-        else { return false };
-    for (i, &d) in digests.iter().enumerate() {
-        match pool::cosign(n, view, &c, &serialize_hex(&dist), i as u32, &d, session) {
-            Ok((osig, _, _)) => {
-                if rp.distribution_witness(&mut dist, i, &osig, &sigs[i]).is_none() {
-                    n.check("review seizure distribution witness", false, "too few archivist signatures");
-                    return false;
-                }
-            }
-            Err(e) => {
-                n.log(&format!("pool co-signing the review seizure distribution: {e}; tried again on a later pass"));
-                return false;
-            }
-        }
-        session += 10;
-    }
+    let Some((need, held)) = sign_distribution(n, view, &rp, r, &mut dist, &prev, session, first_seen) else {
+        return false;
+    };
     let res = n.rpc.package(&dist);
     n.rpc.mine(1).ok();
     let detail: Vec<String> = dist
@@ -10002,7 +10092,7 @@ fn collect_review_seizure(
         Ok(t) if on_chain(n, &t) => {
             n.check(&format!(
                 "review seizure distributed (§12) by the pool and {} of the case's {} archivist(s): {}",
-                need, keys.len(), detail.join(", ")
+                need, held, detail.join(", ")
             ), true, &t.to_string());
             true
         }
@@ -10468,7 +10558,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 for b in rp.noshow_bills.iter().filter(|b| b.debtor == me1 && !b.paid) {
                     let tag = format!("bitaid-noshow:{cid}:{}:{}", b.tier, b.payee);
                     let Some(payout) = registry_payout(&n.history, &b.payee) else { continue };
-                    let txid = match pay_once(&mut n, "noshow_payments", &tag, serde_json::json!([b.payee, b.amount]), &[(payout, b.amount)]) {
+                    let txid = match pay_once(&mut n, "noshow_payments", &tag, serde_json::json!([b.payee, b.amount]), &[(payout, b.amount)], None) {
                         Ok((t, fresh_send)) => {
                             if !fresh_send {
                                 n.rpc.mine(1).ok();
@@ -10649,17 +10739,26 @@ fn arbitrator(mut n: Node) -> i32 {
             .map(|(c, _)| c.clone())
             .collect();
         for c in due_flags {
-            flag_at.remove(&c);
-            flagged.insert(c.clone());
-            n.send_case(&c, &[], Msg::Flag { case_id: c.clone() }, false);
-            n.check(
-                &format!(
-                    "flagged closed case {} for the staged review, paying each panel before it sits",
-                    crate::pre(&c, 8)
-                ),
-                true,
-                "",
-            );
+            let (Some(a), Some(r)) = (alerts.get(&c).cloned(), rosters.get(&c).cloned()) else { continue };
+            match fund_flag(&mut n, &a, &r) {
+                Ok(Some((txid, sats, seats))) => {
+                    flag_at.remove(&c);
+                    flagged.insert(c.clone());
+                    n.send_case(&c, &[], Msg::Flag { case_id: c.clone() }, false);
+                    n.check(
+                        &format!("flagged closed case {}: its whole review budget committed, {sats} sats for up to {seats} reviewers", crate::pre(&c, 8)),
+                        true,
+                        &txid,
+                    );
+                }
+                Ok(None) => {
+                    flag_at.insert(c.clone(), Instant::now() + secs(5));
+                }
+                Err(e) => {
+                    flag_at.remove(&c);
+                    n.log(&format!("case {} not flagged: {e}", crate::pre(&c, 8)));
+                }
+            }
         }
         let late: Vec<(String, u32)> = reveal_due
             .iter()
@@ -11589,102 +11688,6 @@ fn arbitrator(mut n: Node) -> i32 {
                     crate::pre(&s, 8),
                     crate::pre(&case_id, 8)
                 ));
-            }
-            // a review stage of a case this arbitrator flagged is seated: pay each seat the case fee
-            Msg::ReviewSeats {
-                case_id,
-                tier,
-                seats,
-            } if flagged.contains(&case_id) && arb::review_supplement(tier) == 0 => {
-                let fee = alerts
-                    .get(&case_id)
-                    .map(|a| a.template.arb_fee)
-                    .unwrap_or(0);
-                // each review stage of a funded attempt is paid at most once (Astra's review).
-                // Authority first, before any receipt: a review tier, asked by an archivist of the
-                // case, this node replay's flagger, and exactly the roster replay holds for the stage
-                // (a little time for the record to catch up). Authority comes from the record, so
-                // it survives a restart.
-                let lbl = review_stage_label(tier);
-                let convener = rosters.get(&case_id).is_some_and(|r| r.archivists.contains(&s));
-                let mut want = seats.clone();
-                want.sort();
-                let mut attempt: Option<String> = None;
-                let t_wait = Instant::now();
-                while arb::is_review(tier) && convener && !want.is_empty() && t_wait.elapsed() < secs(120) {
-                    let (Some(a), Some(r)) = (alerts.get(&case_id), rosters.get(&case_id)) else { break };
-                    let held = arb::Replay::build_core(&n.history, a, r, &n.rpc).and_then(|rp| {
-                        (rp.flagger.as_deref() == Some(me.as_str())).then_some(())?;
-                        rp.reviews.get(&tier).map(|t| t.seats.clone())
-                    });
-                    if let Some(mut h) = held {
-                        h.sort();
-                        if h == want {
-                            // the funded attempt: this node's first flag of the case on record
-                            attempt = n.history.iter().find_map(|e| match &e.msg {
-                                Msg::Flag { .. } if e.sender == me && e.msg.case_id() == Some(case_id.as_str()) => {
-                                    let body = serde_json::to_vec(&e.msg).unwrap_or_default();
-                                    Some(format!("{}{}", e.height, { use bitcoin::hashes::Hash as _; crate::pre(&bitcoin::hashes::sha256::Hash::hash(&body).to_string(), 12) }))
-                                }
-                                _ => None,
-                            });
-                            break;
-                        }
-                    }
-                    n.wait(Duration::from_secs(2), |_, _| None::<()>);
-                }
-                let Some(attempt) = attempt else {
-                    // what the record holds, for the log
-                    let held = match (alerts.get(&case_id), rosters.get(&case_id)) {
-                        (Some(a), Some(r)) => arb::Replay::build_core(&n.history, a, r, &n.rpc).map(|rp| {
-                            format!(
-                                "flagger {:?}, roster {:?}, requested {:?}",
-                                rp.flagger.as_deref().map(|f| crate::pre(f, 8)),
-                                rp.reviews.get(&tier).map(|t| t.seats.iter().map(|w| crate::pre(w, 8)).collect::<Vec<_>>()),
-                                want.iter().map(|w| crate::pre(w, 8)).collect::<Vec<_>>()
-                            )
-                        }),
-                        _ => None,
-                    };
-                    n.log(&format!("review {lbl}: the record holds {}", held.unwrap_or_else(|| "nothing (no replay)".into())));
-                    n.log(&format!(
-                        "review {lbl} of {}: payment request refused ({})",
-                        crate::pre(&case_id, 8),
-                        if !arb::is_review(tier) { "not a review stage" } else if !convener { "not asked by an archivist of the case" } else { "not this node's flagged review, or not the roster the record holds for this stage" }
-                    ));
-                    continue;
-                };
-                let tag = format!("bitaid-review:{case_id}:{attempt}:{tier}");
-                let pay: Vec<(bitcoin::ScriptBuf, u64)> = seats
-                    .iter()
-                    .filter_map(|w| registry_payout(&n.history, w).map(|p| (p, fee)))
-                    .collect();
-                if pay.len() != seats.len() || fee == 0 {
-                    n.log(&format!("review {lbl}: a seat's payout unknown; not paying"));
-                    continue;
-                }
-                let receipt = |n: &mut Node, txid: &str| {
-                    n.send_case(
-                        &case_id,
-                        &[],
-                        Msg::FeePaid { case_id: case_id.clone(), tier, txid: txid.to_string() },
-                        false,
-                    );
-                };
-                // at most once: a durable intent bound to this roster holds the signed transaction
-                // before it is broadcast (pay_once)
-                match pay_once(&mut n, "review_payments", &tag, serde_json::json!(want), &pay) {
-                    Ok((txid, true)) => {
-                        n.check(&format!("review {lbl} of the flagged case already paid; receipt sent again, nothing paid twice"), true, &crate::pre(&txid, 16));
-                        receipt(&mut n, &txid);
-                    }
-                    Ok((txid, false)) => {
-                        n.rpc.mine(1).ok();
-                        receipt(&mut n, &txid);
-                        n.check(&format!("review {lbl} of the flagged case: paid {} seats {fee} sats each", seats.len()), true, &crate::pre(&txid, 16));
-                    }
-                    Err(e) => n.log(&format!("review {lbl}: not paying now ({e})")),
-                }
             }
             // the pool attested the final outcome: the case's units wait for its review draw
             Msg::AttestShare { case_id, .. } if pool_ids.contains(&s) => {

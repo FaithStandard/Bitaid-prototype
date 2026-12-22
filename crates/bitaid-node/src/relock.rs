@@ -1478,6 +1478,13 @@ impl RelockChain {
         v
     }
 
+    /// The last output of `op`'s re-lock chain that a block created. Each one spends the one before
+    /// it, so this is where the bond is or, once seized or withdrawn, where it last was. A re-lock
+    /// only asked for, or only in the mempool, never counts.
+    pub fn confirmed_tip(&self, op: &OutPoint, rpc: &Rpc) -> Option<OutPoint> {
+        self.descendants(op).into_iter().rev().find(|o| rpc.tx_height(&o.txid.to_string()).is_some())
+    }
+
     /// True if `old_op` was frozen by a valid anchored `RelockRequest` or `WithdrawalRequest`.
     pub fn is_frozen(&self, op: &OutPoint) -> bool {
         self.frozen_at.contains_key(op)
@@ -1519,6 +1526,7 @@ impl RelockChain {
     ) -> Vec<(Bond, XOnlyPublicKey, Vec<String>)> {
         let mut confirmed = Vec::new();
         let mut pending = Vec::new();
+        let tip = self.confirmed_tip(&base_bond.op, rpc);
         for op in self.descendants(&base_bond.op) {
             let candidate = if op == base_bond.op {
                 Some((base_bond.clone(), base_oracle, base_sigs.to_vec()))
@@ -1531,7 +1539,7 @@ impl RelockChain {
                 })
             };
             if let Some((b, ok, sigs)) = candidate {
-                if rpc.confirmed_utxo(&op).is_some() {
+                if Some(op) == tip {
                     confirmed.push((b, ok, sigs));
                 } else {
                     pending.push((b, ok, sigs));
@@ -1587,6 +1595,7 @@ impl RelockChain {
     ) -> Vec<(Bond, XOnlyPublicKey, Option<XOnlyPublicKey>, String, Vec<XOnlyPublicKey>)> {
         let mut confirmed = Vec::new();
         let mut pending = Vec::new();
+        let tip = self.confirmed_tip(&base_bond.op, rpc);
         for op in self.descendants(&base_bond.op) {
             let candidate = if op == base_bond.op {
                 Some((
@@ -1606,7 +1615,7 @@ impl RelockChain {
                 })
             };
             if let Some((b, ok, pref, sig, hs)) = candidate {
-                if rpc.confirmed_utxo(&op).is_some() {
+                if Some(op) == tip {
                     confirmed.push((b, ok, pref, sig, hs));
                 } else {
                     pending.push((b, ok, pref, sig, hs));

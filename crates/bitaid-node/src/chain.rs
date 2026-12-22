@@ -462,6 +462,22 @@ impl Rpc {
         Some((TxOut { value, script_pubkey: spk }, c))
     }
 
+    /// Whether `txid` is in a block: Err if the backend could not be asked, never read as "no".
+    pub fn tx_confirmed(&self, txid: &Txid) -> Result<bool, String> {
+        match self.call("getrawtransaction", json!([txid.to_string(), true])) {
+            Ok(v) => Ok(v["confirmations"].as_u64().unwrap_or(0) > 0),
+            Err(e) if e.contains("No such") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a block spent the output at `op`. Err if the backend could not be asked; an output no
+    /// block has created is not spent.
+    pub fn confirmed_spent(&self, op: &OutPoint) -> Result<bool, String> {
+        let v = self.call("gettxout", json!([op.txid.to_string(), op.vout, false]))?;
+        Ok(v.is_null() && self.tx_confirmed(&op.txid)?)
+    }
+
     /// Watch-only UTXO scan for an externally funded Taproot bond address (zero wallet keys needed).
     /// Returns the first unspent output paying at least `min_sats`.
     pub fn find_utxo_by_address(&self, addr: &str, min_sats: u64) -> Result<Option<(OutPoint, u64)>, String> {
@@ -1003,7 +1019,8 @@ impl Rpc {
     /// A payment to `to` built and signed by this wallet but not yet broadcast: its raw hex and its
     /// txid, so a caller can record its intent (with the txid) before any money moves and send the
     /// same transaction again after a restart, never a second one.
-    pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)]) -> Result<(String, Txid), String> {
+    /// With `record`, `to` is one output, first in the transaction, and the record follows it.
+    pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)], record: Option<&[u8]>) -> Result<(String, Txid), String> {
         let net = self.network();
         let mut outs = serde_json::Map::new();
         for (spk, sats) in to {
@@ -1011,11 +1028,21 @@ impl Rpc {
             let prev = outs.get(&a.to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0);
             outs.insert(a.to_string(), json!(((prev * 1e8).round() as u64 + *sats) as f64 / 1e8));
         }
+        let outs = match record {
+            Some(r) => json!([outs, {"data": hex::encode(r)}]),
+            None => json!(outs),
+        };
+        if record.is_some() && to.len() != 1 {
+            return Err("a recorded payment has exactly one output".into());
+        }
         let raw = self.call("createrawtransaction", json!([[], outs]))?;
         let mut opts = match self.wallet_fee_rate() {
             Some(r) => json!({"fee_rate": r}),
             None => json!({}),
         };
+        if record.is_some() {
+            opts["changePosition"] = json!(2);
+        }
         // its inputs reserved, so nothing else this wallet sends can spend them meanwhile
         opts["lockUnspents"] = json!(true);
         let funded = self.wcall("fundrawtransaction", json!([raw, opts]))?;
