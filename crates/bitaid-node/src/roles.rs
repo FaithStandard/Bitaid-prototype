@@ -1204,6 +1204,9 @@ fn main_inner() -> i32 {
     if role == "reclaim" {
         return reclaim();
     }
+    if role == "pool-health" {
+        return crate::pool_health::run_cli();
+    }
     if role == "withdraw" && arg("--action").as_deref() == Some("finalize") {
         return withdraw_finalize();
     }
@@ -11738,6 +11741,7 @@ fn caller(mut n: Node) -> i32 {
     let archivists = n.all_services("archivist", want_arch, secs(60));
     let light = init_responder_light(&n);
     n.light = light.clone();
+    crate::pool_health::emit_for_node(&n, &view);
     n.log(&format!(
         "pool {}…, {} archivist(s)",
         crate::pre(&okey, 12),
@@ -14122,6 +14126,7 @@ fn responder(mut n: Node) -> i32 {
     let archivists = n.all_services("archivist", num("--archivists", 1usize), secs(60));
     let light = init_responder_light(&n);
     n.light = light.clone();
+    crate::pool_health::emit_for_node(&n, &view);
     // ------------------------------------------------ bond
     let tip_now = light
         .as_ref()

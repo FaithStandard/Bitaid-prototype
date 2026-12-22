@@ -135,6 +135,8 @@ pub enum Event {
         rp_id: Option<String>,
         signer_request_json: Option<String>,
     },
+    /// Read-only Spec B.1 backup-door availability and two-door pool health snapshot JSON.
+    PoolHealth { node: String, report_json: String },
 }
 
 static SINK: Mutex<Option<Sender<Event>>> = Mutex::new(None);

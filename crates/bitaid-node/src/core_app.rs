@@ -675,6 +675,13 @@ fn handle_http(rt: &CoreRuntime, mut req: Request) {
         return;
     }
 
+    if matches!(req.method(), Method::Post | Method::Delete)
+        && origin_hdr.as_deref().map(str::trim).is_none_or(str::is_empty)
+    {
+        let _ = req.respond(Response::from_string("missing Origin header").with_status_code(StatusCode(403)));
+        return;
+    }
+
     let path = req.url().split('?').next().unwrap_or("/").to_string();
     let x_code = req
         .headers()
@@ -698,6 +705,32 @@ fn handle_http(rt: &CoreRuntime, mut req: Request) {
         }
         (Method::Get, "/api/status") => {
             respond_json(req, 200, rt.status_json());
+        }
+        (Method::Get, "/api/pool-health") => {
+            let mut epoch_blocks = None;
+            let mut window = None;
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "epoch_blocks" {
+                        epoch_blocks = v.parse::<u32>().ok().filter(|n| *n > 0);
+                    } else if k == "window" {
+                        window = v.parse::<u32>().ok().filter(|n| *n > 0);
+                    }
+                }
+            }
+            let rpc = rt
+                .cfg
+                .rpc_url
+                .as_deref()
+                .filter(|u| crate::pool_health::rpc_url_reachable_fast(u))
+                .and_then(|_| rt.rpc.as_deref());
+            let report = crate::pool_health::load_report_from_dir(
+                &rt.cfg.data_dir,
+                rpc,
+                epoch_blocks,
+                window,
+            );
+            respond_json(req, 200, serde_json::to_value(report).unwrap_or_default());
         }
         (Method::Get, "/api/bitcoin-conf") => {
             let mut profile = rt.cfg.profile;
@@ -872,6 +905,44 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="grid">
+    <div class="card">
+      <h2>5. Backup Door Availability (Spec B.1)</h2>
+      <p class="muted">Preferred signing and committee backup availability are shown separately. Unknown is never shown as available.</p>
+      <div class="row"><span>Stall exit status</span><strong id="phOverall">Unknown (evidence missing)</strong></div>
+      <div class="row"><span>Preferred door</span><span id="phPrefPill" class="pill">Unknown</span></div>
+      <p class="muted" id="phPrefDetail">Preferred door evidence missing.</p>
+      <div class="row"><span>Committee backup door</span><span id="phFallbackPill" class="pill">Unknown</span></div>
+      <p class="muted" id="phFallbackDetail">Committee or chain evidence missing.</p>
+      <div id="phRefreshWarn" class="warnbox" style="display:none"></div>
+      <p class="muted" id="phRecoveryNote" style="margin-top:8px">Early cooperative withdrawal still requires the pool.</p>
+    </div>
+
+    <div class="card">
+      <h2>6. Pool Health — Two-Door Spends (Spec B.1)</h2>
+      <p class="muted">Confirmed eligible two-door spends by key generation, epoch, and purpose. Legacy, recovery, and unrelated spends are excluded. Empty sample means no data (never 0%).</p>
+      <div id="phGenBox" style="margin-bottom:8px"></div>
+      <div style="overflow-x:auto">
+        <table style="width:100%;border-collapse:collapse;font-size:12px">
+          <thead>
+            <tr style="text-align:left;color:var(--muted);border-bottom:1px solid var(--line)">
+              <th style="padding:4px 6px">Gen</th>
+              <th style="padding:4px 6px">Epoch</th>
+              <th style="padding:4px 6px">Purpose</th>
+              <th style="padding:4px 6px">Pref</th>
+              <th style="padding:4px 6px">Fallback</th>
+              <th style="padding:4px 6px">Share</th>
+            </tr>
+          </thead>
+          <tbody id="phRows">
+            <tr><td colspan="6" class="muted" style="padding:8px 6px">No data — no confirmed two-door spends observed yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul id="phCaveats" class="muted" style="margin:10px 0 0;padding-left:18px;font-size:11px"></ul>
+    </div>
+  </div>
+
   <div class="card" style="margin-top:16px">
     <h2>Recycled Phone Safety &amp; Storage Checklist</h2>
     <p>• Keep <code>chainstate/</code> on internal flash (LevelDB random writes wear out cheap microSD cards); put <code>blocks/</code> and encrypted backups on microSD.</p>
@@ -921,6 +992,90 @@ async function refresh() {
       '<button class="danger" onclick="delPhone(\'' + k + '\')">Remove</button>';
     list.appendChild(d);
   });
+  refreshPoolHealth();
+}
+function doorLabel(v) {
+  if (v === 'available') return 'Available';
+  if (v === 'unavailable') return 'Unavailable';
+  return 'Unknown';
+}
+function styleDoorPill(el, v) {
+  el.textContent = doorLabel(v);
+  if (v === 'available') { el.style.borderColor = 'var(--green)'; el.style.color = '#8ce89a'; }
+  else if (v === 'unavailable') { el.style.borderColor = 'var(--red)'; el.style.color = '#ff8a8a'; }
+  else { el.style.borderColor = 'var(--orange)'; el.style.color = '#ffd089'; }
+}
+async function refreshPoolHealth() {
+  try {
+    const ph = await api('/api/pool-health');
+    const bd = ph.backup_doors || {};
+    document.getElementById('phOverall').textContent = bd.stall_exit_label || 'Unknown (evidence missing)';
+    styleDoorPill(document.getElementById('phPrefPill'), bd.preferred || 'unknown');
+    document.getElementById('phPrefDetail').textContent = bd.preferred_detail || 'Preferred door evidence missing.';
+    styleDoorPill(document.getElementById('phFallbackPill'), bd.fallback || 'unknown');
+    document.getElementById('phFallbackDetail').textContent = bd.fallback_detail || 'Committee or chain evidence missing.';
+    const warnEl = document.getElementById('phRefreshWarn');
+    if (bd.needs_refresh_before_next_alert) {
+      warnEl.style.display = 'block';
+      warnEl.textContent = 'Committee backup lost quorum: refresh the output before the next alert. Ordinary incident eligibility remains intact.';
+    } else if (bd.stall_exit_state === 'stall_exit_unbacked') {
+      warnEl.style.display = 'block';
+      warnEl.textContent = 'Stall exit unbacked: neither preferred signing nor the committee backup door is available.';
+    } else {
+      warnEl.style.display = 'none';
+    }
+    document.getElementById('phRecoveryNote').textContent = bd.recovery_note || 'Early cooperative withdrawal still requires the pool.';
+    const genBox = document.getElementById('phGenBox');
+    genBox.textContent = '';
+    const gens = ph.generations || [];
+    if (!ph.has_data || gens.length === 0) {
+      const p = document.createElement('div');
+      p.className = 'muted';
+      p.textContent = 'Rolling fallback share: No data';
+      genBox.appendChild(p);
+    } else {
+      gens.forEach(g => {
+        const div = document.createElement('div');
+        div.className = g.insurer_warning ? 'warnbox' : 'row';
+        const pct = (typeof g.rolling_fallback_share === 'number') ? ((g.rolling_fallback_share * 100).toFixed(1) + '%') : 'No data';
+        div.textContent = 'Gen ' + g.key_generation + ' · rolling fallback share: ' + pct + ' (n=' + g.sample_in_window + ', trend: ' + g.trend + ')' + (g.insurer_warning ? ' — Warning for insurers: elevated/rising fallback share' : '');
+        genBox.appendChild(div);
+      });
+    }
+    const tbody = document.getElementById('phRows');
+    tbody.textContent = '';
+    const rows = ph.rows || [];
+    if (!ph.has_data || rows.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'muted';
+      td.style.padding = '8px 6px';
+      td.textContent = 'No data — no confirmed two-door spends observed yet.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      rows.forEach(r => {
+        const tr = document.createElement('tr');
+        const share = (typeof r.fallback_share === 'number') ? ((r.fallback_share * 100).toFixed(1) + '%') : 'No data';
+        [r.key_generation, r.epoch, r.purpose, r.preferred, r.fallback, share].forEach(val => {
+          const td = document.createElement('td');
+          td.style.padding = '5px 6px';
+          td.style.borderBottom = '1px solid var(--line)';
+          td.textContent = String(val);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+    const cav = document.getElementById('phCaveats');
+    cav.textContent = '';
+    (ph.caveats || []).forEach(c => {
+      const li = document.createElement('li');
+      li.textContent = c;
+      cav.appendChild(li);
+    });
+  } catch (_) {}
 }
 function copyPairing() {
   navigator.clipboard.writeText(document.getElementById('pairingText').textContent);
@@ -1073,5 +1228,23 @@ mod tests {
         assert!(!check_request_auth(sec, &Method::Post, "/api/phones", "/api/phones?code=ABCDEFGH23456789", None));
         assert!(!check_request_auth(sec, &Method::Delete, "/api/phones/aa", "/api/phones/aa?code=ABCDEFGH23456789", None));
         assert!(check_request_auth(sec, &Method::Post, "/api/phones", "/api/phones", Some(sec)));
+    }
+
+    #[test]
+    fn pool_health_empty_dir_returns_unknown_and_no_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "bitaid_core_app_ph_test_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let rep = crate::pool_health::load_report_from_dir(&dir, None, None, None);
+        assert!(!rep.has_data);
+        assert_eq!(rep.total_spends, 0);
+        assert!(rep.rows.is_empty());
+        assert_eq!(rep.backup_doors.preferred, crate::pool_health::DoorAvailability::Unknown);
+        assert_eq!(rep.backup_doors.fallback, crate::pool_health::DoorAvailability::Unknown);
+        assert_eq!(rep.backup_doors.stall_exit_state, "unknown");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

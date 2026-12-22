@@ -288,6 +288,50 @@ def parse_cold_key_descriptor_parts(descriptor: str, index: int = 0) -> Tuple[st
     return rawtr_desc, cold_origin
 
 
+def empty_unknown_pool_health_report(epoch_blocks: int = 2016, window: int = 6) -> Dict[str, Any]:
+    """Fail-closed Spec B.1 report when the node or RPC is offline or no watch file exists."""
+    eb = max(1, int(epoch_blocks or 2016))
+    win = max(1, int(window or 6))
+    return {
+        "schema": 1,
+        "epoch_blocks": eb,
+        "window_epochs": win,
+        "current_height": None,
+        "current_epoch": None,
+        "has_data": False,
+        "total_spends": 0,
+        "backup_doors": {
+            "preferred": "unknown",
+            "preferred_detail": "Preferred door evidence missing.",
+            "fallback": "unknown",
+            "fallback_detail": "Committee or chain evidence missing.",
+            "stall_exit_state": "unknown",
+            "stall_exit_label": "Unknown (evidence missing)",
+            "committee_active": None,
+            "committee_threshold": None,
+            "committee_total": None,
+            "committee_missing": None,
+            "needs_refresh_before_next_alert": False,
+            "ordinary_incident_intact": True,
+            "recovery_fallback_height": None,
+            "blocks_until_recovery": None,
+            "recovery_note": (
+                "Wallet recovery maturity unknown (no output descriptor loaded). "
+                "Early cooperative withdrawal still requires the pool."
+            ),
+        },
+        "rows": [],
+        "generations": [],
+        "caveats": [
+            "Fallback use alone proves neither a failed preferred round nor a dishonest member.",
+            "A complete outage may produce no confirmed spends at all.",
+            "A cooperating captured pool may give no warning in spend counts.",
+            "Readiness probes for withdrawals stay separate from confirmed two-door spends.",
+            "Early cooperative withdrawal still requires the pool until wallet recovery maturity.",
+        ],
+    }
+
+
 def _cold_account_base_fp(descriptor: str) -> str:
     rawtr_desc, _ = parse_cold_key_descriptor_parts(descriptor, index=0)
     # rawtr([fp/path]xpub/0/0) -> strip wrapper and /0/0 so descriptor formatting variants match.
@@ -1465,6 +1509,39 @@ echo "BITAID_NODE_BUILT"
                 pass
         return {"pending": False}
 
+    def get_home_pool_health(
+        self,
+        epoch_blocks: Optional[int] = None,
+        window: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Strictly read-only Spec B.1 backup door availability & pool health report."""
+        eb = max(1, min(int(epoch_blocks), 100_000)) if epoch_blocks and epoch_blocks > 0 else None
+        win = max(1, min(int(window), 1_000)) if window and window > 0 else None
+        prefix = self._resolve_node_shell_prefix()
+        extra_args = ""
+        if eb is not None:
+            extra_args += f" --epoch-blocks {eb}"
+        if win is not None:
+            extra_args += f" --window {win}"
+        cmd = (
+            prefix
+            + '[ -x "$NB" ] || exit 127; '
+            + 'BITAID_RPC="$RPC_URL" "$NB" --role pool-health --data-dir "$HOME_DIR"'
+            + extra_args
+        )
+        rc, out = self._run_sh(cmd, timeout=12)
+        if rc == 0 and out.strip():
+            for ln in reversed(out.splitlines()):
+                s = ln.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        parsed = json.loads(s)
+                        if isinstance(parsed, dict) and "backup_doors" in parsed and "rows" in parsed:
+                            return parsed
+                    except json.JSONDecodeError:
+                        pass
+        return empty_unknown_pool_health_report(eb or 2016, win or 6)
+
     def _resolve_node_shell_prefix(self) -> str:
         # Resolve bitaid-node binary & ~/.bitaid-home/config.env RPC settings safely in WSL.
         local_repo_wsl = win_to_wsl_path(self.repo_dir)
@@ -1755,8 +1832,8 @@ def make_handler(ctrl: CoreController, port: int):
 
         def _post_ok(self) -> bool:
             origin = (self.headers.get("Origin") or "").strip().lower()
-            if origin and origin not in allowed_origins:
-                self.send_error(HTTPStatus.FORBIDDEN, "Cross-origin request refused")
+            if not origin or origin not in allowed_origins:
+                self.send_error(HTTPStatus.FORBIDDEN, "Missing or cross-origin Origin refused")
                 return False
             if not secrets.compare_digest(self.headers.get("X-Bitaid-Token") or "", session_token):
                 self.send_error(HTTPStatus.FORBIDDEN, "Missing or wrong app token")
@@ -1855,6 +1932,23 @@ def make_handler(ctrl: CoreController, port: int):
 
             if path == "/api/home/bond/reclaim":
                 self._send_json(ctrl.get_bond_reclaim())
+                return
+
+            if path == "/api/home/pool-health":
+                try:
+                    eb = int((qs.get("epoch_blocks") or ["0"])[0])
+                except ValueError:
+                    eb = 0
+                try:
+                    win = int((qs.get("window") or ["0"])[0])
+                except ValueError:
+                    win = 0
+                self._send_json(
+                    ctrl.get_home_pool_health(
+                        epoch_blocks=eb if eb > 0 else None,
+                        window=win if win > 0 else None,
+                    )
+                )
                 return
 
             if path == "/api/home/cameras":

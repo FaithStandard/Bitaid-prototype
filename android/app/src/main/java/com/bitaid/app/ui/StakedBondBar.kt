@@ -184,6 +184,8 @@ fun StakedBondTopBar(
                         lineHeight = 17.sp,
                     )
 
+                    CompactBackupDoorPill(snap.poolHealth)
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

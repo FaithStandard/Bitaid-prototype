@@ -860,6 +860,63 @@
         <div class="tile-s" id="tPhoneSub">—</div>
       </div>
     </div>
+
+    <!-- SPEC B.1: BACKUP DOOR AVAILABILITY & POOL HEALTH (visible before funding / re-lock) -->
+    <div class="card" id="poolHealthCard" style="margin-bottom:16px;">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <h2 style="margin:0;">Backup Door Availability &amp; Pool Health (Spec B.1)</h2>
+          <p class="sub" style="margin:2px 0 0;">Preferred signing and committee backup availability are shown separately. Unknown is never shown as available. Empty spend history shows <strong>No data</strong> (never 0%).</p>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="refreshHomePoolHealth()">Refresh</button>
+      </div>
+
+      <div id="phHomeBanner" class="kv" style="margin-bottom:10px;">
+        <div>
+          <div class="kv-k">Stall Exit Status</div>
+          <div class="kv-v" id="phHomeOverall" style="font-family:var(--sans);font-weight:800;">Unknown (evidence missing)</div>
+        </div>
+        <span class="pill warn" id="phHomeOverallPill"><span class="dot warn" id="phHomeOverallDot"></span><span id="phHomeOverallTag">Unknown</span></span>
+      </div>
+
+      <div class="grid" style="margin-bottom:10px;">
+        <div class="tile">
+          <div class="tile-top"><span class="tile-k">Preferred Door</span><span class="pill warn" id="phHomePrefPill">Unknown</span></div>
+          <div class="tile-s" id="phHomePrefDetail">Preferred door evidence missing.</div>
+        </div>
+        <div class="tile">
+          <div class="tile-top"><span class="tile-k">Committee Backup Door</span><span class="pill warn" id="phHomeFbPill">Unknown</span></div>
+          <div class="tile-s" id="phHomeFbDetail">Committee or chain evidence missing.</div>
+        </div>
+      </div>
+
+      <div id="phHomeWarnBox" style="display:none;margin-bottom:10px;padding:9px 12px;border-radius:10px;border:1.5px solid var(--orange);background:rgba(247,147,26,0.12);font-size:12px;color:var(--text);"></div>
+
+      <div id="phHomeRecovery" style="font-size:12px;color:var(--muted);margin-bottom:10px;">Wallet recovery maturity unknown (no output descriptor loaded). Early cooperative withdrawal still requires the pool.</div>
+
+      <div id="phHomeGens" style="margin-bottom:10px;">
+        <div style="font-size:12px;color:var(--muted);">Rolling fallback share: <strong>No data</strong></div>
+      </div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Key Gen</th><th>Epoch</th><th>Purpose</th><th>Preferred</th><th>Fallback</th><th>Sample</th><th>Fallback Share</th></tr>
+          </thead>
+          <tbody id="phHomeRows">
+            <tr><td colspan="7" style="color:var(--muted);">No data — no confirmed two-door spends observed yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <ul id="phHomeCaveats" style="margin:10px 0 0;padding-left:18px;font-size:11px;color:var(--muted);">
+        <li>Fallback use alone proves neither a failed preferred round nor a dishonest member.</li>
+        <li>A complete outage may produce no confirmed spends at all.</li>
+        <li>A cooperating captured pool may give no warning in spend counts.</li>
+        <li>Readiness probes for withdrawals stay separate from confirmed two-door spends.</li>
+        <li>Early cooperative withdrawal still requires the pool until wallet recovery maturity.</li>
+      </ul>
+    </div>
     </div>
 
     <!-- ROLE WORKSPACE TAB (ONLY YOUR ACTIVE ROLE IS SHOWN — ZERO CROSS-ROLE CLUTTER) -->
@@ -2377,8 +2434,157 @@ async function fetchHomeStatus() {
   } catch (_) {}
 }
 
+function phDoorText(v) {
+  if (v === 'available') return 'Available';
+  if (v === 'unavailable') return 'Unavailable';
+  return 'Unknown';
+}
+function phApplyPill(el, v) {
+  if (!el) return;
+  el.textContent = phDoorText(v);
+  el.className = 'pill ' + (v === 'available' ? 'ok' : (v === 'unavailable' ? 'err' : 'warn'));
+}
+async function refreshHomePoolHealth() {
+  try {
+    const res = await fetch('/api/home/pool-health');
+    if (!res.ok) return;
+    const ph = await res.json();
+    const bd = ph.backup_doors || {};
+    const overall = bd.stall_exit_state || 'unknown';
+    const overallEl = document.getElementById('phHomeOverall');
+    if (overallEl) overallEl.textContent = bd.stall_exit_label || 'Unknown (evidence missing)';
+    const oPill = document.getElementById('phHomeOverallPill');
+    const oDot = document.getElementById('phHomeOverallDot');
+    const oTag = document.getElementById('phHomeOverallTag');
+    if (overall === 'available') {
+      if (oPill) oPill.className = 'pill ok';
+      if (oDot) oDot.className = 'dot on';
+      if (oTag) oTag.textContent = 'Available';
+    } else if (overall === 'stall_exit_unbacked') {
+      if (oPill) oPill.className = 'pill err';
+      if (oDot) oDot.className = 'dot err';
+      if (oTag) oTag.textContent = 'Unbacked';
+    } else if (overall === 'backup_unavailable' || overall === 'fallback_only') {
+      if (oPill) oPill.className = 'pill warn';
+      if (oDot) oDot.className = 'dot warn';
+      if (oTag) oTag.textContent = 'Degraded';
+    } else {
+      if (oPill) oPill.className = 'pill warn';
+      if (oDot) oDot.className = 'dot warn';
+      if (oTag) oTag.textContent = 'Unknown';
+    }
+
+    phApplyPill(document.getElementById('phHomePrefPill'), bd.preferred || 'unknown');
+    phApplyPill(document.getElementById('phHomeFbPill'), bd.fallback || 'unknown');
+    const pDet = document.getElementById('phHomePrefDetail');
+    if (pDet) pDet.textContent = bd.preferred_detail || 'Preferred door evidence missing.';
+    const fDet = document.getElementById('phHomeFbDetail');
+    if (fDet) fDet.textContent = bd.fallback_detail || 'Committee or chain evidence missing.';
+
+    const wBox = document.getElementById('phHomeWarnBox');
+    if (wBox) {
+      if (overall === 'stall_exit_unbacked') {
+        wBox.style.display = 'block';
+        wBox.style.borderColor = 'var(--red)';
+        wBox.textContent = 'Stall exit unbacked: neither preferred signing nor the committee backup door is available.';
+      } else if (bd.needs_refresh_before_next_alert) {
+        wBox.style.display = 'block';
+        wBox.style.borderColor = 'var(--orange)';
+        wBox.textContent = 'Committee backup lost quorum: refresh output before the next alert. Ordinary incident eligibility stays intact.';
+      } else {
+        wBox.style.display = 'none';
+      }
+    }
+
+    const recEl = document.getElementById('phHomeRecovery');
+    if (recEl) recEl.textContent = bd.recovery_note || 'Early cooperative withdrawal still requires the pool.';
+
+    const gBox = document.getElementById('phHomeGens');
+    if (gBox) {
+      gBox.textContent = '';
+      const gens = ph.generations || [];
+      if (!ph.has_data || gens.length === 0) {
+        const d = document.createElement('div');
+        d.style.fontSize = '12px';
+        d.style.color = 'var(--muted)';
+        d.textContent = 'Rolling fallback share: No data';
+        gBox.appendChild(d);
+      } else {
+        gens.forEach(g => {
+          const kv = document.createElement('div');
+          kv.className = 'kv';
+          if (g.insurer_warning) {
+            kv.style.borderColor = 'var(--orange)';
+            kv.style.background = 'rgba(247,147,26,0.10)';
+          }
+          const left = document.createElement('div');
+          const kEl = document.createElement('div');
+          kEl.className = 'kv-k';
+          kEl.textContent = 'Key Generation ' + g.key_generation + ' · Rolling Window (Epoch ≤ ' + g.latest_epoch + ')';
+          const vEl = document.createElement('div');
+          vEl.className = 'kv-v';
+          vEl.style.fontFamily = 'var(--sans)';
+          const shareTxt = (typeof g.rolling_fallback_share === 'number')
+            ? ((g.rolling_fallback_share * 100).toFixed(1) + '%')
+            : 'No data';
+          vEl.textContent = 'Fallback share: ' + shareTxt + ' · n=' + g.sample_in_window + ' · trend: ' + g.trend +
+            (g.insurer_warning ? ' · Warning for insurers: rising/elevated fallback share' : '');
+          left.appendChild(kEl);
+          left.appendChild(vEl);
+          const badge = document.createElement('span');
+          badge.className = 'pill ' + (g.insurer_warning ? 'err' : (g.trend === 'falling' ? 'ok' : 'warn'));
+          badge.textContent = g.insurer_warning ? 'Insurer Warning' : (g.trend || 'No data');
+          kv.appendChild(left);
+          kv.appendChild(badge);
+          gBox.appendChild(kv);
+        });
+      }
+    }
+
+    const rBody = document.getElementById('phHomeRows');
+    if (rBody) {
+      rBody.textContent = '';
+      const rows = ph.rows || [];
+      if (!ph.has_data || rows.length === 0) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 7;
+        td.style.color = 'var(--muted)';
+        td.textContent = 'No data — no confirmed two-door spends observed yet.';
+        tr.appendChild(td);
+        rBody.appendChild(tr);
+      } else {
+        rows.forEach(r => {
+          const tr = document.createElement('tr');
+          const shareTxt = (typeof r.fallback_share === 'number')
+            ? ((r.fallback_share * 100).toFixed(1) + '%')
+            : 'No data';
+          [r.key_generation, r.epoch, r.purpose, r.preferred, r.fallback, r.sample_size, shareTxt].forEach(val => {
+            const td = document.createElement('td');
+            td.style.fontFamily = 'var(--mono)';
+            td.textContent = String(val);
+            tr.appendChild(td);
+          });
+          rBody.appendChild(tr);
+        });
+      }
+    }
+
+    const cEl = document.getElementById('phHomeCaveats');
+    if (cEl && Array.isArray(ph.caveats) && ph.caveats.length > 0) {
+      cEl.textContent = '';
+      ph.caveats.forEach(c => {
+        const li = document.createElement('li');
+        li.textContent = String(c);
+        cEl.appendChild(li);
+      });
+    }
+  } catch (_) {}
+}
+
 function refreshHome() {
   fetchHomeStatus();
+  refreshHomePoolHealth();
   refreshExternalBondStatus(false);
   loadHomePolicy();
   loadHomePayout();
