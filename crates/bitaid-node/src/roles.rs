@@ -9067,6 +9067,9 @@ enum StageRun {
 pub(crate) struct Relay {
     seats: Vec<String>,
     eligible: Vec<String>,
+    /// who may never take a seat of this panel: the case's parties and panels, earlier reviewers and
+    /// the flagger
+    excluded: Vec<String>,
     gone: Vec<String>,
     state: HashMap<String, RelaySeat>,
     offers: HashMap<String, Vec<String>>,
@@ -9082,6 +9085,8 @@ pub(crate) struct Relay {
     size: usize,
     received: Vec<(String, Ballot)>,
     close: u32,
+    /// said once: a silent seat found nobody left to replace it
+    short: bool,
 }
 
 #[derive(Clone)]
@@ -9250,7 +9255,10 @@ fn review_stage(
         state: seats.iter().map(|x| (x.clone(), RelaySeat::Drawn(Instant::now()))).collect(),
         seats,
         eligible,
-        gone: vec![],
+        excluded: excluded.into_iter().collect(),
+        gone: arb::Replay::build_core(&n.history, a, r, &n.rpc)
+            .and_then(|rp| rp.reviews.get(&k).map(|t| t.forfeited.clone()))
+            .unwrap_or_default(),
         offers: HashMap::new(),
         pending: vec![],
         cursor: 0,
@@ -9261,6 +9269,7 @@ fn review_stage(
         size,
         received: vec![],
         close: 0,
+        short: false,
     };
     relays.insert((c, k), rl);
     StageRun::InProgress
@@ -9283,6 +9292,7 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
     let key = n.case_keys[&c];
     let seal = |n: &Node, who: &str| hex::encode(wire::seal(&n.keys, &wire::xonly(who).unwrap(), c.as_bytes(), &key));
     let reg = arb::registry(&n.history);
+    let oxo = wire::xonly(&a.oracle_key).unwrap();
     let window = secs(num("--review-window", 30u64));
     if rl.phase == RelayPhase::Accepting {
         for env in &fresh {
@@ -9291,7 +9301,7 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
                 // an offer to take a leaver's seat at the fee it posted
                 Msg::ReviewAnswer { accept: true, fee, seat, .. } if !seat.is_empty() => {
                     if matches!(rl.state.get(seat), Some(RelaySeat::Leaving(f)) if *fee <= *f)
-                        && rl.eligible.contains(&w)
+                        && !rl.excluded.contains(&w)
                         && !rl.seats.contains(&w)
                         && !rl.gone.contains(&w)
                     {
@@ -9370,13 +9380,21 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
             }
             let bh = n.rpc.block_hash(h).unwrap_or_default();
             let from: Vec<String> = match fee {
-                None => rl.eligible.iter().filter(|o| !rl.seats.contains(o) && !rl.gone.contains(o)).cloned().collect(),
-                Some(_) => rl.offers.get(&m).cloned().unwrap_or_default().into_iter().filter(|w| !rl.seats.contains(w) && !rl.gone.contains(w)).collect(),
+                None => {
+                    let gone = |o: &String| rl.seats.contains(o) || rl.gone.contains(o);
+                    arb::review_replacements(&rl.eligible, gone, &n.history, &n.rpc, &oxo, h, &rl.excluded)
+                }
+                Some(_) => rl.offers.get(&m).cloned().unwrap_or_default().into_iter()
+                    .filter(|w| !rl.seats.contains(w) && !rl.gone.contains(w))
+                    .filter(|w| arb::review_may_replace(std::slice::from_ref(w), &rl.eligible, &n.history, &n.rpc, &oxo, h, &rl.excluded))
+                    .collect(),
             };
             let Some(new) = arb::draw(&bh, &c, k, &from, 1).pop() else {
-                if fee.is_none() {
-                    n.check(&format!("review {lbl}: someone left to draw in place of a silent reviewer"), false, "none");
-                    return StageRun::SeatingFailed("no one left to draw in place of a silent reviewer".into());
+                // nobody left yet: the seat stays open, drawn again from a later block once someone
+                // registers or comes back; the other seats keep what they have
+                if fee.is_none() && !rl.short {
+                    rl.short = true;
+                    n.log(&format!("review {lbl}: nobody left to draw in place of a silent reviewer; the panel waits for one"));
                 }
                 continue;
             };
@@ -9830,6 +9848,14 @@ fn collect_review_seizure(
         );
         n.rpc.mine(1).ok();
         return false;
+    }
+    for (w, op) in &rp.entry_gone {
+        if first_seen.insert(format!("entrygone:{c}:{w}"), Instant::now()).is_none() {
+            n.log(&format!(
+                "arbitrator {}: its entry bond {op} was already spent another way; nothing left to collect from it",
+                crate::pre(w, 8)
+            ));
+        }
     }
     // 2. the entry bonds of the same arbitrators: seized into the holding output, then moved into
     //    this case's seizure output (§10.8, B.1), one step per pass

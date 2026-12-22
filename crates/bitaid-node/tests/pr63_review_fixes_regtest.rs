@@ -1178,6 +1178,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         attending_settled: false,
         ballots: HashMap::new(),
         released: vec![],
+        entry_gone: BTreeMap::new(),
         review_pool: 20,
         review_sched: None,
         review_resume_h: None,
@@ -1220,6 +1221,53 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     rp.review_outcome = Some(fault_outcome);
     assert!(rp.review_strong());
 
+    // Two liable voters whose units were released while the review waited, and one of them withdrew
+    // its entry bond meanwhile: the other pays its share, and nothing waits for the bond that left.
+    {
+        let (arb2, arb2_sc, arb2_c) = (kp(104), kp(105), kp(106));
+        let tree2 = bond(&secp, &xo(&arb2_sc), &xo(&arb2_c), &xo(&oracle), tip + 20_000);
+        let op2 = rt.rpc.fund(&tree2.script_pubkey(), entry_val).unwrap();
+        rt.mine(1);
+        let b2 = Bond::single(op2, entry_val, xo(&arb2_sc), xo(&arb2_c), tip + 20_000, p2tr_spk(&arb2));
+        let (_, es2_d) = b2.entry_seizure(&xo(&oracle), None, &[xo(&arch)]).unwrap();
+        let pre2 = hex::encode(schnorr_sign(&arb2_sc, &es2_d));
+        let kept = (rp.tiers[&1].seats.clone(), rp.tiers[&1].reveals.clone(), rp.entries.clone(), rp.prior_overturns.clone());
+        let t = rp.tiers.get_mut(&1).unwrap();
+        t.seats.push(h32(&arb2));
+        t.reveals.push((h32(&arb2), fv_orig.clone()));
+        let unit = t.forfeits[&h32(&arb1)].clone();
+        t.forfeits.insert(h32(&arb2), unit);
+        rp.entries.insert(h32(&arb2), (b2.clone(), pre2, vec![xo(&arch)]));
+        rp.prior_overturns.clear();
+        rp.released = vec![(1, h32(&arb1)), (1, h32(&arb2))];
+        rp.mark_gone_entries(&alerted, &rostered, &rt.rpc);
+        let both = rp.entry_seizures(&alerted, &rostered);
+        assert_eq!(both.len(), 2, "both entry bonds are still there to collect");
+        let share = both.iter().find(|x| x.0 == h32(&arb1)).unwrap().7;
+
+        let (mut out, d) = b2.release_tx(&xo(&oracle));
+        b2.release_witness(&xo(&oracle), &mut out, &schnorr_sign(&arb2_c, &d), &schnorr_sign(&oracle, &d));
+        rt.rpc.package(&out).expect("arb2's bond leaves");
+        rp.mark_gone_entries(&alerted, &rostered, &rt.rpc);
+        assert!(rp.entry_gone.is_empty(), "a spend no block confirmed decides nothing");
+        rt.mine(1);
+        rp.mark_gone_entries(&alerted, &rostered, &rt.rpc);
+        assert_eq!(rp.entry_gone, BTreeMap::from([(h32(&arb2), op2)]));
+        let left = rp.review_inputs(&alerted, &rostered);
+        assert_eq!(left.iter().map(|p| (p.arbitrator.clone(), p.amount)).collect::<Vec<_>>(), vec![(h32(&arb1), share)]);
+        assert!(rp.review_distribution(&alerted, &rostered, &left).is_some());
+
+        rp.entries.insert(h32(&arb1), rp.entries[&h32(&arb2)].clone());
+        rp.mark_gone_entries(&alerted, &rostered, &rt.rpc);
+        assert!(rp.review_inputs(&alerted, &rostered).is_empty(), "nothing left to collect, nothing left to wait for");
+
+        let t = rp.tiers.get_mut(&1).unwrap();
+        t.forfeits.remove(&h32(&arb2));
+        (t.seats, t.reveals, rp.entries, rp.prior_overturns) = kept;
+        rp.released.clear();
+        rp.entry_gone.clear();
+    }
+
     let es = rp.entry_seizures(&alerted, &rostered);
     assert_eq!(es.len(), 1, "80%+ fault overturn must expel repeat offender");
     let (_, bond_s, pre_s, mut seizure_tx, d1, mut mv_tx, d2, _, _) = es.into_iter().next().unwrap();
@@ -1244,6 +1292,8 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     assert!(rt.rpc.tx_height(&mv_txid.to_string()).is_some());
     assert_eq!(rt.rpc.received(&seizure_spk), entry_val, "full seized entry bond moved to case seizure");
     let _ = &entry_pre;
+    rp.mark_gone_entries(&alerted, &rostered, &rt.rpc);
+    assert!(rp.entry_gone.is_empty(), "a bond this review itself seized and moved still counts as paid in");
 
     // 3. Verify live REVIEW_BASE 3-seat opening + Stage 1 remainder (2 seats) + seeded fallback_draw_seed:
     assert_eq!((arb::panel_size(REVIEW_BASE), arb::panel_size(REVIEW_BASE + 1), arb::panel_size(REVIEW_BASE + 2)), (3, 2, 5));

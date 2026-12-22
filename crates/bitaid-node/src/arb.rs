@@ -1653,6 +1653,8 @@ pub struct Replay {
     pub ballots: HashMap<String, Ballot>,
     /// units already released under their bonds' scripts: (tier, arbitrator)
     pub released: Vec<(u32, String)>,
+    /// entry bonds a confirmed review reaches but can no longer collect: a block spent them another way
+    pub entry_gone: BTreeMap<String, OutPoint>,
     /// registered arbitrators who sat on none of the case's tiers: those a review could be drawn from
     pub review_pool: usize,
     /// The review's schedule, sized to the independent arbitrators registered at its draw block.
@@ -1839,6 +1841,7 @@ impl Replay {
                 rp.released.push((k, w));
             }
         }
+        rp.mark_gone_entries(a, r, rpc);
         Some(rp)
     }
 
@@ -1882,6 +1885,7 @@ impl Replay {
             prior_overturns: HashMap::new(),
             flagger: None,
             released: vec![],
+            entry_gone: BTreeMap::new(),
             review_pool: usize::MAX,
             review_sched: None,
             review_resume_h: None,
@@ -2182,6 +2186,11 @@ impl Replay {
                 }
             }
             let reg = registry(hist);
+            // each panel independent: drawn, and its seats replaced, only from arbitrators who sat on
+            // neither the case nor an earlier stage of its review
+            let mut excluded = excluded_now.clone();
+            excluded.extend(parties.iter().cloned());
+            let excluded_v: Vec<String> = excluded.iter().cloned().collect();
             let mut found = None;
             for conv in convs {
             let mut t = read_tier(
@@ -2205,13 +2214,9 @@ impl Replay {
                 a.template.dispute_blocks,
                 None,
                 0,
-                &[],
+                &excluded_v,
             );
             t.review = true;
-            // each panel independent: drawn only from arbitrators who sat on neither the case nor an
-            // earlier stage of its review
-            let mut excluded = excluded_now.clone();
-            excluded.extend(parties.iter().cloned());
             if t.listed.iter().any(|x| excluded.contains(x)) {
                 continue;
             }
@@ -3335,6 +3340,18 @@ impl Replay {
         out
     }
 
+    /// Sets aside every entry bond a confirmed review reaches only after a block spent it another way
+    /// (a withdrawal completed while the review waited): the others pay, and nothing waits on it.
+    pub fn mark_gone_entries(&mut self, a: &Alerted, r: &Rostered, rpc: &Rpc) {
+        for (w, b, _, tx, _, mv, _, _, _) in self.entry_seizures(a, r) {
+            if entry_gone(&b.op, &tx, &mv, rpc) == Ok(true) {
+                self.entry_gone.insert(w, b.op);
+            }
+        }
+    }
+
+    /// The seizures of entry bonds a confirmed review still can collect (§12): each bond's move into
+    /// the holding output, then out of it. A bond withdrawn while the review waited owes nothing here.
     pub fn entry_seizures(
         &self,
         a: &Alerted,
@@ -3376,6 +3393,7 @@ impl Replay {
         who.sort();
         who.dedup_by(|x, y| x.0 == y.0);
         who.into_iter()
+            .filter(|(w, _)| !self.entry_gone.contains_key(w))
             .filter_map(|(w, part)| {
                 let (b, pre, holders) = self.entries.get(&w)?.clone();
                 let bo = self.bond_oracle(&b.op);
@@ -4131,7 +4149,10 @@ fn read_tier(
             let Some(pos) = t.seats.iter().position(|x| x == replaced) else {
                 continue;
             };
-            let left: Vec<String> = if from.is_empty() {
+            let left: Vec<String> = if from.is_empty() && is_review {
+                let gone = |o: &String| t.seats.contains(o) || t.forfeited.contains(o);
+                review_replacements(&t.listed, gone, hist, rpc, oracle, *height, excluded)
+            } else if from.is_empty() {
                 t.listed
                     .iter()
                     .filter(|o| !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o))
@@ -4151,7 +4172,7 @@ fn read_tier(
                                     if *tier == k && seat == replaced)
                     })
                 });
-                if !(left_it && offered) {
+                if !(left_it && offered && review_may_replace(from, &t.listed, hist, rpc, oracle, *height, excluded)) {
                     continue;
                 }
                 from.clone()
@@ -4611,6 +4632,23 @@ pub fn stake_barred(events: &HashMap<String, Vec<(u32, bool)>>, at: u32) -> std:
     out
 }
 
+
+/// Whether an entry bond can no longer pay a review: a block spent it by something other than its
+/// seizure `tx`, or spent its holding output by something other than this review's move `mv`. An
+/// unconfirmed spend decides nothing. Err if the backend could not be asked: the seizure stays due.
+fn entry_gone(bond: &OutPoint, tx: &Transaction, mv: &Transaction, rpc: &Rpc) -> Result<bool, String> {
+    if !rpc.confirmed_spent(bond)? {
+        return Ok(false);
+    }
+    if !rpc.tx_confirmed(&tx.compute_txid())? {
+        return Ok(true);
+    }
+    let Some(holding) = mv.input.first().map(|i| i.previous_output) else {
+        return Ok(false);
+    };
+    Ok(rpc.confirmed_spent(&holding)? && !rpc.tx_confirmed(&mv.compute_txid())?)
+}
+
 #[cfg(test)]
 mod strike_tests {
     use super::*;
@@ -4666,6 +4704,48 @@ pub fn review_eligible_at(
         .into_iter()
         .filter(|(w, b)| !excluded.contains(w) && !off.contains(w) && chain_registered(rpc, oracle, b, h))
         .collect()
+}
+
+/// Who a silent review seat's replacement is drawn from, at block `h`: whoever is left of the
+/// panel's original list and, once that has run out, the arbitrators eligible at `h`, so ones who
+/// registered or came back since the draw let the panel go on. Replay and the relayer both use it.
+pub fn review_replacements(
+    listed: &[String],
+    gone: impl Fn(&String) -> bool,
+    hist: &[Envelope],
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    h: u32,
+    excluded: &[String],
+) -> Vec<String> {
+    let left: Vec<String> = listed.iter().filter(|o| !gone(o)).cloned().collect();
+    if !left.is_empty() {
+        return left;
+    }
+    let ex = excluded.iter().cloned().collect();
+    let mut late: Vec<String> = review_eligible_at(hist, rpc, oracle, h, &ex).into_keys().filter(|o| !gone(o)).collect();
+    late.sort();
+    late
+}
+
+/// Whether everyone who offered to take a leaving reviewer's seat may: on the panel's original list,
+/// or eligible at the replacement's draw block `h`. Never a party, a panel member or an earlier
+/// reviewer of the case.
+pub fn review_may_replace(
+    from: &[String],
+    listed: &[String],
+    hist: &[Envelope],
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    h: u32,
+    excluded: &[String],
+) -> bool {
+    if from.iter().all(|w| listed.contains(w)) {
+        return true;
+    }
+    let ex = excluded.iter().cloned().collect();
+    let now = review_eligible_at(hist, rpc, oracle, h, &ex);
+    from.iter().all(|w| listed.contains(w) || now.contains_key(w))
 }
 
 /// Every block after `after` (and buried at `buried`) at which review eligibility can grow: an offer

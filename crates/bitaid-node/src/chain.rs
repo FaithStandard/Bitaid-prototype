@@ -462,6 +462,22 @@ impl Rpc {
         Some((TxOut { value, script_pubkey: spk }, c))
     }
 
+    /// Whether `txid` is in a block: Err if the backend could not be asked, never read as "no".
+    pub fn tx_confirmed(&self, txid: &Txid) -> Result<bool, String> {
+        match self.call("getrawtransaction", json!([txid.to_string(), true])) {
+            Ok(v) => Ok(v["confirmations"].as_u64().unwrap_or(0) > 0),
+            Err(e) if e.contains("No such") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a block spent the output at `op`. Err if the backend could not be asked; an output no
+    /// block has created is not spent.
+    pub fn confirmed_spent(&self, op: &OutPoint) -> Result<bool, String> {
+        let v = self.call("gettxout", json!([op.txid.to_string(), op.vout, false]))?;
+        Ok(v.is_null() && self.tx_confirmed(&op.txid)?)
+    }
+
     /// Watch-only UTXO scan for an externally funded Taproot bond address (zero wallet keys needed).
     /// Returns the first unspent output paying at least `min_sats`.
     pub fn find_utxo_by_address(&self, addr: &str, min_sats: u64) -> Result<Option<(OutPoint, u64)>, String> {
