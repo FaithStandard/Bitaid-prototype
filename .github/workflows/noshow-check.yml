@@ -1,0 +1,35 @@
+name: No-show checks
+on:
+  push:
+    branches: [astra/check-noshow-5]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo check --locked -p bitaid-node --all-targets
+      - name: Test two-door holdings against an isolated Bitcoin Core regtest
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url=https://bitcoincore.org/bin/bitcoin-core-29.0
+          archive=bitcoin-29.0-x86_64-linux-gnu.tar.gz
+          curl --retry 3 -fsSLO "$url/$archive"
+          curl --retry 3 -fsSLO "$url/SHA256SUMS"
+          grep -F " $archive" SHA256SUMS | sha256sum --check
+          tar xf "$archive"
+          export PATH="$RUNNER_TEMP/bitcoin-29.0/bin:$PATH"
+          mkdir "$RUNNER_TEMP/chain"
+          opts=(-regtest -datadir="$RUNNER_TEMP/chain" -rpcport=18543 -rpcuser=test -rpcpassword=localtest)
+          bitcoind "${opts[@]}" -listen=0 -connect=0 -fallbackfee=0.0002 -daemonwait
+          cli() { bitcoin-cli "${opts[@]}" "$@"; }
+          trap 'cli stop' EXIT
+          cli createwallet w
+          cli generatetoaddress 110 "$(cli getnewaddress)" >/dev/null
+          cd "$GITHUB_WORKSPACE"
+          BITAID_RPC=http://test:localtest@127.0.0.1:18543 BITAID_WALLET=w cargo test --locked -p bitaid-node --lib entry_and_replacement_regtest -- --ignored --nocapture
