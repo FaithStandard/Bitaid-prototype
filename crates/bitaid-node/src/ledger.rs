@@ -56,7 +56,8 @@ pub const KIND_RELEASE: u8 = 4;
 pub const KIND_INCIDENT: u8 = 5;
 
 pub const KIND_TIER: u8 = 6;
-pub const KIND_FLAG: u8 = 7;
+/// (7 is the no-show receipt of PR #8.)
+pub const KIND_FLAG: u8 = 8;
 
 /// A funded flag's record (§10.3): 4 + 1 + 32 + 32 + 4 = 73 bytes. Output 0 of the transaction holds
 /// the whole review budget, `quoted` is the block whose eligible arbitrators sized it.
