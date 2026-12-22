@@ -43,7 +43,7 @@ for i in $(seq 1 ${ARCHIVISTS:-1}); do
   aname="archivist"; [ $i -gt 1 ] && aname="archivist$i"
   aout="$L/archivist.out"; alog="$L/archivist.log"
   [ $i -gt 1 ] && { aout="$L/archivist$i.out"; alog="$L/archivist$i.log"; }
-  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P ${REPEAT_SEATS:+--repeat-review-seats} ${CRASH_RELAYER:+--stop-after-seating} --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
+  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P ${CRASH_RELAYER:+--stop-after-seating} --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
 done
 # MISCONDUCT=1: r3 (seat 0) finds r1-liar (seat 1) at fault, having harmed it; so does the panel's
 # footage. r1-liar's whole bond is forfeited and r3 repaid its pot share from it first (§11.8, §12)
@@ -94,6 +94,9 @@ done
 # closed case 40 s after it is final (§10.3); with REVIEW_PCT=0 the draw passes it over and the flagged
 # review decides. A flag from anyone seated on the case does not count.
 [ -n "$FLAG" ] && { BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name hunter $P --tiers 99 --flag-after $FLAG --review-price 25000 --offer-window 8 --exit-after 600 >$L/hunter.out 2>$L/hunter.log & PIDS="$PIDS $!"; }
+# RIVAL_FLAG=1 (with FLAG): a second hunter flags the same case at the same moment, its budget whole
+# too. The first on chain funds the review; the other's comes back whole
+[ -n "$FLAG" ] && [ -n "$RIVAL_FLAG" ] && { BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name rival $P --tiers 99 --flag-after $FLAG --review-price 25000 --offer-window 8 --exit-after 600 >$L/rival.out 2>$L/rival.log & PIDS="$PIDS $!"; }
 # LATE_ARBS=N (with LATE_AFTER=seconds): N more arbitrators join that long after the start, on no
 # tier, so a flagged review waiting in a network below the floor can resume when it grows
 [ -n "$LATE_ARBS" ] && ( sleep ${LATE_AFTER:-200}; for j in $(seq 1 $LATE_ARBS); do BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name late$j $P --tiers 99 --review-price 25000 --offer-window 8 --exit-after 600 >$L/late$j.out 2>$L/late$j.log & echo $! >> $L/late.pids; done; wait ) & PIDS="$PIDS $!"

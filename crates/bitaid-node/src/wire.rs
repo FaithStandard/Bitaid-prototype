@@ -972,12 +972,12 @@ pub enum Msg {
         #[serde(default)]
         seat: Hex32,
     },
-    /// A bonded arbitrator flags a closed case the review draw passed over, sending it to the staged
-    /// review at its own expense (§10.3): it pays each panel before it sits.
+    /// A bonded arbitrator's notice that it flagged a closed case (§10.3). It carries no weight: the
+    /// flag is its funded record on chain (`ledger::flag_record`), the whole review budget with it.
     Flag {
         case_id: Hex32,
     },
-    /// Review convener, on a flagged case: a stage's seats are final; the flagger pays them now.
+    /// Review relayer: a panel's seats are final, every replacement made; its clock can start.
     ReviewSeats {
         case_id: Hex32,
         tier: u32,

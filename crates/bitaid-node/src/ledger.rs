@@ -37,6 +37,9 @@
 //!   node fetches and checks against this hash (a record whose log nobody can produce, or whose log
 //!   does not replay into it, is nobody's vote).
 //!
+//! * `FLAG` (§10.3): a funded flag of a closed case: the flagger, and the review's whole budget in
+//!   output 0. The chain alone orders them, so every node accepts the same one.
+//!
 //! This module only reads: it parses blocks (as `getblock` verbosity 2 gives them), tracks which
 //! recorded outputs were spent and when, and can be cut back to a height when the chain reorganises.
 use bitcoin::secp256k1::XOnlyPublicKey;
@@ -53,6 +56,31 @@ pub const KIND_RELEASE: u8 = 4;
 pub const KIND_INCIDENT: u8 = 5;
 
 pub const KIND_TIER: u8 = 6;
+pub const KIND_FLAG: u8 = 7;
+
+/// A funded flag's record (§10.3): 4 + 1 + 32 + 32 + 4 = 73 bytes. Output 0 of the transaction holds
+/// the whole review budget, `quoted` is the block whose eligible arbitrators sized it.
+pub fn flag_record(case: &[u8; 32], flagger: &XOnlyPublicKey, quoted: u32) -> Vec<u8> {
+    let mut v = MAGIC.to_vec();
+    v.push(KIND_FLAG);
+    v.extend_from_slice(case);
+    v.extend_from_slice(&flagger.serialize());
+    v.extend_from_slice(&quoted.to_le_bytes());
+    v
+}
+
+/// A funded flag as the chain records it, valid or not: replay judges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlagRec {
+    pub case: String,
+    pub flagger: String,
+    pub quoted: u32,
+    pub op: OutPoint,
+    pub value: u64,
+    pub spk: ScriptBuf,
+    pub height: u32,
+    pub pos: usize,
+}
 
 /// A tier commitment's record: 4 + 1 + 32 + 1 + 32 = 70 bytes. (Tiers above 255 do not exist: panels
 /// double with each, and review stages are numbered from 100.)
@@ -212,6 +240,8 @@ pub struct Ledger {
     pub incidents: Vec<Incident>,
     /// every tier commitment recorded, in chain order
     pub tiers: Vec<TierRec>,
+    /// every funded flag recorded, in chain order
+    pub flags: Vec<FlagRec>,
     pub postings: Vec<Posting>,
     pub registrations: Vec<Registration>,
     /// anchored roots (hex) and the block that confirmed each, in chain order
@@ -333,6 +363,21 @@ impl Ledger {
                         self.incidents.push(Incident { case: hex::encode(&p[5..37]), txid, height, pos, signed_by });
                     }
                 }
+                (Some(&KIND_FLAG), 73) => {
+                    let (Ok(who), Some((op, value, spk))) = (XOnlyPublicKey::from_slice(&p[37..69]), out_at(tx, &txid, 0)) else {
+                        continue;
+                    };
+                    self.flags.push(FlagRec {
+                        case: hex::encode(&p[5..37]),
+                        flagger: who.to_string(),
+                        quoted: le32(&p[69..73]),
+                        op,
+                        value,
+                        spk,
+                        height,
+                        pos,
+                    });
+                }
                 (Some(&KIND_REGISTER), 74) => {
                     let (Ok(scoped), Ok(cold), Some((op, value, spk))) = (
                         XOnlyPublicKey::from_slice(&p[5..37]),
@@ -364,6 +409,7 @@ impl Ledger {
         self.anchor_txs.retain(|a| a.2 < height);
         self.incidents.retain(|i| i.height < height);
         self.tiers.retain(|t| t.height < height);
+        self.flags.retain(|f| f.height < height);
         self.watch.clear();
         for (i, p) in self.postings.iter_mut().enumerate() {
             if p.at.spent.is_some_and(|s| s >= height) {

@@ -1019,7 +1019,8 @@ impl Rpc {
     /// A payment to `to` built and signed by this wallet but not yet broadcast: its raw hex and its
     /// txid, so a caller can record its intent (with the txid) before any money moves and send the
     /// same transaction again after a restart, never a second one.
-    pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)]) -> Result<(String, Txid), String> {
+    /// With `record`, `to` is one output, first in the transaction, and the record follows it.
+    pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)], record: Option<&[u8]>) -> Result<(String, Txid), String> {
         let net = self.network();
         let mut outs = serde_json::Map::new();
         for (spk, sats) in to {
@@ -1027,11 +1028,21 @@ impl Rpc {
             let prev = outs.get(&a.to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0);
             outs.insert(a.to_string(), json!(((prev * 1e8).round() as u64 + *sats) as f64 / 1e8));
         }
+        let outs = match record {
+            Some(r) => json!([outs, {"data": hex::encode(r)}]),
+            None => json!(outs),
+        };
+        if record.is_some() && to.len() != 1 {
+            return Err("a recorded payment has exactly one output".into());
+        }
         let raw = self.call("createrawtransaction", json!([[], outs]))?;
         let mut opts = match self.wallet_fee_rate() {
             Some(r) => json!({"fee_rate": r}),
             None => json!({}),
         };
+        if record.is_some() {
+            opts["changePosition"] = json!(2);
+        }
         // its inputs reserved, so nothing else this wallet sends can spend them meanwhile
         opts["lockUnspents"] = json!(true);
         let funded = self.wcall("fundrawtransaction", json!([raw, opts]))?;
