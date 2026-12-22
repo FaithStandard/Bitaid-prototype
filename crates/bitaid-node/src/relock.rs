@@ -104,6 +104,7 @@ impl RelockBondDesc {
             scoped_threshold: d.scoped_threshold,
             cold_key: d.cold_key.clone(),
             oracle_key: d.oracle_key.clone(),
+            preferred_key: String::new(),
             fallback_height: d.fallback_height,
         }
     }
@@ -115,6 +116,7 @@ impl RelockBondDesc {
             scoped_threshold: pol.threshold,
             cold_key: hex::encode(b.cold.serialize()),
             oracle_key: oracle_key.to_string(),
+            preferred_key: String::new(),
             fallback_height: b.fallback,
         }
     }
@@ -134,6 +136,19 @@ impl RelockBondDesc {
 
     pub fn oracle_xonly(&self) -> Result<XOnlyPublicKey, String> {
         wire::xonly(&self.oracle_key).ok_or_else(|| "invalid relock oracle_key".to_string())
+    }
+
+    pub fn preferred_xonly(&self) -> Result<Option<XOnlyPublicKey>, String> {
+        if self.preferred_key.is_empty() {
+            return Ok(None);
+        }
+        let pref = wire::xonly(&self.preferred_key)
+            .ok_or_else(|| "invalid relock preferred_key".to_string())?;
+        let ord = self.oracle_xonly()?;
+        if pref == ord {
+            return Err("relock preferred_key must differ from oracle_key".into());
+        }
+        Ok(Some(pref))
     }
 
     pub fn cold_xonly(&self) -> Result<XOnlyPublicKey, String> {
@@ -197,6 +212,10 @@ impl RelockHop {
 
     pub fn new_oracle(&self) -> Option<XOnlyPublicKey> {
         self.new_desc.oracle_xonly().ok()
+    }
+
+    pub fn new_preferred(&self) -> Option<XOnlyPublicKey> {
+        self.new_desc.preferred_xonly().ok().flatten()
     }
 }
 
@@ -546,6 +565,7 @@ pub(crate) fn find_seed_bond_info(
                     scoped_threshold: pol.threshold,
                     cold_key: bond_cold.clone(),
                     oracle_key,
+                    preferred_key: String::new(),
                     fallback_height: *bond_fallback,
                 };
                 let is_reg = *case_id == reg;
@@ -594,6 +614,7 @@ pub(crate) fn find_seed_bond_info(
                     scoped_threshold: pol.threshold,
                     cold_key: bond_cold.clone(),
                     oracle_key,
+                    preferred_key: String::new(),
                     fallback_height: *bond_fallback,
                 };
                 info.get_or_insert(SeedBondInfo {
@@ -608,6 +629,7 @@ pub(crate) fn find_seed_bond_info(
                 case_id,
                 stake,
                 holders,
+                preferred,
                 ..
             } if *case_id == reg && parse_op(stake).as_ref() == Some(op) => {
                 let hx: Vec<XOnlyPublicKey> = holders.iter().filter_map(|h| wire::xonly(h)).collect();
@@ -615,6 +637,9 @@ pub(crate) fn find_seed_bond_info(
                     s.is_entry_bond = true;
                     if !hx.is_empty() {
                         s.holders = hx;
+                    }
+                    if !preferred.is_empty() {
+                        s.desc.preferred_key = preferred.clone();
                     }
                 }
             }
@@ -861,6 +886,7 @@ fn verify_pending_forfeitures_moved(
     owner: &str,
     new_bond: &Bond,
     new_oracle: &XOnlyPublicKey,
+    new_preferred: Option<&XOnlyPublicKey>,
     req_height: u32,
     moved_forfeits: &[MovedForfeit],
     is_entry_bond: bool,
@@ -897,7 +923,7 @@ fn verify_pending_forfeitures_moved(
             active_holders.push(wire::xonly(h).ok_or("invalid holder key in relock")?);
         }
         let (_, digest) = new_bond
-            .entry_seizure(new_oracle, None, &active_holders)
+            .entry_seizure(new_oracle, new_preferred, &active_holders)
             .ok_or("could not build moved entry_seizure holding_tree")?;
         if !new_bond.verify_forfeit_sig(&digest, sig) {
             return Err("invalid moved entry_seizure signature on new bond".into());
@@ -1351,6 +1377,17 @@ impl RelockChain {
                     .push("invalid new bond parameters".into());
                 continue;
             };
+            let new_preferred = match new_desc.preferred_xonly() {
+                Ok(p) => p,
+                Err(why) => {
+                    chain
+                        .rejected_requests
+                        .entry(old_op)
+                        .or_default()
+                        .push(why);
+                    continue;
+                }
+            };
             let (moved_map, active_holders) = match verify_pending_forfeitures_moved(
                 hist,
                 rpc,
@@ -1358,6 +1395,7 @@ impl RelockChain {
                 &env.sender,
                 &new_bond,
                 &new_oracle,
+                new_preferred.as_ref(),
                 env.height,
                 moved_forfeits,
                 seed.is_entry_bond,
@@ -1508,15 +1546,45 @@ impl RelockChain {
         }
     }
 
-    /// Resolves all live `(Bond, oracle_key, entry_sig, holders)` candidates for an arbitrator entry bond.
+    /// Whether the bond at `op` came, through re-locks the chain confirmed, from one held under
+    /// `oracle` with that pool's own preferred key or none. Every such move was co-signed by the pool
+    /// before it, starting with `oracle`, so the preferred key it names was checked by that pool and
+    /// not only by the bond's owner.
+    pub fn vouched_by(
+        &self,
+        op: &OutPoint,
+        oracle: &XOnlyPublicKey,
+        preferred: Option<&XOnlyPublicKey>,
+        rpc: &Rpc,
+    ) -> bool {
+        let mut cur = *op;
+        let mut seen = HashSet::new();
+        while let Some(hop) = self.hops_by_new.get(&cur) {
+            if !seen.insert(cur) || rpc.tx_height(&cur.txid.to_string()).is_none() {
+                return false;
+            }
+            if hop.old_desc.oracle_xonly().ok().as_ref() == Some(oracle) {
+                return match hop.old_desc.preferred_xonly() {
+                    Ok(None) => true,
+                    Ok(Some(p)) => Some(&p) == preferred,
+                    Err(_) => false,
+                };
+            }
+            cur = hop.old_op;
+        }
+        false
+    }
+
+    /// Resolves all live `(Bond, oracle_key, preferred_key, entry_sig, holders)` candidates for an arbitrator entry bond.
     pub fn active_entry_candidates(
         &self,
         base_bond: &Bond,
         base_oracle: XOnlyPublicKey,
+        base_preferred: Option<XOnlyPublicKey>,
         base_sig: &str,
         base_holders: &[XOnlyPublicKey],
         rpc: &Rpc,
-    ) -> Vec<(Bond, XOnlyPublicKey, String, Vec<XOnlyPublicKey>)> {
+    ) -> Vec<(Bond, XOnlyPublicKey, Option<XOnlyPublicKey>, String, Vec<XOnlyPublicKey>)> {
         let mut confirmed = Vec::new();
         let mut pending = Vec::new();
         for op in self.descendants(&base_bond.op) {
@@ -1524,6 +1592,7 @@ impl RelockChain {
                 Some((
                     base_bond.clone(),
                     base_oracle,
+                    base_preferred,
                     base_sig.to_string(),
                     base_holders.to_vec(),
                 ))
@@ -1531,15 +1600,16 @@ impl RelockChain {
                 self.hops_by_new.get(&op).and_then(|hop| {
                     let b = hop.new_desc.to_bond(hop.new_op, base_bond.value, base_bond.payout.clone()).ok()?;
                     let ok = hop.new_oracle()?;
+                    let pref = hop.new_preferred();
                     let sig = hop.entry_seizure.clone()?;
-                    Some((b, ok, sig, hop.holders.clone()))
+                    Some((b, ok, pref, sig, hop.holders.clone()))
                 })
             };
-            if let Some((b, ok, sig, hs)) = candidate {
+            if let Some((b, ok, pref, sig, hs)) = candidate {
                 if rpc.confirmed_utxo(&op).is_some() {
-                    confirmed.push((b, ok, sig, hs));
+                    confirmed.push((b, ok, pref, sig, hs));
                 } else {
-                    pending.push((b, ok, sig, hs));
+                    pending.push((b, ok, pref, sig, hs));
                 }
             }
         }
@@ -1548,6 +1618,7 @@ impl RelockChain {
             vec![(
                 base_bond.clone(),
                 base_oracle,
+                base_preferred,
                 base_sig.to_string(),
                 base_holders.to_vec(),
             )]
@@ -1571,6 +1642,28 @@ pub fn verify_relock_cosign(
     default_oracle: &str,
     already_cosigned_old_ops: &HashMap<OutPoint, Txid>,
     min_new_fallback: u32,
+) -> Result<([u8; 32], Msg), String> {
+    verify_relock_cosign_with_preferred(
+        hist,
+        rpc,
+        tx,
+        default_oracle,
+        already_cosigned_old_ops,
+        min_new_fallback,
+        None,
+    )
+}
+
+/// Oracle co-sign check for a bond re-lock transaction, validating any committed `preferred_key`
+/// against the target pool's committed preferred co-signing key (`expected_preferred`).
+pub fn verify_relock_cosign_with_preferred(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    tx: &Transaction,
+    default_oracle: &str,
+    already_cosigned_old_ops: &HashMap<OutPoint, Txid>,
+    min_new_fallback: u32,
+    expected_preferred: Option<&str>,
 ) -> Result<([u8; 32], Msg), String> {
     if tx.input.len() != 1 {
         return Err("re-lock tx must spend exactly one input".into());
@@ -1599,6 +1692,12 @@ pub fn verify_relock_cosign(
     })?;
     if hop.new_op != new_op {
         return Err("co-sign txid does not match anchored RelockRequest new_op".into());
+    }
+    hop.new_desc.preferred_xonly()?;
+    if !hop.new_desc.preferred_key.is_empty()
+        && expected_preferred != Some(hop.new_desc.preferred_key.as_str())
+    {
+        return Err("relock preferred_key does not match target pool's committed preferred key".into());
     }
     let old_val = old_out.value.to_sat();
     let old_ext = hop.old_desc.to_external_desc(old_val);
@@ -1652,7 +1751,38 @@ pub fn prepare_relock_request(
     cold_sk: Option<&bitcoin::secp256k1::Keypair>,
     holders_override: Option<Vec<String>>,
 ) -> Result<(Transaction, [u8; 32], Msg), String> {
-    prepare_relock_request_with_signers(
+    prepare_relock_request_with_preferred(
+        hist,
+        rpc,
+        owner,
+        old_op,
+        old_desc,
+        old_value_sats,
+        new_desc,
+        new_scoped_sk,
+        cold_sk,
+        holders_override,
+        None,
+    )
+}
+
+/// Worker-side builder for `Msg::RelockRequest` targeting a pool with an optional committed
+/// `preferred_key` (B.1 two-door holding output for arbitrator entry bonds).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_relock_request_with_preferred(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    owner: &str,
+    old_op: OutPoint,
+    old_desc: &ExternalBondDescriptor,
+    old_value_sats: u64,
+    new_desc: &ExternalBondDescriptor,
+    new_scoped_sk: &bitcoin::secp256k1::Keypair,
+    cold_sk: Option<&bitcoin::secp256k1::Keypair>,
+    holders_override: Option<Vec<String>>,
+    new_preferred: Option<&str>,
+) -> Result<(Transaction, [u8; 32], Msg), String> {
+    prepare_relock_request_with_signers_and_preferred(
         hist,
         rpc,
         owner,
@@ -1663,6 +1793,7 @@ pub fn prepare_relock_request(
         &[new_scoped_sk],
         cold_sk,
         holders_override,
+        new_preferred,
     )
 }
 
@@ -1707,9 +1838,44 @@ pub fn prepare_relock_request_with_signers(
     cold_sk: Option<&bitcoin::secp256k1::Keypair>,
     holders_override: Option<Vec<String>>,
 ) -> Result<(Transaction, [u8; 32], Msg), String> {
+    prepare_relock_request_with_signers_and_preferred(
+        hist,
+        rpc,
+        owner,
+        old_op,
+        old_desc,
+        old_value_sats,
+        new_desc,
+        new_scoped_sks,
+        cold_sk,
+        holders_override,
+        None,
+    )
+}
+
+/// Multi-signer builder for `Msg::RelockRequest` carrying an optional target-pool `preferred_key`
+/// so re-locked arbitrator entry bonds commit to the two-door holding output (B.1).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_relock_request_with_signers_and_preferred(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    owner: &str,
+    old_op: OutPoint,
+    old_desc: &ExternalBondDescriptor,
+    old_value_sats: u64,
+    new_desc: &ExternalBondDescriptor,
+    new_scoped_sks: &[&bitcoin::secp256k1::Keypair],
+    cold_sk: Option<&bitcoin::secp256k1::Keypair>,
+    holders_override: Option<Vec<String>>,
+    new_preferred: Option<&str>,
+) -> Result<(Transaction, [u8; 32], Msg), String> {
     let relock_tx = build_relock_tx(old_op, old_value_sats, new_desc)?;
     let new_op = OutPoint::new(relock_tx.compute_txid(), 0);
-    let new_wire = RelockBondDesc::from_external(new_desc);
+    let mut new_wire = RelockBondDesc::from_external(new_desc);
+    if let Some(p) = new_preferred {
+        new_wire.preferred_key = p.to_string();
+    }
+    let new_pref = new_wire.preferred_xonly()?;
     let old_wire = RelockBondDesc::from_external(old_desc);
     let new_bond = new_wire.to_bond(new_op, old_value_sats, ScriptBuf::new())?;
     let new_oracle = new_wire.oracle_xonly()?;
@@ -1749,7 +1915,7 @@ pub fn prepare_relock_request_with_signers(
     let entry_seizure = if is_entry {
         let hx: Vec<XOnlyPublicKey> = reg_holders.iter().filter_map(|h| wire::xonly(h)).collect();
         let (_, digest) = new_bond
-            .entry_seizure(&new_oracle, None, &hx)
+            .entry_seizure(&new_oracle, new_pref.as_ref(), &hx)
             .ok_or("cannot build entry_seizure for new bond")?;
         Some(sign_policy_digest(&new_bond, new_scoped_sks, &digest)?)
     } else {

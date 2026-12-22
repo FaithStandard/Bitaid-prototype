@@ -440,6 +440,7 @@ fn find_funding_info(
                         wallet_key,
                         scoped_key,
                         oracle_key,
+                        preferred_key,
                         fallback_height,
                         ..
                     } = reg.msg
@@ -452,6 +453,7 @@ fn find_funding_info(
                                     scoped_threshold: 1,
                                     cold_key: wallet_key,
                                     oracle_key,
+                                    preferred_key,
                                     fallback_height,
                                 },
                             ));

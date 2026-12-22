@@ -1624,8 +1624,8 @@ pub struct Replay {
     pub review_outcome: Option<StagedReviewOutcome>,
     /// each registered arbitrator's entry bond and its verified pre-signed seizure
     pub entries: HashMap<String, (Bond, String, Vec<XOnlyPublicKey>)>,
-    /// the preferred key each entry seizure's holding output was built with (B.1), if any
-    pub entry_pref: HashMap<String, (OutPoint, Option<XOnlyPublicKey>)>,
+    /// the preferred key each `(arbitrator, bond_op)` entry seizure holding output was built with (B.1), if any
+    pub entry_pref: HashMap<(String, OutPoint), Option<XOnlyPublicKey>>,
     /// per arbitrator, the other cases in which it voted for a verdict a staged review overturned
     pub prior_overturns: HashMap<String, usize>,
     /// the bonded arbitrator that flagged the case, if the draw passed it over (§10.3)
@@ -1672,7 +1672,7 @@ pub struct Replay {
     /// dual-live tier-0 forfeiture candidates across re-lock hops: `[ (bond, oracle, sigs), ... ]`
     pub loser_pays_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Vec<String>)>>,
     /// dual-live entry-bond seizure candidates across re-lock hops
-    pub entry_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, String, Vec<XOnlyPublicKey>)>>,
+    pub entry_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Option<XOnlyPublicKey>, String, Vec<XOnlyPublicKey>)>>,
     /// chain-anchored `(block_hash, case_id)` seed for systematic fallback integer rounding (§11.11)
     pub fallback_seed: Option<(String, String)>,
 }
@@ -1713,15 +1713,6 @@ impl Replay {
             {
                 let holders: Vec<XOnlyPublicKey> =
                     holders.iter().filter_map(|h| wire::xonly(h)).collect();
-                // only empty or the case pool's own committed preferred key: an arbitrator never
-                // names a key of its own choosing for its holding output
-                let pref = if preferred.is_empty() {
-                    None
-                } else if *preferred == a.preferred_key {
-                    wire::xonly(preferred)
-                } else {
-                    continue;
-                };
                 let Some(b) = hist.iter().find_map(|x| match &x.msg {
                     Msg::SeatOffer { case_id, .. } if *case_id == reg && x.sender == e.sender => {
                         Bond::from_offer(&x.msg)
@@ -1730,22 +1721,68 @@ impl Replay {
                 }) else {
                     continue;
                 };
-                let Some((_, d)) = b.entry_seizure(&oracle, pref.as_ref(), &holders) else {
+                let seed_oracle = rc
+                    .hops_by_old
+                    .get(&b.op)
+                    .and_then(|h| h.old_desc.oracle_xonly().ok())
+                    .unwrap_or(oracle);
+                // only empty or the matching pool's committed preferred key: an arbitrator never
+                // names a key of its own choosing for its holding output
+                let seed_pref = if preferred.is_empty() {
+                    None
+                } else if seed_oracle == oracle {
+                    if *preferred == a.preferred_key {
+                        wire::xonly(preferred)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    match wire::xonly(preferred) {
+                        Some(p) if p != seed_oracle => Some(p),
+                        _ => continue,
+                    }
+                };
+                let Some((_, d)) = b.entry_seizure(&seed_oracle, seed_pref.as_ref(), &holders) else {
                     continue;
                 };
                 if b.op.to_string() == *stake
                     && sigs.first().is_some_and(|g| b.verify_forfeit_sig(&d, g))
                 {
                     if !rp.entries.contains_key(&e.sender) {
-                        let cands = rc.active_entry_candidates(&b, oracle, &sigs[0], &holders, rpc);
-                        for (cb, co, _, _) in &cands {
-                            rp.bond_oracles.insert(cb.op, *co);
+                        let raw_cands = rc.active_entry_candidates(
+                            &b,
+                            seed_oracle,
+                            seed_pref,
+                            &sigs[0],
+                            &holders,
+                            rpc,
+                        );
+                        let case_pref = wire::xonly(&a.preferred_key);
+                        // Under the case's own pool, only that pool's preferred key. Under another
+                        // pool, a named key counts only on a re-lock the chain confirmed out of a bond
+                        // this pool guarded: its co-signers checked the key first. What the arbitrator
+                        // alone recorded about an earlier pool proves nothing.
+                        let cands: Vec<_> = raw_cands
+                            .into_iter()
+                            .filter(|(cb, co, cpref, _, _)| {
+                                if *cpref == Some(*co) {
+                                    return false;
+                                }
+                                if *co == oracle {
+                                    return cpref.is_none() || *cpref == case_pref;
+                                }
+                                cpref.is_none() || rc.vouched_by(&cb.op, &oracle, case_pref.as_ref(), rpc)
+                            })
+                            .collect();
+                        if cands.is_empty() {
+                            continue;
                         }
-                        let (pb, _, psig, ph) = cands[0].clone();
+                        for (cb, co, cpref, _, _) in &cands {
+                            rp.bond_oracles.insert(cb.op, *co);
+                            rp.entry_pref.insert((e.sender.clone(), cb.op), *cpref);
+                        }
+                        let (pb, _, _, psig, ph) = cands[0].clone();
                         rp.entries.insert(e.sender.clone(), (pb, psig, ph));
-                        // bound to the exact bond output the arbitrator pre-signed with that key; a
-                        // re-locked candidate was pre-signed without the preferred door
-                        rp.entry_pref.insert(e.sender.clone(), (b.op, pref));
                         rp.entry_alts.insert(e.sender.clone(), cands);
                     }
                 }
@@ -3253,8 +3290,7 @@ impl Replay {
     /// After a confirmed review, the entry bonds of those who voted for the overturned verdict (§10.8,
     /// B.1): (arbitrator, bond, pre-signature, seizure, its digest, move to the seizure output, its digest).
     #[allow(clippy::type_complexity)]
-    /// The preferred key an arbitrator's entry seizure was built with: only for a bond under the
-    /// case's own pool key, and only the key the arbitrator recorded (which must have been the pool's).
+    /// The preferred key an arbitrator's entry seizure was built with (original or re-locked).
     pub fn entry_preferred(
         &self,
         a: &Alerted,
@@ -3262,13 +3298,20 @@ impl Replay {
         bond_op: &OutPoint,
         bond_oracle: &XOnlyPublicKey,
     ) -> Option<XOnlyPublicKey> {
-        if hex::encode(bond_oracle.serialize()) != a.oracle_key {
+        let pref = self
+            .entry_pref
+            .get(&(w.to_string(), *bond_op))
+            .copied()
+            .flatten()?;
+        if pref == *bond_oracle {
             return None;
         }
-        match self.entry_pref.get(w) {
-            Some((op, p)) if op == bond_op => *p,
-            _ => None,
+        if hex::encode(bond_oracle.serialize()) == a.oracle_key
+            && wire::xonly(&a.preferred_key) != Some(pref)
+        {
+            return None;
         }
+        Some(pref)
     }
 
     /// What the preferred door may co-sign after a confirmed review (B.1 two doors): the move of each
@@ -3724,7 +3767,7 @@ impl Replay {
             }
             if let Some(ecands) = self.entry_alts.get(&w) {
                 let primary_op = self.entries.get(&w).map(|x| x.0.op);
-                for (cand_b, cand_oracle, _, cand_holders) in ecands {
+                for (cand_b, cand_oracle, _, _, cand_holders) in ecands {
                     if Some(cand_b.op) == primary_op {
                         continue;
                     }
