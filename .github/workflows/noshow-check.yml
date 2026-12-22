@@ -1,0 +1,15 @@
+name: No-show checks
+on:
+  push:
+    branches: [astra/check-noshow-2]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p bitaid-node --lib -- --test-threads=1
