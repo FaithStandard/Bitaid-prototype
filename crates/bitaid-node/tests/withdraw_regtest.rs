@@ -794,15 +794,8 @@ fn w03_bond_with_open_case_refused() {
     assert!(rt.rpc.confirmed_utxo(&fx.responder_bond_op).is_some());
 }
 
-#[test]
-fn w04_bond_with_open_review_refused_even_after_hold() {
-    FORCE_REVIEW.with(|f| f.set(true));
-    let rt = RegtestNode::start("w04");
-    let pool = FrostPool::new_3of4();
-    let (caller, resp_id, scoped, cold, attest, arch, dest) =
-        (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36), kp(37));
-    let mut fx = setup_responder_case(&rt, &pool, 40, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
-
+/// Closes the case on a clean tier-1 ruling by three arbitrators with registered entry bonds.
+fn clean_ruling(rt: &RegtestNode, pool: &FrostPool, fx: &mut CaseFixture, caller: &Keypair) {
     // Add a clean Tier-1 ruling (OutcomeAchieved=true, zero faults) so final_ruling() is Some
     // and FORCE_REVIEW triggers a staged Pending(1) review with zero forfeiture on resp_bond.
     let arb_kps = vec![kp(150), kp(151), kp(152)];
@@ -852,10 +845,10 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
     let fee = arb::seat_fee(fx.alerted.template.arb_fee, 1);
     let esc_amt = arb::panel_size(1) as u64 * fee;
     let lock = tip + arb::post_lock() + 100;
-    let esc_spk = arb::escrow(&xo(&caller), lock, OutPoint::default(), 0, ScriptBuf::new())
+    let esc_spk = arb::escrow(&xo(caller), lock, OutPoint::default(), 0, ScriptBuf::new())
         .tree(&pool.oracle_xo)
         .script_pubkey();
-    let rec = bitaid_node::ledger::post_record(&fx.alerted.case_id, 1, fee as u32, &xo(&caller), lock);
+    let rec = bitaid_node::ledger::post_record(&fx.alerted.case_id, 1, fee as u32, &xo(caller), lock);
     let post_op = rt.rpc.fund_with_record(&esc_spk, esc_amt, &rec).unwrap();
     let h_open = rt.mine(1);
     fx.history.push(env_at(
@@ -882,7 +875,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
             block_hash: hash,
             offers,
             seats: seats.clone(),
-            refund_spk: p2tr_spk(&caller).to_hex_string(),
+            refund_spk: p2tr_spk(caller).to_hex_string(),
             sealed_keys: vec![],
         },
     ));
@@ -919,7 +912,7 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
         reveals_in.push(h32(akp));
         reveals_vec.push((h32(akp), clean_verdict.clone()));
     }
-    let tc_spk = p2tr_spk(&caller);
+    let tc_spk = p2tr_spk(caller);
     let comm_hash = arb::tier_commitment(&fx.case_id, 1, &seats, &reveals_vec);
     let tc_op = rt
         .rpc
@@ -938,19 +931,15 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
         },
     ));
     fx.close_height = h_commit;
+}
 
-    // Wait well past the 12-block hold AND draw_depth.
-    rt.mine(25);
-    // nobody eligible for its panel: the review waits, and holds no collateral meanwhile
-    let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
-    assert_eq!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::Pending(0));
-    assert!(rp.review_short && !rp.review_holds(&fx.alerted, &rt.rpc), "a review short of reviewers waits without holding the bond");
-
+/// Enough independent arbitrators for a review, each with a real entry bond the chain registers.
+fn register_pool(rt: &RegtestNode, pool: &FrostPool, fx: &mut CaseFixture) {
     // enough other arbitrators, each with a real entry bond the chain registers: the only ones eligible
     let h_pool = rt.rpc.height();
     let mut pool_offers = vec![];
     for i in 0..(arb::REVIEW_MIN_ELIGIBLE as u8 + 1) {
-        let (k, bk) = (kp(0x90 + i), kp(0xb0 + i));
+        let (k, bk) = (kp(0xd0 + i), kp(0xb0 + i));
         let fallback = h_pool + 20_000;
         let desc = ExternalBondDescriptor {
             scoped_keys: vec![h32(&k)],
@@ -983,6 +972,27 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
             twofa_sig: None,
         }));
     }
+}
+
+#[test]
+fn w04_bond_with_open_review_refused_even_after_hold() {
+    FORCE_REVIEW.with(|f| f.set(true));
+    let rt = RegtestNode::start("w04");
+    let pool = FrostPool::new_3of4();
+    let (caller, resp_id, scoped, cold, attest, arch, dest) =
+        (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36), kp(37));
+    let mut fx = setup_responder_case(&rt, &pool, 40, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
+
+    clean_ruling(&rt, &pool, &mut fx, &caller);
+
+    // Wait well past the 12-block hold AND draw_depth.
+    rt.mine(25);
+    // nobody eligible for its panel: the review waits, and holds no collateral meanwhile
+    let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    assert_eq!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::Pending(0));
+    assert!(rp.review_short && !rp.review_holds(&fx.alerted, &rt.rpc), "a review short of reviewers waits without holding the bond");
+
+    register_pool(&rt, &pool, &mut fx);
     rt.mine(40);
     let rp = Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
     assert!(
@@ -1009,6 +1019,70 @@ fn w04_bond_with_open_review_refused_even_after_hold() {
         .cosign_withdrawal(&fx.history, &rt.rpc, &tx, None)
         .expect_err("withdrawal during Pending review must be refused even after hold");
     assert!(err.contains("review"), "refusal must mention review: {err}");
+}
+
+/// Funded flags on a closed case the draw passed over (§10.3): the first valid one on chain funds the
+/// whole review, and every other budget is due back whole.
+#[test]
+fn w11_first_fully_funded_flag_opens_the_review_and_the_rest_come_back_whole() {
+    let rt = RegtestNode::start("w11");
+    let pool = FrostPool::new_3of4();
+    let (caller, resp_id, scoped, cold, attest, arch) = (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36));
+    let mut fx = setup_responder_case(&rt, &pool, 41, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
+    clean_ruling(&rt, &pool, &mut fx, &caller);
+    register_pool(&rt, &pool, &mut fx);
+    rt.mine(10);
+    let build = |fx: &CaseFixture| Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let rp = build(&fx);
+    assert_eq!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::NotDrawn);
+    let spk = rp.seizure_spk().unwrap();
+    let case = bitaid_node::wire::h32(&fx.case_id).unwrap();
+
+    // twelve others could sit beside a flagger: nine seats, three case fees each
+    let (short, first, second, seated) = (kp(0xd0), kp(0xd1), kp(0xd2), kp(150));
+    let (sats, _) = rp.quote_flag(&fx.alerted, &fx.rostered, &fx.history, &rt.rpc, &h32(&first)).unwrap();
+    assert_eq!(sats, 9 * 3 * 10_000);
+    assert!(rp.quote_flag(&fx.alerted, &fx.rostered, &fx.history, &rt.rpc, &h32(&seated)).is_err());
+    let flag = |k: &Keypair, sats: u64, to: &ScriptBuf| {
+        let rec = bitaid_node::ledger::flag_record(&case, &xo(k), rt.rpc.height());
+        let op = rt.rpc.fund_with_record(to, sats, &rec).unwrap();
+        rt.mine(1);
+        op
+    };
+    let by_seated = flag(&seated, sats, &spk);
+    let by_short = flag(&short, sats - 1, &spk);
+    let _elsewhere = flag(&short, sats, &p2tr_spk(&short));
+    let by_first = flag(&first, sats, &spk);
+    let by_second = flag(&second, sats, &spk);
+    rt.mine(bitaid_node::draw_depth());
+
+    let rp = build(&fx);
+    let b = rp.budget.clone().expect("a funded flag opens the review");
+    assert_eq!((b.flagger.as_str(), b.op, b.sats, b.eligible), (h32(&first).as_str(), by_first, sats, 12));
+    assert_eq!(rp.review_state(&fx.alerted, &rt.rpc), arb::ReviewState::Pending(0));
+    assert_eq!(rp.review_sched.unwrap().total_seats(), 9, "no more seats than the budget pays");
+    assert_eq!(rp.stage_draw_height(&fx.alerted, &rt.rpc, &fx.history, 0), Some(b.height + bitaid_node::draw_blocks()));
+    assert_eq!(rp.unused_flags.iter().map(|x| x.op).collect::<Vec<_>>(), vec![by_seated, by_short, by_second]);
+    assert!(rp.quote_flag(&fx.alerted, &fx.rostered, &fx.history, &rt.rpc, &h32(&second)).is_err(), "one review at a time");
+
+    // each unused budget goes back whole, signed by the pool and the case's archivists
+    let back = rp.deposit_settlements();
+    assert_eq!(back.len(), 3, "the accepted budget stays where it is while its review runs");
+    for ((mut tx, prev, _), (who, amount)) in back.into_iter().zip([(&seated, sats), (&short, sats - 1), (&second, sats)]) {
+        assert_eq!((tx.output[0].value.to_sat(), &tx.output[0].script_pubkey), (amount, &p2tr_spk(who)));
+        let d = rp.distribution_digest(&tx, &prev, 0).unwrap();
+        let arch_sig = schnorr_sign(&arch, &d).to_vec();
+        rp.distribution_witness(&mut tx, 0, &pool.cosign(&d), &HashMap::from([(xo(&arch), arch_sig)])).unwrap();
+        rt.rpc.package(&tx).expect("an unused budget returns");
+    }
+    rt.mine(1);
+    assert_eq!(build(&fx).budget, Some(b), "returning the others changes nothing");
+
+    // a case the random draw takes was never for sale: a flag on it is unused whoever funds it
+    let mut drawn = fx.alerted.clone();
+    drawn.template.review_pct = Some(100);
+    let rp = Replay::build(&fx.history, &drawn, &fx.rostered, &rt.rpc).unwrap();
+    assert!(rp.budget.is_none() && rp.flagger.is_none());
 }
 
 #[test]

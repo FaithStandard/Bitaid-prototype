@@ -128,8 +128,42 @@ pub fn review_tier(r: u32, j: u32) -> u32 {
 }
 
 pub mod noshow;
+/// How many times its own fee a seat that accepted and left its vote missing owes its replacement.
 pub const NO_SHOW_MULTIPLE: u64 = 3;
-/// Starts once the replacement's counted vote and miss are confirmed.
+/// All an arbitrator's open seats and unpaid bills together stay within one part in this many of its
+/// entry bond.
+pub const NO_SHOW_BOND_SHARE: u64 = 10;
+/// What each served seat of a flagged review earns, in case fees (§10.3, draft pricing).
+pub const FLAGGED_SEAT_FEES: u64 = 3;
+/// How old, in blocks, the count a flag's budget was sized on may be when the flag confirms.
+pub const FLAG_QUOTE_BLOCKS: u32 = 144;
+
+/// The seats a flag pays for when `eligible` independent arbitrators could sit (FaithStandard): the
+/// largest review that network can hold, and never fewer than the smallest full review, which a
+/// network still below the floor will need once it reaches it.
+pub fn flag_seats(eligible: usize) -> usize {
+    ReviewSchedule::scaled(REVIEW_FULL, eligible.max(REVIEW_MIN_ELIGIBLE)).total_seats()
+}
+
+/// The whole budget a flag commits before the first draw: three fees for each of those seats.
+pub fn flag_budget(base_fee: u64, eligible: usize) -> u64 {
+    base_fee.saturating_mul(FLAGGED_SEAT_FEES).saturating_mul(flag_seats(eligible) as u64)
+}
+
+/// A review budget on chain, held by the pool and the case's archivists until replay settles it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewBudget {
+    pub flagger: String,
+    pub op: OutPoint,
+    pub sats: u64,
+    /// the block that confirmed it
+    pub height: u32,
+    /// independent arbitrators eligible at the block its size was quoted on
+    pub eligible: usize,
+}
+
+/// Blocks a no-show has to pay its bill, counted from the later of the confirmed miss and the
+/// replacement's seating; unpaid from the next block on, the entry bond answers for it.
 pub const NO_SHOW_DUE_BLOCKS: u32 = 144;
 
 /// A no-show's bill (§10.3): owed by `debtor`, whose accepted seat left its vote missing, to
@@ -141,8 +175,6 @@ pub struct NoShowBill {
     pub tier: u32,
     pub amount: u64,
     pub due: u32,
-    pub remaining: u64,
-    pub payout: ScriptBuf,
     pub paid: bool,
 }
 
@@ -609,6 +641,21 @@ pub fn holding_move(
     seizure: &ScriptBuf,
     keep: Option<(u64, ScriptBuf)>,
 ) -> Option<(Transaction, [u8; 32])> {
+    holding_move_from(oracle, preferred, holders, cold, OutPoint::new(seized.compute_txid(), 0), value, seizure, keep)
+}
+
+/// The same from any output under the holding's script.
+#[allow(clippy::too_many_arguments)]
+fn holding_move_from(
+    oracle: &XOnlyPublicKey,
+    preferred: Option<&XOnlyPublicKey>,
+    holders: &[XOnlyPublicKey],
+    cold: &XOnlyPublicKey,
+    from: OutPoint,
+    value: u64,
+    seizure: &ScriptBuf,
+    keep: Option<(u64, ScriptBuf)>,
+) -> Option<(Transaction, [u8; 32])> {
     let (t, _) = holding_tree_with(oracle, preferred, holders, cold)?;
     // what the case is owed to its seizure output; any remainder back under the bond's script
     let outs = match keep {
@@ -619,13 +666,7 @@ pub fn holding_move(
         Some((due, back)) if due + bitaid_core::payouts::DUST <= value => vec![(due, seizure.clone()), (value - due, back)],
         _ => vec![(value, seizure.clone())],
     };
-    let tx = txbuild::payout(
-        OutPoint {
-            txid: seized.compute_txid(),
-            vout: 0,
-        },
-        &outs,
-    );
+    let tx = txbuild::payout(from, &outs);
     let d = txbuild::scriptspend_digest(
         &tx,
         0,
@@ -1631,6 +1672,13 @@ pub struct Replay {
     pub prior_overturns: HashMap<String, usize>,
     /// the bonded arbitrator that flagged the case, if the draw passed it over (§10.3)
     pub flagger: Option<String>,
+    /// the accepted flag's budget: the review's only funding, whole before its first draw
+    pub budget: Option<ReviewBudget>,
+    /// where each flagger of the case is paid: the payout of its registered bond
+    pub flagger_spks: HashMap<String, ScriptBuf>,
+    /// funded flags the case can't use (not the first valid one, or a random draw took it): each
+    /// goes back whole to its flagger
+    pub unused_flags: Vec<ReviewBudget>,
     /// each attendee's bond and its pre-signed forfeitures: [loser-pays fee, lapse (25%), whole bond, no-show]
     pub loser_pays: HashMap<String, (Bond, Vec<String>)>,
     /// caller's per-case refund script for §12 capped no-show restitution
@@ -1654,6 +1702,8 @@ pub struct Replay {
     pub ballots: HashMap<String, Ballot>,
     /// units already released under their bonds' scripts: (tier, arbitrator)
     pub released: Vec<(u32, String)>,
+    /// entry bonds a confirmed review reaches but can no longer collect: a block spent them another way
+    pub entry_gone: BTreeMap<String, OutPoint>,
     /// registered arbitrators who sat on none of the case's tiers: those a review could be drawn from
     pub review_pool: usize,
     /// The review's schedule, sized to the independent arbitrators registered at its draw block.
@@ -1666,11 +1716,19 @@ pub struct Replay {
     pub review_short: bool,
     /// The case's caller and responders: never on its review.
     pub case_parties: std::collections::HashSet<String>,
-    /// The verdict review's no-show bills (§10.3), with whether each is paid by its due block.
+    /// arbitrators whose overdue bills here another case's confirmed review collects with its own claim
     pub other_claims: std::collections::HashSet<String>,
+    /// what every reviewed case reserves against entry bonds, and the block it is read at
     pub book: noshow::Book,
     pub bill_height: u32,
+    /// The verdict review's no-show bills (§10.3), with whether each is paid by its due block.
     pub noshow_bills: Vec<NoShowBill>,
+    /// payments of those bills the case holds, each with where it goes
+    pub noshow_deposits: Vec<noshow::Deposit>,
+    /// entry bonds whose overdue bills were collected: that move, whose last output holds the rest
+    pub bills_taken: HashMap<String, Transaction>,
+    /// each registered arbitrator's payout
+    pub registry_spks: HashMap<String, ScriptBuf>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
     /// dual-live tier-0 forfeiture candidates across re-lock hops: `[ (bond, oracle, sigs), ... ]`
@@ -1700,19 +1758,20 @@ impl Replay {
     pub fn build(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) -> Option<Replay> {
         let rc = crate::relock::RelockChain::from_history(hist, rpc, &a.oracle_key);
         let rp = Replay::build_core_with_relock(hist, a, r, rpc, Some(&rc))?;
-        let mut rp = Self::with_entries(hist, a, rpc, &rc, rp)?;
-        rp.defer_in_flight(hist, rpc);
+        let mut rp = Self::with_entries(hist, a, r, rpc, &rc, rp);
         // A bill in A and misconduct in B must draw from a single holding spend in B.
         if !rp.debtor_names().is_empty() {
             for e in hist {
                 let Msg::Alert { case_id, .. } = &e.msg else { continue };
-                if *case_id == rp.case { continue; }
+                let reviewed = hist.iter().any(|x| x.msg.case_id() == Some(case_id.as_str())
+                    && matches!(&x.msg, Msg::Seated { tier, .. } if is_review(*tier)));
+                if *case_id == rp.case || !reviewed { continue; }
                 let Some(other) = crate::relock::decode_alert(e, rpc) else { continue };
                 if other.oracle_key != a.oracle_key { continue; }
                 let Some(roster) = pinned_roster(hist, &other, rpc) else { continue };
                 let Some(core) = Self::core_with_book(hist, &other, &roster, rpc, Some(&rc), rp.book.clone()) else { continue };
                 if core.overturned_voters().is_empty() { continue; }
-                let full = Self::with_entries(hist, &other, rpc, &rc, core)?;
+                let full = Self::with_entries(hist, &other, &roster, rpc, &rc, core);
                 for (w, claim) in full.misconduct_claims(&other, &roster) {
                     if claim != Some(0) && full.entries.contains_key(&w) {
                         rp.other_claims.insert(w);
@@ -1723,8 +1782,8 @@ impl Replay {
         Some(rp)
     }
 
-    fn with_entries(hist: &[Envelope], a: &Alerted, rpc: &Rpc,
-        rc: &crate::relock::RelockChain, mut rp: Replay) -> Option<Replay> {
+    fn with_entries(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc,
+        rc: &crate::relock::RelockChain, mut rp: Replay) -> Replay {
         let oracle = rp.oracle;
         // entry bonds and their seizures, pre-signed at joining under the registry case (B.1)
         let reg = registry_case();
@@ -1868,7 +1927,20 @@ impl Replay {
                 rp.released.push((k, w));
             }
         }
-        Some(rp)
+        for (w, (b, _, holders)) in &rp.entries {
+            let Some(pay) = rp.bill_move(w).filter(|p| !p.is_empty()) else { continue };
+            let (bo, spk) = (rp.bond_oracle(&b.op), rp.seizure_spk().unwrap_or_default());
+            let pref = rp.entry_preferred(a, w, &b.op, &bo);
+            let mv = b.entry_seizure(&bo, pref.as_ref(), holders).and_then(|(tx, _)| {
+                let (tree, _) = holding_tree_with(&bo, pref.as_ref(), holders, &b.cold)?;
+                noshow::move_from_holding(&tree, &tx, b.value, 0, &spk, pay)
+            });
+            if let Some((mv, _, _)) = mv.filter(|x| rpc.tx_confirmed(&x.0.compute_txid()) == Ok(true)) {
+                rp.bills_taken.insert(w.clone(), mv);
+            }
+        }
+        rp.mark_gone_entries(a, r, rpc);
+        rp
     }
 
     /// The case replayed from the log without momentum: who opened each tier, the draw, fees, reveals,
@@ -1887,7 +1959,7 @@ impl Replay {
         rpc: &Rpc,
         rc: Option<&crate::relock::RelockChain>,
     ) -> Option<Replay> {
-        let book = noshow::Book::scan(hist, rpc, a, r, rc)?;
+        let book = noshow::Book::scan(hist, rpc, a, r, rc);
         Self::core_with_book(hist, a, r, rpc, rc, book)
     }
 
@@ -1916,7 +1988,11 @@ impl Replay {
             entry_pref: HashMap::new(),
             prior_overturns: HashMap::new(),
             flagger: None,
+            budget: None,
+            unused_flags: vec![],
+            flagger_spks: HashMap::new(),
             released: vec![],
+            entry_gone: BTreeMap::new(),
             review_pool: usize::MAX,
             review_sched: None,
             review_resume_h: None,
@@ -1926,6 +2002,9 @@ impl Replay {
             other_claims: Default::default(),
             bill_height: rpc.height(),
             noshow_bills: vec![],
+            noshow_deposits: vec![],
+            bills_taken: HashMap::new(),
+            registry_spks: registry(hist).into_iter().map(|(w, b)| (w, b.payout)).collect(),
             loser_pays: HashMap::new(),
             caller_spk: caller_restitution_spk(a),
             seat_accepts: HashMap::new(),
@@ -2135,24 +2214,8 @@ impl Replay {
         rp.fallback_seed = fallback_draw_seed(hist, a, r, rpc, Some(&rp));
         // the staged review (§10.3): convened only on a case the draw selected, each stage only after
         // the one before found a different verdict at 80%
-        // a flag counts from a registered arbitrator independent of the case (§10.3): not seated on,
-        // or forfeited from, any of its panels, and not its caller or a responder; on a case the draw
-        // passed over
         let reg_all = registry(hist);
-        if rp.review_draw(a, rpc).is_some_and(|d| !d.drawn) {
-            let involved = rp.review_excluded();
-            rp.flagger = mine.iter().find_map(|e| match &e.msg {
-                Msg::Flag { .. }
-                    if reg_all.contains_key(&e.sender)
-                        && !involved.contains(&e.sender)
-                        && e.sender != a.caller
-                        && !r.seats.contains(&e.sender) =>
-                {
-                    Some(e.sender.clone())
-                }
-                _ => None,
-            });
-        }
+        rp.read_flags(a, r, hist, rpc, &reg_all);
         // one eligibility rule throughout (Astra's review): the case's own parties never count
         let parties: std::collections::HashSet<String> =
             std::iter::once(a.caller.clone()).chain(r.seats.iter().cloned()).collect();
@@ -2167,7 +2230,12 @@ impl Replay {
                 .collect();
             involved.extend(rp.flagger.iter().cloned());
             involved.extend(parties.iter().cloned());
-            let eligible = rp.eligible_reviewers(hist, rpc, d.height, &involved).len();
+            // a random review is sized at its draw block; a flagged one at the block its budget was
+            // quoted on, so what the flagger paid always covers it
+            let (from, eligible) = match &rp.budget {
+                Some(b) => (b.height, b.eligible),
+                None => (d.height, rp.eligible_reviewers(hist, rpc, d.height, &involved).len()),
+            };
             rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, eligible));
             // a review, random or flagged, in a network below the floor keeps its preliminary panel and votes,
             // and resumes once the network grows (FaithStandard: delay, never brick): its later rounds
@@ -2175,9 +2243,10 @@ impl Replay {
             // arbitrators are eligible (the preliminary three counted, never reseated)
             if (d.drawn || rp.flagger.is_some()) && eligible < REVIEW_MIN_ELIGIBLE {
                 let buried = rpc.height().saturating_sub(crate::draw_depth());
-                for h in rp.book.checkpoints(hist, rpc, d.height, buried) {
+                for h in rp.book.checkpoints(hist, rpc, from, buried) {
                     let e = rp.eligible_reviewers(hist, rpc, h, &involved).len();
                     if e >= REVIEW_MIN_ELIGIBLE {
+                        let e = if rp.budget.is_some() { REVIEW_MIN_ELIGIBLE } else { e };
                         rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, e));
                         rp.review_resume_h = Some(h);
                         break;
@@ -2193,7 +2262,7 @@ impl Replay {
                 Some(h) if h + crate::draw_depth() <= rpc.height() => rp.eligible_left(hist, rpc, h),
                 Some(_) => usize::MAX,
                 // its fixed block came up short and no recovery block exists yet
-                None => match rp.stage_due(a, rpc, hist, st) {
+                None => match rp.stage_due(a, rpc, st) {
                     Some(h) if h + crate::draw_depth() <= rpc.height() => rp.eligible_left(hist, rpc, h),
                     _ => usize::MAX,
                 },
@@ -2221,6 +2290,11 @@ impl Replay {
                 }
             }
             let reg = registry(hist);
+            // each panel independent: drawn, and its seats replaced, only from arbitrators who sat on
+            // neither the case nor an earlier stage of its review
+            let mut excluded = excluded_now.clone();
+            excluded.extend(parties.iter().cloned());
+            let excluded_v: Vec<String> = excluded.iter().cloned().collect();
             let mut found = None;
             for conv in convs {
             let mut t = read_tier(
@@ -2244,14 +2318,10 @@ impl Replay {
                 a.template.dispute_blocks,
                 None,
                 0,
-                &[],
+                &excluded_v,
                 Some(rp),
             );
             t.review = true;
-            // each panel independent: drawn only from arbitrators who sat on neither the case nor an
-            // earlier stage of its review
-            let mut excluded = excluded_now.clone();
-            excluded.extend(parties.iter().cloned());
             if t.listed.iter().any(|x| excluded.contains(x)) {
                 continue;
             }
@@ -2293,8 +2363,7 @@ impl Replay {
             };
             let Some(due) = rp.stage_draw_height(a, rpc, hist, st) else { break };
             let excl = rp.review_excluded();
-            let flg = rp.flagger.clone();
-            let Some(t) = seat_tier(&rp, k, due, rp.review_size(k), flg.as_deref(), rp.base_fee, &excl) else { break };
+            let Some(t) = seat_tier(&rp, k, due, rp.review_size(k), None, rp.base_fee, &excl) else { break };
             rp.reviews.insert(k, t);
             // the round's supplementary panels, each in place of the seats whose votes went missing
             // while those votes could still change its result (unpaid by the flagger: the no-shows
@@ -2314,7 +2383,9 @@ impl Replay {
         }
         rp.review_outcome = rp.review_outcome(a, rpc);
         let mut book = std::mem::take(&mut rp.book);
-        rp.noshow_bills = book.record(&rp, a, rpc);
+        let (bills, deposits) = book.record(&rp, a, rpc);
+        rp.noshow_bills = bills;
+        rp.noshow_deposits = deposits;
         rp.book = book;
         rp.review = rp
             .review_outcome
@@ -2352,7 +2423,7 @@ impl Replay {
     /// draw_blocks() after the one before had its full commit and reveal windows.
     /// A block that came up short of eligible arbitrators gives way to a later one (`redrawn`).
     pub fn stage_draw_height(&self, a: &Alerted, rpc: &Rpc, hist: &[Envelope], st: u32) -> Option<u32> {
-        let due = self.stage_due(a, rpc, hist, st)?;
+        let due = self.stage_due(a, rpc, st)?;
         self.redrawn(hist, rpc, REVIEW_BASE + st, due, self.review_size(REVIEW_BASE + st))
     }
 
@@ -2380,17 +2451,13 @@ impl Replay {
     }
 
     /// A stage's own draw block, before any shortage moves it.
-    fn stage_due(&self, a: &Alerted, rpc: &Rpc, hist: &[Envelope], st: u32) -> Option<u32> {
+    fn stage_due(&self, a: &Alerted, rpc: &Rpc, st: u32) -> Option<u32> {
         let base = if st == 0 || (st == 1 && !self.reviews.contains_key(&REVIEW_BASE)) {
             let d = self.review_draw(a, rpc)?;
             if d.drawn {
                 d.height
             } else {
-                let f = self.flagger.as_ref()?;
-                hist.iter()
-                    .filter(|e| e.msg.case_id() == Some(a.case_hex.as_str()) && &e.sender == f)
-                    .find_map(|e| matches!(e.msg, Msg::Flag { .. }).then_some(e.height))?
-                    .max(d.height)
+                self.budget.as_ref()?.height.max(d.height)
             }
         } else {
             // the next stage is drawn only once this one's full voting time has run, on its own clock
@@ -3122,65 +3189,8 @@ impl Replay {
 
     /// A distribution of the seizure output: `outs` merged one per recipient, spending the outputs of
     /// `pens` in their order.
-    fn dist_tx(
-        &self,
-        pens: &[Penalty],
-        outs: Vec<(u64, ScriptBuf)>,
-        spk: &ScriptBuf,
-    ) -> (Transaction, Vec<TxOut>) {
-        // one output per recipient
-        let mut merged: Vec<(u64, ScriptBuf)> = vec![];
-        for (v, s) in outs {
-            match merged.iter_mut().find(|m| m.1 == s) {
-                Some(m) => m.0 += v,
-                None => merged.push((v, s)),
-            }
-        }
-        // the whole input goes out: the anchor's zero-value output allows no fee at all, and no
-        // output may be too small to relay. Shares below the dust limit, and what integer division
-        // leaves over, go to the largest share (review finding: either made the distribution
-        // unrelayable, and the seizure stranded)
-        let total: u64 = pens.iter().map(|p| p.amount).sum();
-        let mut spare = total.saturating_sub(merged.iter().map(|m| m.0).sum::<u64>());
-        merged.retain(|m| {
-            if m.0 < bitaid_core::payouts::DUST {
-                spare += m.0;
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(big) = merged.iter_mut().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))) {
-            big.0 += spare;
-        }
-        let mut output: Vec<TxOut> = merged
-            .iter()
-            .filter(|(v, _)| *v > 0)
-            .map(|(v, s)| txbuild::txout(*v, s.clone()))
-            .collect();
-        output.push(txbuild::txout(0, bitaid_core::scripts::p2a()));
-        let input = pens
-            .iter()
-            .map(|p| TxIn {
-                previous_output: OutPoint {
-                    txid: p.tx.compute_txid(),
-                    vout: 0,
-                },
-                sequence: Sequence(0xffff_fffd),
-                ..Default::default()
-            })
-            .collect();
-        let tx = Transaction {
-            version: txbuild::VERSION,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input,
-            output,
-        };
-        let prev = pens
-            .iter()
-            .map(|p| txbuild::txout(p.amount, spk.clone()))
-            .collect();
-        (tx, prev)
+    fn dist_tx(&self, pens: &[Penalty], outs: Vec<(u64, ScriptBuf)>, spk: &ScriptBuf) -> (Transaction, Vec<TxOut>) {
+        dist_tx_from(&seized(pens), outs, spk)
     }
 
     /// Who may not sit on the next review stage: every seat of the case's tiers (replaced ones too)
@@ -3330,6 +3340,18 @@ impl Replay {
         out
     }
 
+    /// Sets aside every entry bond a confirmed review reaches only after a block spent it another way
+    /// (a withdrawal completed while the review waited): the others pay, and nothing waits on it.
+    pub fn mark_gone_entries(&mut self, a: &Alerted, r: &Rostered, rpc: &Rpc) {
+        for (w, b, _, tx, _, mv, _, _, _) in self.entry_seizures(a, r) {
+            if entry_gone(&b.op, &tx, &mv, rpc) == Ok(true) {
+                self.entry_gone.insert(w, b.op);
+            }
+        }
+    }
+
+    /// The seizures of entry bonds a confirmed review still can collect (§12): each bond's move into
+    /// the holding output, then out of it. A bond withdrawn while the review waited owes nothing here.
     pub fn entry_seizures(
         &self,
         a: &Alerted,
@@ -3355,12 +3377,25 @@ impl Replay {
         who.sort();
         who.dedup_by(|x, y| x.0 == y.0);
         who.into_iter()
+            .filter(|(w, _)| !self.entry_gone.contains_key(w))
             .filter_map(|(w, part)| {
                 let (b, pre, holders) = self.entries.get(&w)?.clone();
                 let bo = self.bond_oracle(&b.op);
                 let pref = self.entry_preferred(a, &w, &b.op, &bo);
                 let (tx, d) = b.entry_seizure(&bo, pref.as_ref(), &holders)?;
-                let pay = self.bill_move(b.op)?;
+                let pay = self.bill_move(&w)?;
+                // its overdue bills were already collected: a later claim takes what that move left in
+                // the holding, so a small unpaid bill never shelters a bond from its review
+                if let (Some(taken), true) = (self.bills_taken.get(&w), part != Some(0)) {
+                    let vout = taken.output.len() - 1;
+                    let rest = taken.output[vout].value.to_sat();
+                    let claim = part.unwrap_or(rest).min(rest);
+                    let (mv, d2) = holding_move_from(&bo, pref.as_ref(), &holders, &b.cold,
+                        OutPoint::new(taken.compute_txid(), vout as u32), rest, &spk,
+                        part.map(|p| (p, b.tree(&bo).script_pubkey())))?;
+                    let left = Bond { value: rest, ..b };
+                    return Some((w, left, pre, taken.clone(), d, mv, d2, claim, holders));
+                }
                 if !pay.is_empty() {
                     let (tree, _) = holding_tree_with(&bo, pref.as_ref(), &holders, &b.cold)?;
                     let (mv, d2, paid) = noshow::move_from_holding(&tree, &tx, b.value,
@@ -3395,7 +3430,12 @@ impl Replay {
                     .get(w)
                     .map(|x| x.0.value)
                     .unwrap_or(0);
-                who.push((w.clone(), Some(due.div_ceil(n).min(unit))));
+                let share = due.div_ceil(n);
+                // a flag proven right is repaid and takes what is left (FaithStandard), so the entry
+                // bond then answers for the whole unit, as if it had never been released, and for
+                // more where the unit would not cover its share of what is owed
+                let owed = if self.budget.is_some() && self.fault_overturned() { share.max(unit) } else { share.min(unit) };
+                who.push((w.clone(), Some(owed)));
             }
         }
         who
@@ -3440,18 +3480,186 @@ impl Replay {
         due + self.flagger_due() + crate::sats(RETENTION_SATS)
     }
 
-    /// The flagger's stake back with the 3× review premium, owed only when the review confirmed (§12).
-    pub fn flagger_due(&self) -> u64 {
-        if self.flagger.is_none() {
-            return 0;
-        }
-        let paid: u64 = self
+    /// The seats of a flagged review that served: a valid vote on one of its own panels. A seat a
+    /// supplementary panel filled is paid by the no-show it replaced.
+    fn served_seats(&self) -> Vec<(String, ScriptBuf)> {
+        let mut v: Vec<(String, ScriptBuf)> = self
             .reviews
+            .iter()
+            .filter(|(k, _)| review_supplement(**k) == 0)
+            .flat_map(|(_, t)| t.reveals.iter().filter_map(|x| Some((x.0.clone(), t.offers.get(&x.0)?.payout.clone()))))
+            .collect();
+        v.sort_by(|x, y| x.0.cmp(&y.0));
+        v
+    }
+
+    /// What the flagger's budget pays the served seats.
+    fn seats_pay(&self) -> u64 {
+        self.budget.as_ref().map_or(0, |b| {
+            (self.served_seats().len() as u64 * FLAGGED_SEAT_FEES * self.base_fee).min(b.sats)
+        })
+    }
+
+    /// The review found misconduct, not only a different split of the pay (§10.3).
+    fn fault_overturned(&self) -> bool {
+        match (&self.review, self.final_ruling()) {
+            (ReviewState::Confirmed(cv), Some((_, fv))) => fault_key(cv) != fault_key(&fv),
+            _ => false,
+        }
+    }
+
+    /// What the guilty owe the flagger before any excess: what its budget paid the reviewers who
+    /// proved it right. The rest of its reward is the residual. Nothing on a pay-only correction.
+    pub fn flagger_due(&self) -> u64 {
+        if self.fault_overturned() {
+            self.seats_pay()
+        } else {
+            0
+        }
+    }
+
+    /// The arbitrators a flagged review cleared: who voted for the ruling it left standing.
+    fn cleared_targets(&self) -> Vec<(String, ScriptBuf)> {
+        let Some((_, fv)) = self.final_ruling() else { return vec![] };
+        let pay_only = matches!(self.review, ReviewState::Confirmed(_));
+        let mut v: Vec<(String, ScriptBuf)> = self
+            .tiers
             .values()
-            .filter(|t| t.fee_paid)
-            .map(|t| t.seats.len() as u64 * self.base_fee)
-            .sum();
-        paid + 3 * paid
+            .flat_map(|t| {
+                let (fv, pay_only) = (&fv, pay_only);
+                t.reveals
+                    .iter()
+                    .filter(move |x| if pay_only { fault_key(&x.1) == fault_key(fv) } else { verdict_key(&x.1) == verdict_key(fv) })
+                    .filter_map(|x| Some((x.0.clone(), t.offers.get(&x.0)?.payout.clone())))
+            })
+            .collect();
+        v.sort_by(|x, y| x.0.cmp(&y.0));
+        v.dedup_by(|x, y| x.0 == y.0);
+        v
+    }
+
+    /// The budget's own payments where it creates no reward: each served seat its three fees, the
+    /// rest split among the cleared arbitrators, odd satoshis in key order.
+    fn budget_outs(&self, unused_too: bool) -> Vec<(u64, ScriptBuf)> {
+        let Some(b) = &self.budget else { return vec![] };
+        let (seats, pay) = (self.served_seats(), self.seats_pay());
+        let mut outs: Vec<(u64, ScriptBuf)> = split_even(pay, &seats);
+        if unused_too {
+            let to = self.cleared_targets();
+            let rest = b.sats - pay;
+            if to.is_empty() {
+                outs.push((rest, self.flagger_payout(b)));
+            } else {
+                outs.extend(split_even(rest, &to));
+            }
+        }
+        outs
+    }
+
+    fn flagger_payout(&self, b: &ReviewBudget) -> ScriptBuf {
+        self.flagger_spks.get(&b.flagger).cloned().or_else(|| {
+            wire::xonly(&b.flagger).map(|k| ScriptBuf::new_p2tr(&Secp256k1::verification_only(), k, None))
+        }).unwrap_or_default()
+    }
+
+    /// The transactions that settle this case's flags on their own: each unused flag back whole, and
+    /// the accepted budget once its review cleared the ruling. After a confirmed review the budget is
+    /// an input of the review's distribution instead.
+    pub fn deposit_settlements(&self) -> Vec<(Transaction, Vec<TxOut>, String)> {
+        let Some(spk) = self.seizure_spk() else { return vec![] };
+        let mut v: Vec<(Transaction, Vec<TxOut>, String)> = self
+            .unused_flags
+            .iter()
+            .map(|b| {
+                let (tx, prev) = dist_tx_from(&[(b.op, b.sats)], vec![(b.sats, self.flagger_payout(b))], &spk);
+                (tx, prev, format!("the {}-sat budget of {}'s unused flag returned whole", b.sats, crate::pre(&b.flagger, 8)))
+            })
+            .collect();
+        for d in &self.noshow_deposits {
+            let (tx, prev) = dist_tx_from(&[(d.op, d.sats)], d.outs.clone(), &spk);
+            v.push((tx, prev, d.what.clone()));
+        }
+        if let (Some(b), ReviewState::Cleared(_)) = (&self.budget, &self.review) {
+            let (tx, prev) = dist_tx_from(&[(b.op, b.sats)], self.budget_outs(true), &spk);
+            let n = self.served_seats().len();
+            v.push((tx, prev, format!(
+                "the review budget settled: {n} reviewers paid {} sats each, {} unused sats split among the {} arbitrators it cleared",
+                FLAGGED_SEAT_FEES * self.base_fee, b.sats - self.seats_pay(), self.cleared_targets().len()
+            )));
+        }
+        v
+    }
+
+    /// Reads the case's funded flags from the chain (§10.3): the first valid one, in chain order, is
+    /// the review; every other is due back whole. Valid: on a case the draw passed over, from a
+    /// registered arbitrator independent of it, committing the full budget for the network at a recent
+    /// block after the draw. None is judged before the draw is known and the flag buried.
+    fn read_flags(&mut self, a: &Alerted, r: &Rostered, hist: &[Envelope], rpc: &Rpc, reg: &HashMap<String, Bond>) {
+        let (Some(d), Some(spk)) = (self.review_draw(a, rpc), self.seizure_spk()) else { return };
+        rpc.sync();
+        let tip = rpc.height();
+        let recs: Vec<crate::ledger::FlagRec> = rpc.ledger(|l| {
+            l.flags
+                .iter()
+                .filter(|f| f.case == self.case && f.spk == spk && f.height + crate::draw_depth() <= tip)
+                .cloned()
+                .collect()
+        });
+        if recs.is_empty() {
+            return;
+        }
+        let mut involved = self.review_excluded();
+        involved.insert(a.caller.clone());
+        involved.extend(r.seats.iter().cloned());
+        for f in recs {
+            if let Some(b) = reg.get(&f.flagger) {
+                self.flagger_spks.insert(f.flagger.clone(), b.payout.clone());
+            }
+            let mut b = ReviewBudget { flagger: f.flagger.clone(), op: f.op, sats: f.value, height: f.height, eligible: 0 };
+            let may = !d.drawn
+                && self.budget.is_none()
+                && !involved.contains(&f.flagger)
+                && f.quoted >= d.height
+                && f.quoted <= f.height
+                && f.height - f.quoted <= FLAG_QUOTE_BLOCKS
+                && reg.get(&f.flagger).is_some_and(|x| chain_registered(rpc, &self.oracle, x, f.height));
+            if may {
+                b.eligible = self.flag_eligible(hist, rpc, f.quoted, &involved, &f.flagger);
+                if f.value >= flag_budget(self.base_fee, b.eligible) {
+                    self.flagger = Some(f.flagger);
+                    self.budget = Some(b);
+                    continue;
+                }
+            }
+            self.unused_flags.push(b);
+        }
+    }
+
+    /// Independent arbitrators a review flagged by `who` could seat at block `h`.
+    fn flag_eligible(&self, hist: &[Envelope], rpc: &Rpc, h: u32, involved: &std::collections::HashSet<String>, who: &str) -> usize {
+        let mut ex = involved.clone();
+        ex.insert(who.to_string());
+        self.eligible_if(true, hist, rpc, h, &ex).len()
+    }
+
+    /// The budget a flag by `me` needs now, and the block it is quoted on. Err says why the case
+    /// can't be flagged by it.
+    pub fn quote_flag(&self, a: &Alerted, r: &Rostered, hist: &[Envelope], rpc: &Rpc, me: &str) -> Result<(u64, u32), String> {
+        let d = self.review_draw(a, rpc).ok_or("its review draw is not known yet")?;
+        if d.drawn {
+            return Err("the random draw already chose it".into());
+        }
+        if self.budget.is_some() {
+            return Err("another funded flag came first".into());
+        }
+        let mut involved = self.review_excluded();
+        involved.insert(a.caller.clone());
+        involved.extend(r.seats.iter().cloned());
+        if involved.contains(me) {
+            return Err("this arbitrator sat on it".into());
+        }
+        let q = rpc.height();
+        Ok((flag_budget(self.base_fee, self.flag_eligible(hist, rpc, q, &involved, me)), q))
     }
 
     pub fn review_inputs(&self, a: &Alerted, r: &Rostered) -> Vec<Penalty> {
@@ -3532,11 +3740,22 @@ impl Replay {
         };
         let spk = self.seizure_spk()?;
         let (_, fv) = self.final_ruling()?;
+        let misconduct = self.fault_overturned();
+        // a flagged review's budget is part of the balance: its reviewers first, then, on confirmed
+        // misconduct, the unused part joins what was seized (§10.3); a pay-only correction settles it
+        // as a clearance does
+        let mut ins = seized(pens);
         let mut left: u64 = pens.iter().map(|p| p.amount).sum();
-        if left == 0 {
+        let mut outs: Vec<(u64, ScriptBuf)> = self.budget_outs(!misconduct);
+        if let Some(b) = &self.budget {
+            ins.push((b.op, b.sats));
+            if misconduct {
+                left += b.sats - self.seats_pay();
+            }
+        }
+        if ins.iter().all(|x| x.1 == 0) {
             return None;
         }
-        let mut outs: Vec<(u64, ScriptBuf)> = vec![];
         let before = self.paid_under(a, r, &fv);
         let after = self.paid_under(a, r, cv);
         // the excess goes only to a harmed party that had exhausted the appeals worth making: one for
@@ -3581,14 +3800,6 @@ impl Replay {
             }
         }
         // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
-        // the flagger: its stake back with the 3× premium (§12 item 3)
-        if let (Some(fl), true) = (self.flagger.as_ref(), left > 0) {
-            if let Some(b) = self.reviews.values().find_map(|t| t.offers.get(fl)) {
-                let x = self.flagger_due().min(left);
-                outs.push((x, b.payout.clone()));
-                left -= x;
-            }
-        }
         // retention of the case's evidence (§12 item 5): a case overturned on review is precedent and
         // review material, and its seizure pays for keeping it, to the base-slot archivists
         let keep = crate::sats(RETENTION_SATS).min(left);
@@ -3608,6 +3819,11 @@ impl Replay {
                 }
             }
         }
+        // the residual, whole, to the flag that uncovered it (§12 item 5)
+        if let (Some(b), true, true) = (&self.budget, misconduct, left > 0) {
+            outs.push((left, self.flagger_payout(b)));
+            left = 0;
+        }
         if left > 0 {
             let to = if harmed.is_empty() {
                 let secp = Secp256k1::verification_only();
@@ -3624,7 +3840,7 @@ impl Replay {
                 outs.push((each, s));
             }
         }
-        Some(self.dist_tx(pens, outs, &spk))
+        Some(dist_tx_from(&ins, outs, &spk))
     }
 
     /// Every co-signature a confirmed review calls for: the whole-unit forfeitures and each input of
@@ -3634,9 +3850,20 @@ impl Replay {
         a: &Alerted,
         r: &Rostered,
     ) -> Vec<(bitcoin::Txid, usize, [u8; 32], String)> {
-        if self.pending_claims(a, r) { return vec![]; }
+        let mut out: Vec<(bitcoin::Txid, usize, [u8; 32], String)> = vec![];
+        for (tx, prev, what) in self.deposit_settlements() {
+            let id = tx.compute_txid();
+            for i in 0..tx.input.len() {
+                if let Some(d) = self.distribution_digest(&tx, &prev, i) {
+                    out.push((id, i, d, what.clone()));
+                }
+            }
+        }
+        if self.pending_claims(a, r) {
+            return out;
+        }
         let pens = self.review_inputs(a, r);
-        let mut out: Vec<(bitcoin::Txid, usize, [u8; 32], String)> = self
+        out.extend(self
             .review_penalties()
             .iter()
             .map(|p| {
@@ -3652,7 +3879,7 @@ impl Replay {
                     ),
                 )
             })
-            .collect();
+        );
         for (w, b, _, tx, d, mv, d2, _, _) in self.entry_seizures(a, r) {
             out.push((
                 tx.compute_txid(),
@@ -4145,12 +4372,16 @@ fn read_tier(
             let Some(pos) = t.seats.iter().position(|x| x == replaced) else {
                 continue;
             };
-            let allowed = review.map(|rp| rp.eligible_reviewers(hist, rpc, *height, &Default::default()));
-            let eligible_now = |w: &String| allowed.as_ref().is_none_or(|m| m.contains_key(w) && t.listed.contains(w));
-            let left: Vec<String> = if from.is_empty() {
+            // a reviewer whose entry bond has no room for one more no-show bill is passed over, on the
+            // list or not
+            let may = |w: &String| review.is_none_or(|rp| rp.has_room(*height, t.offers.get(w)));
+            let left: Vec<String> = if from.is_empty() && is_review {
+                let gone = |o: &String| t.seats.contains(o) || t.forfeited.contains(o) || !may(o);
+                review_replacements(&t.listed, gone, hist, rpc, oracle, *height, excluded)
+            } else if from.is_empty() {
                 t.listed
                     .iter()
-                    .filter(|o| eligible_now(o) && !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o))
+                    .filter(|o| !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o))
                     .cloned()
                     .collect()
             } else {
@@ -4161,13 +4392,13 @@ fn read_tier(
                         && matches!(&x.msg, Msg::ReviewAnswer { tier, accept: false, .. } if *tier == k)
                 });
                 let offered = from.iter().all(|w| {
-                    eligible_now(w) && !t.seats.contains(w) && !t.forfeited.contains(w) && mine.iter().any(|x| {
+                    may(w) && !t.seats.contains(w) && !t.forfeited.contains(w) && mine.iter().any(|x| {
                         &x.sender == w
                             && matches!(&x.msg, Msg::ReviewAnswer { tier, accept: true, seat, .. }
                                     if *tier == k && seat == replaced)
                     })
                 });
-                if !(left_it && offered) {
+                if !(left_it && offered && review_may_replace(from, &t.listed, hist, rpc, oracle, *height, excluded)) {
                     continue;
                 }
                 from.clone()
@@ -4627,6 +4858,91 @@ pub fn stake_barred(events: &HashMap<String, Vec<(u32, bool)>>, at: u32) -> std:
     out
 }
 
+
+fn seized(pens: &[Penalty]) -> Vec<(OutPoint, u64)> {
+    pens.iter().map(|p| (OutPoint { txid: p.tx.compute_txid(), vout: 0 }, p.amount)).collect()
+}
+
+/// `sats` in equal parts, the odd satoshis one each in the order given (anchored key order).
+fn split_even(sats: u64, to: &[(String, ScriptBuf)]) -> Vec<(u64, ScriptBuf)> {
+    let n = to.len().max(1) as u64;
+    to.iter().enumerate().map(|(i, x)| (sats / n + u64::from((i as u64) < sats % n), x.1.clone())).collect()
+}
+
+/// Spends outputs of the seizure script to `outs`, as the pool and half the case's archivists sign it.
+fn dist_tx_from(
+    ins: &[(OutPoint, u64)],
+    outs: Vec<(u64, ScriptBuf)>,
+    spk: &ScriptBuf,
+) -> (Transaction, Vec<TxOut>) {
+    // one output per recipient
+    let mut merged: Vec<(u64, ScriptBuf)> = vec![];
+    for (v, s) in outs {
+        match merged.iter_mut().find(|m| m.1 == s) {
+            Some(m) => m.0 += v,
+            None => merged.push((v, s)),
+        }
+    }
+    // the whole input goes out: the anchor's zero-value output allows no fee at all, and no
+    // output may be too small to relay. Shares below the dust limit, and what integer division
+    // leaves over, go to the largest share (review finding: either made the distribution
+    // unrelayable, and the seizure stranded)
+    let total: u64 = ins.iter().map(|p| p.1).sum();
+    let mut spare = total.saturating_sub(merged.iter().map(|m| m.0).sum::<u64>());
+    merged.retain(|m| {
+        if m.0 < bitaid_core::payouts::DUST {
+            spare += m.0;
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(big) = merged.iter_mut().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))) {
+        big.0 += spare;
+    }
+    let mut output: Vec<TxOut> = merged
+        .iter()
+        .filter(|(v, _)| *v > 0)
+        .map(|(v, s)| txbuild::txout(*v, s.clone()))
+        .collect();
+    output.push(txbuild::txout(0, bitaid_core::scripts::p2a()));
+    let input = ins
+        .iter()
+        .map(|p| TxIn {
+            previous_output: p.0,
+            sequence: Sequence(0xffff_fffd),
+            ..Default::default()
+        })
+        .collect();
+    let tx = Transaction {
+        version: txbuild::VERSION,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input,
+        output,
+    };
+    let prev = ins
+        .iter()
+        .map(|p| txbuild::txout(p.1, spk.clone()))
+        .collect();
+    (tx, prev)
+}
+
+/// Whether an entry bond can no longer pay a review: a block spent it by something other than its
+/// seizure `tx`, or spent its holding output by something other than this review's move `mv`. An
+/// unconfirmed spend decides nothing. Err if the backend could not be asked: the seizure stays due.
+fn entry_gone(bond: &OutPoint, tx: &Transaction, mv: &Transaction, rpc: &Rpc) -> Result<bool, String> {
+    if !rpc.confirmed_spent(bond)? {
+        return Ok(false);
+    }
+    if !rpc.tx_confirmed(&tx.compute_txid())? {
+        return Ok(true);
+    }
+    let Some(holding) = mv.input.first().map(|i| i.previous_output) else {
+        return Ok(false);
+    };
+    Ok(rpc.confirmed_spent(&holding)? && !rpc.tx_confirmed(&mv.compute_txid())?)
+}
+
 #[cfg(test)]
 mod strike_tests {
     use super::*;
@@ -4682,6 +4998,48 @@ pub fn review_eligible_at(
         .into_iter()
         .filter(|(w, b)| !excluded.contains(w) && !off.contains(w) && chain_registered(rpc, oracle, b, h))
         .collect()
+}
+
+/// Who a silent review seat's replacement is drawn from, at block `h`: whoever is left of the
+/// panel's original list and, once that has run out, the arbitrators eligible at `h`, so ones who
+/// registered or came back since the draw let the panel go on. Replay and the relayer both use it.
+pub fn review_replacements(
+    listed: &[String],
+    gone: impl Fn(&String) -> bool,
+    hist: &[Envelope],
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    h: u32,
+    excluded: &[String],
+) -> Vec<String> {
+    let left: Vec<String> = listed.iter().filter(|o| !gone(o)).cloned().collect();
+    if !left.is_empty() {
+        return left;
+    }
+    let ex = excluded.iter().cloned().collect();
+    let mut late: Vec<String> = review_eligible_at(hist, rpc, oracle, h, &ex).into_keys().filter(|o| !gone(o)).collect();
+    late.sort();
+    late
+}
+
+/// Whether everyone who offered to take a leaving reviewer's seat may: on the panel's original list,
+/// or eligible at the replacement's draw block `h`. Never a party, a panel member or an earlier
+/// reviewer of the case.
+pub fn review_may_replace(
+    from: &[String],
+    listed: &[String],
+    hist: &[Envelope],
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    h: u32,
+    excluded: &[String],
+) -> bool {
+    if from.iter().all(|w| listed.contains(w)) {
+        return true;
+    }
+    let ex = excluded.iter().cloned().collect();
+    let now = review_eligible_at(hist, rpc, oracle, h, &ex);
+    from.iter().all(|w| listed.contains(w) || now.contains_key(w))
 }
 
 /// Every block after `after` (and buried at `buried`) at which review eligibility can grow: an offer

@@ -1,5 +1,13 @@
-//! Review reservations are reconstructed from valid panel draws, never from a relayer's memory.
+//! No-show bills (§10.3): what each review seat reserves against its entry bond, what a missed vote
+//! owes the replacement, and how it is paid.
+//!
+//! Everything is rebuilt from valid panel draws and the chain, never from a relayer's memory. A no-show
+//! pays into the case's seizure script, not to its replacement. In time, the pool and half the case's
+//! archivists forward it; late, short or twice, they send it back whole. So the forced collection from
+//! the entry bond, which starts only once no payment in time can still appear, never pays a bill again.
 use super::*;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Book {
@@ -14,26 +22,84 @@ struct Slot {
     start: u32,
     tier: u32,
     face: u64,
+    /// the block it stopped weighing on the bond: served, not needed, or paid
     release: Option<u32>,
     bill: Option<NoShowBill>,
-    credits: Vec<(u32, u64)>,
 }
 
 impl Slot {
     fn outstanding(&self, h: u32) -> u64 {
-        if self.release.is_some_and(|end| end <= h) { return 0; }
-        self.credits.iter().filter(|x| x.0 <= h).fold(self.face, |v, x| v.saturating_sub(x.1))
+        if self.release.is_some_and(|end| end <= h) { 0 } else { self.face }
+    }
+
+    /// Nothing later can change it: released, or unpaid past its deadline, and buried.
+    fn settled(&self, tip: u32) -> bool {
+        let end = self.release.or(self.bill.as_ref().map(|b| b.due));
+        end.is_some_and(|h| h + SETTLED_DEPTH <= tip)
     }
 }
+
+/// Blocks after which a case's reservations are kept instead of being replayed each time.
+const SETTLED_DEPTH: u32 = 6;
 
 impl NoShowBill {
     pub fn tag(&self, case: &str) -> String {
         format!("bitaid-noshow:{case}:{}:{}:{}", self.tier, self.debtor, self.payee)
     }
+
+    /// What the payment's transaction records on chain.
+    pub fn record(&self, case: &str) -> Option<Vec<u8>> {
+        Some(crate::ledger::noshow_record(&wire::h32(case)?, &self.tag(case)))
+    }
+
+    /// The entry bond answers from here on: past the deadline, and buried deep enough that every node
+    /// sees the same payments in time.
+    fn overdue(&self, h: u32) -> bool {
+        !self.paid && h > self.due + crate::draw_depth()
+    }
+}
+
+/// A no-show's payment held by the case, and what becomes of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deposit {
+    pub op: OutPoint,
+    pub sats: u64,
+    pub outs: Vec<(u64, ScriptBuf)>,
+    pub what: String,
 }
 
 fn face(f: u64, flagged: bool) -> u64 {
-    f.saturating_mul(if flagged { 9 } else { NO_SHOW_MULTIPLE })
+    f.saturating_mul(NO_SHOW_MULTIPLE).saturating_mul(if flagged { FLAGGED_SEAT_FEES } else { 1 })
+}
+
+/// Replays already done. Reading one case's reservations means replaying every other reviewed case, so
+/// the book of one history at one block is kept, and so is a settled case's part of it.
+#[derive(Default)]
+pub struct Cache {
+    books: Vec<(u64, Book)>,
+    cases: HashMap<String, (u32, u64, Vec<Slot>)>,
+}
+
+fn hash_of(x: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+/// What a case's reservations up to block `last` can depend on: its own messages, every message no
+/// later than that block, and the other cases' reservations by then.
+fn case_key(case: &str, last: u32, hist: &[Envelope], ids: &[u64], book: &Book) -> u64 {
+    let mut h = DefaultHasher::new();
+    case.hash(&mut h);
+    for (e, id) in hist.iter().zip(ids) {
+        if e.height <= last || e.msg.case_id() == Some(case) {
+            id.hash(&mut h);
+        }
+    }
+    for s in book.slots.iter().filter(|s| s.case != case && s.start <= last) {
+        format!("{s:?}").hash(&mut h);
+    }
+    h.finish()
 }
 
 impl Book {
@@ -41,25 +107,23 @@ impl Book {
         let used = self.slots.iter()
             .filter(|s| s.op == op && s.case != case && (s.start, s.case.as_str()) < (h, case))
             .fold(0u64, |v, s| v.saturating_add(s.outstanding(h)));
-        used.saturating_add(extra) <= value / 10
+        used.saturating_add(extra) <= value / NO_SHOW_BOND_SHARE
     }
 
     pub(super) fn checkpoints(&self, hist: &[Envelope], rpc: &Rpc, after: u32, end: u32) -> Vec<u32> {
         let mut v = eligibility_checkpoints(hist, rpc, after, end);
-        for s in &self.slots {
-            v.extend(s.release.into_iter().chain(s.credits.iter().map(|x| x.0))
-                .filter(|h| *h > after && *h <= end));
-        }
+        v.extend(self.slots.iter().filter_map(|s| s.release).filter(|h| *h > after && *h <= end));
         v.sort_unstable();
         v.dedup();
         v
     }
 
-    // Only valid draws can reserve. Earlier draws can change later lists, so re-evaluate
-    // interleaved cases to a fixed point. Each pass fixes at least the earliest unsettled draw.
+    /// Every reviewed case's reservations. Only a valid draw reserves, and an earlier draw can change a
+    /// later one's list, so the cases are read again until nothing moves: each pass fixes at least the
+    /// earliest draw still unsettled. A case that does not replay reserves nothing and holds up no
+    /// other.
     pub(super) fn scan(hist: &[Envelope], rpc: &Rpc, current: &Alerted, roster: &Rostered,
-        rc: Option<&crate::relock::RelockChain>) -> Option<Self> {
-        let mut book = Self::default();
+        rc: Option<&crate::relock::RelockChain>) -> Self {
         let mut ids = std::collections::BTreeSet::new();
         let mut count = 0;
         for e in hist {
@@ -70,39 +134,75 @@ impl Book {
                 }
             }
         }
-        if ids.is_empty() || (ids.len() == 1 && ids.contains(current.case_hex.as_str())) {
-            return Some(book);
+        ids.remove(current.case_hex.as_str());
+        if ids.is_empty() {
+            return Self::default();
+        }
+        let tip = rpc.height();
+        let marks: Vec<u64> = hist.iter().map(|e| hash_of((e.height, &e.sender, serde_json::to_string(&e.msg).unwrap_or_default()))).collect();
+        let whole = hash_of((&marks, tip, rpc.block_hash(tip), &current.case_hex, format!("{current:?}{roster:?}"), rc.is_some()));
+        if let Some(b) = rpc.reservations.lock().unwrap().books.iter().find(|x| x.0 == whole) {
+            return b.1.clone();
         }
         let mut cases = std::collections::BTreeMap::new();
         for e in hist {
             let Msg::Alert { case_id, .. } = &e.msg else { continue };
-            if !ids.contains(case_id.as_str()) || *case_id == current.case_hex || cases.contains_key(case_id) { continue; }
+            if !ids.contains(case_id.as_str()) || cases.contains_key(case_id) { continue; }
             let Some(a) = crate::relock::decode_alert(e, rpc) else { continue };
             if a.oracle_key != current.oracle_key { continue; }
             if let Some(r) = pinned_roster(hist, &a, rpc) {
                 cases.insert(case_id.clone(), (a, r));
             }
         }
-        if cases.is_empty() { return Some(book); }
-        for _ in 0..=count + 1 {
-            let mut next = Self::default();
-            for (a, r) in cases.values().map(|(a,r)| (a,r)).chain(std::iter::once((current, roster))) {
-                if let Some(rp) = Replay::core_with_book(hist, a, r, rpc, rc, book.clone()) {
-                    next.slots.extend(rp.book.slots.into_iter().filter(|s| s.case == a.case_hex));
+        let mut book = Self::default();
+        if !cases.is_empty() {
+            for _ in 0..=count + 1 {
+                let mut next = Self::default();
+                for (a, r) in cases.values().map(|(a, r)| (a, r)).chain(std::iter::once((current, roster))) {
+                    next.slots.extend(Self::of_case(hist, &marks, rpc, a, r, rc, &book, tip));
                 }
+                next.slots.sort_by(|x, y| (x.start, &x.case, x.tier, &x.who).cmp(&(y.start, &y.case, y.tier, &y.who)));
+                let done = next == book;
+                book = next;
+                if done { break; }
             }
-            next.slots.sort_by_key(|s| (s.start, s.case.clone(), s.tier, s.who.clone()));
-            if next == book { return Some(book); }
-            book = next;
         }
-        None
+        let mut c = rpc.reservations.lock().unwrap();
+        c.books.push((whole, book.clone()));
+        if c.books.len() > 32 {
+            c.books.remove(0);
+        }
+        book
     }
 
-    pub(super) fn record(&mut self, rp: &Replay, a: &Alerted, rpc: &Rpc) -> Vec<NoShowBill> {
+    #[allow(clippy::too_many_arguments)]
+    fn of_case(hist: &[Envelope], marks: &[u64], rpc: &Rpc, a: &Alerted, r: &Rostered,
+        rc: Option<&crate::relock::RelockChain>, book: &Book, tip: u32) -> Vec<Slot> {
+        let kept = rpc.reservations.lock().unwrap().cases.get(&a.case_hex).cloned();
+        if let Some((last, key, slots)) = kept {
+            if case_key(&a.case_hex, last, hist, marks, book) == key {
+                return slots;
+            }
+        }
+        let Some(rp) = Replay::core_with_book(hist, a, r, rpc, rc, book.clone()) else { return vec![] };
+        let slots: Vec<Slot> = rp.book.slots.into_iter().filter(|s| s.case == a.case_hex).collect();
+        if let Some(last) = slots.iter().map(|s| s.start).max().filter(|_| slots.iter().all(|s| s.settled(tip))) {
+            let key = case_key(&a.case_hex, last, hist, marks, book);
+            rpc.reservations.lock().unwrap().cases.insert(a.case_hex.clone(), (last, key, slots.clone()));
+        }
+        slots
+    }
+
+    /// This case's reservations, bills and payments, as its replay now stands.
+    pub(super) fn record(&mut self, rp: &Replay, a: &Alerted, rpc: &Rpc) -> (Vec<NoShowBill>, Vec<Deposit>) {
         self.slots.retain(|s| s.case != rp.case);
         let amount = face(rp.base_fee, rp.flagger.is_some());
         let needed = rp.supplement_due(a, rpc).map(|x| review_round(x.0));
-        let mut bills = vec![];
+        let tip = rpc.height();
+        let spk = rp.seizure_spk();
+        let paid_in: Vec<crate::ledger::BillRec> = rpc.ledger(|l| l.bills.iter()
+            .filter(|b| b.case == rp.case && Some(&b.spk) == spk.as_ref()).cloned().collect());
+        let (mut bills, mut deposits) = (vec![], vec![]);
         for r in 0..4 {
             // A replacement that also misses keeps its predecessors in the same lane.
             let mut pending: Vec<Vec<usize>> = vec![];
@@ -112,7 +212,7 @@ impl Book {
                 let Some(t) = rp.reviews.get(&k) else { break };
                 let close = t.commit_txid.as_ref().and_then(|id| rpc.tx_height(id))
                     .map(|h| h.saturating_add(a.template.dispute_blocks))
-                    .filter(|h| *h <= rpc.height());
+                    .filter(|h| *h <= tip);
                 let mut seats = t.seats.clone();
                 seats.sort();
                 let mut lanes = std::mem::take(&mut pending).into_iter();
@@ -122,7 +222,7 @@ impl Book {
                     let start = t.seat_height.get(&w).copied().unwrap_or(0);
                     let idx = self.slots.len();
                     self.slots.push(Slot { case: rp.case.clone(), who: w.clone(), op: b.op,
-                        start, tier: k, face: amount, release: None, bill: None, credits: vec![] });
+                        start, tier: k, face: amount, release: None, bill: None });
                     let Some(h) = close else { continue };
                     confirmed = confirmed.max(h);
                     if t.reveals.iter().any(|x| x.0 == w) {
@@ -130,21 +230,19 @@ impl Book {
                         for i in lane {
                             let s = &mut self.slots[i];
                             let mut bill = NoShowBill { debtor: s.who.clone(), payee: w.clone(),
-                                tier: k, amount, remaining: amount, due: confirmed.saturating_add(NO_SHOW_DUE_BLOCKS), paid: false,
-                                payout: b.payout.clone() };
-                            let record = crate::ledger::noshow_record(&bill.tag(&rp.case));
-                            rpc.ledger(|l| {
-                                for (tag, _, height, outputs) in &l.bill_outputs {
-                                    if tag != &record || *height < confirmed { continue; }
-                                    for (v, script) in outputs {
-                                        if *script == b.payout {
-                                            s.credits.push((*height, *v));
-                                        }
-                                    }
+                                tier: k, amount, due: confirmed.saturating_add(NO_SHOW_DUE_BLOCKS), paid: false };
+                            let back = rp.reviews.values().find_map(|t| t.offers.get(&bill.debtor)).map(|b| b.payout.clone());
+                            let record = bill.record(&rp.case);
+                            for d in paid_in.iter().filter(|d| Some(&d.record) == record.as_ref()) {
+                                let Some(back) = back.clone() else { continue };
+                                let good = !bill.paid && d.value >= amount && d.height >= confirmed && d.height <= bill.due;
+                                if good {
+                                    bill.paid = true;
+                                    s.release = Some(d.height);
                                 }
-                            });
-                            bill.remaining = s.outstanding(u32::MAX);
-                            bill.paid = bill.remaining == 0;
+                                if d.height + crate::draw_depth() > tip { continue; }
+                                deposits.push(settle(d.op, d.value, good.then(|| (amount, b.payout.clone())), back, &bill));
+                            }
                             s.bill = Some(bill.clone());
                             bills.push(bill);
                         }
@@ -160,78 +258,91 @@ impl Book {
                 }
             }
         }
-        bills
+        (bills, deposits)
+    }
+
+    /// What an entry bond, wherever its re-locks took it (`ops`), pays replacements at `height`: None
+    /// while a seat it answers for is still open or its bill still payable, so one move settles all.
+    fn payments(&self, ops: &[OutPoint], height: u32, payout: impl Fn(&NoShowBill) -> Option<ScriptBuf>) -> Option<Vec<(u64, ScriptBuf)>> {
+        let mut payments = BTreeMap::<ScriptBuf, u64>::new();
+        for s in self.slots.iter().filter(|s| ops.contains(&s.op) && s.start <= height) {
+            let owing = s.outstanding(height);
+            if owing == 0 { continue; }
+            let b = s.bill.as_ref()?;
+            if !b.overdue(height) { return None; }
+            let sum = payments.entry(payout(b)?).or_default();
+            *sum = sum.checked_add(owing)?;
+        }
+        Some(payments.into_iter().map(|(k, v)| (v, k)).collect())
+    }
+}
+
+/// A payment in time goes to the replacement, any excess back; every other goes back whole.
+fn settle(op: OutPoint, sats: u64, to: Option<(u64, ScriptBuf)>, back: ScriptBuf, b: &NoShowBill) -> Deposit {
+    let who = crate::pre(&b.debtor, 8);
+    match to {
+        Some((due, spk)) => {
+            let rest = sats - due;
+            let outs = if rest < bitaid_core::payouts::DUST { vec![(sats, spk)] } else { vec![(due, spk), (rest, back)] };
+            Deposit { op, sats, outs, what: format!("the no-show bill of {who} forwarded to its replacement {}: {due} sats", crate::pre(&b.payee, 8)) }
+        }
+        None => Deposit { op, sats, outs: vec![(sats, back)], what: format!("a no-show payment of {who} that was late, short or not needed returned whole: {sats} sats") },
     }
 }
 
 impl Replay {
+    /// The arbitrators a review of this case can draw at block `h`: the one eligibility rule, and room
+    /// on the entry bond for one more no-show bill.
     pub fn eligible_reviewers(&self, hist: &[Envelope], rpc: &Rpc, h: u32,
         excluded: &std::collections::HashSet<String>) -> HashMap<String, Bond> {
+        self.eligible_if(self.flagger.is_some(), hist, rpc, h, excluded)
+    }
+
+    pub(super) fn eligible_if(&self, flagged: bool, hist: &[Envelope], rpc: &Rpc, h: u32,
+        excluded: &std::collections::HashSet<String>) -> HashMap<String, Bond> {
         let mut all = review_eligible_at(hist, rpc, &self.oracle, h, excluded);
-        let charge = face(self.base_fee, self.flagger.is_some());
+        let charge = face(self.base_fee, flagged);
         all.retain(|_, b| self.book.fits(&self.case, h, b.op, b.value, charge));
         all
     }
-}
 
-impl Replay {
+    /// Whether this entry bond has room at `h` for the bill a seat here could cost (§10.3).
+    pub fn has_room(&self, h: u32, b: Option<&Bond>) -> bool {
+        b.is_some_and(|b| self.book.fits(&self.case, h, b.op, b.value, face(self.base_fee, self.flagger.is_some())))
+    }
+
     pub fn bill_holds(&self, op: &OutPoint, h: u32) -> bool {
         self.book.slots.iter().any(|s| s.op == *op && s.start <= h && s.outstanding(h) > 0)
+    }
+
+    /// The same for an arbitrator's entry bond, wherever its re-locks took it.
+    pub fn bills_hold(&self, who: &str) -> bool {
+        self.entry_ops(who).iter().any(|op| self.bill_holds(op, self.bill_height))
+    }
+
+    fn entry_ops(&self, who: &str) -> Vec<OutPoint> {
+        let mut v: Vec<OutPoint> = self.entry_alts.get(who).into_iter().flatten().map(|x| x.0.op).collect();
+        v.extend(self.entries.get(who).map(|x| x.0.op));
+        v
     }
 
     pub fn bills_pending(&self) -> bool {
         self.book.slots.iter().any(|s| s.case == self.case && s.outstanding(self.bill_height) > 0)
     }
 
-    // One holding spend for all claims against the same entry. Never advance the deadline of
-    // a second bill merely because an earlier bill or a misconduct claim has matured.
-    pub(super) fn bill_move(&self, op: OutPoint) -> Option<Vec<(u64, ScriptBuf)>> {
-        self.book.payments(op, self.bill_height)
+    /// The overdue bills an entry bond pays in one move, for every case at once.
+    pub(super) fn bill_move(&self, who: &str) -> Option<Vec<(u64, ScriptBuf)>> {
+        self.book.payments(&self.entry_ops(who), self.bill_height, |b| self.registry_spks.get(&b.payee).cloned())
     }
 
-    // Never authorize a second payment alongside a known wallet transfer. A message
-    // alone is insufficient. Verify both the reference and the actual destination.
-    pub(super) fn defer_in_flight(&mut self, hist: &[Envelope], rpc: &Rpc) {
-        for s in &mut self.book.slots {
-            let Some(bill) = s.bill.as_ref() else { continue };
-            if bill.paid || self.bill_height <= bill.due { continue; }
-            let record = crate::ledger::noshow_record(&bill.tag(&s.case));
-            if hist.iter().any(|e| e.sender == bill.debtor && matches!(&e.msg,
-                Msg::FeePaid { case_id, tier, txid } if *case_id == s.case && *tier == bill.tier
-                    && rpc.bill_in_flight(txid, &record, &bill.payout, bill.remaining))) {
-                // Keep the reservation but decline to move the holding this pass.
-                s.bill = None;
-            }
-        }
-    }
-
+    /// A misconduct claim on an entry bond waits while a bill against it is not due yet: one move
+    /// settles both.
     pub fn pending_claims(&self, a: &Alerted, r: &Rostered) -> bool {
-        self.misconduct_claims(a, r).iter().any(|(w, _)| {
-            self.entries.get(w).is_some_and(|(b,_,_)| self.bill_move(b.op).is_none())
-        })
-    }
-}
-
-impl Book {
-    fn payments(&self, op: OutPoint, height: u32) -> Option<Vec<(u64, ScriptBuf)>> {
-        let mut payments = std::collections::BTreeMap::<ScriptBuf, u64>::new();
-        for s in self.slots.iter().filter(|s| s.op == op && s.start <= height) {
-            let owing = s.outstanding(height);
-            if owing == 0 { continue; }
-            let b = s.bill.as_ref()?;
-            if height <= b.due { return None; }
-            let sum = payments.entry(b.payout.clone()).or_default();
-            *sum = sum.checked_add(owing)?;
-        }
-        Some(payments.into_iter().map(|(k,v)| (v,k)).collect())
+        self.misconduct_claims(a, r).iter().any(|(w, _)| self.entries.contains_key(w) && self.bill_move(w).is_none())
     }
 
-}
-
-impl Replay {
     pub(super) fn debtor_names(&self) -> Vec<String> {
-        self.noshow_bills.iter().filter(|b| !b.paid && self.bill_height > b.due)
-            .map(|b| b.debtor.clone()).collect()
+        self.noshow_bills.iter().filter(|b| b.overdue(self.bill_height)).map(|b| b.debtor.clone()).collect()
     }
 }
 
@@ -240,7 +351,7 @@ impl Replay {
 fn split(value: u64, claim: u64, seizure: &ScriptBuf, holding: ScriptBuf,
     mut pay: Vec<(u64, ScriptBuf)>) -> Option<(Vec<(u64, ScriptBuf)>, u64)> {
     let total = pay.iter().try_fold(0u64, |v, x| v.checked_add(x.0))?;
-    if total > value / 10 { return None; }
+    if total > value / NO_SHOW_BOND_SHARE { return None; }
     let rest = value - total;
     let paid = claim.min(rest);
     if paid != 0 { pay.insert(0, (paid, seizure.clone())); }
@@ -258,112 +369,65 @@ pub(super) fn move_from_holding(tree: &ScriptTree, seized: &Transaction, value: 
     Some((tx, digest, paid))
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn deadline_late_credit_and_takeover() {
-        let op = OutPoint::null();
-        let payout = ScriptBuf::from_bytes(vec![81]);
-        let bill = NoShowBill { debtor:"d".into(), payee:"p".into(), tier:101,
-            amount:9000, remaining:9000, due:244, paid:false, payout:payout.clone() };
-        let mut book = Book::default();
-        book.slots.push(Slot { case:"c".into(), who:"d".into(), op, start:10, tier:100,
-            face:9000, release:None, bill:Some(bill), credits:vec![] });
-        assert!(book.payments(op,244).is_none());
-        let plan = book.payments(op,245).unwrap();
-        assert_eq!(plan,vec![(9000,payout.clone())]);
-        let unsigned = |p: Vec<(u64, ScriptBuf)>| {
-            let (outputs, _) = split(100000,0,&ScriptBuf::new(),ScriptBuf::new(),p).unwrap();
-            txbuild::payout(op,&outputs)
-        };
-        let tx = unsigned(plan);
-        assert_eq!(tx.compute_txid(), unsigned(book.clone().payments(op,245).unwrap()).compute_txid());
-        book.slots[0].credits.push((246,2000));
-        let revised = book.payments(op,246).unwrap();
-        assert_eq!(revised,vec![(7000,payout)]);
-        let tx2 = unsigned(revised);
-        assert_eq!(tx.input[0].previous_output, tx2.input[0].previous_output);
-        assert_ne!(tx.compute_txid(),tx2.compute_txid());
-        book.slots[0].credits.push((247,7000));
-        assert!(book.payments(op,247).unwrap().is_empty());
+
+    fn slot(release: Option<u32>, bill: Option<NoShowBill>) -> Slot {
+        Slot { case: "a".into(), who: "d".into(), op: OutPoint::null(), start: 10, tier: 100, face: 9000, release, bill }
     }
+    fn bill() -> NoShowBill {
+        NoShowBill { debtor: "d".into(), payee: "p".into(), tier: 101, amount: 9000, due: 244, paid: false }
+    }
+    fn script(i: u8) -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![i])
+    }
+
     #[test]
-    fn simultaneous_seats_and_release() {
+    fn the_bond_answers_only_once_no_payment_in_time_can_appear() {
+        let ops = [OutPoint::null()];
+        let at = |b: &Book, h| b.payments(&ops, h, |_| Some(script(81)));
+        let mut book = Book { slots: vec![slot(None, Some(bill()))] };
+        let last = 244 + crate::draw_depth();
+        assert!(at(&book, 244).is_none() && at(&book, last).is_none());
+        assert_eq!(at(&book, last + 1), Some(vec![(9000, script(81))]));
+        // paid in time: nothing to collect, ever
+        book.slots[0].release = Some(244);
+        assert_eq!(at(&book, last + 1), Some(vec![]));
+        // another seat still open holds the one move back
+        book.slots = vec![slot(None, Some(bill())), slot(None, None)];
+        assert!(at(&book, last + 1).is_none());
+    }
+
+    #[test]
+    fn a_payment_is_forwarded_once_and_otherwise_comes_back_whole() {
         let op = OutPoint::null();
-        let mut b = Book::default();
-        assert_eq!((face(1000,true), face(1000,false)), (9000,3000));
-        b.slots.push(Slot { case:"a".into(), who:"w".into(), op, start:10, tier:100,
-            face:9000, release:Some(20), bill:None, credits:vec![] });
-        assert!(b.fits("a",10,op,100000,9000));
-        assert!(!b.fits("b",10,op,100000,9000));
-        assert!(b.fits("b",20,op,100000,9000));
+        let d = settle(op, 9000, Some((9000, script(1))), script(2), &bill());
+        assert_eq!(d.outs, vec![(9000, script(1))]);
+        let d = settle(op, 12000, Some((9000, script(1))), script(2), &bill());
+        assert_eq!(d.outs, vec![(9000, script(1)), (3000, script(2))]);
+        assert_eq!(settle(op, 9000, None, script(2), &bill()).outs, vec![(9000, script(2))]);
+    }
+
+    #[test]
+    fn a_tenth_of_the_bond_covers_every_open_seat() {
+        let op = OutPoint::null();
+        assert_eq!((face(1000, true), face(1000, false)), (9000, 3000));
+        let mut b = Book { slots: vec![slot(Some(20), None)] };
+        assert!(b.fits("a", 10, op, 100_000, 9000));
+        assert!(!b.fits("b", 11, op, 100_000, 9000), "two flagged seats owe 18,000 and the tenth is 10,000");
+        assert!(b.fits("b", 20, op, 100_000, 9000));
         b.slots[0].release = None;
-        b.slots[0].credits = vec![(22,8000)];
-        assert!(!b.fits("b",21,op,100000,9000));
-        assert!(b.fits("b",22,op,100000,9000));
+        assert!(!b.fits("b", 99, op, 100_000, 9000));
     }
+
     #[test]
-    fn holding_pays_only_balance_before_misconduct() {
-        let s = |i| ScriptBuf::from_bytes(vec![i]);
-        let bill = vec![(7000,s(1))];
-        assert_eq!(split(100000,0,&s(2),s(3),bill.clone()), Some((vec![(7000,s(1)),(93000,s(3))],0)));
-        assert_eq!(split(100000,100000,&s(2),s(3),bill.clone()), Some((vec![(93000,s(2)),(7000,s(1))],93000)));
-        assert_eq!(split(100000,40000,&s(2),s(3),bill), Some((vec![(40000,s(2)),(7000,s(1)),(53000,s(3))],40000)));
-        assert!(split(100000,0,&s(2),s(3),vec![(10001,s(1))]).is_none());
-    }
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires an isolated funded Bitcoin Core regtest wallet"]
-fn entry_and_replacement_regtest() {
-    use crate::node::xo;
-    use bitaid_core::oracle::{random_scalar, sign_bip340};
-    let rpc = Rpc::from_env();
-    assert!(rpc.is_regtest());
-    let (operator, pool, cold) = (random_scalar(), random_scalar(), random_scalar());
-    let oracle = xo(&pool);
-    let committee: Vec<_> = (0..9).map(|_| random_scalar()).collect();
-    let holders: Vec<_> = committee.iter().map(xo).collect();
-    let (tree, _) = holding_tree_with(&oracle, None, &holders, &xo(&cold)).unwrap();
-    let payee = rpc.new_spk().unwrap();
-    let case = rpc.new_spk().unwrap();
-    let value = 1_000_000;
-    // Keep a tag-bearing wallet payment separate from an unrelated payment to the same script.
-    let tag = format!("test-{}", rand::random::<u64>());
-    let (hex, id) = rpc.prepare_bill_payment(&[(payee.clone(), 2000)], Some(&tag)).unwrap();
-    rpc.broadcast_hex(&hex).unwrap();
-    rpc.mine(1).unwrap();
-    rpc.sync();
-    rpc.ledger(|l| assert!(l.bill_outputs.iter().any(|(record,tx,_,outputs)|
-        *tx == id && record == &crate::ledger::noshow_record(&tag)
-            && outputs.contains(&(2000,payee.clone())))));
-
-    for claim in [0, value] {
-        let mut b = Bond::single(OutPoint::null(), value, xo(&operator), xo(&cold), 12960, rpc.new_spk().unwrap());
-        b.op = rpc.fund(&b.tree(&oracle).script_pubkey(), value).unwrap();
-        rpc.mine(1).unwrap();
-        let (mut parent, digest) = b.entry_seizure(&oracle, None, &holders).unwrap();
-        let pre = hex::encode(sign_bip340(&operator, &digest));
-        assert!(b.witness_from_pre(&oracle, &mut parent, &pre, &sign_bip340(&pool, &digest)));
-        rpc.package(&parent).unwrap();
-        rpc.mine(1).unwrap();
-        let balance = if claim == 0 { 9000 - 2000 } else { 9000 };
-        let build = || move_from_holding(&tree, &parent, value, claim, &case,
-            vec![(balance, payee.clone())]).unwrap();
-        let (mut mv, d, paid) = build();
-        assert_eq!(paid, claim.min(value - balance));
-        let signatures = committee.iter().take(5).map(|key| (xo(key), sign_bip340(key,&d).to_vec())).collect();
-        holding_witness(&oracle,None,&holders,&xo(&cold),&mut mv,&sign_bip340(&pool,&d),&signatures).unwrap();
-        rpc.package(&mv).unwrap();
-        rpc.mine(1).unwrap();
-        let replayed = build().0.compute_txid();
-        assert_eq!(replayed, mv.compute_txid());
-        assert!(rpc.confirmations(&replayed) > 0);
-        assert_eq!(rpc.paid_to(&replayed.to_string(), &payee), balance);
-        let rest = if claim == 0 { tree.script_pubkey() } else { case.clone() };
-        assert_eq!(rpc.paid_to(&replayed.to_string(), &rest), value - balance);
-        assert!(rpc.confirmed_utxo(&OutPoint::new(parent.compute_txid(),0)).is_none());
+    fn holding_pays_replacements_before_misconduct() {
+        let bill = vec![(7000, script(1))];
+        assert_eq!(split(100_000, 0, &script(2), script(3), bill.clone()), Some((vec![(7000, script(1)), (93_000, script(3))], 0)));
+        assert_eq!(split(100_000, 100_000, &script(2), script(3), bill.clone()), Some((vec![(93_000, script(2)), (7000, script(1))], 93_000)));
+        assert_eq!(split(100_000, 40_000, &script(2), script(3), bill), Some((vec![(40_000, script(2)), (7000, script(1)), (53_000, script(3))], 40_000)));
+        assert!(split(100_000, 0, &script(2), script(3), vec![(10_001, script(1))]).is_none());
     }
 }

@@ -37,6 +37,9 @@
 //!   node fetches and checks against this hash (a record whose log nobody can produce, or whose log
 //!   does not replay into it, is nobody's vote).
 //!
+//! * `FLAG` (§10.3): a funded flag of a closed case: the flagger, and the review's whole budget in
+//!   output 0. The chain alone orders them, so every node accepts the same one.
+//!
 //! This module only reads: it parses blocks (as `getblock` verbosity 2 gives them), tracks which
 //! recorded outputs were spent and when, and can be cut back to a height when the chain reorganises.
 use bitcoin::secp256k1::XOnlyPublicKey;
@@ -53,13 +56,52 @@ pub const KIND_RELEASE: u8 = 4;
 pub const KIND_INCIDENT: u8 = 5;
 
 pub const KIND_TIER: u8 = 6;
-const KIND_NOSHOW: u8 = 7;
+/// A no-show's bill paid into its case (§10.3): the case and the bill's own hash. 4 + 1 + 32 + 32.
+pub const KIND_NOSHOW: u8 = 7;
 
-pub fn noshow_record(tag: &str) -> Vec<u8> {
+pub fn noshow_record(case: &[u8; 32], bill: &str) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.push(KIND_NOSHOW);
-    v.extend_from_slice(&bitaid_core::hashes::tagged("Bitaid/no-show", tag.as_bytes()));
+    v.extend_from_slice(case);
+    v.extend_from_slice(&bitaid_core::hashes::tagged("Bitaid/no-show", bill.as_bytes()));
     v
+}
+
+/// A no-show's payment as the chain records it, whatever it is worth: replay judges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BillRec {
+    pub case: String,
+    pub record: Vec<u8>,
+    pub op: OutPoint,
+    pub value: u64,
+    pub spk: ScriptBuf,
+    pub height: u32,
+}
+
+pub const KIND_FLAG: u8 = 8;
+
+/// A funded flag's record (§10.3): 4 + 1 + 32 + 32 + 4 = 73 bytes. Output 0 of the transaction holds
+/// the whole review budget, `quoted` is the block whose eligible arbitrators sized it.
+pub fn flag_record(case: &[u8; 32], flagger: &XOnlyPublicKey, quoted: u32) -> Vec<u8> {
+    let mut v = MAGIC.to_vec();
+    v.push(KIND_FLAG);
+    v.extend_from_slice(case);
+    v.extend_from_slice(&flagger.serialize());
+    v.extend_from_slice(&quoted.to_le_bytes());
+    v
+}
+
+/// A funded flag as the chain records it, valid or not: replay judges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlagRec {
+    pub case: String,
+    pub flagger: String,
+    pub quoted: u32,
+    pub op: OutPoint,
+    pub value: u64,
+    pub spk: ScriptBuf,
+    pub height: u32,
+    pub pos: usize,
 }
 
 /// A tier commitment's record: 4 + 1 + 32 + 1 + 32 = 70 bytes. (Tiers above 255 do not exist: panels
@@ -217,11 +259,13 @@ pub struct Incident {
 
 #[derive(Default, Clone, Debug)]
 pub struct Ledger {
-    // At most one tagged bill per confirmed payment. Recovered from blocks without FeePaid gossip.
-    pub bill_outputs: Vec<(Vec<u8>, Txid, u32, Vec<(u64, ScriptBuf)>)>,
+    /// every no-show payment recorded, in chain order
+    pub bills: Vec<BillRec>,
     pub incidents: Vec<Incident>,
     /// every tier commitment recorded, in chain order
     pub tiers: Vec<TierRec>,
+    /// every funded flag recorded, in chain order
+    pub flags: Vec<FlagRec>,
     pub postings: Vec<Posting>,
     pub registrations: Vec<Registration>,
     /// anchored roots (hex) and the block that confirmed each, in chain order
@@ -324,11 +368,10 @@ impl Ledger {
                     self.anchors.push((root.clone(), height));
                     self.anchor_txs.push((root, txid, height, pos as u32));
                 }
-                (Some(&KIND_NOSHOW), 37) => {
-                    let outputs = (0..tx["vout"].as_array().map_or(0, Vec::len))
-                        .filter_map(|i| out_at(tx, &txid, i).map(|(_, v, s)| (v, s)))
-                        .collect();
-                    self.bill_outputs.push((p.to_vec(), txid, height, outputs));
+                (Some(&KIND_NOSHOW), 69) => {
+                    if let Some((op, value, spk)) = out_at(tx, &txid, 0) {
+                        self.bills.push(BillRec { case: hex::encode(&p[5..37]), record: p.to_vec(), op, value, spk, height });
+                    }
                 }
                 (Some(&KIND_TIER), 70) => self.tiers.push(TierRec {
                     case: hex::encode(&p[5..37]),
@@ -348,6 +391,21 @@ impl Ledger {
                     if !signed_by.is_empty() {
                         self.incidents.push(Incident { case: hex::encode(&p[5..37]), txid, height, pos, signed_by });
                     }
+                }
+                (Some(&KIND_FLAG), 73) => {
+                    let (Ok(who), Some((op, value, spk))) = (XOnlyPublicKey::from_slice(&p[37..69]), out_at(tx, &txid, 0)) else {
+                        continue;
+                    };
+                    self.flags.push(FlagRec {
+                        case: hex::encode(&p[5..37]),
+                        flagger: who.to_string(),
+                        quoted: le32(&p[69..73]),
+                        op,
+                        value,
+                        spk,
+                        height,
+                        pos,
+                    });
                 }
                 (Some(&KIND_REGISTER), 74) => {
                     let (Ok(scoped), Ok(cold), Some((op, value, spk))) = (
@@ -379,8 +437,9 @@ impl Ledger {
         self.anchors.retain(|a| a.1 < height);
         self.anchor_txs.retain(|a| a.2 < height);
         self.incidents.retain(|i| i.height < height);
-        self.bill_outputs.retain(|x| x.2 < height);
+        self.bills.retain(|x| x.height < height);
         self.tiers.retain(|t| t.height < height);
+        self.flags.retain(|f| f.height < height);
         self.watch.clear();
         for (i, p) in self.postings.iter_mut().enumerate() {
             if p.at.spent.is_some_and(|s| s >= height) {
@@ -451,21 +510,22 @@ mod tests {
     }
 
     #[test]
-    fn bill_receipts_follow_the_chain() {
+    fn no_show_payments_follow_the_chain() {
         let mut l = Ledger::default();
-        let tag = noshow_record("case:101:debtor:payee");
-        assert_ne!(tag, noshow_record("case:102:debtor:payee"));
-        let payment = tx(1,&[],&[(0.00009,"5120aa")],Some(&tag));
-        l.absorb(100,"h100",&[payment.clone()]);
-        l.absorb(100,"h100",&[payment.clone()]);
-        assert_eq!(l.bill_outputs.len(),1);
-        assert_eq!(l.bill_outputs[0].0,tag);
-        assert_eq!(l.bill_outputs[0].3[0].0,9000);
+        let tag = noshow_record(&[7; 32], "101:debtor:payee");
+        assert_ne!(tag, noshow_record(&[7; 32], "102:debtor:payee"));
+        assert_ne!(tag, noshow_record(&[8; 32], "101:debtor:payee"));
+        let payment = tx(1, &[], &[(0.00009, "5120aa")], Some(&tag));
+        l.absorb(100, "h100", &[payment.clone()]);
+        l.absorb(100, "h100", &[payment.clone()]);
+        assert_eq!(l.bills.len(), 1);
+        assert_eq!((l.bills[0].record.clone(), l.bills[0].value, l.bills[0].case.clone()), (tag, 9000, "07".repeat(32)));
         l.truncate(100);
-        assert!(l.bill_outputs.is_empty());
-        l.absorb(101,"h101",&[payment]);
-        assert_eq!(l.bill_outputs[0].2,101);
+        assert!(l.bills.is_empty());
+        l.absorb(101, "h101", &[payment]);
+        assert_eq!(l.bills[0].height, 101);
     }
+
     #[test]
     fn postings_and_registrations_are_read_spent_and_cut_back() {
         let mut l = Ledger::default();

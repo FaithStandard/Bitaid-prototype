@@ -17,6 +17,8 @@ pub struct Rpc {
     /// confirmed transactions and block hashes, which never change: a replay of a case asks for the
     /// same ones many times, and over Tor each call costs a second or more
     memo: Mutex<std::collections::HashMap<String, Value>>,
+    /// the review reservations already worked out from this chain
+    pub reservations: Mutex<crate::arb::noshow::Cache>,
     /// transactions of the blocks since the run began, for a node without a transaction index (a
     /// pruned node cannot keep one): next height to read, and txid → (outputs, height, block hash)
     index: Mutex<(u32, std::collections::HashMap<String, (Value, u32, String)>)>,
@@ -47,6 +49,7 @@ impl Rpc {
             wallet: wallet.into(),
             used: Mutex::new(HashSet::new()),
             memo: Mutex::new(std::collections::HashMap::new()),
+            reservations: Mutex::new(Default::default()),
             index: Mutex::new((0, std::collections::HashMap::new())),
             tip: Mutex::new((0, None)),
             ledger: Mutex::new(Default::default()),
@@ -460,6 +463,22 @@ impl Rpc {
         let spk = ScriptBuf::from_hex(v["scriptPubKey"]["hex"].as_str()?).ok()?;
         let c = v["confirmations"].as_u64().unwrap_or(0) as u32;
         Some((TxOut { value, script_pubkey: spk }, c))
+    }
+
+    /// Whether `txid` is in a block: Err if the backend could not be asked, never read as "no".
+    pub fn tx_confirmed(&self, txid: &Txid) -> Result<bool, String> {
+        match self.call("getrawtransaction", json!([txid.to_string(), true])) {
+            Ok(v) => Ok(v["confirmations"].as_u64().unwrap_or(0) > 0),
+            Err(e) if e.contains("No such") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a block spent the output at `op`. Err if the backend could not be asked; an output no
+    /// block has created is not spent.
+    pub fn confirmed_spent(&self, op: &OutPoint) -> Result<bool, String> {
+        let v = self.call("gettxout", json!([op.txid.to_string(), op.vout, false]))?;
+        Ok(v.is_null() && self.tx_confirmed(&op.txid)?)
     }
 
     /// Watch-only UTXO scan for an externally funded Taproot bond address (zero wallet keys needed).
@@ -966,17 +985,6 @@ impl Rpc {
     }
 
     /// Whether transaction `txid` is confirmed and carries `data` in an OP_RETURN output.
-    /// Local relay precaution only. Unconfirmed payments cannot change historical eligibility.
-    pub fn bill_in_flight(&self, txid: &str, record: &[u8], payout: &ScriptBuf, remaining: u64) -> bool {
-        let Some(v) = self.raw_tx(txid) else { return false };
-        if v["confirmations"].as_u64().unwrap_or(0) > 0 { return false; }
-        let Some(tx) = v["hex"].as_str().and_then(|s| hex::decode(s).ok())
-            .and_then(|b| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b).ok()) else { return false };
-        crate::ledger::record_of(&tx).as_deref() == Some(record)
-            && tx.output.iter().filter(|o| o.script_pubkey == *payout)
-                .map(|o| o.value.to_sat()).sum::<u64>() >= remaining
-    }
-
     pub fn has_op_return(&self, txid: &str, data: &[u8]) -> bool {
         let want = format!("6a{:02x}{}", data.len(), hex::encode(data));
         self.tx_json(txid)
@@ -1014,11 +1022,8 @@ impl Rpc {
     /// A payment to `to` built and signed by this wallet but not yet broadcast: its raw hex and its
     /// txid, so a caller can record its intent (with the txid) before any money moves and send the
     /// same transaction again after a restart, never a second one.
-    pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)]) -> Result<(String, Txid), String> {
-        self.prepare_bill_payment(to, None)
-    }
-
-    pub fn prepare_bill_payment(&self, to: &[(ScriptBuf, u64)], bill: Option<&str>) -> Result<(String, Txid), String> {
+    /// With `record`, `to` is one output, first in the transaction, and the record follows it.
+    pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)], record: Option<&[u8]>) -> Result<(String, Txid), String> {
         let net = self.network();
         let mut outs = serde_json::Map::new();
         for (spk, sats) in to {
@@ -1026,14 +1031,21 @@ impl Rpc {
             let prev = outs.get(&a.to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0);
             outs.insert(a.to_string(), json!(((prev * 1e8).round() as u64 + *sats) as f64 / 1e8));
         }
-        if let Some(tag) = bill {
-            outs.insert("data".into(), json!(hex::encode(crate::ledger::noshow_record(tag))));
+        let outs = match record {
+            Some(r) => json!([outs, {"data": hex::encode(r)}]),
+            None => json!(outs),
+        };
+        if record.is_some() && to.len() != 1 {
+            return Err("a recorded payment has exactly one output".into());
         }
         let raw = self.call("createrawtransaction", json!([[], outs]))?;
         let mut opts = match self.wallet_fee_rate() {
             Some(r) => json!({"fee_rate": r}),
             None => json!({}),
         };
+        if record.is_some() {
+            opts["changePosition"] = json!(2);
+        }
         // its inputs reserved, so nothing else this wallet sends can spend them meanwhile
         opts["lockUnspents"] = json!(true);
         let funded = self.wcall("fundrawtransaction", json!([raw, opts]))?;
