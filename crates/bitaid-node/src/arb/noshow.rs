@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Book {
+pub struct Book {
     slots: Vec<Slot>,
 }
 

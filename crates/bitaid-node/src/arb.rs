@@ -127,7 +127,7 @@ pub fn review_tier(r: u32, j: u32) -> u32 {
     REVIEW_BASE + 10 * j + r
 }
 
-mod noshow;
+pub mod noshow;
 pub const NO_SHOW_MULTIPLE: u64 = 3;
 /// Starts once the replacement's counted vote and miss are confirmed.
 pub const NO_SHOW_DUE_BLOCKS: u32 = 144;
@@ -1667,9 +1667,9 @@ pub struct Replay {
     /// The case's caller and responders: never on its review.
     pub case_parties: std::collections::HashSet<String>,
     /// The verdict review's no-show bills (§10.3), with whether each is paid by its due block.
-    other_claims: std::collections::HashSet<String>,
-    book: noshow::Book,
-    bill_height: u32,
+    pub other_claims: std::collections::HashSet<String>,
+    pub book: noshow::Book,
+    pub bill_height: u32,
     pub noshow_bills: Vec<NoShowBill>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,

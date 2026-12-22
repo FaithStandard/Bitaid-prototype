@@ -3527,7 +3527,7 @@ fn pool_member(mut n: Node) -> i32 {
                     let key = (case_id.clone(), *session);
                     let d = if let Some((d, _)) = approved
                         .get(&(case_id.clone(), t.compute_txid(), *input, 0))
-                        .filter(|x| n.tip() == x.1 && !review_transactions.contains(&t.compute_txid()))
+                        .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS)
                     {
                         *d
                     } else {
@@ -3830,7 +3830,7 @@ fn pool_member(mut n: Node) -> i32 {
                     )
                 } else if let Some((d, _)) = approved
                     .get(&(case_id.clone(), t.compute_txid(), *input, u8::from(preferred_door)))
-                    .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS)
+                    .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS && !review_transactions.contains(&t.compute_txid()))
                 {
                     // asked again in a later session (the requester retries when too few members
                     // committed in time): already checked, so answered at once — a replay over a slow
