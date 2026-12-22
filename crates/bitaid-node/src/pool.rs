@@ -84,6 +84,12 @@ fn send_pool(n: &mut Node, name: &str, m: Msg) {
 /// Reads the pool's setup from the relays and checks it: every listed member ready with the same key
 /// and qualified dealers, the nonce batch rebuilt from the dealers' commitments.
 pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView> {
+    let v = find(n, name, timeout)?;
+    n.pool_members = v.identities().into_iter().collect();
+    Some(v)
+}
+
+fn find(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView> {
     n.subscribe(
         "pool-view",
         vec![Filter::kinds(&[kind::ANNOUNCE]).recent(3600)],
@@ -318,6 +324,12 @@ fn collect_pool<T>(
 
 /// Key generation and the nonce batch, over the relays.
 pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
+    let m = join(n, cfg)?;
+    n.pool_members = m.view.identities().into_iter().collect();
+    Ok(m)
+}
+
+fn join(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     let name = cfg.name.clone();
     let me = cfg.id;
     n.subscribe(

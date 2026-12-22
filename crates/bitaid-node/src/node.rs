@@ -57,7 +57,8 @@ impl Net {
 /// in) are never pushed out by other traffic: author keys cost nothing, so no rule that ranks authors
 /// can tell a flood from a busy honest party. A kept case is bounded instead, per sender: a case's
 /// insiders (holders of its key) may each record `PER_SENDER_SEALED` messages in it, anyone else
-/// `PER_SENDER_OPEN` plain ones, from at most `OPEN_SENDERS` distinct keys. Past a bound the newest
+/// `PER_SENDER_OPEN` plain ones (its archivists and the pool more, `PER_OFFICE`), from at most
+/// `OPEN_SENDERS` distinct keys. Past a bound the newest
 /// is not recorded, so what a case was built on (its alert, roster, incident) is never displaced.
 /// Everything else shares the remaining room, oldest out first.
 pub const MAX_BACKLOG: usize = 20_000;
@@ -65,6 +66,14 @@ pub const MAX_LOCKED: usize = 5_000;
 pub const MAX_HISTORY: usize = 100_000;
 pub const PER_SENDER_SEALED: usize = 256;
 pub const PER_SENDER_OPEN: usize = 64;
+/// The case's archivists and the pool's members do the case's work: one relayer seats, replaces and
+/// pays whole review panels, and each signing round takes several messages. Under a stranger's bound a
+/// long review silenced its own relayer, on every node, for good. They get a bound of their own that
+/// grows with the chain, so no outage, however long, uses it up.
+pub const PER_OFFICE: usize = 4_096;
+pub const PER_OFFICE_BLOCK: usize = 16;
+/// Archivists a case's roster can give that bound to: a caller names them, so not without end.
+pub const OFFICE_ARCHIVISTS: usize = 16;
 pub const OPEN_SENDERS: usize = 1_024;
 pub const SEALED_SENDERS: usize = 256;
 
@@ -75,6 +84,18 @@ struct Kept {
     open: HashMap<String, usize>,
     /// the case's oracle key, when known: what a bond offered for the case must be under
     oracle: Option<bitcoin::secp256k1::XOnlyPublicKey>,
+    /// the archivists its caller's roster named, and the block this node first recorded the case at
+    archivists: Vec<String>,
+    since: Option<u32>,
+}
+
+/// How many plain messages of one case a sender may record.
+fn open_bound(office: bool, since: u32, now: u32) -> usize {
+    if office {
+        PER_OFFICE.saturating_add(PER_OFFICE_BLOCK.saturating_mul(now.saturating_sub(since) as usize))
+    } else {
+        PER_SENDER_OPEN
+    }
 }
 
 /// Drops, in one pass, the oldest tenth of the entries `keep` does not protect (amortised: a flood
@@ -273,6 +294,8 @@ pub struct Node {
     cases_asked: Option<Instant>,
     /// cases whose messages other traffic never pushes out, with their per-sender counts
     kept: HashMap<String, Kept>,
+    /// the members of the pool this node works with (see PER_OFFICE)
+    pub pool_members: std::collections::HashSet<String>,
     pub t0: Instant,
     last_sent: Instant,
     pace_ms: u64,
@@ -654,6 +677,7 @@ impl Node {
             peeked: None,
             cases_asked: None,
             kept: HashMap::new(),
+            pool_members: Default::default(),
             t0: Instant::now(),
             last_sent: Instant::now() - Duration::from_secs(10),
             pace_ms: crate::config::var("BITAID_PACE_MS")
@@ -1068,16 +1092,28 @@ impl Node {
         if let Some(f) = self.observer.as_mut() {
             f(&env);
         }
+        if let (Msg::Roster { case_id, .. }, true) = (&env.msg, env.msg.case_id().is_some_and(|c| self.kept.contains_key(c))) {
+            // only the case's own caller names its archivists
+            let caller = self.history.iter().any(|x| x.sender == env.sender && matches!(&x.msg, Msg::Alert { case_id: c, .. } if c == case_id));
+            if let (true, Some(r)) = (caller, crate::case::Rostered::from_msg(&env.msg)) {
+                if let Some(k) = self.kept.get_mut(case_id.as_str()) {
+                    k.archivists = r.archivists.into_iter().take(OFFICE_ARCHIVISTS).collect();
+                }
+            }
+        }
+        let now = if self.kept.is_empty() { 0 } else { self.height() };
         if let Some(case) = env.msg.case_id() {
             let record = match self.kept.get_mut(case) {
                 // a kept case records each sender up to its bound; past it, the newest is not recorded
                 Some(k) => {
                     let oracle = k.oracle;
                     let sealed = e.tag("enc") == Some("1");
+                    let office = self.pool_members.contains(&env.sender) || k.archivists.contains(&env.sender);
+                    let since = *k.since.get_or_insert(now);
                     let (m, cap) = if sealed {
                         (&mut k.sealed, PER_SENDER_SEALED)
                     } else {
-                        (&mut k.open, PER_SENDER_OPEN)
+                        (&mut k.open, open_bound(office, since, now))
                     };
                     // a new sender has room while the case's senders are under their bound; past
                     // it, only one whose message is backed on chain (an arbitrator's offer naming a
@@ -2718,6 +2754,15 @@ pub fn scalar_from(s: &str) -> Option<Scalar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_review_never_silences_its_own_relayer() {
+        assert_eq!(open_bound(false, 0, 1_000_000), PER_SENDER_OPEN, "a stranger's bound never grows");
+        // a full review: 90 seats and as many replacements, with a key, a notice and a reseating each,
+        // and three messages for every input of its seizure
+        assert!(open_bound(true, 100, 100) > 180 * 3 + 200 * 3);
+        assert!(open_bound(true, 100, 1_000) > open_bound(true, 100, 999), "an outage never uses it up");
+    }
 
     #[test]
     fn a_flood_never_pushes_out_kept_entries() {

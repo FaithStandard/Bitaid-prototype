@@ -8962,15 +8962,17 @@ fn convene_review(
             rp.budget.is_none() || settle_deposits(n, view, a, r, first_seen)
         }
         arb::ReviewState::Confirmed(v) => {
-            n.check(
-                &format!(
-                    "case {}: three review panels in turn found {} by two thirds: the verdict is overturned",
-                    crate::pre(&c, 8),
-                    verdict_classes(&v)
-                ),
-                true,
-                "",
-            );
+            if first_seen.insert(format!("overturned:{c}"), Instant::now()).is_none() {
+                n.check(
+                    &format!(
+                        "case {}: three review panels in turn found {} by two thirds: the verdict is overturned",
+                        crate::pre(&c, 8),
+                        verdict_classes(&v)
+                    ),
+                    true,
+                    "",
+                );
+            }
             collect_review_seizure(n, view, a, r, first_seen)
         }
     }
@@ -9315,8 +9317,18 @@ fn review_stage(
         "",
     );
     // the record is read from the start: a relayer resuming a panel replays what is on record
+    let payouts = arb::registry(&n.history);
     let rl = Relay {
-        state: seats.iter().map(|x| (x.clone(), RelaySeat::Drawn(Instant::now()))).collect(),
+        state: seats
+            .iter()
+            .map(|x| {
+                (x.clone(), match seat_paid_for(&n.history, &c, k, x, |txid| payouts.get(x).map_or(0, |o| n.rpc.paid_to(txid, &o.payout))) {
+                    // its leaver's payment is on record and hands it the key again below
+                    Some((leaver, fee)) => RelaySeat::AwaitPay(leaver, fee),
+                    None => RelaySeat::Drawn(Instant::now()),
+                })
+            })
+            .collect(),
         seats,
         eligible,
         excluded: excluded.into_iter().collect(),
@@ -9336,6 +9348,33 @@ fn review_stage(
     };
     relays.insert((c, k), rl);
     StageRun::InProgress
+}
+
+/// Whether `seat` holds its place because a leaver paid it to: the leaver and the fee, once the record
+/// has the replacement and the chain has the payment. Such a seat took the place with its offer and
+/// never accepts again, so a relayer resuming the panel must not take it for a silent one. Until the
+/// payment is there it is an ordinary seat, silent past the window like any other.
+fn seat_paid_for(hist: &[crate::wire::Envelope], case: &str, k: u32, seat: &str, paid: impl Fn(&str) -> u64) -> Option<(String, u64)> {
+    let leaver = hist.iter().rev().find_map(|e| match &e.msg {
+        Msg::Reseated { case_id, tier, seat: s, replaced, from, .. } if *case_id == case && *tier == k && *s == seat => {
+            Some((!from.is_empty()).then(|| replaced.to_string()))
+        }
+        _ => None,
+    })??;
+    let fee = hist
+        .iter()
+        .filter(|e| e.sender == leaver)
+        .filter_map(|e| match &e.msg {
+            Msg::ReviewAnswer { case_id, tier, accept: false, fee, .. } if *case_id == case && *tier == k => Some(*fee),
+            _ => None,
+        })
+        .max()?;
+    hist.iter()
+        .any(|e| {
+            e.sender == leaver
+                && matches!(&e.msg, Msg::FeePaid { case_id, tier, txid } if *case_id == case && *tier == k && paid(txid) >= fee)
+        })
+        .then_some((leaver, fee))
 }
 
 /// One non-blocking step of a seated panel (see `review_stage`).
@@ -10088,12 +10127,14 @@ fn collect_review_seizure(
         .map(|o| {
             let who = if r.payout_spks.contains(&o.script_pubkey) {
                 "to a responder"
+            } else if rp.budget.as_ref().is_some_and(|b| rp.flagger_spks.get(&b.flagger) == Some(&o.script_pubkey)) {
+                "to the flagger"
             } else if rp.reviews.values().any(|t| {
                 t.seats
                     .iter()
                     .any(|w| t.offers.get(w).is_some_and(|b| b.payout == o.script_pubkey))
             }) {
-                "to a reviewer (premium)"
+                "to a reviewer"
             } else if rp
                 .tiers
                 .values()
@@ -16816,6 +16857,38 @@ mod auto_accept_tests {
             village_tags.iter().any(|t| firm_sub.contains(t)),
             "30 km firm must receive 15 km village alert"
         );
+    }
+}
+
+#[cfg(test)]
+mod resumed_panel_tests {
+    use super::*;
+    const K: u32 = 112;
+    fn env(who: &str, msg: Msg) -> crate::wire::Envelope {
+        crate::wire::Envelope { v: 1, height: 1, sender: who.into(), msg }
+    }
+    fn posted(fee: u64) -> crate::wire::Envelope {
+        env("leaver", Msg::ReviewAnswer { case_id: "c".into(), tier: K, accept: false, fee, seat: "".into() })
+    }
+    fn reseated(from: Vec<&str>) -> crate::wire::Envelope {
+        env("relayer", Msg::Reseated {
+            case_id: "c".into(), tier: K, height: 1, block_hash: "".into(), replaced: "leaver".into(), seat: "new".into(),
+            sealed_key: String::new(), from: from.into_iter().map(Into::into).collect(),
+        })
+    }
+    fn paid(who: &str) -> crate::wire::Envelope {
+        env(who, Msg::FeePaid { case_id: "c".into(), tier: K, txid: "t".into() })
+    }
+    #[test]
+    fn a_resuming_relayer_keeps_a_replacement_its_leaver_paid() {
+        let of = |h: &[crate::wire::Envelope], sats: u64| seat_paid_for(h, "c", K, "new", |_| sats);
+        let h = vec![posted(500), posted(700), reseated(vec!["new", "x"]), paid("leaver")];
+        assert_eq!(of(&h, 700), Some(("leaver".into(), 700)));
+        assert_eq!(of(&h, 699), None, "a payment short of the fee it posted seats nobody");
+        assert_eq!(of(&h[..3], 700), None, "never paid: an ordinary seat, replaced once silent");
+        assert_eq!(of(&[posted(700), reseated(vec!["new"]), paid("other")], 700), None, "paid by someone else");
+        assert_eq!(of(&[posted(700), reseated(vec![]), paid("leaver")], 700), None, "drawn for a silent one: it must accept");
+        assert_eq!(seat_paid_for(&h, "c", K, "x", |_| 700), None);
     }
 }
 

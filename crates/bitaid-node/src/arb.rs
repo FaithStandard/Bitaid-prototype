@@ -3431,10 +3431,14 @@ impl Replay {
                     .map(|x| x.0.value)
                     .unwrap_or(0);
                 let share = due.div_ceil(n);
-                // a flag proven right is repaid and takes what is left (FaithStandard), so the entry
-                // bond then answers for the whole unit, as if it had never been released, and for
-                // more where the unit would not cover its share of what is owed
-                let owed = if self.budget.is_some() && self.fault_overturned() { share.max(unit) } else { share.min(unit) };
+                // a flag proven right is repaid and takes what is left (FaithStandard). On misconduct
+                // the entry bond then answers for the whole unit, as if it had never been released; on
+                // a pay correction only for its share of what is owed, the flagger's cost included
+                let owed = match (&self.budget, self.fault_overturned()) {
+                    (Some(_), true) => share.max(unit),
+                    (Some(_), false) => share,
+                    _ => share.min(unit),
+                };
                 who.push((w.clone(), Some(owed)));
             }
         }
@@ -3508,28 +3512,24 @@ impl Replay {
         }
     }
 
-    /// What the guilty owe the flagger before any excess: what its budget paid the reviewers who
-    /// proved it right. The rest of its reward is the residual. Nothing on a pay-only correction.
+    /// What the overturned arbitrators owe the flagger before any excess: what its budget paid the
+    /// reviewers who proved it right, on fault or on pay (FaithStandard). The rest of its reward is
+    /// whatever is left of the seizures.
     pub fn flagger_due(&self) -> u64 {
-        if self.fault_overturned() {
-            self.seats_pay()
-        } else {
-            0
-        }
+        if matches!(self.review, ReviewState::Confirmed(_)) { self.seats_pay() } else { 0 }
     }
 
     /// The arbitrators a flagged review cleared: who voted for the ruling it left standing.
     fn cleared_targets(&self) -> Vec<(String, ScriptBuf)> {
         let Some((_, fv)) = self.final_ruling() else { return vec![] };
-        let pay_only = matches!(self.review, ReviewState::Confirmed(_));
         let mut v: Vec<(String, ScriptBuf)> = self
             .tiers
             .values()
             .flat_map(|t| {
-                let (fv, pay_only) = (&fv, pay_only);
+                let fv = &fv;
                 t.reveals
                     .iter()
-                    .filter(move |x| if pay_only { fault_key(&x.1) == fault_key(fv) } else { verdict_key(&x.1) == verdict_key(fv) })
+                    .filter(move |x| verdict_key(&x.1) == verdict_key(fv))
                     .filter_map(|x| Some((x.0.clone(), t.offers.get(&x.0)?.payout.clone())))
             })
             .collect();
@@ -3740,18 +3740,14 @@ impl Replay {
         };
         let spk = self.seizure_spk()?;
         let (_, fv) = self.final_ruling()?;
-        let misconduct = self.fault_overturned();
-        // a flagged review's budget is part of the balance: its reviewers first, then, on confirmed
-        // misconduct, the unused part joins what was seized (§10.3); a pay-only correction settles it
-        // as a clearance does
+        // a flagged review's budget is part of the balance: its reviewers first, then the unused part
+        // joins what was seized (§10.3)
         let mut ins = seized(pens);
         let mut left: u64 = pens.iter().map(|p| p.amount).sum();
-        let mut outs: Vec<(u64, ScriptBuf)> = self.budget_outs(!misconduct);
+        let mut outs: Vec<(u64, ScriptBuf)> = self.budget_outs(false);
         if let Some(b) = &self.budget {
             ins.push((b.op, b.sats));
-            if misconduct {
-                left += b.sats - self.seats_pay();
-            }
+            left += b.sats - self.seats_pay();
         }
         if ins.iter().all(|x| x.1 == 0) {
             return None;
@@ -3820,7 +3816,7 @@ impl Replay {
             }
         }
         // the residual, whole, to the flag that uncovered it (§12 item 5)
-        if let (Some(b), true, true) = (&self.budget, misconduct, left > 0) {
+        if let (Some(b), true) = (&self.budget, left > 0) {
             outs.push((left, self.flagger_payout(b)));
             left = 0;
         }
