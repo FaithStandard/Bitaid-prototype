@@ -1238,6 +1238,11 @@ pub struct StallDecision {
     pub winners: Vec<(String, String)>,
     /// `bitaid_core::stall::StallPlan::digest` of the exact distribution.
     pub plan: String,
+    /// Verified effective insurer layer-0 sources committed for an ActiveStall, ordered
+    /// deterministically by `(anchor_height, source_op)`: `(source_op, parent_txid, source_draw)`.
+    /// Not re-sorted during hashing because the anchor-height order is canonical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insurer_sources: Vec<(String, String, u64)>,
 }
 
 impl StallDecision {
@@ -4013,6 +4018,7 @@ mod tests {
             ranking_snapshot: "00".repeat(32),
             winners,
             plan: "11".repeat(32),
+            insurer_sources: Vec::new(),
         };
         let w_ab = vec![(xo_hex(&r0_id), "5120aa".to_string()), (xo_hex(&r1_id), "5120bb".to_string())];
         let d = decision(w_ab.clone(), vec![]);
@@ -4025,6 +4031,9 @@ mod tests {
         let mut d_reward = d.clone();
         d_reward.reward_sats = 0;
         assert_ne!(d.digest(), d_reward.digest(), "a different reward is a different record");
+        let mut d_ins = d.clone();
+        d_ins.insurer_sources = vec![(format!("{}:0", "cc".repeat(32)), "dd".repeat(32), 50_000)];
+        assert_ne!(d.digest(), d_ins.digest(), "different insurer sources yield a different record");
         let mut reordered = d.clone();
         reordered.accept_hashes.reverse();
         assert_eq!(d.digest(), reordered.digest(), "set fields are order-free");

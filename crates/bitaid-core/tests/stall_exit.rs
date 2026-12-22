@@ -6,7 +6,7 @@ use bitaid_core::stall::*;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use bitcoin::{OutPoint, Txid, XOnlyPublicKey};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 fn op(n: u8) -> OutPoint {
     OutPoint { txid: Txid::from_byte_array([n; 32]), vout: 1 }
@@ -361,22 +361,22 @@ fn terminal_log_is_durable_idempotent_and_refuses_a_conflicting_path() {
     let incident = Terminal::Incident { txid: "ab".repeat(32) };
     {
         let log = TerminalLog::open(&path).unwrap();
-        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap();
-        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap();
+        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32), insurer_children: BTreeMap::new() }).unwrap();
+        log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32), insurer_children: BTreeMap::new() }).unwrap();
     }
     // restart: the record survives; the same decision is idempotent; a conflicting path is refused
     let log = TerminalLog::open(&path).unwrap();
-    assert_eq!(log.get(&a, 0).unwrap(), Some(Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }));
-    log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap();
+    assert_eq!(log.get(&a, 0).unwrap(), Some(Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32), insurer_children: BTreeMap::new() }));
+    log.authorize(&a, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32), insurer_children: BTreeMap::new() }).unwrap();
     assert!(log.authorize(&a, 0, incident.clone()).unwrap_err().contains("already"));
-    assert!(log.authorize(&a, 0, Terminal::Stall { plan: "00".repeat(32), unsigned_txid: "cd".repeat(32) }).is_err(), "another plan");
+    assert!(log.authorize(&a, 0, Terminal::Stall { plan: "00".repeat(32), unsigned_txid: "cd".repeat(32), insurer_children: BTreeMap::new() }).is_err(), "another plan");
 
     // two handles opened before either writes: the incident through one refuses the stall through the other
     let b = op(10);
     let h1 = TerminalLog::open(&path).unwrap();
     let h2 = TerminalLog::open(&path).unwrap();
     h1.authorize(&b, 0, incident.clone()).unwrap();
-    assert!(h2.authorize(&b, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap_err().contains("already"));
+    assert!(h2.authorize(&b, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32), insurer_children: BTreeMap::new() }).unwrap_err().contains("already"));
     assert_eq!(h2.get(&b, 0).unwrap(), Some(incident.clone()));
     // and concurrent writers on different versions both land
     let c = op(11);
@@ -426,7 +426,7 @@ fn terminal_log_is_durable_idempotent_and_refuses_a_conflicting_path() {
     holder.kill().unwrap(); // SIGKILL: no cleanup runs in the holder
     holder.wait().unwrap();
     let after = TerminalLog::open(&path).unwrap();
-    let e = after.authorize(&b, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32) }).unwrap_err();
+    let e = after.authorize(&b, 0, Terminal::Stall { plan: plan.clone(), unsigned_txid: "cd".repeat(32), insurer_children: BTreeMap::new() }).unwrap_err();
     assert!(e.contains("already"), "{e}");
     after.authorize(&op(12), 0, incident).unwrap();
     assert!(lp.exists());
@@ -535,12 +535,12 @@ fn a_failed_preferred_round_may_retry_only_the_identical_transaction() {
     std::fs::create_dir_all(&dir).unwrap();
     let log = TerminalLog::open(dir.join("terminal.json")).unwrap();
     let a = op(40);
-    let same = Terminal::Stall { plan: "aa".repeat(32), unsigned_txid: "11".repeat(32) };
+    let same = Terminal::Stall { plan: "aa".repeat(32), unsigned_txid: "11".repeat(32), insurer_children: BTreeMap::new() };
     log.authorize(&a, 0, same.clone()).unwrap(); // recorded before the preferred round
     // the preferred round fails; the fallback round for the identical unsigned tx is the same decision
     log.authorize(&a, 0, same.clone()).unwrap();
     // a different allocation, or an incident, is never a retry
-    assert!(log.authorize(&a, 0, Terminal::Stall { plan: "aa".repeat(32), unsigned_txid: "22".repeat(32) }).is_err());
+    assert!(log.authorize(&a, 0, Terminal::Stall { plan: "aa".repeat(32), unsigned_txid: "22".repeat(32), insurer_children: BTreeMap::new() }).is_err());
     assert!(log.authorize(&a, 0, Terminal::Incident { txid: "33".repeat(32) }).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -616,4 +616,104 @@ fn single_funding_output_returns_the_callers_reward_in_every_row() {
     bad.funding_value = 229_999;
     bad.deadline_passed = true;
     assert!(resolve(&bad).unwrap_err().contains("is not the funding output"));
+}
+
+#[test]
+fn insurer_single_source_matches_legacy_and_multi_source_sorts_and_skips_tiny_draws() {
+    // 1. One source with odd satoshis matches legacy `insurer_layer0` split identically.
+    let mut legacy = facts(3);
+    legacy.active_stall_proven = true;
+    legacy.intake_closed = true;
+    legacy.insurer_layer0 = 100_001;
+    legacy.troll_cap = 200_000;
+    let p_legacy = resolve(&legacy).unwrap().unwrap();
+
+    let mut single = legacy.clone();
+    single.insurer_layer0 = 0;
+    single.insurer_sources = vec![InsurerSourceInput {
+        anchor_height: 150,
+        source_op: format!("{}:0", "aa".repeat(32)),
+        authorized_amount: 100_001,
+    }];
+    let p_single = resolve(&single).unwrap().unwrap();
+    assert_eq!(p_single.from_insurer, p_legacy.from_insurer);
+    assert_eq!(p_single.insurer_sources.len(), 1);
+    assert_eq!(p_single.insurer_sources[0].draw, 100_001);
+    assert_eq!(p_single.insurer_sources[0].unused_return, 0);
+
+    // 2. Multi-source sorting by (anchor_height, source_op) regardless of input order; per-source split.
+    let s_early = InsurerSourceInput {
+        anchor_height: 100,
+        source_op: format!("{}:0", "bb".repeat(32)),
+        authorized_amount: 100_001,
+    };
+    let s_tie_a = InsurerSourceInput {
+        anchor_height: 110,
+        source_op: format!("{}:0", "aa".repeat(32)),
+        authorized_amount: 100_001,
+    };
+    let s_tie_b = InsurerSourceInput {
+        anchor_height: 110,
+        source_op: format!("{}:0", "cc".repeat(32)),
+        authorized_amount: 100_001,
+    };
+    let mut m1 = legacy.clone();
+    m1.troll_cap = 250_000;
+    m1.insurer_sources = vec![s_tie_b.clone(), s_early.clone(), s_tie_a.clone()];
+    let mut m2 = m1.clone();
+    m2.insurer_sources = vec![s_early, s_tie_a, s_tie_b];
+    let p1 = resolve(&m1).unwrap().unwrap();
+    let p2 = resolve(&m2).unwrap().unwrap();
+    assert_eq!(p1, p2, "input order must not affect allocation");
+    assert_eq!(p1.insurer_sources.len(), 3);
+    assert_eq!(p1.insurer_sources[0].draw, 100_001);
+    assert_eq!(p1.insurer_sources[1].draw, 100_001);
+    // Remaining cap: 250_000 - 200_002 = 49_998; unused = 50_003 >= DUST.
+    assert_eq!(p1.insurer_sources[2].draw, 49_998);
+    assert_eq!(p1.insurer_sources[2].unused_return, 50_003);
+    // Per-source split: odd satoshis from each of the two 100_001 sources go to w0 & w1.
+    assert_eq!(p1.from_insurer.iter().map(|x| x.1).sum::<u64>(), 250_000);
+    assert_eq!(p1.from_insurer[0].1, 33_334 + 33_334 + 16_666);
+    assert_eq!(p1.from_insurer[1].1, 33_334 + 33_334 + 16_666);
+    assert_eq!(p1.from_insurer[2].1, 33_333 + 33_333 + 16_666);
+
+    // 3. Tiny draw (900 across 3 winners -> 300 < 330 dust) is skipped and returned whole.
+    let mut tiny = legacy.clone();
+    tiny.troll_cap = 900;
+    tiny.insurer_sources = vec![InsurerSourceInput {
+        anchor_height: 120,
+        source_op: format!("{}:0", "dd".repeat(32)),
+        authorized_amount: 100_000,
+    }];
+    let p_tiny = resolve(&tiny).unwrap().unwrap();
+    assert!(p_tiny.from_insurer.is_empty());
+    assert!(p_tiny.insurer_sources.is_empty());
+
+    // 4. Sub-dust unused return (200 < 330) clamps draw down by 130 so unused == 330.
+    let mut clamp = legacy.clone();
+    clamp.troll_cap = 99_800;
+    clamp.insurer_sources = vec![InsurerSourceInput {
+        anchor_height: 120,
+        source_op: format!("{}:0", "ee".repeat(32)),
+        authorized_amount: 100_000,
+    }];
+    let p_clamp = resolve(&clamp).unwrap().unwrap();
+    assert_eq!(p_clamp.insurer_sources[0].draw, 99_670);
+    assert_eq!(p_clamp.insurer_sources[0].unused_return, 330);
+
+    // 5. Legacy Terminal::Stall JSON without insurer_children deserializes cleanly.
+    let old_json = format!(
+        r#"{{"Stall":{{"plan":"{}","unsigned_txid":"{}"}}}}"#,
+        "aa".repeat(32),
+        "bb".repeat(32)
+    );
+    let parsed: Terminal = serde_json::from_str(&old_json).unwrap();
+    assert_eq!(
+        parsed,
+        Terminal::Stall {
+            plan: "aa".repeat(32),
+            unsigned_txid: "bb".repeat(32),
+            insurer_children: BTreeMap::new(),
+        }
+    );
 }

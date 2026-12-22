@@ -555,6 +555,25 @@ pub fn check_economics(bounty: u64, commission: u64, max_seats: usize, dust: u64
     Ok(())
 }
 
+/// One verified insurer layer-0 source passed into [`resolve`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsurerSourceInput {
+    pub anchor_height: u32,
+    pub source_op: String,
+    pub authorized_amount: u64,
+}
+
+/// Per-source allocation breakdown recorded in [`StallPlan`] for an active stall.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsurerSourcePlan {
+    pub anchor_height: u32,
+    pub source_op: String,
+    pub authorized_amount: u64,
+    pub draw: u64,
+    pub unused_return: u64,
+    pub payouts: Vec<(String, u64)>,
+}
+
 /// The facts both groups replay before signing.
 #[derive(Clone, Debug, Default)]
 pub struct StallFacts {
@@ -582,7 +601,12 @@ pub struct StallFacts {
     /// Fixed signing commission accepted at registration (0 in dev). Charged once, capped by the bounty.
     pub commission: u64,
     /// Verified, effective pre-incident insurer authorizations (sum), only on an active stall.
+    /// Used when `insurer_sources` is empty (legacy single-number mode).
     pub insurer_layer0: u64,
+    /// Per-source verified insurer authorizations (ordered by `(anchor_height, source_op)` inside
+    /// [`resolve`]). When non-empty, each source is split independently and summed into
+    /// [`StallPlan::from_insurer`].
+    pub insurer_sources: Vec<InsurerSourceInput>,
     /// The troll-tier cap on the insurer draw.
     pub troll_cap: u64,
 }
@@ -604,8 +628,12 @@ pub struct StallPlan {
     pub to_wallet: u64,
     /// From the funding output to the signers' bound destination (once).
     pub commission: u64,
-    /// From the insurer's protected parent, in its child: (winner, sats). No commission.
+    /// From the insurer's protected parent(s), summed across sources: (winner, sats). No commission.
     pub from_insurer: Vec<(String, u64)>,
+    /// Per-source breakdown for insurer layer-0 allocations (empty in legacy single-number mode
+    /// and for non-`ActiveStall` rows).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insurer_sources: Vec<InsurerSourcePlan>,
 }
 
 impl StallPlan {
@@ -635,6 +663,59 @@ pub fn split_equal(winners: &[String], net: u64) -> Vec<(String, u64)> {
         .map(|(i, w)| (w.clone(), each + u64::from((i as u64) < odd)))
         .filter(|(_, v)| *v > 0)
         .collect()
+}
+
+fn allocate_insurer_sources(f: &StallFacts) -> Result<(Vec<(String, u64)>, Vec<InsurerSourcePlan>), String> {
+    if f.insurer_sources.is_empty() {
+        let insurer = f.insurer_layer0.min(f.troll_cap);
+        return Ok((split_equal(&f.winners, insurer), Vec::new()));
+    }
+    let mut seen = HashSet::with_capacity(f.insurer_sources.len());
+    for s in &f.insurer_sources {
+        if !seen.insert(s.source_op.as_str()) {
+            return Err(format!("duplicate insurer source_op {}", s.source_op));
+        }
+    }
+    let mut sorted = f.insurer_sources.clone();
+    sorted.sort_by(|a, b| (a.anchor_height, &a.source_op).cmp(&(b.anchor_height, &b.source_op)));
+    let mut remaining_cap = f.troll_cap;
+    let mut totals = vec![0u64; f.winners.len()];
+    let mut plans = Vec::new();
+    for s in sorted {
+        if remaining_cap == 0 {
+            continue;
+        }
+        let want = s.authorized_amount.min(remaining_cap);
+        let Some((draw, unused_return)) =
+            crate::layer0::compute_source_draw(s.authorized_amount, want, f.winners.len())?
+        else {
+            // Tiny draw (or zero): skip source and return it whole rather than building an unrelayable child.
+            continue;
+        };
+        let payouts = split_equal(&f.winners, draw);
+        for (winner, sat) in &payouts {
+            if let Some(idx) = f.winners.iter().position(|w| w == winner) {
+                totals[idx] += *sat;
+            }
+        }
+        remaining_cap -= draw;
+        plans.push(InsurerSourcePlan {
+            anchor_height: s.anchor_height,
+            source_op: s.source_op,
+            authorized_amount: s.authorized_amount,
+            draw,
+            unused_return,
+            payouts,
+        });
+    }
+    let from_insurer = f
+        .winners
+        .iter()
+        .zip(totals)
+        .filter(|(_, v)| *v > 0)
+        .map(|(w, v)| (w.clone(), v))
+        .collect();
+    Ok((from_insurer, plans))
 }
 
 /// Resolve the rows in order. `Ok(None)` means pending: nothing may be signed yet.
@@ -668,13 +749,14 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
     }
     let a_total = rows;
     if f.active_stall_proven && f.intake_closed {
-        let insurer = f.insurer_layer0.min(f.troll_cap);
+        let (from_insurer, insurer_sources) = allocate_insurer_sources(f)?;
         return Ok(Some(StallPlan {
             row: StallRow::ActiveStall,
             from_a: split_equal(&f.winners, a_total - f.commission),
             to_wallet: f.reward,
             commission: f.commission,
-            from_insurer: split_equal(&f.winners, insurer),
+            from_insurer,
+            insurer_sources,
         }));
     }
     if !f.deadline_passed {
@@ -687,17 +769,19 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
             to_wallet: total,
             commission: 0,
             from_insurer: Vec::new(),
+            insurer_sources: Vec::new(),
         }));
     }
     if f.active_stall_proven {
         // proven but intake never closed by the deadline: the transcript is fixed now
-        let insurer = f.insurer_layer0.min(f.troll_cap);
+        let (from_insurer, insurer_sources) = allocate_insurer_sources(f)?;
         return Ok(Some(StallPlan {
             row: StallRow::ActiveStall,
             from_a: split_equal(&f.winners, a_total - f.commission),
             to_wallet: f.reward,
             commission: f.commission,
-            from_insurer: split_equal(&f.winners, insurer),
+            from_insurer,
+            insurer_sources,
         }));
     }
     Ok(Some(StallPlan {
@@ -706,6 +790,7 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
         to_wallet: f.deposit + f.reward,
         commission: f.commission,
         from_insurer: Vec::new(),
+        insurer_sources: Vec::new(),
     }))
 }
 
@@ -715,10 +800,17 @@ pub fn resolve(f: &StallFacts) -> Result<Option<StallPlan>, String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Terminal {
     Incident { txid: String },
-    /// The stall distribution: its plan and the **unsigned** transaction (txid, which commits to
-    /// inputs, outputs and amounts but not witnesses). A failed signing round may be retried through
-    /// the other door only for this identical transaction; either witness is the same spend.
-    Stall { plan: String, unsigned_txid: String },
+    /// The stall distribution: its plan, the **unsigned** transaction of output A (txid, which
+    /// commits to inputs, outputs and amounts but not witnesses), and the fixed map of
+    /// `source_op -> child_unsigned_txid` for every insurer layer-0 source drawn. A failed signing
+    /// round may be retried through the other door only for these identical transactions; either
+    /// witness is the same spend.
+    Stall {
+        plan: String,
+        unsigned_txid: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        insurer_children: BTreeMap<String, String>,
+    },
 }
 
 /// Durable record of terminal authorizations. Every authorization takes an OS-held exclusive lock on

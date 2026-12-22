@@ -2,7 +2,8 @@
 //!
 //! Calls `bitaid_core::stall::pool_health` and `bitaid_core::stall::rolling_fallback_share`
 //! over confirmed on-chain spends classified against their committed script templates
-//! (`bitaid_core::stall::door_of` for `funding_a` / `insurer-layer0`,
+//! (`bitaid_core::stall::door_of` for `funding_a`,
+//! `bitaid_core::layer0::protected_door_of` for `insurer-layer0`,
 //! `crate::arb::holding_door_of` for two-door `entry-holding`).
 //!
 //! Fail-closed display rules (Spec B.1):
@@ -274,8 +275,13 @@ pub fn assess_backup_doors(input: &BackupDoorInput) -> BackupDoorStatus {
     }
 }
 
+fn default_protected_cold_delay() -> u32 {
+    bitaid_core::outputs::PROTECTED_COLD_DELAY
+}
+
 /// On-chain output + committed template metadata needed to classify a confirmed spend via
-/// `bitaid_core::stall::door_of` or `crate::arb::holding_door_of`.
+/// `bitaid_core::stall::door_of`, `bitaid_core::layer0::protected_door_of`, or
+/// `crate::arb::holding_door_of`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "purpose")]
 pub enum WatchedTemplate {
@@ -297,13 +303,12 @@ pub enum WatchedTemplate {
         outpoint: String,
         spend_txid: String,
         key_generation: u32,
-        wallet_key: String,
-        scoped_keys: Vec<String>,
-        scoped_threshold: usize,
         oracle_key: String,
         preferred_key: String,
-        fallback_height: u32,
         committee: Vec<String>,
+        insurer_cold_key: String,
+        #[serde(default = "default_protected_cold_delay")]
+        cold_delay: u32,
     },
     #[serde(rename = "entry-holding")]
     EntryHolding {
@@ -415,6 +420,27 @@ fn parse_funding_a_tree(
     Some(stall::funding_a(&secp, &w, &pol, &o, &p, fallback_height, &comm))
 }
 
+fn parse_insurer_layer0_tree(
+    oracle_key: &str,
+    preferred_key: &str,
+    committee: &[String],
+    insurer_cold_key: &str,
+    cold_delay: u32,
+) -> Option<bitaid_core::tree::ScriptTree> {
+    if committee.is_empty() {
+        return None;
+    }
+    let o = wire::xonly(oracle_key)?;
+    let p = wire::xonly(preferred_key)?;
+    let c = wire::xonly(insurer_cold_key)?;
+    let mut comm = Vec::with_capacity(committee.len());
+    for k in committee {
+        comm.push(wire::xonly(k)?);
+    }
+    let secp = Secp256k1::verification_only();
+    bitaid_core::layer0::protected_two_door_with_delay(&secp, &comm, &o, &p, &c, cold_delay).ok()
+}
+
 fn verify_confirmed_input_witness<'a>(
     rpc: &Rpc,
     outpoint_str: &str,
@@ -456,24 +482,7 @@ pub fn observe_watched_spends(
                 preferred_key,
                 fallback_height,
                 committee,
-            }
-            | WatchedTemplate::InsurerLayer0 {
-                outpoint,
-                spend_txid,
-                key_generation,
-                wallet_key,
-                scoped_keys,
-                scoped_threshold,
-                oracle_key,
-                preferred_key,
-                fallback_height,
-                committee,
             } => {
-                let purpose: &'static str = match w {
-                    WatchedTemplate::Stall { .. } => "stall",
-                    WatchedTemplate::InsurerLayer0 { .. } => "insurer-layer0",
-                    _ => unreachable!(),
-                };
                 let Some((op, tx, idx, height)) =
                     verify_confirmed_input_witness(rpc, outpoint, spend_txid)
                 else {
@@ -503,7 +512,50 @@ pub fn observe_watched_spends(
                     outpoint: op,
                     key_generation: *key_generation,
                     epoch: height / eb,
-                    purpose,
+                    purpose: "stall",
+                    door,
+                });
+            }
+            WatchedTemplate::InsurerLayer0 {
+                outpoint,
+                spend_txid,
+                key_generation,
+                oracle_key,
+                preferred_key,
+                committee,
+                insurer_cold_key,
+                cold_delay,
+            } => {
+                let Some((op, tx, idx, height)) =
+                    verify_confirmed_input_witness(rpc, outpoint, spend_txid)
+                else {
+                    continue;
+                };
+                let Some(tree) = parse_insurer_layer0_tree(
+                    oracle_key,
+                    preferred_key,
+                    committee,
+                    insurer_cold_key,
+                    *cold_delay,
+                ) else {
+                    continue;
+                };
+                let Some((_, prev_spk)) = rpc.output(&op) else {
+                    continue;
+                };
+                if prev_spk != tree.script_pubkey() {
+                    continue;
+                }
+                let Some(door) =
+                    bitaid_core::layer0::protected_door_of(&tree, &tx.input[idx].witness)
+                else {
+                    continue;
+                };
+                out.push(DoorSpend {
+                    outpoint: op,
+                    key_generation: *key_generation,
+                    epoch: height / eb,
+                    purpose: "insurer-layer0",
                     door,
                 });
             }
