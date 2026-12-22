@@ -313,3 +313,57 @@ mod tests {
         assert!(split(100000,0,&s(2),s(3),vec![(10001,s(1))]).is_none());
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated funded Bitcoin Core regtest wallet"]
+fn entry_and_replacement_regtest() {
+    use crate::node::xo;
+    use bitaid_core::oracle::{random_scalar, sign_bip340};
+    let rpc = Rpc::from_env();
+    assert!(rpc.is_regtest());
+    let (operator, pool, cold) = (random_scalar(), random_scalar(), random_scalar());
+    let oracle = xo(&pool);
+    let committee: Vec<_> = (0..9).map(|_| random_scalar()).collect();
+    let holders: Vec<_> = committee.iter().map(xo).collect();
+    let (tree, _) = holding_tree_with(&oracle, None, &holders, &xo(&cold)).unwrap();
+    let payee = rpc.new_spk().unwrap();
+    let case = rpc.new_spk().unwrap();
+    let value = 1_000_000;
+    // Keep a tag-bearing wallet payment separate from an unrelated payment to the same script.
+    let tag = format!("test-{}", rand::random::<u64>());
+    let (hex, id) = rpc.prepare_bill_payment(&[(payee.clone(), 2000)], Some(&tag)).unwrap();
+    rpc.broadcast_hex(&hex).unwrap();
+    rpc.mine(1).unwrap();
+    rpc.sync();
+    rpc.ledger(|l| assert!(l.bill_outputs.iter().any(|(record,tx,_,outputs)|
+        *tx == id && record == &crate::ledger::noshow_record(&tag)
+            && outputs.contains(&(2000,payee.clone())))));
+
+    for claim in [0, value] {
+        let mut b = Bond::single(OutPoint::null(), value, xo(&operator), xo(&cold), 12960, rpc.new_spk().unwrap());
+        b.op = rpc.fund(&b.tree(&oracle).script_pubkey(), value).unwrap();
+        rpc.mine(1).unwrap();
+        let (mut parent, digest) = b.entry_seizure(&oracle, None, &holders).unwrap();
+        let pre = hex::encode(sign_bip340(&operator, &digest));
+        assert!(b.witness_from_pre(&oracle, &mut parent, &pre, &sign_bip340(&pool, &digest)));
+        rpc.package(&parent).unwrap();
+        rpc.mine(1).unwrap();
+        let balance = if claim == 0 { 9000 - 2000 } else { 9000 };
+        let build = || move_from_holding(&tree, &parent, value, claim, &case,
+            vec![(balance, payee.clone())]).unwrap();
+        let (mut mv, d, paid) = build();
+        assert_eq!(paid, claim.min(value - balance));
+        let signatures = committee.iter().take(5).map(|key| (xo(key), sign_bip340(key,&d).to_vec())).collect();
+        holding_witness(&oracle,None,&holders,&xo(&cold),&mut mv,&sign_bip340(&pool,&d),&signatures).unwrap();
+        rpc.package(&mv).unwrap();
+        rpc.mine(1).unwrap();
+        let replayed = build().0.compute_txid();
+        assert_eq!(replayed, mv.compute_txid());
+        assert!(rpc.confirmations(&replayed) > 0);
+        assert_eq!(rpc.paid_to(&replayed.to_string(), &payee), balance);
+        let rest = if claim == 0 { tree.script_pubkey() } else { case.clone() };
+        assert_eq!(rpc.paid_to(&replayed.to_string(), &rest), value - balance);
+        assert!(rpc.confirmed_utxo(&OutPoint::new(parent.compute_txid(),0)).is_none());
+    }
+}
