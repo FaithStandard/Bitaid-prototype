@@ -2051,6 +2051,15 @@ fn t13_relocked_entry_bond_two_door_holding_preferred_fallback_and_legacy() {
     entry1.witness(&xo(&oracle2), &mut es_tx1, &hex::decode(&es_sig1).unwrap(), &schnorr_sign(&oracle2, &es_d1));
     rt.rpc.package(&es_tx1).expect("broadcast two-door entry seizure 1");
     rt.mine(1);
+    let after_seizure = |when: &str| {
+        let rp = Replay::build(&full_hist, &fx_case.alerted, &fx_case.rostered, &rt.rpc).unwrap();
+        let (b, _, hs) = rp.entries[&h32(&arb1)].clone();
+        assert_eq!(b.op, op1, "{when}: replay still points at the re-locked bond, not the one it replaced");
+        let pref = rp.entry_preferred(&fx_case.alerted, &h32(&arb1), &b.op, &rp.bond_oracle(&b.op));
+        let (tx, _) = b.entry_seizure(&rp.bond_oracle(&b.op), pref.as_ref(), &hs).unwrap();
+        assert_eq!(tx.compute_txid(), es_tx1.compute_txid(), "{when}: and rebuilds the seizure on chain");
+    };
+    after_seizure("seized");
 
     let seize1_spk = p2tr_spk(&kp(181));
     let (mut mv1, _mv1_fb_d) =
@@ -2088,6 +2097,7 @@ fn t13_relocked_entry_bond_two_door_holding_preferred_fallback_and_legacy() {
     );
     let mv1_id = rt.rpc.package(&mv1).expect("move via preferred door on regtest");
     rt.mine(1);
+    after_seizure("moved");
     assert!(rt.rpc.tx_height(&mv1_id.to_string()).is_some());
     assert!(rt.rpc.received(&seize1_spk) >= val);
 
