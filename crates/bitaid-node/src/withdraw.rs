@@ -643,6 +643,9 @@ pub fn withdrawal_eligible_at(
                 let Some(rp) = Replay::build_core_with_relock(&upto, &a, &r, rpc, Some(chain)) else {
                     continue;
                 };
+                if anc_set.iter().any(|op| rp.bill_holds(op, as_of)) {
+                    return Err("entry bond still reserves review liability".into());
+                }
 
                 let responder_sender = sub.iter().find_map(|x| {
                     if let Msg::Accept { bond, .. } = &x.msg {

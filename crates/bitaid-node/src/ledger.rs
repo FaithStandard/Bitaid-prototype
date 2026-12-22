@@ -56,7 +56,28 @@ pub const KIND_RELEASE: u8 = 4;
 pub const KIND_INCIDENT: u8 = 5;
 
 pub const KIND_TIER: u8 = 6;
-/// (7 is the no-show receipt of PR #8.)
+/// A no-show's bill paid into its case (§10.3): the case and the bill's own hash. 4 + 1 + 32 + 32.
+pub const KIND_NOSHOW: u8 = 7;
+
+pub fn noshow_record(case: &[u8; 32], bill: &str) -> Vec<u8> {
+    let mut v = MAGIC.to_vec();
+    v.push(KIND_NOSHOW);
+    v.extend_from_slice(case);
+    v.extend_from_slice(&bitaid_core::hashes::tagged("Bitaid/no-show", bill.as_bytes()));
+    v
+}
+
+/// A no-show's payment as the chain records it, whatever it is worth: replay judges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BillRec {
+    pub case: String,
+    pub record: Vec<u8>,
+    pub op: OutPoint,
+    pub value: u64,
+    pub spk: ScriptBuf,
+    pub height: u32,
+}
+
 pub const KIND_FLAG: u8 = 8;
 
 /// A funded flag's record (§10.3): 4 + 1 + 32 + 32 + 4 = 73 bytes. Output 0 of the transaction holds
@@ -238,6 +259,8 @@ pub struct Incident {
 
 #[derive(Default, Clone, Debug)]
 pub struct Ledger {
+    /// every no-show payment recorded, in chain order
+    pub bills: Vec<BillRec>,
     pub incidents: Vec<Incident>,
     /// every tier commitment recorded, in chain order
     pub tiers: Vec<TierRec>,
@@ -345,6 +368,11 @@ impl Ledger {
                     self.anchors.push((root.clone(), height));
                     self.anchor_txs.push((root, txid, height, pos as u32));
                 }
+                (Some(&KIND_NOSHOW), 69) => {
+                    if let Some((op, value, spk)) = out_at(tx, &txid, 0) {
+                        self.bills.push(BillRec { case: hex::encode(&p[5..37]), record: p.to_vec(), op, value, spk, height });
+                    }
+                }
                 (Some(&KIND_TIER), 70) => self.tiers.push(TierRec {
                     case: hex::encode(&p[5..37]),
                     tier: p[37] as u32,
@@ -409,6 +437,7 @@ impl Ledger {
         self.anchors.retain(|a| a.1 < height);
         self.anchor_txs.retain(|a| a.2 < height);
         self.incidents.retain(|i| i.height < height);
+        self.bills.retain(|x| x.height < height);
         self.tiers.retain(|t| t.height < height);
         self.flags.retain(|f| f.height < height);
         self.watch.clear();
@@ -478,6 +507,23 @@ mod tests {
         }
         let vin: Vec<Value> = spends.iter().map(|(t, v)| json!({"txid": txid(*t), "vout": v})).collect();
         json!({"txid": txid(id), "vin": vin, "vout": vout})
+    }
+
+    #[test]
+    fn no_show_payments_follow_the_chain() {
+        let mut l = Ledger::default();
+        let tag = noshow_record(&[7; 32], "101:debtor:payee");
+        assert_ne!(tag, noshow_record(&[7; 32], "102:debtor:payee"));
+        assert_ne!(tag, noshow_record(&[8; 32], "101:debtor:payee"));
+        let payment = tx(1, &[], &[(0.00009, "5120aa")], Some(&tag));
+        l.absorb(100, "h100", &[payment.clone()]);
+        l.absorb(100, "h100", &[payment.clone()]);
+        assert_eq!(l.bills.len(), 1);
+        assert_eq!((l.bills[0].record.clone(), l.bills[0].value, l.bills[0].case.clone()), (tag, 9000, "07".repeat(32)));
+        l.truncate(100);
+        assert!(l.bills.is_empty());
+        l.absorb(101, "h101", &[payment]);
+        assert_eq!(l.bills[0].height, 101);
     }
 
     #[test]

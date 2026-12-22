@@ -953,6 +953,9 @@ fn verify_pending_forfeitures_moved(
         let Some(rp) = Replay::build_core_with_relock(&upto, &a, &r, rpc, None) else {
             continue;
         };
+        if anc_set.iter().any(|op| rp.bill_holds(op, req_height)) {
+            return Err("entry bond still reserves review liability".into());
+        }
         let Some(close_h) = case_close_height_with_replay(sub, &a, &r, &rp, rpc, req_height) else {
             continue;
         };

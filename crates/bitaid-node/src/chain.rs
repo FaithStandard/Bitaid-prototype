@@ -17,6 +17,8 @@ pub struct Rpc {
     /// confirmed transactions and block hashes, which never change: a replay of a case asks for the
     /// same ones many times, and over Tor each call costs a second or more
     memo: Mutex<std::collections::HashMap<String, Value>>,
+    /// the review reservations already worked out from this chain
+    pub reservations: Mutex<crate::arb::noshow::Cache>,
     /// transactions of the blocks since the run began, for a node without a transaction index (a
     /// pruned node cannot keep one): next height to read, and txid → (outputs, height, block hash)
     index: Mutex<(u32, std::collections::HashMap<String, (Value, u32, String)>)>,
@@ -47,6 +49,7 @@ impl Rpc {
             wallet: wallet.into(),
             used: Mutex::new(HashSet::new()),
             memo: Mutex::new(std::collections::HashMap::new()),
+            reservations: Mutex::new(Default::default()),
             index: Mutex::new((0, std::collections::HashMap::new())),
             tip: Mutex::new((0, None)),
             ledger: Mutex::new(Default::default()),

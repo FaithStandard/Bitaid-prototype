@@ -101,7 +101,6 @@ impl RegtestNode {
         ));
         std::fs::create_dir_all(&dir).expect("create regtest datadir");
         let rpc_port = free_port();
-        let p2p_port = free_port();
         let child = Command::new(&bin)
             .args([
                 "-regtest",
@@ -110,7 +109,8 @@ impl RegtestNode {
                 "-fallbackfee=0.0001",
                 &format!("-datadir={}", dir.display()),
                 &format!("-rpcport={rpc_port}"),
-                &format!("-port={p2p_port}"),
+                // no peers here, and one port fewer to find taken
+                "-listen=0",
                 "-rpcuser=u",
                 "-rpcpassword=p",
                 "-printtoconsole=0",
@@ -1066,7 +1066,7 @@ fn w11_first_fully_funded_flag_opens_the_review_and_the_rest_come_back_whole() {
     assert!(rp.quote_flag(&fx.alerted, &fx.rostered, &fx.history, &rt.rpc, &h32(&second)).is_err(), "one review at a time");
 
     // each unused budget goes back whole, signed by the pool and the case's archivists
-    let back = rp.flag_settlements();
+    let back = rp.deposit_settlements();
     assert_eq!(back.len(), 3, "the accepted budget stays where it is while its review runs");
     for ((mut tx, prev, _), (who, amount)) in back.into_iter().zip([(&seated, sats), (&short, sats - 1), (&second, sats)]) {
         assert_eq!((tx.output[0].value.to_sat(), &tx.output[0].script_pubkey), (amount, &p2tr_spk(who)));

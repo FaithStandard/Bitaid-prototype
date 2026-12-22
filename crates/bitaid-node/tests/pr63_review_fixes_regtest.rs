@@ -89,7 +89,6 @@ impl RegtestNode {
         ));
         std::fs::create_dir_all(&dir).expect("create regtest datadir");
         let rpc_port = free_port();
-        let p2p_port = free_port();
         let child = Command::new(&bin)
             .args([
                 "-regtest",
@@ -98,7 +97,8 @@ impl RegtestNode {
                 "-fallbackfee=0.0001",
                 &format!("-datadir={}", dir.display()),
                 &format!("-rpcport={rpc_port}"),
-                &format!("-port={p2p_port}"),
+                // no peers here, and one port fewer to find taken
+                "-listen=0",
                 "-rpcuser=u",
                 "-rpcpassword=p",
                 "-printtoconsole=0",
@@ -1189,6 +1189,12 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         review_short: false,
         case_parties: Default::default(),
         noshow_bills: vec![],
+        noshow_deposits: vec![],
+        bills_taken: HashMap::new(),
+        registry_spks: HashMap::new(),
+        other_claims: Default::default(),
+        book: Default::default(),
+        bill_height: 0,
         bond_oracles: HashMap::new(),
         loser_pays_alts: HashMap::new(),
         entry_alts: HashMap::new(),
@@ -1201,12 +1207,12 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     assert!(!rp.review_strong(), "pay-only overturn must not trigger review_strong");
     assert!(rp.entry_seizures(&alerted, &rostered).is_empty(), "pay-only overturn must not expel repeat offender");
     // The flag's budget: 16 seats at 3 fees of 10,000 = 480,000; the 15 that served earn 30,000 each.
-    // A pay-only correction rewards nobody for a finding: the unused 30,000 goes to the arbitrator
-    // cleared of misconduct, and the flagger gets nothing.
+    // A pay correction is a flag proven right too: the flagger gets its cost back and what is left once
+    // the pay is repaired and the evidence kept.
     let paid_to = |tx: &bitcoin::Transaction, k: &Keypair| -> u64 {
         tx.output.iter().filter(|o| o.script_pubkey == p2tr_spk(k)).map(|o| o.value.to_sat()).sum()
     };
-    assert_eq!(rp.flagger_due(), 0);
+    assert_eq!(rp.flagger_due(), 450_000);
     let rev_pens = rp.review_inputs(&alerted, &rostered);
     let (rdist, prev) = rp.review_distribution(&alerted, &rostered, &rev_pens).expect("review_distribution");
     assert_eq!(prev.iter().map(|o| o.value.to_sat()).sum::<u64>(), unit_val + 480_000, "the budget is one of its inputs");
@@ -1215,13 +1221,18 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     //   fv_orig (both Documentation -> no Intervener): r0 gets 50% Bounty = 50,000, Reward = 0 -> 50,000.
     //   pay_over (r0 Intervention 70%): r0 gets 70% * 400,000 + 70% * 100,000 = 350,000 -> diff = 300,000.
     assert_eq!(paid_to(&rdist, &r0), 300_000, "r0 gets exact restitution difference from pay-only overturn");
-    assert_eq!(paid_to(&rdist, &flagger), 0, "a pay-only correction earns the flagger nothing");
+    assert_eq!(paid_to(&rdist, &r1), 100_000, "r1 too: 50,000 before, 30% of both pots after");
     assert_eq!((120..125).map(|i| paid_to(&rdist, &kp(i))).sum::<u64>(), 450_000, "every served seat earns three fees");
-    assert_eq!(paid_to(&rdist, &arb1), 30_000, "the unused budget goes to the arbitrator cleared of misconduct");
+    assert_eq!(paid_to(&rdist, &arb1), 0, "the overturned arbitrator gets nothing");
+    assert_eq!(
+        paid_to(&rdist, &flagger),
+        unit_val + 480_000 - 450_000 - 400_000 - bitaid_node::sats(arb::RETENTION_SATS),
+        "its unused budget and the rest of the seizure"
+    );
 
     // The same review clearing the ruling: the budget settles on its own.
     let kept = std::mem::replace(&mut rp.review, ReviewState::Cleared(3));
-    let (settle, _, _) = rp.flag_settlements().remove(0);
+    let (settle, _, _) = rp.deposit_settlements().remove(0);
     assert_eq!((120..125).map(|i| paid_to(&settle, &kp(i))).sum::<u64>(), 450_000);
     assert_eq!((paid_to(&settle, &arb1), paid_to(&settle, &flagger)), (30_000, 0));
     rp.review = kept;
@@ -1269,6 +1280,10 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         rp.mark_gone_entries(&alerted, &rostered, &rt.rpc);
         let both = rp.entry_seizures(&alerted, &rostered);
         assert_eq!(both.len(), 2, "both entry bonds are still there to collect");
+        assert!(both.iter().all(|x| x.7 >= unit_val), "a flag proven right collects as if the units had never been released");
+        let flag = std::mem::take(&mut rp.budget);
+        assert!(rp.entry_seizures(&alerted, &rostered).iter().all(|x| x.7 < unit_val), "without a flag, only what is owed");
+        rp.budget = flag;
         let share = both.iter().find(|x| x.0 == h32(&arb1)).unwrap().7;
 
         let (mut out, d) = b2.release_tx(&xo(&oracle));

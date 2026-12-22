@@ -83,7 +83,6 @@ impl RegtestNode {
         ));
         std::fs::create_dir_all(&dir).expect("create regtest datadir");
         let rpc_port = free_port();
-        let p2p_port = free_port();
         let child = Command::new(&bin)
             .args([
                 "-regtest",
@@ -92,7 +91,8 @@ impl RegtestNode {
                 "-fallbackfee=0.0001",
                 &format!("-datadir={}", dir.display()),
                 &format!("-rpcport={rpc_port}"),
-                &format!("-port={p2p_port}"),
+                // no peers here, and one port fewer to find taken
+                "-listen=0",
                 "-rpcuser=u",
                 "-rpcpassword=p",
                 "-printtoconsole=0",
