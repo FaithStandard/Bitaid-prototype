@@ -127,10 +127,9 @@ pub fn review_tier(r: u32, j: u32) -> u32 {
     REVIEW_BASE + 10 * j + r
 }
 
-/// How many fees a seat that accepted and then left its vote missing owes its replacement (FaithStandard).
+mod noshow;
 pub const NO_SHOW_MULTIPLE: u64 = 3;
-/// Blocks a no-show has to pay its bill, counted from the later of the confirmed miss and the
-/// replacement's seating; unpaid from the next block on, the entry bond answers for it.
+/// Starts once the replacement's counted vote and miss are confirmed.
 pub const NO_SHOW_DUE_BLOCKS: u32 = 144;
 
 /// A no-show's bill (§10.3): owed by `debtor`, whose accepted seat left its vote missing, to
@@ -142,6 +141,8 @@ pub struct NoShowBill {
     pub tier: u32,
     pub amount: u64,
     pub due: u32,
+    pub remaining: u64,
+    pub payout: ScriptBuf,
     pub paid: bool,
 }
 
@@ -1666,6 +1667,8 @@ pub struct Replay {
     /// The case's caller and responders: never on its review.
     pub case_parties: std::collections::HashSet<String>,
     /// The verdict review's no-show bills (§10.3), with whether each is paid by its due block.
+    book: noshow::Book,
+    bill_height: u32,
     pub noshow_bills: Vec<NoShowBill>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
     pub bond_oracles: HashMap<OutPoint, XOnlyPublicKey>,
@@ -1858,6 +1861,12 @@ impl Replay {
         rpc: &Rpc,
         rc: Option<&crate::relock::RelockChain>,
     ) -> Option<Replay> {
+        let book = noshow::Book::scan(hist, rpc, a, r, rc)?;
+        Self::core_with_book(hist, a, r, rpc, rc, book)
+    }
+
+    fn core_with_book(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc,
+        rc: Option<&crate::relock::RelockChain>, book: noshow::Book) -> Option<Replay> {
         let oracle = wire::xonly(&a.oracle_key)?;
         let case = a.case_hex.clone();
         let mut parties = vec![(a.caller.clone(), None)];
@@ -1887,6 +1896,8 @@ impl Replay {
             review_resume_h: None,
             review_short: false,
             case_parties: Default::default(),
+            book,
+            bill_height: rpc.height(),
             noshow_bills: vec![],
             loser_pays: HashMap::new(),
             caller_spk: caller_restitution_spk(a),
@@ -2128,7 +2139,7 @@ impl Replay {
                 .collect();
             involved.extend(rp.flagger.iter().cloned());
             involved.extend(parties.iter().cloned());
-            let eligible = review_eligible_at(hist, rpc, &oracle, d.height, &involved).len();
+            let eligible = rp.eligible_reviewers(hist, rpc, d.height, &involved).len();
             rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, eligible));
             // a review, random or flagged, in a network below the floor keeps its preliminary panel and votes,
             // and resumes once the network grows (FaithStandard: delay, never brick): its later rounds
@@ -2136,8 +2147,8 @@ impl Replay {
             // arbitrators are eligible (the preliminary three counted, never reseated)
             if (d.drawn || rp.flagger.is_some()) && eligible < REVIEW_MIN_ELIGIBLE {
                 let buried = rpc.height().saturating_sub(crate::draw_depth());
-                for h in eligibility_checkpoints(hist, rpc, d.height, buried) {
-                    let e = review_eligible_at(hist, rpc, &oracle, h, &involved).len();
+                for h in rp.book.checkpoints(hist, rpc, d.height, buried) {
+                    let e = rp.eligible_reviewers(hist, rpc, h, &involved).len();
                     if e >= REVIEW_MIN_ELIGIBLE {
                         rp.review_sched = Some(ReviewSchedule::scaled(REVIEW_FULL, e));
                         rp.review_resume_h = Some(h);
@@ -2171,7 +2182,7 @@ impl Replay {
             // first valid seating by any of the case's archivists or any registered arbitrator counts,
             // so an opening never seated holds nothing back and no convener chooses a block
             // a valid seating of review tier `k` drawn at `due` with `size` seats (§10.3)
-            let seat_tier = |k: u32, due: u32, size: usize, payer: Option<&str>, base_fee: u64, excluded_now: &std::collections::HashSet<String>| -> Option<Tier> {
+            let seat_tier = |rp: &Replay, k: u32, due: u32, size: usize, payer: Option<&str>, base_fee: u64, excluded_now: &std::collections::HashSet<String>| -> Option<Tier> {
             let mut convs: Vec<&String> = vec![];
             for e in &mine {
                 if matches!(&e.msg, Msg::Seated { tier, .. } if *tier == k)
@@ -2239,7 +2250,7 @@ impl Replay {
                 // every node, then and later); the same rule as the count and the pool
                 // exactly the eligible arbitrators, once each: none missing, no extra (a spent bond,
                 // a suspended or excluded name), no duplicate
-                let eligible = review_eligible_at(hist, rpc, &oracle, h, &excluded);
+                let eligible = rp.eligible_reviewers(hist, rpc, h, &excluded);
                 let complete = eligible.keys().all(|w| listed.contains(w));
                 let inside = listed.len() == t.listed.len() && listed.len() == eligible.len() && t.listed.iter().all(|w| at.contains_key(w));
                 if h != due || !complete || !inside {
@@ -2254,7 +2265,7 @@ impl Replay {
             let Some(due) = rp.stage_draw_height(a, rpc, hist, st) else { break };
             let excl = rp.review_excluded();
             let flg = rp.flagger.clone();
-            let Some(t) = seat_tier(k, due, rp.review_size(k), flg.as_deref(), rp.base_fee, &excl) else { break };
+            let Some(t) = seat_tier(&rp, k, due, rp.review_size(k), flg.as_deref(), rp.base_fee, &excl) else { break };
             rp.reviews.insert(k, t);
             // the round's supplementary panels, each in place of the seats whose votes went missing
             // while those votes could still change its result (unpaid by the flagger: the no-shows
@@ -2268,12 +2279,14 @@ impl Replay {
                     break;
                 };
                 let excl = rp.review_excluded();
-                let Some(t) = seat_tier(sk, sdue, m, None, rp.base_fee, &excl) else { break };
+                let Some(t) = seat_tier(&rp, sk, sdue, m, None, rp.base_fee, &excl) else { break };
                 rp.reviews.insert(sk, t);
             }
         }
         rp.review_outcome = rp.review_outcome(a, rpc);
-        rp.noshow_bills = rp.no_show_bills(a, hist, rpc);
+        let mut book = std::mem::take(&mut rp.book);
+        rp.noshow_bills = book.record(&rp, a, rpc);
+        rp.book = book;
         rp.review = rp
             .review_outcome
             .as_ref()
@@ -2318,7 +2331,7 @@ impl Replay {
     fn eligible_left(&self, hist: &[Envelope], rpc: &Rpc, h: u32) -> usize {
         let mut ex = self.review_excluded();
         ex.extend(self.case_parties.iter().cloned());
-        review_eligible_at(hist, rpc, &self.oracle, h, &ex).len()
+        self.eligible_reviewers(hist, rpc, h, &ex).len()
     }
 
     /// The block panel `k` of `size` seats is drawn from: `due`, unless that block, once buried, has
@@ -2331,7 +2344,10 @@ impl Replay {
         }
         let mut ex = self.review_excluded();
         ex.extend(self.case_parties.iter().cloned());
-        eligibility_recovery(hist, rpc, &self.oracle, due, crate::draw_blocks(), size, &ex).map(|r| r + crate::draw_blocks())
+        let delay = crate::draw_blocks();
+        let end = rpc.height().saturating_sub(crate::draw_depth()).saturating_sub(delay);
+        self.book.checkpoints(hist, rpc, due, end).into_iter()
+            .map(|h| h + delay).find(|h| self.eligible_reviewers(hist, rpc, *h, &ex).len() >= size)
     }
 
     /// A stage's own draw block, before any shortage moves it.
@@ -2461,56 +2477,6 @@ impl Replay {
         self.review_eval(a, rpc).and_then(|x| x.1).map(|(r, m, j)| (review_tier(r, j), m))
     }
 
-    /// The no-show bills (FaithStandard, §10.3): a seat that accepted and left its vote missing, where
-    /// a supplementary panel replaced it, owes NO_SHOW_MULTIPLE times the round's recorded seat fee to
-    /// the replacement whose valid vote took its place, due NO_SHOW_DUE_BLOCKS after the later of the
-    /// confirmed miss and that replacement's seating. Only a replacement that voted earns a claim: if
-    /// it went missing too, the bill passes to the next replacement in its place and it owes its own.
-    /// A miss no supplementary panel replaced (it could not change the result) owes nothing here.
-    pub fn no_show_bills(&self, a: &Alerted, hist: &[Envelope], rpc: &Rpc) -> Vec<NoShowBill> {
-        let reg = registry(hist);
-        let amount = self.base_fee.saturating_mul(NO_SHOW_MULTIPLE);
-        let voted = |t: &Tier, w: &String| t.reveals.iter().any(|x| &x.0 == w);
-        let mut bills = vec![];
-        for r in 0..4u32 {
-            let mut carry: Vec<String> = vec![];
-            let mut prev_close = 0u32;
-            for j in 0.. {
-                let Some(t) = self.reviews.get(&review_tier(r, j)) else { break };
-                if j > 0 {
-                    let mut seats = t.seats.clone();
-                    seats.sort();
-                    let mut owed = std::mem::take(&mut carry);
-                    owed.sort();
-                    for (i, d) in owed.into_iter().enumerate() {
-                        match seats.get(i) {
-                            Some(p) if voted(t, p) => {
-                                let h = prev_close.max(t.seat_height.get(p).copied().unwrap_or(0));
-                                let due = h + NO_SHOW_DUE_BLOCKS;
-                                let tier = review_tier(r, j);
-                                // paid: the debtor's FeePaid for this panel naming a transaction that
-                                // pays the replacement's payout the full bill, confirmed by the due block
-                                let paid = reg.get(p).is_some_and(|o| {
-                                    hist.iter().any(|e| {
-                                        e.sender == d
-                                            && matches!(&e.msg, Msg::FeePaid { case_id, tier: tt, txid }
-                                                if *case_id == a.case_hex && *tt == tier
-                                                    && rpc.paid_to(txid, &o.payout) >= amount
-                                                    && rpc.tx_height(txid).is_some_and(|h| h <= due))
-                                    })
-                                });
-                                bills.push(NoShowBill { debtor: d, payee: p.clone(), tier, amount, due, paid });
-                            }
-                            _ => carry.push(d),
-                        }
-                    }
-                }
-                carry.extend(t.seats.iter().filter(|w| !voted(t, w)).cloned());
-                prev_close = t.stage_start.map(|st| st + a.template.commit_blocks + a.template.reveal_blocks).unwrap_or(prev_close);
-            }
-        }
-        bills
-    }
 
     /// A supplementary panel's draw block: its previous panel's reveal window closed, then the
     /// normal draw delay; never before that panel's clock exists.
@@ -3373,6 +3339,9 @@ impl Replay {
                 who.push((w.clone(), Some(due.div_ceil(n).min(unit))));
             }
         }
+        for debtor in self.debtor_names() {
+            if !who.iter().any(|x| x.0 == debtor) { who.push((debtor, Some(0))); }
+        }
         who.sort();
         who.dedup_by(|x, y| x.0 == y.0);
         who.into_iter()
@@ -3381,6 +3350,14 @@ impl Replay {
                 let bo = self.bond_oracle(&b.op);
                 let pref = self.entry_preferred(a, &w, &b.op, &bo);
                 let (tx, d) = b.entry_seizure(&bo, pref.as_ref(), &holders)?;
+                let pay = self.bill_move(b.op)?;
+                if !pay.is_empty() {
+                    let (tree, _) = holding_tree_with(&bo, pref.as_ref(), &holders, &b.cold)?;
+                    let (mv, d2, paid) = noshow::move_from_holding(&tree, &tx, b.value,
+                        part.unwrap_or(b.value), &spk, pay)?;
+                    return Some((w, b, pre, tx, d, mv, d2, paid, holders));
+                }
+                if part == Some(0) { return None; }
                 let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
                 let (mv, d2) =
                     holding_move(&bo, pref.as_ref(), &holders, &b.cold, &tx, b.value, &spk, keep)?;
@@ -3446,6 +3423,7 @@ impl Replay {
     pub fn review_inputs(&self, a: &Alerted, r: &Rostered) -> Vec<Penalty> {
         let mut v = self.review_penalties();
         for (w, b, pre, _, _, mv, d2, paid, _) in self.entry_seizures(a, r) {
+            if paid == 0 { continue; }
             v.push(Penalty {
                 arbitrator: w,
                 tier: 0,
@@ -3646,7 +3624,7 @@ impl Replay {
                 0,
                 d,
                 format!(
-                    "the seizure of {}'s whole entry bond ({} sats) pre-signed at joining (review confirmed)",
+                    "the entry hold for {} ({} sats) pre-signed at joining",
                     crate::pre(&w, 8),
                     b.value
                 ),
@@ -3656,7 +3634,7 @@ impl Replay {
                 0,
                 d2,
                 format!(
-                    "the move of {}'s seized entry bond into the case's seizure output",
+                    "the distribution of {}'s entry holding",
                     crate::pre(&w, 8)
                 ),
             ));

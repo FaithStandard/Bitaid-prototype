@@ -1004,12 +1004,19 @@ impl Rpc {
     /// txid, so a caller can record its intent (with the txid) before any money moves and send the
     /// same transaction again after a restart, never a second one.
     pub fn prepare_payment(&self, to: &[(ScriptBuf, u64)]) -> Result<(String, Txid), String> {
+        self.prepare_bill_payment(to, None)
+    }
+
+    pub fn prepare_bill_payment(&self, to: &[(ScriptBuf, u64)], bill: Option<&str>) -> Result<(String, Txid), String> {
         let net = self.network();
         let mut outs = serde_json::Map::new();
         for (spk, sats) in to {
             let a = Address::from_script(spk, net).map_err(|e| e.to_string())?;
             let prev = outs.get(&a.to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0);
             outs.insert(a.to_string(), json!(((prev * 1e8).round() as u64 + *sats) as f64 / 1e8));
+        }
+        if let Some(tag) = bill {
+            outs.insert("data".into(), json!(hex::encode(crate::ledger::noshow_record(tag))));
         }
         let raw = self.call("createrawtransaction", json!([[], outs]))?;
         let mut opts = match self.wallet_fee_rate() {

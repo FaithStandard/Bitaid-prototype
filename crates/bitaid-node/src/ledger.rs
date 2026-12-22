@@ -53,6 +53,14 @@ pub const KIND_RELEASE: u8 = 4;
 pub const KIND_INCIDENT: u8 = 5;
 
 pub const KIND_TIER: u8 = 6;
+const KIND_NOSHOW: u8 = 7;
+
+pub fn noshow_record(tag: &str) -> Vec<u8> {
+    let mut v = MAGIC.to_vec();
+    v.push(KIND_NOSHOW);
+    v.extend_from_slice(&bitaid_core::hashes::tagged("Bitaid/no-show", tag.as_bytes()));
+    v
+}
 
 /// A tier commitment's record: 4 + 1 + 32 + 1 + 32 = 70 bytes. (Tiers above 255 do not exist: panels
 /// double with each, and review stages are numbered from 100.)
@@ -209,6 +217,8 @@ pub struct Incident {
 
 #[derive(Default, Clone, Debug)]
 pub struct Ledger {
+    // At most one tagged bill per confirmed payment. Recovered from blocks without FeePaid gossip.
+    pub bill_outputs: Vec<(Vec<u8>, Txid, u32, Vec<(u64, ScriptBuf)>)>,
     pub incidents: Vec<Incident>,
     /// every tier commitment recorded, in chain order
     pub tiers: Vec<TierRec>,
@@ -314,6 +324,12 @@ impl Ledger {
                     self.anchors.push((root.clone(), height));
                     self.anchor_txs.push((root, txid, height, pos as u32));
                 }
+                (Some(&KIND_NOSHOW), 37) => {
+                    let outputs = (0..tx["vout"].as_array().map_or(0, Vec::len))
+                        .filter_map(|i| out_at(tx, &txid, i).map(|(_, v, s)| (v, s)))
+                        .collect();
+                    self.bill_outputs.push((p.to_vec(), txid, height, outputs));
+                }
                 (Some(&KIND_TIER), 70) => self.tiers.push(TierRec {
                     case: hex::encode(&p[5..37]),
                     tier: p[37] as u32,
@@ -363,6 +379,7 @@ impl Ledger {
         self.anchors.retain(|a| a.1 < height);
         self.anchor_txs.retain(|a| a.2 < height);
         self.incidents.retain(|i| i.height < height);
+        self.bill_outputs.retain(|x| x.2 < height);
         self.tiers.retain(|t| t.height < height);
         self.watch.clear();
         for (i, p) in self.postings.iter_mut().enumerate() {

@@ -1459,3 +1459,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// One outstanding signing round per transaction. Poll from the archive loop, never collect or sleep.
+// A fresh replay supplies the requested digest each pass. Changed outputs abandon the old session.
+#[derive(Default)]
+pub struct BillRounds {
+    pending: BTreeMap<[u8; 32], BillRound>,
+}
+struct BillRound {
+    session: u32,
+    start: Instant,
+    package: Option<(frost::SigningPackage, Vec<u16>)>,
+}
+impl BillRounds {
+    pub fn poll(&mut self, n: &mut Node, view: &PoolView, case: &str,
+        tx: &str, digest: &[u8;32], preferred: bool) -> Option<[u8;64]> {
+        self.pending.retain(|_, r| r.start.elapsed() < Duration::from_secs(crate::reply(120)));
+        let threshold = if preferred { view.preferred_threshold()? } else { view.t };
+        let Some(round) = self.pending.get_mut(digest) else {
+            let session = rand::random::<u32>() | 0x80000000;
+            n.send_case(case, &view.identities(), Msg::CosignRequest {
+                case_id: case.into(), session, tx: tx.into(), input: 0,
+                door: if preferred { "preferred".into() } else { String::new() },
+            }, false);
+            self.pending.insert(*digest, BillRound { session, start: Instant::now(), package: None });
+            return None;
+        };
+        let session = round.session;
+        let Some((package, chosen)) = &round.package else {
+            let mut commits = BTreeMap::new();
+            for e in &n.history {
+                let Msg::PoolCommit { case_id, session: s, member, commitment } = &e.msg else { continue };
+                if case_id != case || *s != session || view.member_of(&e.sender) != Some(*member) { continue; }
+                if let Some(c) = hex::decode(commitment).ok().and_then(|b| frost::round1::SigningCommitments::deserialize(&b).ok()) {
+                    commits.insert(*member, c);
+                    if commits.len() == threshold { break; }
+                }
+            }
+            if commits.len() < threshold { return None; }
+            let chosen = commits.keys().copied().collect();
+            let cm = commits.into_iter().map(|(m, c)| (conv::id(m), c)).collect();
+            let pkg = frost::SigningPackage::new(cm, digest);
+            n.send_case(case, &view.identities(), Msg::PoolPackage {
+                case_id: case.into(), session, package: hex::encode(pkg.serialize().ok()?),
+            }, false);
+            round.package = Some((pkg, chosen));
+            round.start = Instant::now();
+            return None;
+        };
+        let mut shares = BTreeMap::new();
+        for e in &n.history {
+            let Msg::PoolSigShare { case_id, session: s, member, share } = &e.msg else { continue };
+            if case_id != case || *s != session || !chosen.contains(member) || view.member_of(&e.sender) != Some(*member) { continue; }
+            if let Some(sig) = hex::decode(share).ok().and_then(|b| frost::round2::SignatureShare::deserialize(&b).ok()) {
+                shares.insert(conv::id(*member), sig);
+            }
+        }
+        if shares.len() != threshold { return None; }
+        let key = if preferred { view.preferred.as_ref()? } else { &view.cosign };
+        let sig = frost::aggregate(package, &shares, &key.public).ok()?;
+        self.pending.remove(digest);
+        sig.serialize().ok()?.as_slice().try_into().ok()
+    }
+}

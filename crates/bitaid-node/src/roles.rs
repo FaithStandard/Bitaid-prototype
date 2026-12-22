@@ -3525,7 +3525,7 @@ fn pool_member(mut n: Node) -> i32 {
                     let key = (case_id.clone(), *session);
                     let d = if let Some((d, _)) = approved
                         .get(&(case_id.clone(), t.compute_txid(), *input, 0))
-                        .filter(|x| n.tip() <= x.1 + REUSE_BLOCKS)
+                        .filter(|x| n.tip() == x.1)
                     {
                         *d
                     } else {
@@ -3913,7 +3913,7 @@ fn pool_member(mut n: Node) -> i32 {
                                 Some(x) => {
                                     let known = x.1.iter().any(|y| y.0 == id)
                                         || x.2.iter().any(|y| y.3.compute_txid() == id);
-                                    x.0.elapsed() > secs(20) || (!known && x.0.elapsed() > secs(3))
+                                    x.1.iter().any(|y| y.0 == id) || x.0.elapsed() > secs(20) || (!known && x.0.elapsed() > secs(3))
                                 }
                             };
                             if stale {
@@ -5088,6 +5088,7 @@ fn archivist(mut n: Node) -> i32 {
     let mut looked: HashMap<String, Instant> = HashMap::new();
     let mut first_seen: HashMap<String, Instant> = HashMap::new();
     let mut relays: HashMap<(String, u32), Relay> = HashMap::new();
+    let mut bill_rounds = pool::BillRounds::default();
     let mut protected_st = ProtectedChildState::default();
     let mut idle_ran = Instant::now();
     // announced again every hour, as the pool's setup is: relays forget, and a node joining later
@@ -5146,7 +5147,8 @@ fn archivist(mut n: Node) -> i32 {
                     if let (Some(a), Some(r)) = (alerts.get(&c).cloned(), rosters.get(&c).cloned())
                     {
                         let t = Instant::now();
-                        if convene_review(&mut n, v, &a, &r, &mut first_seen, &mut relays) {
+                        let bills_done = bill_step(&mut n, v, &a, &r, &mut bill_rounds, &mut first_seen);
+                        if convene_review(&mut n, v, &a, &r, &mut first_seen, &mut relays) && bills_done {
                             settled.insert(c.clone());
                         }
                         if t.elapsed() > secs(5) {
@@ -9011,7 +9013,7 @@ fn pay_once(n: &mut Node, book_name: &str, tag: &str, bind: serde_json::Value, t
             Some(false) => {}
         }
     }
-    let (hex, txid) = n.rpc.prepare_payment(to)?;
+    let (hex, txid) = n.rpc.prepare_bill_payment(to, (book_name == "noshow_payments").then_some(tag))?;
     book.insert(tag.to_string(), serde_json::json!({ "bind": bind, "txid": txid.to_string(), "hex": hex }));
     if !save_payments_book(book_name, &me, &book) {
         return Err("could not record the payment intent".into());
@@ -9187,9 +9189,10 @@ fn review_stage(
         },
         false,
     );
-    let Some(mut excluded) = arb::Replay::build_core(&n.history, a, r, &n.rpc).map(|rp| rp.review_excluded()) else {
+    let Some(replay) = arb::Replay::build_core(&n.history, a, r, &n.rpc) else {
         return StageRun::Waiting("the case record does not replay yet".into());
     };
+    let mut excluded = replay.review_excluded();
     // the case's own parties never sit on its review; the rest is the one rule replay applies
     excluded.insert(a.caller.clone());
     excluded.extend(r.seats.iter().cloned());
@@ -9204,7 +9207,7 @@ fn review_stage(
             ));
         }
     }
-    let mut eligible: Vec<String> = arb::review_eligible_at(&n.history, &n.rpc, &oxo, draw_h, &excluded).into_keys().collect();
+    let mut eligible: Vec<String> = replay.eligible_reviewers(&n.history, &n.rpc, draw_h, &excluded).into_keys().collect();
     eligible.sort();
     if !resuming && eligible.len() < size {
         return StageRun::Waiting(format!("{} eligible arbitrators in the pool, {size} needed", eligible.len()));
@@ -9834,6 +9837,10 @@ fn collect_review_seizure(
     // 2. the entry bonds of the same arbitrators: seized into the holding output, then moved into
     //    this case's seizure output (§10.8, B.1), one step per pass
     for (w, b, pre, mut tx, d, mv, d2, paid, holders) in rp.entry_seizures(a, r) {
+        if rp.bill_holds(&b.op, n.rpc.height()) {
+            if !on_chain(n, &mv.compute_txid()) { return false; }
+            continue;
+        }
         let id = mv.compute_txid();
         let bo = rp.bond_oracle(&b.op);
         let pref = rp.entry_preferred(a, &w, &b.op, &bo);
@@ -10462,10 +10469,11 @@ fn arbitrator(mut n: Node) -> i32 {
             for cid in cases {
                 let (Some(a), Some(r)) = (alerts.get(&cid), rosters.get(&cid)) else { continue };
                 let Some(rp) = arb::Replay::build_core(&n.history, a, r, &n.rpc) else { continue };
-                for b in rp.noshow_bills.iter().filter(|b| b.debtor == me1 && !b.paid) {
-                    let tag = format!("bitaid-noshow:{cid}:{}:{}", b.tier, b.payee);
+                let bill_tip = n.rpc.height();
+                for b in rp.noshow_bills.iter().filter(|b| b.debtor == me1 && !b.paid && bill_tip <= b.due) {
+                    let tag = b.tag(&cid);
                     let Some(payout) = registry_payout(&n.history, &b.payee) else { continue };
-                    let txid = match pay_once(&mut n, "noshow_payments", &tag, serde_json::json!([b.payee, b.amount]), &[(payout, b.amount)]) {
+                    let txid = match pay_once(&mut n, "noshow_payments", &tag, serde_json::json!([b.payee, b.remaining]), &[(payout, b.remaining)]) {
                         Ok((t, fresh_send)) => {
                             if !fresh_send {
                                 n.rpc.mine(1).ok();
@@ -16823,4 +16831,48 @@ mod review_payout_tests {
         assert!(no_collectible_amount([0, 0].into_iter()));
         assert!(!no_collectible_amount([0, 1].into_iter()));
     }
+}
+
+// Poll even after a cleared review. The only durable completion marker is the confirmed spend
+// of the particular holding, so restarts and competing relayers target the same outpoint.
+fn bill_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered,
+    rounds: &mut pool::BillRounds, seen: &mut HashMap<String, Instant>) -> bool {
+    let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { return false };
+    let c = &a.case_hex;
+    let mut waiting = rp.bills_pending();
+    for (who, b, pre, mut parent, d, mut mv, d2, _, holders) in rp.entry_seizures(a, r) {
+        if !rp.bill_holds(&b.op, n.rpc.height()) { continue; }
+        let id = mv.compute_txid();
+        if n.rpc.confirmations(&id) > 0 { continue; }
+        waiting = true;
+        if n.rpc.knows(&id) { continue; }
+        let bo = rp.bond_oracle(&b.op);
+        let pref = rp.entry_preferred(a, &who, &b.op, &bo);
+        if n.rpc.confirmations(&parent.compute_txid()) == 0 {
+            if n.rpc.knows(&parent.compute_txid()) { continue; }
+            let Some(sig) = rounds.poll(n, view, c, &serialize_hex(&parent), &d, false) else { continue };
+            if b.witness_from_pre(&bo, &mut parent, &pre, &sig) {
+                if let Err(e) = n.rpc.package(&parent) { n.log(&format!("entry hold: {e}")); }
+            }
+            continue;
+        }
+        let raw = serialize_hex(&mv);
+        if let Some(p) = pref.as_ref() {
+            let start = seen.entry(format!("bill-pref:{id}")).or_insert_with(Instant::now);
+            if start.elapsed() < secs(crate::reply(120)) {
+                let Some(pd) = arb::holding_preferred_digest(&bo, p, &holders, &b.cold, &mv, b.value) else { continue };
+                let Some(sig) = rounds.poll(n, view, c, &raw, &pd, true) else { continue };
+                if arb::holding_preferred_witness(&bo, p, &holders, &b.cold, &mut mv, &sig).is_some() {
+                    if let Err(e) = n.rpc.package(&mv) { n.log(&format!("replacement payout: {e}")); }
+                }
+                continue;
+            }
+        }
+        let Some(arch) = seizure_signatures(n, c, &mv, &[d2], &holders, seen).and_then(|mut s| s.pop()) else { continue };
+        let Some(sig) = rounds.poll(n, view, c, &raw, &d2, false) else { continue };
+        if arb::holding_witness(&bo, pref.as_ref(), &holders, &b.cold, &mut mv, &sig, &arch).is_some() {
+            if let Err(e) = n.rpc.package(&mv) { n.log(&format!("replacement payout: {e}")); }
+        }
+    }
+    !waiting
 }
