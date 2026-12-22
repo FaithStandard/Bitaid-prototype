@@ -186,18 +186,33 @@ impl Replay {
     // One holding spend for all claims against the same entry. Never advance the deadline of
     // a second bill merely because an earlier bill or a misconduct claim has matured.
     pub(super) fn bill_move(&self, op: OutPoint) -> Option<Vec<(u64, ScriptBuf)>> {
+        self.book.payments(op, self.bill_height)
+    }
+
+    pub fn pending_claims(&self, a: &Alerted, r: &Rostered) -> bool {
+        self.misconduct_claims(a, r).iter().any(|(w, _)| {
+            self.entries.get(w).is_some_and(|(b,_,_)| self.bill_move(b.op).is_none())
+        })
+    }
+}
+
+impl Book {
+    fn payments(&self, op: OutPoint, height: u32) -> Option<Vec<(u64, ScriptBuf)>> {
         let mut payments = std::collections::BTreeMap::<ScriptBuf, u64>::new();
-        for s in self.book.slots.iter().filter(|s| s.op == op && s.start <= self.bill_height) {
-            let owing = s.outstanding(self.bill_height);
+        for s in self.slots.iter().filter(|s| s.op == op && s.start <= height) {
+            let owing = s.outstanding(height);
             if owing == 0 { continue; }
             let b = s.bill.as_ref()?;
-            if self.bill_height <= b.due { return None; }
+            if height <= b.due { return None; }
             let sum = payments.entry(b.payout.clone()).or_default();
             *sum = sum.checked_add(owing)?;
         }
         Some(payments.into_iter().map(|(k,v)| (v,k)).collect())
     }
 
+}
+
+impl Replay {
     pub(super) fn debtor_names(&self) -> Vec<String> {
         self.noshow_bills.iter().filter(|b| !b.paid && self.bill_height > b.due)
             .map(|b| b.debtor.clone()).collect()
@@ -230,6 +245,33 @@ pub(super) fn move_from_holding(tree: &ScriptTree, seized: &Transaction, value: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deadline_late_credit_and_takeover() {
+        let op = OutPoint::null();
+        let payout = ScriptBuf::from_bytes(vec![81]);
+        let bill = NoShowBill { debtor:"d".into(), payee:"p".into(), tier:101,
+            amount:9000, remaining:9000, due:244, paid:false, payout:payout.clone() };
+        let mut book = Book::default();
+        book.slots.push(Slot { case:"c".into(), who:"d".into(), op, start:10, tier:100,
+            face:9000, release:None, bill:Some(bill), credits:vec![] });
+        assert!(book.payments(op,244).is_none());
+        let plan = book.payments(op,245).unwrap();
+        assert_eq!(plan,vec![(9000,payout.clone())]);
+        let unsigned = |p: Vec<(u64, ScriptBuf)>| {
+            let (outputs, _) = split(100000,0,&ScriptBuf::new(),ScriptBuf::new(),p).unwrap();
+            txbuild::payout(op,&outputs)
+        };
+        let tx = unsigned(plan);
+        assert_eq!(tx.compute_txid(), unsigned(book.clone().payments(op,245).unwrap()).compute_txid());
+        book.slots[0].credits.push((246,2000));
+        let revised = book.payments(op,246).unwrap();
+        assert_eq!(revised,vec![(7000,payout)]);
+        let tx2 = unsigned(revised);
+        assert_eq!(tx.input[0].previous_output, tx2.input[0].previous_output);
+        assert_ne!(tx.compute_txid(),tx2.compute_txid());
+        book.slots[0].credits.push((247,7000));
+        assert!(book.payments(op,247).unwrap().is_empty());
+    }
     #[test]
     fn simultaneous_seats_and_release() {
         let op = OutPoint::null();

@@ -1907,6 +1907,8 @@ fn pool_member(mut n: Node) -> i32 {
     let mut taken: HashMap<u32, String> = HashMap::new();
     let mut digests: HashMap<(String, u32), [u8; 32]> = HashMap::new();
     let mut session_commits: HashMap<(String, u32), String> = HashMap::new();
+    let mut entry_sessions = std::collections::HashSet::new();
+    let mut review_transactions = std::collections::HashSet::new();
     // sessions this member committed to with its preferred share (B.1 two doors)
     let mut preferred_sessions: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
     let mut sessions: HashMap<(String, u32), frost_secp256k1_tr::round1::SigningNonces> =
@@ -3525,7 +3527,7 @@ fn pool_member(mut n: Node) -> i32 {
                     let key = (case_id.clone(), *session);
                     let d = if let Some((d, _)) = approved
                         .get(&(case_id.clone(), t.compute_txid(), *input, 0))
-                        .filter(|x| n.tip() == x.1)
+                        .filter(|x| n.tip() == x.1 && !review_transactions.contains(&t.compute_txid()))
                     {
                         *d
                     } else {
@@ -3944,6 +3946,8 @@ fn pool_member(mut n: Node) -> i32 {
                                 .find(|x| x.0 == id && x.1 == *input as usize)
                                 .cloned()
                             {
+                                review_transactions.insert(id);
+                                entry_sessions.insert((case_id.clone(), *session));
                                 n.log(&format!("co-signing {what} for {}", crate::pre(&case_id, 8)));
                                 d
                             } else {
@@ -4051,6 +4055,13 @@ fn pool_member(mut n: Node) -> i32 {
                 if pref_session && flag("--withhold-preferred") && n.rpc.is_regtest() {
                     n.log(&format!("withholding my preferred share on session {session} after committing (test)"));
                     continue;
+                }
+                if entry_sessions.remove(&(case_id.clone(), *session)) {
+                    // A late credit between the request and round two changes the holding spend.
+                    let (Some(a), Some(r)) = (alerts.get(case_id), rosters.get(case_id)) else { continue };
+                    let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { continue };
+                    let due = if pref_session { rp.preferred_review_due(a,r) } else { rp.review_due(a,r) };
+                    if !due.iter().any(|x| x.2 == *d) { continue; }
                 }
                 match m.sign_door(pref_session, package, &nonces, d) {
                     Ok(share) => {
@@ -7213,7 +7224,7 @@ thread_local! {
 fn release_stood_down(n: &mut Node, a: &Alerted, view: &PoolView) {
     let Some(e) = STOOD_DOWN.with(|x| x.borrow_mut().take()) else { return };
     let c = a.case_hex.clone();
-    let oxo = wire::xonly(&view.key_hex()).unwrap();
+    if view.key_hex() != a.oracle_key { return StageRun::Waiting("wrong review pool".into()); }
     let mut done = None;
     for _ in 0..120 {
         n.rpc.sync();
@@ -9372,10 +9383,16 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
                 continue;
             }
             let bh = n.rpc.block_hash(h).unwrap_or_default();
-            let from: Vec<String> = match fee {
-                None => rl.eligible.iter().filter(|o| !rl.seats.contains(o) && !rl.gone.contains(o)).cloned().collect(),
-                Some(_) => rl.offers.get(&m).cloned().unwrap_or_default().into_iter().filter(|w| !rl.seats.contains(w) && !rl.gone.contains(w)).collect(),
+            let Some(replay) = arb::Replay::build_core(&n.history, a, r, &n.rpc) else {
+                rl.pending.push((m, h, fee));
+                continue;
             };
+            let allowed = replay.eligible_reviewers(&n.history, &n.rpc, h, &Default::default());
+            let mut from = match fee {
+                None => rl.eligible.clone(),
+                Some(_) => rl.offers.get(&m).cloned().unwrap_or_default(),
+            };
+            from.retain(|w| allowed.contains_key(w) && !rl.seats.contains(w) && !rl.gone.contains(w));
             let Some(new) = arb::draw(&bh, &c, k, &from, 1).pop() else {
                 if fee.is_none() {
                     n.check(&format!("review {lbl}: someone left to draw in place of a silent reviewer"), false, "none");
@@ -9781,6 +9798,7 @@ fn collect_review_seizure(
     let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else {
         return false;
     };
+    if rp.pending_claims(a,r) { return false; }
     let c = a.case_hex.clone();
     let oxo = wire::xonly(&view.key_hex()).unwrap();
     let pens = rp.review_penalties();
@@ -16839,11 +16857,15 @@ fn bill_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered,
     rounds: &mut pool::BillRounds, seen: &mut HashMap<String, Instant>) -> bool {
     let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { return false };
     let c = &a.case_hex;
-    let mut waiting = rp.bills_pending();
+    let mut waiting = rp.bills_pending() || rp.pending_claims(a,r);
+    let mut settled = std::collections::HashSet::new();
     for (who, b, pre, mut parent, d, mut mv, d2, _, holders) in rp.entry_seizures(a, r) {
         if !rp.bill_holds(&b.op, n.rpc.height()) { continue; }
         let id = mv.compute_txid();
-        if n.rpc.confirmations(&id) > 0 { continue; }
+        if n.rpc.confirmations(&id) > 0 {
+            settled.insert(who);
+            continue;
+        }
         waiting = true;
         if n.rpc.knows(&id) { continue; }
         let bo = rp.bond_oracle(&b.op);
@@ -16874,5 +16896,6 @@ fn bill_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered,
             if let Err(e) = n.rpc.package(&mv) { n.log(&format!("replacement payout: {e}")); }
         }
     }
-    !waiting
+    !waiting || (!settled.is_empty() && rp.noshow_bills.iter()
+        .all(|bill| bill.paid || settled.contains(&bill.debtor)))
 }

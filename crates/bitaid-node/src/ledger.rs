@@ -451,6 +451,22 @@ mod tests {
     }
 
     #[test]
+    fn bill_receipts_follow_the_chain() {
+        let mut l = Ledger::default();
+        let tag = noshow_record("case:101:debtor:payee");
+        assert_ne!(tag, noshow_record("case:102:debtor:payee"));
+        let payment = tx(1,&[],&[(0.00009,"5120aa")],Some(&tag));
+        l.absorb(100,"h100",&[payment.clone()]);
+        l.absorb(100,"h100",&[payment.clone()]);
+        assert_eq!(l.bill_outputs.len(),1);
+        assert_eq!(l.bill_outputs[0].0,tag);
+        assert_eq!(l.bill_outputs[0].3[0].0,9000);
+        l.truncate(100);
+        assert!(l.bill_outputs.is_empty());
+        l.absorb(101,"h101",&[payment]);
+        assert_eq!(l.bill_outputs[0].2,101);
+    }
+    #[test]
     fn postings_and_registrations_are_read_spent_and_cut_back() {
         let mut l = Ledger::default();
         let post = post_record(&[7; 32], 1, 20_000, &key(1), 900);

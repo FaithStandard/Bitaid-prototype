@@ -1667,6 +1667,7 @@ pub struct Replay {
     /// The case's caller and responders: never on its review.
     pub case_parties: std::collections::HashSet<String>,
     /// The verdict review's no-show bills (§10.3), with whether each is paid by its due block.
+    other_claims: std::collections::HashSet<String>,
     book: noshow::Book,
     bill_height: u32,
     pub noshow_bills: Vec<NoShowBill>,
@@ -1698,7 +1699,31 @@ impl Replay {
     /// forfeitures verified against the steps that momentum calls for.
     pub fn build(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) -> Option<Replay> {
         let rc = crate::relock::RelockChain::from_history(hist, rpc, &a.oracle_key);
-        let mut rp = Replay::build_core_with_relock(hist, a, r, rpc, Some(&rc))?;
+        let rp = Replay::build_core_with_relock(hist, a, r, rpc, Some(&rc))?;
+        let mut rp = Self::with_entries(hist, a, rpc, &rc, rp)?;
+        // A bill in A and misconduct in B must draw from a single holding spend in B.
+        if !rp.debtor_names().is_empty() {
+            for e in hist {
+                let Msg::Alert { case_id, .. } = &e.msg else { continue };
+                if *case_id == rp.case { continue; }
+                let Some(other) = crate::relock::decode_alert(e, rpc) else { continue };
+                if other.oracle_key != a.oracle_key { continue; }
+                let Some(roster) = pinned_roster(hist, &other, rpc) else { continue };
+                let Some(core) = Self::core_with_book(hist, &other, &roster, rpc, Some(&rc), rp.book.clone()) else { continue };
+                if core.overturned_voters().is_empty() { continue; }
+                let full = Self::with_entries(hist, &other, rpc, &rc, core)?;
+                for (w, claim) in full.misconduct_claims(&other, &roster) {
+                    if claim != Some(0) && full.entries.contains_key(&w) {
+                        rp.other_claims.insert(w);
+                    }
+                }
+            }
+        }
+        Some(rp)
+    }
+
+    fn with_entries(hist: &[Envelope], a: &Alerted, rpc: &Rpc,
+        rc: &crate::relock::RelockChain, mut rp: Replay) -> Option<Replay> {
         let oracle = rp.oracle;
         // entry bonds and their seizures, pre-signed at joining under the registry case (B.1)
         let reg = registry_case();
@@ -1897,6 +1922,7 @@ impl Replay {
             review_short: false,
             case_parties: Default::default(),
             book,
+            other_claims: Default::default(),
             bill_height: rpc.height(),
             noshow_bills: vec![],
             loser_pays: HashMap::new(),
@@ -2101,6 +2127,7 @@ impl Replay {
                 rp.seizure_spk().as_ref(),
                 a.template.pots.iter().sum(),
                 &rp.nonstakers(),
+                None,
             );
             rp.tiers.insert(k, t);
         }
@@ -2217,6 +2244,7 @@ impl Replay {
                 None,
                 0,
                 &[],
+                Some(rp),
             );
             t.review = true;
             // each panel independent: drawn only from arbitrators who sat on neither the case nor an
@@ -3319,28 +3347,9 @@ impl Replay {
         let Some(spk) = self.seizure_spk() else {
             return vec![];
         };
-        let voters = self.overturned_voters();
-        let n = voters.len().max(1) as u64;
-        let due = self.due_before_excess(a, r);
-        let mut who: Vec<(String, Option<u64>)> = vec![];
-        for (k, w) in &voters {
-            if self.prior_overturns.get(w).copied().unwrap_or(0) >= 1 && self.review_strong() {
-                // a second confirmed overturn, this one at 80% at every stage: the whole entry bond,
-                // and the arbitrator is out (§12)
-                who.push((w.clone(), None));
-            } else if self.released.iter().any(|x| x.0 == *k && x.1 == *w) {
-                // a first offense found after the unit was released: the entry bond pays what the
-                // unit would have paid before the excess, its share of it, and keeps the rest
-                let unit = self.tiers[k]
-                    .forfeits
-                    .get(w)
-                    .map(|x| x.0.value)
-                    .unwrap_or(0);
-                who.push((w.clone(), Some(due.div_ceil(n).min(unit))));
-            }
-        }
+        let mut who = self.misconduct_claims(a, r);
         for debtor in self.debtor_names() {
-            if !who.iter().any(|x| x.0 == debtor) { who.push((debtor, Some(0))); }
+            if !self.other_claims.contains(&debtor) && !who.iter().any(|x| x.0 == debtor) { who.push((debtor, Some(0))); }
         }
         who.sort();
         who.dedup_by(|x, y| x.0 == y.0);
@@ -3365,6 +3374,30 @@ impl Replay {
                 Some((w, b, pre, tx, d, mv, d2, paid, holders))
             })
             .collect()
+    }
+
+    pub(super) fn misconduct_claims(&self, a: &Alerted, r: &Rostered) -> Vec<(String, Option<u64>)> {
+        let voters = self.overturned_voters();
+        let n = voters.len().max(1) as u64;
+        let due = self.due_before_excess(a, r);
+        let mut who: Vec<(String, Option<u64>)> = vec![];
+        for (k, w) in &voters {
+            if self.prior_overturns.get(w).copied().unwrap_or(0) >= 1 && self.review_strong() {
+                // a second confirmed overturn, this one at 80% at every stage: the whole entry bond,
+                // and the arbitrator is out (§12)
+                who.push((w.clone(), None));
+            } else if self.released.iter().any(|x| x.0 == *k && x.1 == *w) {
+                // a first offense found after the unit was released: the entry bond pays what the
+                // unit would have paid before the excess, its share of it, and keeps the rest
+                let unit = self.tiers[k]
+                    .forfeits
+                    .get(w)
+                    .map(|x| x.0.value)
+                    .unwrap_or(0);
+                who.push((w.clone(), Some(due.div_ceil(n).min(unit))));
+            }
+        }
+        who
     }
 
     /// What a confirmed review's distribution owes before its excess (§12 items 1–5).
@@ -3600,6 +3633,7 @@ impl Replay {
         a: &Alerted,
         r: &Rostered,
     ) -> Vec<(bitcoin::Txid, usize, [u8; 32], String)> {
+        if self.pending_claims(a, r) { return vec![]; }
         let pens = self.review_inputs(a, r);
         let mut out: Vec<(bitcoin::Txid, usize, [u8; 32], String)> = self
             .review_penalties()
@@ -3849,6 +3883,7 @@ fn read_tier(
     // arbitrators no draw of this tier may include: those who were seated on a lower tier of the case
     // and put up no stake
     excluded: &[String],
+    review: Option<&Replay>,
 ) -> Tier {
     let mut t = Tier {
         escalator: escalator.to_string(),
@@ -4109,10 +4144,12 @@ fn read_tier(
             let Some(pos) = t.seats.iter().position(|x| x == replaced) else {
                 continue;
             };
+            let allowed = review.map(|rp| rp.eligible_reviewers(hist, rpc, *height, &Default::default()));
+            let eligible_now = |w: &String| allowed.as_ref().is_none_or(|m| m.contains_key(w) && t.listed.contains(w));
             let left: Vec<String> = if from.is_empty() {
                 t.listed
                     .iter()
-                    .filter(|o| !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o))
+                    .filter(|o| eligible_now(o) && !t.seats.contains(o) && !t.forfeited.contains(o) && !t.unstaked.contains(o))
                     .cloned()
                     .collect()
             } else {
@@ -4123,7 +4160,7 @@ fn read_tier(
                         && matches!(&x.msg, Msg::ReviewAnswer { tier, accept: false, .. } if *tier == k)
                 });
                 let offered = from.iter().all(|w| {
-                    !t.seats.contains(w) && !t.forfeited.contains(w) && mine.iter().any(|x| {
+                    eligible_now(w) && !t.seats.contains(w) && !t.forfeited.contains(w) && mine.iter().any(|x| {
                         &x.sender == w
                             && matches!(&x.msg, Msg::ReviewAnswer { tier, accept: true, seat, .. }
                                     if *tier == k && seat == replaced)
@@ -5362,6 +5399,7 @@ pub fn chain_registered(rpc: &Rpc, oracle: &XOnlyPublicKey, b: &Bond, height: u3
     rpc.ledger(|l| {
         l.registrations.iter().any(|r| {
             r.at.op == b.op
+                && r.at.value == b.value
                 && r.scoped == b.scoped
                 && r.cold == b.cold
                 && r.fallback == b.fallback
