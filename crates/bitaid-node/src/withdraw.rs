@@ -687,7 +687,7 @@ pub fn withdrawal_eligible_at(
                     ));
                 }
                 let review_st = rp.review_state(&a, rpc);
-                let review_active = matches!(review_st, arb::ReviewState::Pending(_));
+                let review_active = rp.review_holds(&a, rpc);
                 let review_unsettled =
                     review_active || (rp.final_ruling().is_some() && rp.review_draw(&a, rpc).is_none());
                 if review_unsettled {
