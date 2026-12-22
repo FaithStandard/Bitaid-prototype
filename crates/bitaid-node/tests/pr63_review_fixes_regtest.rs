@@ -1221,11 +1221,12 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     //   fv_orig (both Documentation -> no Intervener): r0 gets 50% Bounty = 50,000, Reward = 0 -> 50,000.
     //   pay_over (r0 Intervention 70%): r0 gets 70% * 400,000 + 70% * 100,000 = 350,000 -> diff = 300,000.
     assert_eq!(paid_to(&rdist, &r0), 300_000, "r0 gets exact restitution difference from pay-only overturn");
+    assert_eq!(paid_to(&rdist, &r1), 100_000, "r1 too: 50,000 before, 30% of both pots after");
     assert_eq!((120..125).map(|i| paid_to(&rdist, &kp(i))).sum::<u64>(), 450_000, "every served seat earns three fees");
     assert_eq!(paid_to(&rdist, &arb1), 0, "the overturned arbitrator gets nothing");
     assert_eq!(
         paid_to(&rdist, &flagger),
-        unit_val + 480_000 - 450_000 - 300_000 - bitaid_node::sats(arb::RETENTION_SATS),
+        unit_val + 480_000 - 450_000 - 400_000 - bitaid_node::sats(arb::RETENTION_SATS),
         "its unused budget and the rest of the seizure"
     );
 
