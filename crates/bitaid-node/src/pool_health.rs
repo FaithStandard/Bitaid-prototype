@@ -775,38 +775,40 @@ pub fn load_report_from_watch_file(
     build_report(&spends, backup_doors, tip, eb, win)
 }
 
+/// What a node knows of the doors from its pool alone. A committed preferred key says nothing about
+/// whether enough members would sign now, so its readiness stays unknown.
+fn doors_from_pool(has_preferred_key: bool, tip: Option<u32>) -> BackupDoorStatus {
+    assess_backup_doors(&BackupDoorInput {
+        has_preferred_key: Some(has_preferred_key),
+        two_door_output_confirmed: (!has_preferred_key).then_some(false),
+        current_height: tip,
+        ..BackupDoorInput::default()
+    })
+}
+
 /// Emits `Event::PoolHealth` for a running caller or responder node once the pool is discovered.
+/// It replays every past case, so it runs beside the node: an alert never waits for it.
 pub fn emit_for_node(n: &Node, view: &PoolView) {
     let has_pref = view.preferred.is_some();
-    let tip = safe_tip_height(&n.rpc);
-    let bd = assess_backup_doors(&BackupDoorInput {
-        has_preferred_key: Some(has_pref),
-        preferred_quorum_ready: Some(has_pref),
-        two_door_output_confirmed: if has_pref { None } else { Some(false) },
-        committee_keys: None,
-        committee_threshold: None,
-        archivist_statuses: None,
-        current_height: tip,
-        recovery_fallback_height: None,
+    let (rpc, history, name) = (n.rpc.clone(), n.history.clone(), n.name.clone());
+    std::thread::spawn(move || {
+        let tip = safe_tip_height(&rpc);
+        let spends = if tip.is_some() {
+            observe_history_entry_holdings(&history, &rpc, 0, DEFAULT_EPOCH_BLOCKS)
+        } else {
+            Vec::new()
+        };
+        let report = build_report(
+            &spends,
+            doors_from_pool(has_pref, tip),
+            tip,
+            DEFAULT_EPOCH_BLOCKS,
+            DEFAULT_ROLLING_WINDOW_EPOCHS,
+        );
+        if let Ok(report_json) = serde_json::to_string(&report) {
+            crate::events::emit(crate::events::Event::PoolHealth { node: name, report_json });
+        }
     });
-    let spends = if tip.is_some() {
-        observe_history_entry_holdings(&n.history, &n.rpc, 0, DEFAULT_EPOCH_BLOCKS)
-    } else {
-        Vec::new()
-    };
-    let report = build_report(
-        &spends,
-        bd,
-        tip,
-        DEFAULT_EPOCH_BLOCKS,
-        DEFAULT_ROLLING_WINDOW_EPOCHS,
-    );
-    if let Ok(report_json) = serde_json::to_string(&report) {
-        crate::events::emit(crate::events::Event::PoolHealth {
-            node: n.name.clone(),
-            report_json,
-        });
-    }
 }
 
 /// Fast TCP reachability check so read-only pool-health calls do not block on `Rpc::post`'s
@@ -890,6 +892,13 @@ mod tests {
     use super::*;
     use bitaid_core::stall::Door;
     use bitcoin::Txid;
+
+    #[test]
+    fn a_committed_preferred_key_alone_is_not_an_available_door() {
+        assert_eq!(doors_from_pool(true, Some(100)).preferred, DoorAvailability::Unknown);
+        let none = doors_from_pool(false, Some(100));
+        assert_eq!((none.preferred, none.fallback), (DoorAvailability::Unavailable, DoorAvailability::Unavailable));
+    }
 
     fn arch(k: &str, active: bool, last_available: Option<u32>) -> ArchivistStatus {
         ArchivistStatus {
