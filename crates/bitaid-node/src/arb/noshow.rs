@@ -189,6 +189,22 @@ impl Replay {
         self.book.payments(op, self.bill_height)
     }
 
+    // Never authorize a second payment alongside a known wallet transfer. A message
+    // alone is insufficient. Verify both the reference and the actual destination.
+    pub(super) fn defer_in_flight(&mut self, hist: &[Envelope], rpc: &Rpc) {
+        for s in &mut self.book.slots {
+            let Some(bill) = s.bill.as_ref() else { continue };
+            if bill.paid || self.bill_height <= bill.due { continue; }
+            let record = crate::ledger::noshow_record(&bill.tag(&s.case));
+            if hist.iter().any(|e| e.sender == bill.debtor && matches!(&e.msg,
+                Msg::FeePaid { case_id, tier, txid } if *case_id == s.case && *tier == bill.tier
+                    && rpc.bill_in_flight(txid, &record, &bill.payout, bill.remaining))) {
+                // Keep the reservation but decline to move the holding this pass.
+                s.bill = None;
+            }
+        }
+    }
+
     pub fn pending_claims(&self, a: &Alerted, r: &Rostered) -> bool {
         self.misconduct_claims(a, r).iter().any(|(w, _)| {
             self.entries.get(w).is_some_and(|(b,_,_)| self.bill_move(b.op).is_none())

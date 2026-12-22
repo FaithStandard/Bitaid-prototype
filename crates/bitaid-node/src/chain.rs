@@ -966,6 +966,17 @@ impl Rpc {
     }
 
     /// Whether transaction `txid` is confirmed and carries `data` in an OP_RETURN output.
+    /// Local relay precaution only. Unconfirmed payments cannot change historical eligibility.
+    pub fn bill_in_flight(&self, txid: &str, record: &[u8], payout: &ScriptBuf, remaining: u64) -> bool {
+        let Some(v) = self.raw_tx(txid) else { return false };
+        if v["confirmations"].as_u64().unwrap_or(0) > 0 { return false; }
+        let Some(tx) = v["hex"].as_str().and_then(|s| hex::decode(s).ok())
+            .and_then(|b| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&b).ok()) else { return false };
+        crate::ledger::record_of(&tx).as_deref() == Some(record)
+            && tx.output.iter().filter(|o| o.script_pubkey == *payout)
+                .map(|o| o.value.to_sat()).sum::<u64>() >= remaining
+    }
+
     pub fn has_op_return(&self, txid: &str, data: &[u8]) -> bool {
         let want = format!("6a{:02x}{}", data.len(), hex::encode(data));
         self.tx_json(txid)

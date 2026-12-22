@@ -7224,7 +7224,7 @@ thread_local! {
 fn release_stood_down(n: &mut Node, a: &Alerted, view: &PoolView) {
     let Some(e) = STOOD_DOWN.with(|x| x.borrow_mut().take()) else { return };
     let c = a.case_hex.clone();
-    if view.key_hex() != a.oracle_key { return StageRun::Waiting("wrong review pool".into()); }
+    let oxo = wire::xonly(&view.key_hex()).unwrap();
     let mut done = None;
     for _ in 0..120 {
         n.rpc.sync();
@@ -9153,7 +9153,7 @@ fn review_stage(
     if size == 0 {
         return StageRun::Waiting("the network is too small for this stage (its schedule has no seats)".into());
     }
-    let oxo = wire::xonly(&view.key_hex()).unwrap();
+    if view.key_hex() != a.oracle_key { return StageRun::Waiting("wrong review pool".into()); }
     let t0 = Instant::now();
     // the draw block is fixed by the chain (Replay::stage_draw_height), not by this convener; the
     // list is the whole eligible pool
@@ -10490,7 +10490,7 @@ fn arbitrator(mut n: Node) -> i32 {
                 let bill_tip = n.rpc.height();
                 for b in rp.noshow_bills.iter().filter(|b| b.debtor == me1 && !b.paid && bill_tip <= b.due) {
                     let tag = b.tag(&cid);
-                    let Some(payout) = registry_payout(&n.history, &b.payee) else { continue };
+                    let payout = b.payout.clone();
                     let txid = match pay_once(&mut n, "noshow_payments", &tag, serde_json::json!([b.payee, b.remaining]), &[(payout, b.remaining)]) {
                         Ok((t, fresh_send)) => {
                             if !fresh_send {
@@ -16855,8 +16855,10 @@ mod review_payout_tests {
 // of the particular holding, so restarts and competing relayers target the same outpoint.
 fn bill_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered,
     rounds: &mut pool::BillRounds, seen: &mut HashMap<String, Instant>) -> bool {
-    let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { return false };
     let c = &a.case_hex;
+    if !n.history.iter().any(|e| matches!(&e.msg, Msg::Seated { case_id, tier, .. }
+        if case_id == c && arb::is_review(*tier))) { return true; }
+    let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { return false };
     let mut waiting = rp.bills_pending() || rp.pending_claims(a,r);
     let mut settled = std::collections::HashSet::new();
     for (who, b, pre, mut parent, d, mut mv, d2, _, holders) in rp.entry_seizures(a, r) {

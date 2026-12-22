@@ -1701,6 +1701,7 @@ impl Replay {
         let rc = crate::relock::RelockChain::from_history(hist, rpc, &a.oracle_key);
         let rp = Replay::build_core_with_relock(hist, a, r, rpc, Some(&rc))?;
         let mut rp = Self::with_entries(hist, a, rpc, &rc, rp)?;
+        rp.defer_in_flight(hist, rpc);
         // A bill in A and misconduct in B must draw from a single holding spend in B.
         if !rp.debtor_names().is_empty() {
             for e in hist {
@@ -3376,7 +3377,7 @@ impl Replay {
             .collect()
     }
 
-    pub(super) fn misconduct_claims(&self, a: &Alerted, r: &Rostered) -> Vec<(String, Option<u64>)> {
+    fn misconduct_claims(&self, a: &Alerted, r: &Rostered) -> Vec<(String, Option<u64>)> {
         let voters = self.overturned_voters();
         let n = voters.len().max(1) as u64;
         let due = self.due_before_excess(a, r);
