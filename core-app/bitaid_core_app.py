@@ -302,11 +302,11 @@ def empty_unknown_pool_health_report(epoch_blocks: int = 2016, window: int = 6) 
         "total_spends": 0,
         "backup_doors": {
             "preferred": "unknown",
-            "preferred_detail": "Preferred door evidence missing.",
+            "preferred_detail": "Nothing received from the pool yet.",
             "fallback": "unknown",
-            "fallback_detail": "Committee or chain evidence missing.",
+            "fallback_detail": "Nothing received about the backup committee yet.",
             "stall_exit_state": "unknown",
-            "stall_exit_label": "Unknown (evidence missing)",
+            "stall_exit_label": "Not known yet",
             "committee_active": None,
             "committee_threshold": None,
             "committee_total": None,
@@ -323,11 +323,11 @@ def empty_unknown_pool_health_report(epoch_blocks: int = 2016, window: int = 6) 
         "rows": [],
         "generations": [],
         "caveats": [
-            "Fallback use alone proves neither a failed preferred round nor a dishonest member.",
-            "A complete outage may produce no confirmed spends at all.",
-            "A cooperating captured pool may give no warning in spend counts.",
-            "Readiness probes for withdrawals stay separate from confirmed two-door spends.",
-            "Early cooperative withdrawal still requires the pool until wallet recovery maturity.",
+            "Using the backup proves neither a fault in the pool nor a dishonest member.",
+            "If the whole pool is down, there may be no payments to count.",
+            "A pool taken over by dishonest members may give no warning here.",
+            "Withdrawal tests are not counted here.",
+            "Withdrawing early still needs the pool, until your wallet's own recovery time arrives.",
         ],
     }
 

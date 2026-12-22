@@ -127,7 +127,7 @@ fun BackupDoorStatusCard(health: PoolHealthSnapshot) {
     val unbacked = health.stallExitState == "stall_exit_unbacked"
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-            text = "Backup door availability (Spec B.1)",
+            text = "Ways out for your money",
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
             color = BitaidDark,
@@ -149,9 +149,9 @@ fun BackupDoorStatusCard(health: PoolHealthSnapshot) {
                     color = if (unbacked) BitaidRed else BitaidDark,
                 )
                 HorizontalDivider(color = BitaidBorder)
-                DoorStatusRow("Preferred door", health.preferredState, health.preferredDetail)
+                DoorStatusRow("Main way out: the pool", health.preferredState, health.preferredDetail)
                 HorizontalDivider(color = BitaidBorder)
-                DoorStatusRow("Committee backup door", health.fallbackState, health.fallbackDetail)
+                DoorStatusRow("Backup way out: the committee", health.fallbackState, health.fallbackDetail)
                 if (health.committeeActive != null && health.committeeTotal != null && health.committeeThreshold != null) {
                     Text(
                         text = "Committed archivists active: ${health.committeeActive} / ${health.committeeTotal} (need ${health.committeeThreshold})",
@@ -164,14 +164,14 @@ fun BackupDoorStatusCard(health: PoolHealthSnapshot) {
         }
         if (unbacked) {
             Text(
-                text = "Stall exit unbacked: neither preferred signing nor the committee backup door is available.",
+                text = "Neither way out works right now. Your own wallet can still recover the money once its waiting time ends.",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = BitaidRed,
             )
         } else if (health.needsRefreshBeforeNextAlert) {
             Text(
-                text = "Committee backup lost quorum: refresh output before the next alert. Ordinary incident eligibility stays intact.",
+                text = "Too few of the backup committee are active. Renew your deposit before the next alert; normal cases still work.",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = BitaidOrange,
@@ -226,13 +226,13 @@ private fun DoorStatusRow(title: String, state: String, detail: String) {
 fun PoolHealthCard(health: PoolHealthSnapshot) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-            text = "Pool health — two-door spends (Spec B.1)",
+            text = "How the pool has been signing",
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
             color = BitaidDark,
         )
         Text(
-            text = "Confirmed eligible two-door spends only (legacy, recovery, and unrelated spends excluded). Empty sample means no data.",
+            text = "Confirmed payments that could use either way out, and how often the backup was needed.",
             fontSize = 11.sp,
             color = BitaidMuted,
             lineHeight = 15.sp,
@@ -246,7 +246,7 @@ fun PoolHealthCard(health: PoolHealthSnapshot) {
                 border = BorderStroke(1.dp, BitaidBorder),
             ) {
                 Text(
-                    text = "No data — no confirmed two-door spends observed yet.",
+                    text = "Nothing to show yet: no such payment has been seen.",
                     fontSize = 12.sp,
                     color = BitaidMuted,
                     modifier = Modifier.padding(10.dp),
@@ -269,7 +269,7 @@ fun PoolHealthCard(health: PoolHealthSnapshot) {
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "Key gen ${g.keyGeneration} · epoch ≤ ${g.latestEpoch}",
+                                text = "Pool key ${g.keyGeneration}, recent periods up to ${g.latestEpoch}",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = BitaidDark,
@@ -283,7 +283,7 @@ fun PoolHealthCard(health: PoolHealthSnapshot) {
                             )
                         }
                         Text(
-                            text = "n=${g.sampleInWindow} · trend: ${g.trend}" +
+                            text = "${g.sampleInWindow} payments, ${g.trend}" +
                                 if (g.insurerWarning) " · Warning for insurers" else "",
                             fontSize = 11.sp,
                             color = if (g.insurerWarning) BitaidRed else BitaidMuted,

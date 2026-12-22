@@ -54,7 +54,7 @@ impl DoorAvailability {
         match self {
             DoorAvailability::Available => "Available",
             DoorAvailability::Unavailable => "Unavailable",
-            DoorAvailability::Unknown => "Unknown (evidence missing)",
+            DoorAvailability::Unknown => "Not known yet",
         }
     }
 }
@@ -120,7 +120,7 @@ pub fn assess_backup_doors(input: &BackupDoorInput) -> BackupDoorStatus {
         ),
         (Some(true), None) => (
             DoorAvailability::Unknown,
-            "Preferred pool key committed, but live quorum readiness is unknown.".into(),
+            "The pool has its key, but nobody has tested whether enough members would sign now.".into(),
         ),
         (None, Some(true)) => (
             DoorAvailability::Unknown,
@@ -128,7 +128,7 @@ pub fn assess_backup_doors(input: &BackupDoorInput) -> BackupDoorStatus {
         ),
         (None, None) => (
             DoorAvailability::Unknown,
-            "Preferred door evidence missing.".into(),
+            "Nothing received from the pool yet.".into(),
         ),
     };
 
@@ -142,7 +142,7 @@ pub fn assess_backup_doors(input: &BackupDoorInput) -> BackupDoorStatus {
     let (fallback, fallback_detail) = if input.two_door_output_confirmed == Some(false) {
         (
             DoorAvailability::Unavailable,
-            "Legacy one-door output has no committee backup door.".into(),
+            "This deposit was made before the backup existed, so it has none.".into(),
         )
     } else {
         match (
@@ -190,7 +190,7 @@ pub fn assess_backup_doors(input: &BackupDoorInput) -> BackupDoorStatus {
                     (
                         DoorAvailability::Unavailable,
                         format!(
-                            "Only {active} of {total} committed archivists active (need {threshold}). Refresh output before the next alert; ordinary incident eligibility stays intact."
+                            "Only {active} of {total} committed archivists active (need {threshold}). Renew your deposit before the next alert; normal cases still work."
                         ),
                     )
                 } else {
@@ -204,7 +204,7 @@ pub fn assess_backup_doors(input: &BackupDoorInput) -> BackupDoorStatus {
             }
             _ => (
                 DoorAvailability::Unknown,
-                "Committee or chain evidence missing.".into(),
+                "Nothing received about the backup committee yet.".into(),
             ),
         }
     };
@@ -233,7 +233,7 @@ pub fn assess_backup_doors(input: &BackupDoorInput) -> BackupDoorStatus {
             "preferred_unknown",
             "Preferred unknown · committee backup available",
         ),
-        _ => ("unknown", "Unknown (evidence missing)"),
+        _ => ("unknown", "Not known yet"),
     };
 
     let blocks_until_recovery = input
@@ -371,11 +371,11 @@ pub struct PoolHealthReport {
 
 pub fn spec_b1_caveats() -> Vec<String> {
     vec![
-        "Fallback use alone proves neither a failed preferred round nor a dishonest member.".into(),
-        "A complete outage may produce no confirmed spends at all.".into(),
-        "A cooperating captured pool may give no warning in spend counts.".into(),
-        "Readiness probes for withdrawals stay separate from confirmed two-door spends.".into(),
-        "Early cooperative withdrawal still requires the pool until wallet recovery maturity.".into(),
+        "Using the backup proves neither a fault in the pool nor a dishonest member.".into(),
+        "If the whole pool is down, there may be no payments to count.".into(),
+        "A pool taken over by dishonest members may give no warning here.".into(),
+        "Withdrawal tests are not counted here.".into(),
+        "Withdrawing early still needs the pool, until your wallet's own recovery time arrives.".into(),
     ]
 }
 

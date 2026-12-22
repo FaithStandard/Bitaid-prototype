@@ -907,20 +907,20 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 
   <div class="grid">
     <div class="card">
-      <h2>5. Backup Door Availability (Spec B.1)</h2>
-      <p class="muted">Preferred signing and committee backup availability are shown separately. Unknown is never shown as available.</p>
-      <div class="row"><span>Stall exit status</span><strong id="phOverall">Unknown (evidence missing)</strong></div>
-      <div class="row"><span>Preferred door</span><span id="phPrefPill" class="pill">Unknown</span></div>
-      <p class="muted" id="phPrefDetail">Preferred door evidence missing.</p>
-      <div class="row"><span>Committee backup door</span><span id="phFallbackPill" class="pill">Unknown</span></div>
-      <p class="muted" id="phFallbackDetail">Committee or chain evidence missing.</p>
+      <h2>5. Ways out for your money</h2>
+      <p class="muted">If a case stalls, your money can leave through the pool or, failing that, through the backup committee.</p>
+      <div class="row"><span>Overall</span><strong id="phOverall">Not known yet</strong></div>
+      <div class="row"><span>Main way out: the pool</span><span id="phPrefPill" class="pill">Unknown</span></div>
+      <p class="muted" id="phPrefDetail">Nothing received from the pool yet.</p>
+      <div class="row"><span>Backup way out: the committee</span><span id="phFallbackPill" class="pill">Unknown</span></div>
+      <p class="muted" id="phFallbackDetail">Nothing received about the backup committee yet.</p>
       <div id="phRefreshWarn" class="warnbox" style="display:none"></div>
       <p class="muted" id="phRecoveryNote" style="margin-top:8px">Early cooperative withdrawal still requires the pool.</p>
     </div>
 
     <div class="card">
-      <h2>6. Pool Health — Two-Door Spends (Spec B.1)</h2>
-      <p class="muted">Confirmed eligible two-door spends by key generation, epoch, and purpose. Legacy, recovery, and unrelated spends are excluded. Empty sample means no data (never 0%).</p>
+      <h2>6. How the pool has been signing</h2>
+      <p class="muted">Confirmed payments that could use either way out, and how often the backup was needed.</p>
       <div id="phGenBox" style="margin-bottom:8px"></div>
       <div style="overflow-x:auto">
         <table style="width:100%;border-collapse:collapse;font-size:12px">
@@ -935,7 +935,7 @@ const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
             </tr>
           </thead>
           <tbody id="phRows">
-            <tr><td colspan="6" class="muted" style="padding:8px 6px">No data — no confirmed two-door spends observed yet.</td></tr>
+            <tr><td colspan="6" class="muted" style="padding:8px 6px">Nothing to show yet: no such payment has been seen.</td></tr>
           </tbody>
         </table>
       </div>
@@ -1009,18 +1009,18 @@ async function refreshPoolHealth() {
   try {
     const ph = await api('/api/pool-health');
     const bd = ph.backup_doors || {};
-    document.getElementById('phOverall').textContent = bd.stall_exit_label || 'Unknown (evidence missing)';
+    document.getElementById('phOverall').textContent = bd.stall_exit_label || 'Not known yet';
     styleDoorPill(document.getElementById('phPrefPill'), bd.preferred || 'unknown');
-    document.getElementById('phPrefDetail').textContent = bd.preferred_detail || 'Preferred door evidence missing.';
+    document.getElementById('phPrefDetail').textContent = bd.preferred_detail || 'Nothing received from the pool yet.';
     styleDoorPill(document.getElementById('phFallbackPill'), bd.fallback || 'unknown');
-    document.getElementById('phFallbackDetail').textContent = bd.fallback_detail || 'Committee or chain evidence missing.';
+    document.getElementById('phFallbackDetail').textContent = bd.fallback_detail || 'Nothing received about the backup committee yet.';
     const warnEl = document.getElementById('phRefreshWarn');
     if (bd.needs_refresh_before_next_alert) {
       warnEl.style.display = 'block';
-      warnEl.textContent = 'Committee backup lost quorum: refresh the output before the next alert. Ordinary incident eligibility remains intact.';
+      warnEl.textContent = 'Too few of the backup committee are active. Renew your deposit before the next alert; normal cases still work.';
     } else if (bd.stall_exit_state === 'stall_exit_unbacked') {
       warnEl.style.display = 'block';
-      warnEl.textContent = 'Stall exit unbacked: neither preferred signing nor the committee backup door is available.';
+      warnEl.textContent = 'Neither way out works right now. Your own wallet can still recover the money once its waiting time ends.';
     } else {
       warnEl.style.display = 'none';
     }
@@ -1031,14 +1031,14 @@ async function refreshPoolHealth() {
     if (!ph.has_data || gens.length === 0) {
       const p = document.createElement('div');
       p.className = 'muted';
-      p.textContent = 'Rolling fallback share: No data';
+      p.textContent = 'Backup used: nothing to show yet';
       genBox.appendChild(p);
     } else {
       gens.forEach(g => {
         const div = document.createElement('div');
         div.className = g.insurer_warning ? 'warnbox' : 'row';
         const pct = (typeof g.rolling_fallback_share === 'number') ? ((g.rolling_fallback_share * 100).toFixed(1) + '%') : 'No data';
-        div.textContent = 'Gen ' + g.key_generation + ' · rolling fallback share: ' + pct + ' (n=' + g.sample_in_window + ', trend: ' + g.trend + ')' + (g.insurer_warning ? ' — Warning for insurers: elevated/rising fallback share' : '');
+        div.textContent = 'Pool key ' + g.key_generation + ': backup used in ' + pct + ' of ' + g.sample_in_window + ' payments, ' + g.trend + (g.insurer_warning ? ' — Warning for insurers: elevated/rising fallback share' : '');
         genBox.appendChild(div);
       });
     }
@@ -1051,7 +1051,7 @@ async function refreshPoolHealth() {
       td.colSpan = 6;
       td.className = 'muted';
       td.style.padding = '8px 6px';
-      td.textContent = 'No data — no confirmed two-door spends observed yet.';
+      td.textContent = 'Nothing to show yet: no such payment has been seen.';
       tr.appendChild(td);
       tbody.appendChild(tr);
     } else {

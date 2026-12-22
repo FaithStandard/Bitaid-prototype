@@ -163,11 +163,11 @@ data class PoolGenTrend(
 
 data class PoolHealthSnapshot(
     val preferredState: String = "unknown",
-    val preferredDetail: String = "Preferred door evidence missing.",
+    val preferredDetail: String = "Nothing received from the pool yet.",
     val fallbackState: String = "unknown",
-    val fallbackDetail: String = "Committee or chain evidence missing.",
+    val fallbackDetail: String = "Nothing received about the backup committee yet.",
     val stallExitState: String = "unknown",
-    val stallExitLabel: String = "Unknown (evidence missing)",
+    val stallExitLabel: String = "Not known yet",
     val committeeActive: Int? = null,
     val committeeThreshold: Int? = null,
     val committeeTotal: Int? = null,
@@ -184,11 +184,11 @@ data class PoolHealthSnapshot(
 ) {
     companion object {
         private val DEFAULT_CAVEATS = listOf(
-            "Fallback use alone proves neither a failed preferred round nor a dishonest member.",
-            "A complete outage may produce no confirmed spends at all.",
-            "A cooperating captured pool may give no warning in spend counts.",
-            "Readiness probes for withdrawals stay separate from confirmed two-door spends.",
-            "Early cooperative withdrawal still requires the pool until wallet recovery maturity.",
+            "Using the backup proves neither a fault in the pool nor a dishonest member.",
+            "If the whole pool is down, there may be no payments to count.",
+            "A pool taken over by dishonest members may give no warning here.",
+            "Withdrawal tests are not counted here.",
+            "Withdrawing early still needs the pool, until your wallet's own recovery time arrives.",
         )
 
         fun emptyUnknown(): PoolHealthSnapshot = PoolHealthSnapshot()
@@ -265,11 +265,11 @@ data class PoolHealthSnapshot(
                 val totalSpends = obj.optInt("total_spends", 0)
                 PoolHealthSnapshot(
                     preferredState = normalizeAvailability(bd?.optString("preferred", "unknown") ?: "unknown"),
-                    preferredDetail = bd?.optString("preferred_detail", "Preferred door evidence missing.") ?: "Preferred door evidence missing.",
+                    preferredDetail = bd?.optString("preferred_detail", "Nothing received from the pool yet.") ?: "Nothing received from the pool yet.",
                     fallbackState = normalizeAvailability(bd?.optString("fallback", "unknown") ?: "unknown"),
-                    fallbackDetail = bd?.optString("fallback_detail", "Committee or chain evidence missing.") ?: "Committee or chain evidence missing.",
+                    fallbackDetail = bd?.optString("fallback_detail", "Nothing received about the backup committee yet.") ?: "Nothing received about the backup committee yet.",
                     stallExitState = bd?.optString("stall_exit_state", "unknown") ?: "unknown",
-                    stallExitLabel = bd?.optString("stall_exit_label", "Unknown (evidence missing)") ?: "Unknown (evidence missing)",
+                    stallExitLabel = bd?.optString("stall_exit_label", "Not known yet") ?: "Not known yet",
                     committeeActive = bd?.takeIf { it.has("committee_active") && !it.isNull("committee_active") }?.optInt("committee_active"),
                     committeeThreshold = bd?.takeIf { it.has("committee_threshold") && !it.isNull("committee_threshold") }?.optInt("committee_threshold"),
                     committeeTotal = bd?.takeIf { it.has("committee_total") && !it.isNull("committee_total") }?.optInt("committee_total"),
