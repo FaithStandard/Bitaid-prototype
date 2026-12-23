@@ -48,6 +48,9 @@ done
 # MISCONDUCT=1: r3 (seat 0) finds r1-liar (seat 1) at fault, having harmed it; so does the panel's
 # footage. r1-liar's whole bond is forfeited and r3 repaid its pot share from it first (§11.8, §12)
 [ -n "$MISCONDUCT" ] && export BITAID_TEST_FAULT="1:misconduct:0"
+# OUTCOME_LIE=1 (with CAPTURE): the corrupt pair also denies that the outcome was achieved, an error of
+# direction: a flag that proves it gets its cost back and a reward, both from their units (§10.3)
+[ -n "$OUTCOME_LIE" ] && export BITAID_TEST_OUTCOME_LIE=1
 # Q4_PROTECTED=1: seat 0 (r3 Intervention) draws a Q4 safety/conduct breach beside paid documenter r1;
 # reward and bounty route onto protected outputs and settle via signed, replicated distribution children
 [ -n "$Q4_PROTECTED" ] && export BITAID_TEST_Q4="0"

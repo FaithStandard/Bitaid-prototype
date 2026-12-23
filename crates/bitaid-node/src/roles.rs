@@ -11493,7 +11493,8 @@ fn arbitrator(mut n: Node) -> i32 {
                     .collect();
                 let verdict = Ballot {
                     acts,
-                    outcome_achieved: true,
+                    // (tests) BITAID_TEST_OUTCOME_LIE: the corrupt also deny that the outcome was achieved
+                    outcome_achieved: !(corrupt && crate::config::var("BITAID_TEST_OUTCOME_LIE").is_ok()),
                     misuse: false,
                     // (tests) what the footage shows of a responder's conduct: BITAID_TEST_FAULT
                     faults: test_faults(),
