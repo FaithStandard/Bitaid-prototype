@@ -977,6 +977,14 @@ pub enum Msg {
     Flag {
         case_id: Hex32,
     },
+    /// A case's archivist: its price for keeping the case's evidence, in satoshis per GiB and year, and
+    /// the bytes of it that it holds. The first one anchored before anyone disputed the case fixes the
+    /// price; the last before the review draw, the bytes (§12 item 4).
+    StorageQuote {
+        case_id: Hex32,
+        sats_per_gib_year: u64,
+        bytes: u64,
+    },
     /// Review relayer: a panel's seats are final, every replacement made; its clock can start.
     ReviewSeats {
         case_id: Hex32,
@@ -1513,6 +1521,7 @@ impl Msg {
             | Msg::VerdictCommit { .. }
             | Msg::ReviewAnswer { .. }
             | Msg::Flag { .. }
+            | Msg::StorageQuote { .. }
             | Msg::RelockRequest { .. }
             | Msg::WithdrawalRequest { .. }
             | Msg::TwoFaEnrol { .. }
@@ -1595,6 +1604,7 @@ impl Msg {
             Msg::ReviewAnswer { .. } => "review-answer",
             Msg::ReviewKey { .. } => "review-key",
             Msg::Flag { .. } => "flag",
+            Msg::StorageQuote { .. } => "storage-quote",
             Msg::ReviewSeats { .. } => "review-seats",
             Msg::FeePaid { .. } => "fee-paid",
             Msg::VerdictCommit { .. } => "verdict-commit",
@@ -1689,6 +1699,7 @@ impl Msg {
             | Msg::ReviewAnswer { case_id, .. }
             | Msg::ReviewKey { case_id, .. }
             | Msg::Flag { case_id, .. }
+            | Msg::StorageQuote { case_id, .. }
             | Msg::ReviewSeats { case_id, .. }
             | Msg::SeizureRequest { case_id, .. }
             | Msg::SeizureSig { case_id, .. }
@@ -1767,7 +1778,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {

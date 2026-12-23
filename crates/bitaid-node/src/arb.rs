@@ -101,10 +101,17 @@ pub const REVIEW_PRELIM: usize = 3;
 /// Panels of the staged review: 30 in production, 5 at prototype scale.
 pub const REVIEW_PANEL: usize = 5;
 pub const REVIEW_STAGES: u32 = 3;
-/// What a seizure prepays for keeping its case's evidence (§12 item 5): up to 20 years beyond the
-/// standard five at the case's cold-storage rate. One fixed figure at prototype scale, standing in for
-/// the rate the base-slot holders quote.
-pub const RETENTION_SATS: u64 = 200_000;
+/// Years a seizure prepays for keeping its case's evidence, beyond the standard five (§12 item 4).
+pub const RETENTION_YEARS: u64 = 20;
+/// The most a case's archivists are prepaid together. §12 caps each at its own bond; the prototype's
+/// archivists post none, so this stands in for it: a quote can never empty a seizure.
+pub const RETENTION_MAX_SATS: u64 = 200_000;
+
+/// What keeping `bytes` for the prepaid years costs at a quoted price.
+pub fn storage_cost(sats_per_gib_year: u64, bytes: u64) -> u64 {
+    let c = (sats_per_gib_year as u128 * bytes as u128).saturating_mul(RETENTION_YEARS as u128).div_ceil(1 << 30);
+    c.min(RETENTION_MAX_SATS as u128) as u64
+}
 
 pub fn is_review(tier: u32) -> bool {
     tier >= REVIEW_BASE
@@ -495,15 +502,17 @@ pub fn unit_value(case_value: u64, max: u64, fee: u64) -> u64 {
     (2 * case_value).max(max * fee / 10)
 }
 
-/// The review sampling rate in basis points (§10.3): 5% up to 0.01 BTC, 10% up to 0.1 BTC, 20% up to
-/// 1 BTC, 40% above, and at least 40% when the final panel was split.
+/// The review sampling rate in basis points at launch (§10.3): 2.5% up to 0.01 BTC, 5% up to 0.1 BTC,
+/// 10% up to 1 BTC, 40% above, and at least 40% when the final panel was split. The first three are half
+/// their reference values. They stay so for two years; following the cost of judging after that needs
+/// a history no test network has, and is not implemented.
 pub fn review_rate_bp(case_value: u64, split: bool) -> u64 {
     // the bands are in full-size sats: a run with divided amounts (BITAID_SAT_SCALE) keeps its rates
     let k = 1_000_000 / crate::sats(1_000_000).max(1);
     let r = match case_value * k {
-        0..=1_000_000 => 500,
-        1_000_001..=10_000_000 => 1_000,
-        10_000_001..=100_000_000 => 2_000,
+        0..=1_000_000 => 250,
+        1_000_001..=10_000_000 => 500,
+        10_000_001..=100_000_000 => 1_000,
         _ => 4_000,
     };
     if split {
@@ -642,6 +651,12 @@ pub fn holding_move(
     keep: Option<(u64, ScriptBuf)>,
 ) -> Option<(Transaction, [u8; 32])> {
     holding_move_from(oracle, preferred, holders, cold, OutPoint::new(seized.compute_txid(), 0), value, seizure, keep)
+}
+
+/// What a move pays the case's seizure output: the input its distribution spends. A remainder or a due
+/// too small to relay changes it from what was asked for, so it is read from the move itself.
+fn paid_into(mv: &Transaction, seizure: &ScriptBuf) -> u64 {
+    mv.output.first().filter(|o| o.script_pubkey == *seizure).map_or(0, |o| o.value.to_sat())
 }
 
 /// The same from any output under the holding's script.
@@ -1151,6 +1166,8 @@ pub struct Tier {
     pub unstaked: Vec<String>,
     /// review stages: seats that accepted (or took the seat by replacement), so owe a finding (§10.3)
     pub accepted: Vec<String>,
+    /// review stages: seats taken from a leaver that pays for it, with the leaver and the agreed fee
+    pub paid_in: HashMap<String, (String, u64)>,
     /// the offers the draw was made from, as the Seated message lists them (replacements are drawn
     /// from what is left of these, not from offers that arrived later)
     pub listed: Vec<String>,
@@ -1649,6 +1666,9 @@ pub struct Replay {
     pub base_fee: u64,
     pub oracle: XOnlyPublicKey,
     pub archivists: Vec<String>,
+    /// what each archivist is owed for keeping the evidence of a case overturned on review, at the price
+    /// it quoted before anyone disputed the case (`StorageQuote`)
+    pub storage: Vec<(String, u64)>,
     /// the case's parties' aggregate key: the seizure output's fallback
     pub parties_key: XOnlyPublicKey,
     /// the parties' keys one by one (the seizure output's pool leaf)
@@ -1726,7 +1746,7 @@ pub struct Replay {
     /// payments of those bills the case holds, each with where it goes
     pub noshow_deposits: Vec<noshow::Deposit>,
     /// entry bonds whose overdue bills were collected: that move, whose last output holds the rest
-    pub bills_taken: HashMap<String, Transaction>,
+    pub bills_taken: HashMap<String, (Transaction, OutPoint, u64)>,
     /// each registered arbitrator's payout
     pub registry_spks: HashMap<String, ScriptBuf>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
@@ -1933,10 +1953,12 @@ impl Replay {
             let pref = rp.entry_preferred(a, w, &b.op, &bo);
             let mv = b.entry_seizure(&bo, pref.as_ref(), holders).and_then(|(tx, _)| {
                 let (tree, _) = holding_tree_with(&bo, pref.as_ref(), holders, &b.cold)?;
-                noshow::move_from_holding(&tree, &tx, b.value, 0, &spk, pay)
+                let (mv, _, _) = noshow::move_from_holding(&tree, &tx, b.value, 0, &spk, pay)?;
+                let (left, sats) = noshow::left_in_holding(&tree, &mv)?;
+                Some((mv, left, sats))
             });
-            if let Some((mv, _, _)) = mv.filter(|x| rpc.tx_confirmed(&x.0.compute_txid()) == Ok(true)) {
-                rp.bills_taken.insert(w.clone(), mv);
+            if let Some(t) = mv.filter(|x| rpc.tx_confirmed(&x.0.compute_txid()) == Ok(true)) {
+                rp.bills_taken.insert(w.clone(), t);
             }
         }
         rp.mark_gone_entries(a, r, rpc);
@@ -1976,6 +1998,7 @@ impl Replay {
             base_fee: a.template.arb_fee,
             oracle,
             archivists: r.archivists.clone(),
+            storage: vec![],
             parties_key: crate::case::parties_key(a, r),
             party_keys: crate::case::party_keys(a, r),
             parties,
@@ -2215,6 +2238,7 @@ impl Replay {
         // the staged review (§10.3): convened only on a case the draw selected, each stage only after
         // the one before found a different verdict at 80%
         let reg_all = registry(hist);
+        rp.read_storage(a, &mine, rpc);
         rp.read_flags(a, r, hist, rpc, &reg_all);
         // one eligibility rule throughout (Astra's review): the case's own parties never count
         let parties: std::collections::HashSet<String> =
@@ -3387,13 +3411,11 @@ impl Replay {
                 // its overdue bills were already collected: a later claim takes what that move left in
                 // the holding, so a small unpaid bill never shelters a bond from its review
                 if let (Some(taken), true) = (self.bills_taken.get(&w), part != Some(0)) {
-                    let vout = taken.output.len() - 1;
-                    let rest = taken.output[vout].value.to_sat();
-                    let claim = part.unwrap_or(rest).min(rest);
-                    let (mv, d2) = holding_move_from(&bo, pref.as_ref(), &holders, &b.cold,
-                        OutPoint::new(taken.compute_txid(), vout as u32), rest, &spk,
+                    let (taken, op, rest) = taken;
+                    let (mv, d2) = holding_move_from(&bo, pref.as_ref(), &holders, &b.cold, *op, *rest, &spk,
                         part.map(|p| (p, b.tree(&bo).script_pubkey())))?;
-                    let left = Bond { value: rest, ..b };
+                    let claim = paid_into(&mv, &spk);
+                    let left = Bond { value: *rest, ..b };
                     return Some((w, left, pre, taken.clone(), d, mv, d2, claim, holders));
                 }
                 if !pay.is_empty() {
@@ -3406,8 +3428,32 @@ impl Replay {
                 let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
                 let (mv, d2) =
                     holding_move(&bo, pref.as_ref(), &holders, &b.cold, &tx, b.value, &spk, keep)?;
-                let paid = part.map(|p| p.min(b.value)).unwrap_or(b.value);
+                let paid = paid_into(&mv, &spk);
                 Some((w, b, pre, tx, d, mv, d2, paid, holders))
+            })
+            .collect()
+    }
+
+    /// Whether this arbitrator's own vote on tier `k` was wrong on a question of direction: who was at
+    /// fault, or whether the outcome was achieved (FaithStandard). Wrong only on how acts were
+    /// classified, it owes its share of the correction and nothing more.
+    fn misjudged(&self, k: u32, w: &str) -> bool {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling()) else { return false };
+        self.tiers.get(&k).and_then(|t| t.reveals.iter().find(|x| x.0 == w)).is_some_and(|(_, v)| {
+            (fault_key(cv) != fault_key(&fv) && fault_key(v) == fault_key(&fv))
+                || (cv.outcome_achieved != fv.outcome_achieved && v.outcome_achieved == fv.outcome_achieved)
+        })
+    }
+
+    /// What each held unit seized for a wrong split of the pay holds above its share of what is owed.
+    fn above_share(&self, a: &Alerted, r: &Rostered, pens: &[Penalty]) -> Vec<(u64, ScriptBuf)> {
+        let voters = self.overturned_voters();
+        let share = self.due_before_excess(a, r).div_ceil(voters.len().max(1) as u64);
+        pens.iter()
+            .filter(|p| voters.contains(&(p.tier, p.arbitrator.clone())) && !self.misjudged(p.tier, &p.arbitrator))
+            .filter_map(|p| {
+                let b = self.tiers.get(&p.tier)?.offers.get(&p.arbitrator)?;
+                Some((p.amount.saturating_sub(share), b.payout.clone()))
             })
             .collect()
     }
@@ -3418,7 +3464,7 @@ impl Replay {
         let due = self.due_before_excess(a, r);
         let mut who: Vec<(String, Option<u64>)> = vec![];
         for (k, w) in &voters {
-            if self.prior_overturns.get(w).copied().unwrap_or(0) >= 1 && self.review_strong() {
+            if self.prior_overturns.get(w).copied().unwrap_or(0) >= 1 && self.review_strong() && self.fault_wrong(*k, w) {
                 // a second confirmed overturn, this one at 80% at every stage: the whole entry bond,
                 // and the arbitrator is out (§12)
                 who.push((w.clone(), None));
@@ -3431,12 +3477,11 @@ impl Replay {
                     .map(|x| x.0.value)
                     .unwrap_or(0);
                 let share = due.div_ceil(n);
-                // a flag proven right is repaid and takes what is left (FaithStandard). On misconduct
-                // the entry bond then answers for the whole unit, as if it had never been released; on
-                // a pay correction only for its share of what is owed, the flagger's cost included
-                let owed = match (&self.budget, self.fault_overturned()) {
-                    (Some(_), true) => share.max(unit),
-                    (Some(_), false) => share,
+                // a flag that found an error of direction: the entry bond answers for the whole unit,
+                // as if it had never been released, and never for more (twice the value in dispute,
+                // FaithStandard). Otherwise only for its share of what is owed
+                let owed = match (&self.budget, self.misjudged(*k, w)) {
+                    (Some(_), true) => unit,
                     _ => share.min(unit),
                 };
                 who.push((w.clone(), Some(owed)));
@@ -3481,7 +3526,7 @@ impl Replay {
             }
         }
         // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
-        due + self.flagger_due() + crate::sats(RETENTION_SATS)
+        due + self.flagger_due() + self.storage.iter().map(|x| x.1).sum::<u64>()
     }
 
     /// The seats of a flagged review that served: a valid vote on one of its own panels. A seat a
@@ -3504,19 +3549,26 @@ impl Replay {
         })
     }
 
-    /// The review found misconduct, not only a different split of the pay (§10.3).
-    fn fault_overturned(&self) -> bool {
-        match (&self.review, self.final_ruling()) {
-            (ReviewState::Confirmed(cv), Some((_, fv))) => fault_key(cv) != fault_key(&fv),
-            _ => false,
-        }
+    /// Whether this arbitrator voted for the fault finding the review overturned: the one ground for
+    /// expulsion (§10.3).
+    fn fault_wrong(&self, k: u32, w: &str) -> bool {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling()) else { return false };
+        fault_key(cv) != fault_key(&fv)
+            && self.tiers.get(&k).is_some_and(|t| t.reveals.iter().any(|x| x.0 == w && fault_key(&x.1) == fault_key(&fv)))
     }
 
-    /// What the overturned arbitrators owe the flagger before any excess: what its budget paid the
-    /// reviewers who proved it right, on fault or on pay (FaithStandard). The rest of its reward is
-    /// whatever is left of the seizures.
+    /// Whether the review overturned the verdict on a question of direction: who was at fault, or
+    /// whether the outcome was achieved. Only that repays and rewards a flag (FaithStandard): one that
+    /// turned up nothing but another split of the pay lost its bet.
+    pub fn directional(&self) -> bool {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling()) else { return false };
+        fault_key(cv) != fault_key(&fv) || cv.outcome_achieved != fv.outcome_achieved
+    }
+
+    /// What the overturned arbitrators owe the flagger before its reward: what its budget paid the
+    /// reviewers who proved it right on a question of direction.
     pub fn flagger_due(&self) -> u64 {
-        if matches!(self.review, ReviewState::Confirmed(_)) { self.seats_pay() } else { 0 }
+        if self.directional() { self.seats_pay() } else { 0 }
     }
 
     /// The arbitrators a flagged review cleared: who voted for the ruling it left standing.
@@ -3588,6 +3640,48 @@ impl Replay {
             )));
         }
         v
+    }
+
+    /// Each archivist's price, from its first quote anchored before the case was disputed: it cannot
+    /// raise it once it sees one coming. The bytes, from its last before the review draw, never more
+    /// than the evidence on record. No quote in time, nothing prepaid.
+    fn read_storage(&mut self, a: &Alerted, mine: &[&Envelope], rpc: &Rpc) {
+        let parties: Vec<&str> = self.parties.iter().map(|p| p.0.as_str()).collect();
+        let Some(disputed) = tier1_posted(rpc, &self.oracle, &self.case, &parties) else { return };
+        let Some(d) = self.review_draw(a, rpc) else { return };
+        let mut blobs: HashMap<&str, u64> = HashMap::new();
+        for e in mine.iter().filter(|e| parties.contains(&e.sender.as_str())) {
+            if let Msg::Evidence { blobs: b, .. } = &e.msg {
+                for (h, n) in b {
+                    blobs.entry(h.as_str()).or_insert(*n);
+                }
+            }
+        }
+        let known = blobs.values().fold(0u64, |s, n| s.saturating_add(*n));
+        self.storage = self
+            .archivists
+            .iter()
+            .filter_map(|w| {
+                let quotes: Vec<(u32, u64, u64)> = mine
+                    .iter()
+                    .filter(|e| e.sender == *w)
+                    .filter_map(|e| match &e.msg {
+                        Msg::StorageQuote { sats_per_gib_year, bytes, .. } => Some((e.height, *sats_per_gib_year, *bytes)),
+                        _ => None,
+                    })
+                    .collect();
+                let price = quotes.iter().filter(|q| q.0 <= disputed).min()?.1;
+                let bytes = quotes.iter().filter(|q| q.0 <= d.height).map(|q| (q.0, q.2)).max()?.1.min(known);
+                Some((w.clone(), storage_cost(price, bytes)))
+            })
+            .filter(|x| x.1 > 0)
+            .collect();
+        let total: u64 = self.storage.iter().map(|x| x.1).sum();
+        if total > RETENTION_MAX_SATS {
+            for x in &mut self.storage {
+                x.1 = (x.1 as u128 * RETENTION_MAX_SATS as u128 / total as u128) as u64;
+            }
+        }
     }
 
     /// Reads the case's funded flags from the chain (§10.3): the first valid one, in chain order, is
@@ -3740,14 +3834,14 @@ impl Replay {
         };
         let spk = self.seizure_spk()?;
         let (_, fv) = self.final_ruling()?;
-        // a flagged review's budget is part of the balance: its reviewers first, then the unused part
-        // joins what was seized (§10.3)
+        // a flagged review's budget pays its reviewers, and what they did not need goes back to the
+        // flagger: its own money never makes good what others owe (§10.3)
         let mut ins = seized(pens);
         let mut left: u64 = pens.iter().map(|p| p.amount).sum();
         let mut outs: Vec<(u64, ScriptBuf)> = self.budget_outs(false);
         if let Some(b) = &self.budget {
             ins.push((b.op, b.sats));
-            left += b.sats - self.seats_pay();
+            outs.push((b.sats - self.seats_pay(), self.flagger_payout(b)));
         }
         if ins.iter().all(|x| x.1 == 0) {
             return None;
@@ -3760,27 +3854,28 @@ impl Replay {
         let (ft, _) = self.final_ruling()?;
         let next_cost = seat_fee(self.base_fee, ft + 1) * panel_size(ft + 1) as u64;
         let mut harmed: Vec<ScriptBuf> = vec![];
+        let mut owed: Vec<(u64, ScriptBuf)> = vec![];
         for (x, s) in &after {
             let had = before.iter().find(|y| y.1 == *s).map(|y| y.0).unwrap_or(0);
             if *x > had {
-                let owed = (*x - had).min(left);
-                outs.push((owed, s.clone()));
-                left -= owed;
+                owed.push((*x - had, s.clone()));
                 if next_cost > *x - had {
                     harmed.push(s.clone());
                 }
             }
         }
+        outs.extend(prorated(&mut left, owed));
         let fault_chg = fault_key(cv) != fault_key(&fv);
         let pay_chg = pay_key(cv) != pay_key(&fv);
         let cfk = fault_key(cv);
         let cpk = pay_key(cv);
         let first = self.penalties();
+        let mut owed: Vec<(u64, ScriptBuf)> = vec![];
         for (k, t) in &self.tiers {
             for (w, v) in &t.reveals {
                 let backed_overturn =
                     (!fault_chg || fault_key(v) == cfk) && (!pay_chg || pay_key(v) == cpk);
-                if !backed_overturn || left == 0 {
+                if !backed_overturn {
                     continue;
                 }
                 let Some(b) = t.offers.get(w) else { continue };
@@ -3790,35 +3885,34 @@ impl Replay {
                     .map(|p| p.amount)
                     .sum::<u64>()
                     + seat_fee(self.base_fee, *k);
-                let x = back.min(left);
-                outs.push((x, b.payout.clone()));
-                left -= x;
+                owed.push((back, b.payout.clone()));
             }
         }
+        outs.extend(prorated(&mut left, owed));
         // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
         // retention of the case's evidence (§12 item 5): a case overturned on review is precedent and
         // review material, and its seizure pays for keeping it, to the base-slot archivists
-        let keep = crate::sats(RETENTION_SATS).min(left);
-        if keep > 0 {
-            let secp = Secp256k1::verification_only();
-            let ks: Vec<ScriptBuf> = self
-                .archivists
-                .iter()
-                .filter_map(|x| wire::xonly(x))
-                .map(|k| ScriptBuf::new_p2tr(&secp, k, None))
-                .collect();
-            if !ks.is_empty() {
-                let each = keep / ks.len() as u64;
-                for k in ks {
-                    outs.push((each, k));
-                    left -= each;
-                }
-            }
+        let secp = Secp256k1::verification_only();
+        let keep = self
+            .storage
+            .iter()
+            .filter_map(|(w, x)| Some((*x, ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None))))
+            .collect();
+        outs.extend(prorated(&mut left, keep));
+        // the flagger's cost, back from the guilty: only for an error of direction (§10.3)
+        if let Some(b) = &self.budget {
+            let back = self.flagger_due().min(left);
+            outs.push((back, self.flagger_payout(b)));
+            left -= back;
         }
-        // the residual, whole, to the flag that uncovered it (§12 item 5)
-        if let (Some(b), true) = (&self.budget, left > 0) {
-            outs.push((left, self.flagger_payout(b)));
-            left = 0;
+        // a unit still held is forfeited whole, there being no smaller forfeiture for it: whoever was
+        // wrong only on the split of the pay gets back what is above its share of what is owed (§12)
+        outs.extend(prorated(&mut left, self.above_share(a, r, pens)));
+        // and its reward, as much again as the budget the flag had to put up, from what is left
+        if let (Some(b), true) = (&self.budget, self.directional()) {
+            let reward = b.sats.min(flag_budget(self.base_fee, b.eligible)).min(left);
+            outs.push((reward, self.flagger_payout(b)));
+            left -= reward;
         }
         if left > 0 {
             let to = if harmed.is_empty() {
@@ -4442,6 +4536,9 @@ fn read_tier(
                     t.forfeited.push(replaced.clone());
                 }
                 t.seats[pos] = seat.clone();
+                if let Some(fee) = agreed_fee(mine, e, replaced, k).filter(|_| !from.is_empty()) {
+                    t.paid_in.insert(seat.clone(), (replaced.clone(), fee));
+                }
                 let told = if is_review { *height } else { (*height).max(e.height) };
                 t.seat_height.insert(seat.clone(), told);
             }
@@ -4866,6 +4963,33 @@ fn split_even(sats: u64, to: &[(String, ScriptBuf)]) -> Vec<(u64, ScriptBuf)> {
 }
 
 /// Spends outputs of the seizure script to `outs`, as the pool and half the case's archivists sign it.
+/// One class of §12's claims paid from `left`: whole if it reaches, otherwise each in proportion to what
+/// it is owed, the odd satoshis in the order of the payees' scripts, so no order of the claims matters.
+fn prorated(left: &mut u64, mut claims: Vec<(u64, ScriptBuf)>) -> Vec<(u64, ScriptBuf)> {
+    claims.retain(|c| c.0 > 0);
+    claims.sort_by(|x, y| (&x.1, x.0).cmp(&(&y.1, y.0)));
+    let total: u128 = claims.iter().map(|c| c.0 as u128).sum();
+    let have = *left;
+    if total <= have as u128 {
+        *left -= total as u64;
+        return claims;
+    }
+    for c in &mut claims {
+        c.0 = (c.0 as u128 * have as u128 / total) as u64;
+    }
+    let mut odd = have - claims.iter().map(|c| c.0).sum::<u64>();
+    for c in &mut claims {
+        if odd == 0 {
+            break;
+        }
+        c.0 += 1;
+        odd -= 1;
+    }
+    *left = 0;
+    claims.retain(|c| c.0 > 0);
+    claims
+}
+
 fn dist_tx_from(
     ins: &[(OutPoint, u64)],
     outs: Vec<(u64, ScriptBuf)>,
@@ -4937,6 +5061,47 @@ fn entry_gone(bond: &OutPoint, tx: &Transaction, mv: &Transaction, rpc: &Rpc) ->
         return Ok(false);
     };
     Ok(rpc.confirmed_spent(&holding)? && !rpc.tx_confirmed(&mv.compute_txid())?)
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    #[test]
+    fn random_reviews_start_at_half_their_reference_rate() {
+        let r = |sats: u64| (review_rate_bp(crate::sats(sats), false), review_rate_bp(crate::sats(sats), true));
+        assert_eq!(r(1_000_000), (250, 4_000));
+        assert_eq!(r(10_000_000), (500, 4_000));
+        assert_eq!(r(100_000_000), (1_000, 4_000));
+        assert_eq!(r(200_000_000), (4_000, 4_000));
+    }
+
+    #[test]
+    fn storage_is_paid_by_size_years_and_quote_up_to_a_ceiling() {
+        assert_eq!(storage_cost(1_000, 1 << 30), 20_000, "a GiB for twenty years at 1,000 a year");
+        assert_eq!(storage_cost(1_000, 1 << 29), 10_000);
+        assert_eq!(storage_cost(0, 1 << 40), 0);
+        assert_eq!(storage_cost(u64::MAX, u64::MAX), RETENTION_MAX_SATS, "no quote empties a seizure");
+    }
+}
+
+#[cfg(test)]
+mod prorated_tests {
+    use super::*;
+    #[test]
+    fn a_short_balance_is_shared_in_proportion_whatever_the_order() {
+        let (a, b) = (ScriptBuf::from_bytes(vec![1]), ScriptBuf::from_bytes(vec![2]));
+        for claims in [vec![(80_000, a.clone()), (40_000, b.clone())], vec![(40_000, b.clone()), (80_000, a.clone())]] {
+            let mut left = 60_000;
+            assert_eq!(prorated(&mut left, claims), vec![(40_000, a.clone()), (20_000, b.clone())]);
+            assert_eq!(left, 0);
+        }
+        let mut left = 11;
+        let v = prorated(&mut left, vec![(10, b.clone()), (10, a.clone())]);
+        assert_eq!((v, left), (vec![(6, a.clone()), (5, b.clone())], 0));
+        let mut left = 50;
+        assert_eq!((prorated(&mut left, vec![(20, a.clone()), (10, b)]).len(), left), (2, 20));
+        assert!(prorated(&mut 0, vec![(20, a)]).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -5103,6 +5268,19 @@ pub fn registry_at(hist: &[Envelope], height: u32) -> HashMap<String, Bond> {
 
 /// The entry bond's floor, 0.1 BTC provisional (§2.2, §10.2).
 pub const ENTRY_BOND: u64 = 10_000_000;
+
+/// What a leaver owes whoever took its seat: the most it had posted when it was replaced (a fee only
+/// rises, and one posted afterwards binds nobody).
+pub fn agreed_fee(mine: &[&Envelope], reseated: &Envelope, leaver: &str, k: u32) -> Option<u64> {
+    mine.iter()
+        .take_while(|x| !std::ptr::eq(**x, reseated))
+        .filter(|x| x.sender == leaver)
+        .filter_map(|x| match &x.msg {
+            Msg::ReviewAnswer { tier, accept: false, fee, .. } if *tier == k => Some(*fee),
+            _ => None,
+        })
+        .max()
+}
 
 /// The case's roster as the chain pins it: the caller's roster whose incident transaction confirmed
 /// (every version spends the same funding output, so at most one can). Before any confirms, the

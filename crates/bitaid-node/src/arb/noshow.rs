@@ -32,10 +32,13 @@ impl Slot {
         if self.release.is_some_and(|end| end <= h) { 0 } else { self.face }
     }
 
+    fn end(&self) -> Option<u32> {
+        self.release.or(self.bill.as_ref().map(|b| b.due))
+    }
+
     /// Nothing later can change it: released, or unpaid past its deadline, and buried.
     fn settled(&self, tip: u32) -> bool {
-        let end = self.release.or(self.bill.as_ref().map(|b| b.due));
-        end.is_some_and(|h| h + SETTLED_DEPTH <= tip)
+        self.end().is_some_and(|h| h + SETTLED_DEPTH <= tip)
     }
 }
 
@@ -88,9 +91,11 @@ fn hash_of(x: impl Hash) -> u64 {
 
 /// What a case's reservations up to block `last` can depend on: its own messages, every message no
 /// later than that block, and the other cases' reservations by then.
-fn case_key(case: &str, last: u32, hist: &[Envelope], ids: &[u64], book: &Book) -> u64 {
+fn case_key(case: &str, last: u32, hist: &[Envelope], ids: &[u64], book: &Book, rpc: &Rpc, slots: &[Slot]) -> u64 {
     let mut h = DefaultHasher::new();
     case.hash(&mut h);
+    // and the chain they were read from: a rollback past the block that settled one reads it again
+    rpc.block_hash(slots.iter().filter_map(Slot::end).max().unwrap_or(last)).hash(&mut h);
     for (e, id) in hist.iter().zip(ids) {
         if e.height <= last || e.msg.case_id() == Some(case) {
             id.hash(&mut h);
@@ -180,14 +185,14 @@ impl Book {
         rc: Option<&crate::relock::RelockChain>, book: &Book, tip: u32) -> Vec<Slot> {
         let kept = rpc.reservations.lock().unwrap().cases.get(&a.case_hex).cloned();
         if let Some((last, key, slots)) = kept {
-            if case_key(&a.case_hex, last, hist, marks, book) == key {
+            if case_key(&a.case_hex, last, hist, marks, book, rpc, &slots) == key {
                 return slots;
             }
         }
         let Some(rp) = Replay::core_with_book(hist, a, r, rpc, rc, book.clone()) else { return vec![] };
         let slots: Vec<Slot> = rp.book.slots.into_iter().filter(|s| s.case == a.case_hex).collect();
         if let Some(last) = slots.iter().map(|s| s.start).max().filter(|_| slots.iter().all(|s| s.settled(tip))) {
-            let key = case_key(&a.case_hex, last, hist, marks, book);
+            let key = case_key(&a.case_hex, last, hist, marks, book, rpc, &slots);
             rpc.reservations.lock().unwrap().cases.insert(a.case_hex.clone(), (last, key, slots.clone()));
         }
         slots
@@ -353,7 +358,10 @@ fn split(value: u64, claim: u64, seizure: &ScriptBuf, holding: ScriptBuf,
     let total = pay.iter().try_fold(0u64, |v, x| v.checked_add(x.0))?;
     if total > value / NO_SHOW_BOND_SHARE { return None; }
     let rest = value - total;
-    let paid = claim.min(rest);
+    let mut paid = claim.min(rest);
+    // a claim too small to relay is not taken; a remainder too small goes with the claim
+    if paid < bitaid_core::payouts::DUST { paid = 0; }
+    else if rest - paid < bitaid_core::payouts::DUST { paid = rest; }
     if paid != 0 { pay.insert(0, (paid, seizure.clone())); }
     if rest > paid { pay.push((rest - paid, holding)); }
     if pay.iter().any(|x| x.0 < bitaid_core::payouts::DUST) { return None; }
@@ -369,6 +377,14 @@ pub(super) fn move_from_holding(tree: &ScriptTree, seized: &Transaction, value: 
     Some((tx, digest, paid))
 }
 
+
+/// What a move that paid only bills left under the holding's script: the output before the anchor that
+/// ends every payout, by the order `split` writes them.
+pub(super) fn left_in_holding(tree: &ScriptTree, mv: &Transaction) -> Option<(OutPoint, u64)> {
+    let i = mv.output.len().checked_sub(2)?;
+    let o = &mv.output[i];
+    (o.script_pubkey == tree.script_pubkey()).then(|| (OutPoint::new(mv.compute_txid(), i as u32), o.value.to_sat()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -420,6 +436,42 @@ mod tests {
         assert!(b.fits("b", 20, op, 100_000, 9000));
         b.slots[0].release = None;
         assert!(!b.fits("b", 99, op, 100_000, 9000));
+    }
+
+    /// Astra's review: the leftover was read from the last output, which is the zero-value anchor, so a
+    /// later misconduct claim on the bond came to nothing.
+    #[test]
+    fn a_later_claim_reaches_what_the_bills_left() {
+        let secp = Secp256k1::new();
+        let key = |b: u8| bitcoin::key::Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+        let (oracle, pref, cold, holders) = (key(1), key(2), key(3), [key(4), key(5), key(6)]);
+        let seizure = ScriptBuf::new_p2tr(&secp, key(7), None);
+        let payee = |b: u8| ScriptBuf::new_p2tr(&secp, key(b), None);
+        for p in [None, Some(&pref)] {
+            let (tree, _) = holding_tree_with(&oracle, p, &holders, &cold).unwrap();
+            let seized = txbuild::payout(OutPoint::null(), &[(1_000_000, tree.script_pubkey())]);
+            for pay in [vec![(9_000, payee(8))], vec![(9_000, payee(8)), (3_000, payee(9))]] {
+                let spent: u64 = pay.iter().map(|x| x.0).sum();
+                let (mv, _, _) = move_from_holding(&tree, &seized, 1_000_000, 0, &seizure, pay).unwrap();
+                let (op, rest) = left_in_holding(&tree, &mv).unwrap();
+                assert_eq!(rest, 1_000_000 - spent);
+                assert_eq!((op.txid, mv.output[op.vout as usize].value.to_sat()), (mv.compute_txid(), rest));
+                let bond = payee(10);
+                let claim = |due: u64| holding_move_from(&oracle, p, &holders, &cold, op, rest, &seizure, Some((due, bond.clone()))).unwrap().0;
+                let m = claim(100_000);
+                assert_eq!((paid_into(&m, &seizure), m.output[1].value.to_sat()), (100_000, rest - 100_000));
+                assert_eq!(m.input[0].previous_output, op);
+                // what is claimed is what the move really carries, dust or not
+                assert_eq!(paid_into(&claim(rest - 10), &seizure), rest);
+                assert_eq!(paid_into(&claim(10), &seizure), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_claim_or_remainder_too_small_to_relay_never_stops_the_move() {
+        assert_eq!(split(100_000, 99_900, &script(2), script(3), vec![]), Some((vec![(100_000, script(2))], 100_000)));
+        assert_eq!(split(100_000, 10, &script(2), script(3), vec![]), Some((vec![(100_000, script(3))], 0)));
     }
 
     #[test]
