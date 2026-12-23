@@ -25,6 +25,7 @@ use bitaid_node::arb::{
 };
 use bitaid_node::case::{self, AcceptInfo, Alerted, Rostered};
 use bitaid_node::chain::Rpc;
+use bitaid_node::hosts;
 use bitaid_node::seat_rank::{self, StandingStatus, Q4_BASE_COOLDOWN_BLOCKS};
 use bitaid_node::settle::{
     decide_with_seed, exact_cooperative_outputs, exact_weight_ratios, sliced_assignments,
@@ -1152,6 +1153,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         oracle: xo(&oracle),
         archivists: vec![h32(&arch)],
         storage: vec![(h32(&arch), STORAGE)],
+        hosts: hosts::Drawn { settled: true, ..Default::default() },
         parties_key: case::parties_key(&alerted, &rostered),
         party_keys: case::party_keys(&alerted, &rostered),
         parties: vec![
@@ -1270,9 +1272,42 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     assert_eq!((120..125).map(|i| paid_to(&fdist, &kp(i))).sum::<u64>(), 450_000);
     let others = paid_to(&fdist, &r0) + paid_to(&fdist, &r1) + paid_to(&fdist, &caller) + paid_to(&fdist, &arch);
     assert_eq!(others + 450_000 + 930_000, total);
+    assert_eq!(paid_to(&fdist, &arch), STORAGE, "the case's own archivist is paid for storage and nothing else");
+    // Independent hosts were drawn: what is left over is theirs, one equal share each, but only for a
+    // copy proved; the share of the one that proved none goes to those the verdict harmed.
+    {
+        // a cheap next re-roll: nobody had run out of appeals, so the harmed are repaid and no more
+        let fee = std::mem::replace(&mut rp.base_fee, 1);
+        let paid_harmed = |d: &bitcoin::Transaction| paid_to(d, &r0) + paid_to(d, &r1) + paid_to(d, &caller);
+        let k: Vec<Keypair> = (150..153).map(kp).collect();
+        let hs: Vec<String> = k.iter().map(h32).collect();
+        rp.hosts = hosts::Drawn { hosts: hs.clone(), held: hs.iter().cloned().collect(), challenge: 0, settled: false };
+        assert!(rp.review_distribution(&alerted, &rostered, &pens).is_none(), "waits while proofs can still come");
+        rp.hosts.settled = true;
+        let (all, _) = rp.review_distribution(&alerted, &rostered, &pens).unwrap();
+        // (fees of 1 sat are too small to send, so a few satoshis join the largest share)
+        let share = paid_to(&all, &k[0]);
+        assert!(share > 10_000, "{share}");
+        assert!(k.iter().all(|x| paid_to(&all, x).abs_diff(share) <= 200));
+        rp.hosts.held.remove(&hs[1]);
+        let (two, _) = rp.review_distribution(&alerted, &rostered, &pens).unwrap();
+        assert_eq!(paid_to(&two, &k[1]), 0);
+        assert!(paid_to(&two, &k[0]).abs_diff(share) <= 2 && paid_to(&two, &k[2]).abs_diff(share) <= 200);
+        assert!((paid_harmed(&two) - paid_harmed(&all)).abs_diff(share) <= 400);
+        for d in [&all, &two] {
+            assert_eq!(paid_to(d, &arch), STORAGE);
+            assert_eq!(d.output.iter().map(|o| o.value.to_sat()).sum::<u64>(), total, "nothing burned");
+        }
+        rp.base_fee = fee;
+        rp.hosts = hosts::Drawn { settled: true, ..Default::default() };
+    }
     // a small case: the guilty never pay more than their units, so the reward shrinks and then the
     // refund, and nobody else covers it
-    let restored = paid_to(&fdist, &r0) + paid_to(&fdist, &r1) + paid_to(&fdist, &caller);
+    let host = h32(&kp(150));
+    rp.hosts = hosts::Drawn { hosts: vec![host.clone()], held: [host].into(), challenge: 0, settled: true };
+    let (d, _) = rp.review_distribution(&alerted, &rostered, &pens).unwrap();
+    let restored = paid_to(&d, &r0) + paid_to(&d, &r1) + paid_to(&d, &caller);
+    assert!(paid_to(&d, &kp(150)) > 0);
     for (above, want) in [(700_000, 700_000), (100_000, 100_000), (0, 0)] {
         let mut p = pens.clone();
         p.truncate(1);

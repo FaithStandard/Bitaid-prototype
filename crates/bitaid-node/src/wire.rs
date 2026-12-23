@@ -985,6 +985,31 @@ pub enum Msg {
         sats_per_gib_year: u64,
         bytes: u64,
     },
+    /// A host's registration (registry case): its bond on chain, signed with the bond's scoped key
+    /// (`hosts::offer_digest`). It makes the host eligible for the draws of cases disputed later.
+    HostOffer {
+        case_id: Hex32,
+        bond: String,
+        value: u64,
+        scoped: Hex32,
+        cold: Hex32,
+        fallback: u32,
+        sig: String,
+    },
+    /// A case's archivist, once its review opens: the independent hosts drawn, the block whose hash
+    /// picks the slices they show, and what to copy. A convenience: replay draws and checks again.
+    HostCall {
+        case_id: Hex32,
+        hosts: Vec<Hex32>,
+        challenge: u32,
+        items: Vec<crate::hosts::Item>,
+    },
+    /// A drawn host's proof that it holds one upload of the case (`hosts::Item::show`).
+    HostProof {
+        case_id: Hex32,
+        item: Hex32,
+        shown: Vec<crate::hosts::Shown>,
+    },
     /// Review relayer: a panel's seats are final, every replacement made; its clock can start.
     ReviewSeats {
         case_id: Hex32,
@@ -1522,6 +1547,8 @@ impl Msg {
             | Msg::ReviewAnswer { .. }
             | Msg::Flag { .. }
             | Msg::StorageQuote { .. }
+            | Msg::HostOffer { .. }
+            | Msg::HostProof { .. }
             | Msg::RelockRequest { .. }
             | Msg::WithdrawalRequest { .. }
             | Msg::TwoFaEnrol { .. }
@@ -1605,6 +1632,9 @@ impl Msg {
             Msg::ReviewKey { .. } => "review-key",
             Msg::Flag { .. } => "flag",
             Msg::StorageQuote { .. } => "storage-quote",
+            Msg::HostOffer { .. } => "host-offer",
+            Msg::HostCall { .. } => "host-call",
+            Msg::HostProof { .. } => "host-proof",
             Msg::ReviewSeats { .. } => "review-seats",
             Msg::FeePaid { .. } => "fee-paid",
             Msg::VerdictCommit { .. } => "verdict-commit",
@@ -1700,6 +1730,9 @@ impl Msg {
             | Msg::ReviewKey { case_id, .. }
             | Msg::Flag { case_id, .. }
             | Msg::StorageQuote { case_id, .. }
+            | Msg::HostOffer { case_id, .. }
+            | Msg::HostCall { case_id, .. }
+            | Msg::HostProof { case_id, .. }
             | Msg::ReviewSeats { case_id, .. }
             | Msg::SeizureRequest { case_id, .. }
             | Msg::SeizureSig { case_id, .. }
@@ -1778,7 +1811,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {

@@ -104,7 +104,7 @@ fn office_msg(m: &Msg) -> bool {
         | Msg::ReviewKey { .. } | Msg::FeePaid { .. } | Msg::TierCommitted { .. } | Msg::SeizureRequest { .. }
         | Msg::SeizureSig { .. } | Msg::CosignRequest { .. } | Msg::PoolCommit { .. } | Msg::PoolPackage { .. }
         | Msg::PoolSigShare { .. } | Msg::AttestShare { .. } | Msg::ForfeitCosignReply { .. } | Msg::WithdrawalAuth { .. }
-        | Msg::StorageQuote { .. })
+        | Msg::StorageQuote { .. } | Msg::HostCall { .. })
 }
 
 /// Of the reviews whose log is missing at `tip`, those missing for less than UNREAD_WAIT blocks. One that

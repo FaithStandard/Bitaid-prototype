@@ -170,6 +170,7 @@ pub mod fiat;
 /// Offline regional OpenStreetMap (Mapsforge `.map`) manifest & Tor downloader.
 pub mod maps;
 pub mod gossip;
+pub mod hosts;
 pub mod layer0;
 pub mod ledger;
 /// Phone-side light client (`ChainSource`, `CoreLight`, 2-source tip cross-check, sign gate; §7.2, M4).
