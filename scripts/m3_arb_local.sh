@@ -45,6 +45,13 @@ for i in $(seq 1 ${ARCHIVISTS:-1}); do
   [ $i -gt 1 ] && { aout="$L/archivist$i.out"; alog="$L/archivist$i.log"; }
   BITAID_WALLET=w $BIN/bitaid-node --role archivist --name $aname $P ${CRASH_RELAYER:+--stop-after-seating} --listen 127.0.0.1:$((7480 + i)) --exit-after 600 >$aout 2>$alog & PIDS="$PIDS $!"
 done
+# HOSTS=3: that many bonded archives beside the case's own, drawn as its independent hosts when a
+# review opens; each copies the evidence, proves it and shares what the seizure leaves over (§12).
+# HOST_ABSENT=1: the last one is stopped before the case, so its share is nobody's to enlarge
+for i in $(seq 1 ${HOSTS:-0}); do
+  BITAID_WALLET=w $BIN/bitaid-node --role archivist --name host$i $P --host-bond --host-only --listen 127.0.0.1:$((7580 + i)) --exit-after 900 >$L/host$i.out 2>$L/host$i.log & HOSTPID="$!"; PIDS="$PIDS $!"
+done
+[ -n "$HOST_ABSENT" ] && ( for t in $(seq 1 60); do grep -q "registered as an independent host" $L/host$HOSTS.log && break; sleep 1; done; sleep 15; kill $HOSTPID ) &
 # MISCONDUCT=1: r3 (seat 0) finds r1-liar (seat 1) at fault, having harmed it; so does the panel's
 # footage. r1-liar's whole bond is forfeited and r3 repaid its pot share from it first (§11.8, §12)
 [ -n "$MISCONDUCT" ] && export BITAID_TEST_FAULT="1:misconduct:0"

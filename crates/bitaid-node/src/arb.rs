@@ -1669,6 +1669,8 @@ pub struct Replay {
     /// what each archivist is owed for keeping the evidence of a case overturned on review, at the price
     /// it quoted before anyone disputed the case (`StorageQuote`)
     pub storage: Vec<(String, u64)>,
+    /// the independent hosts drawn for a case under review, who share what its seizure leaves over
+    pub hosts: crate::hosts::Drawn,
     /// the case's parties' aggregate key: the seizure output's fallback
     pub parties_key: XOnlyPublicKey,
     /// the parties' keys one by one (the seizure output's pool leaf)
@@ -1999,6 +2001,7 @@ impl Replay {
             oracle,
             archivists: r.archivists.clone(),
             storage: vec![],
+            hosts: Default::default(),
             parties_key: crate::case::parties_key(a, r),
             party_keys: crate::case::party_keys(a, r),
             parties,
@@ -2240,6 +2243,7 @@ impl Replay {
         let reg_all = registry(hist);
         rp.read_storage(a, &mine, rpc);
         rp.read_flags(a, r, hist, rpc, &reg_all);
+        rp.read_hosts(a, r, hist, &mine, rpc);
         // one eligibility rule throughout (Astra's review): the case's own parties never count
         let parties: std::collections::HashSet<String> =
             std::iter::once(a.caller.clone()).chain(r.seats.iter().cloned()).collect();
@@ -3642,6 +3646,63 @@ impl Replay {
         v
     }
 
+    /// The hosts drawn for a case its review opened on, and which of them proved a copy (§12 item 5).
+    /// Registered before the case was disputed, so nobody joins the draw for a case it knows; drawn by
+    /// the review draw's block, leaving out everyone with a part in the case.
+    fn read_hosts(&mut self, a: &Alerted, r: &Rostered, hist: &[Envelope], mine: &[&Envelope], rpc: &Rpc) {
+        use crate::hosts;
+        let parties: Vec<&str> = self.parties.iter().map(|p| p.0.as_str()).collect();
+        let Some(disputed) = tier1_posted(rpc, &self.oracle, &self.case, &parties) else { return };
+        let Some(d) = self.review_draw(a, rpc) else { return };
+        let opened = match &self.budget {
+            Some(b) => b.height,
+            None if d.drawn => d.height,
+            None => return,
+        };
+        let Some(hash) = rpc.block_hash(d.height) else { return };
+        let mut out: std::collections::HashSet<String> = parties.iter().map(|p| p.to_string()).collect();
+        out.extend(r.archivists.iter().cloned());
+        out.extend(self.flagger.iter().cloned());
+        out.extend(self.tiers.values().flat_map(|t| t.seats.iter().chain(t.forfeited.iter()).cloned()));
+        let drawn = hosts::draw(&hosts::registered(hist, rpc, &self.oracle, disputed, d.height), &out, &self.case, &hash);
+        let challenge = opened + hosts::HOST_COPY_BLOCKS;
+        let due = challenge + hosts::HOST_PROOF_BLOCKS;
+        let buried = rpc.height().saturating_sub(crate::draw_depth());
+        let mut held = Default::default();
+        if let Some(ch) = rpc.block_hash(challenge).filter(|_| challenge <= buried) {
+            let items: HashMap<String, hosts::Item> = self.evidence_items(mine).into_iter().map(|i| (i.id(), i)).collect();
+            let mut proofs: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+            for e in mine.iter().filter(|e| e.height > challenge && e.height <= due && drawn.contains(&e.sender)) {
+                let Msg::HostProof { item, shown, .. } = &e.msg else { continue };
+                if items.get(item).is_some_and(|i| i.proved(&ch, &e.sender, shown)) {
+                    proofs.entry(e.sender.clone()).or_default().insert(item.clone());
+                }
+            }
+            held = hosts::holders(&drawn, &proofs);
+        }
+        self.hosts = hosts::Drawn { settled: drawn.is_empty() || due <= buried, hosts: drawn, held, challenge };
+    }
+
+    /// The uploads the case's parties recorded.
+    pub fn evidence_items(&self, mine: &[&Envelope]) -> Vec<crate::hosts::Item> {
+        let mut v: Vec<crate::hosts::Item> = mine
+            .iter()
+            .filter(|e| self.parties.iter().any(|p| p.0 == e.sender))
+            .filter_map(|e| match &e.msg {
+                Msg::Evidence { blobs, slice_roots, .. } => Some(crate::hosts::Item {
+                    uploader: e.sender.clone(),
+                    blobs: blobs.clone(),
+                    slice_roots: slice_roots.clone(),
+                }),
+                _ => None,
+            })
+            .filter(|i| i.well_formed())
+            .collect();
+        v.sort_by_key(|i| i.id());
+        v.dedup();
+        v
+    }
+
     /// Each archivist's price, from its first quote anchored before the case was disputed: it cannot
     /// raise it once it sees one coming. The bytes, from its last before the review draw, never more
     /// than the evidence on record. No quote in time, nothing prepaid.
@@ -3822,7 +3883,8 @@ impl Replay {
     /// the difference between what the overturned verdict paid it and what the confirmed one would
     /// have — then the dissenters who voted for the confirmed verdict, their earlier penalty refunded
     /// with the fee it cost them; then the review premium, 3× the base fee to each reviewer whose
-    /// finding was confirmed; retention of the case's evidence; the excess to the harmed parties.
+    /// finding was confirmed; retention of the case's evidence; the flagger; the excess to a harmed
+    /// party out of appeals worth making, otherwise to the independent hosts that proved a copy.
     pub fn review_distribution(
         &self,
         a: &Alerted,
@@ -3850,15 +3912,17 @@ impl Replay {
         let after = self.paid_under(a, r, cv);
         // the excess goes only to a harmed party that had exhausted the appeals worth making: one for
         // which the next re-roll would have cost more than the amount in dispute (§12); a party that
-        // could still have appealed is made whole, and the excess keeps the case's evidence instead
+        // could still have appealed is made whole, and the excess goes to independent hosts of the evidence
         let (ft, _) = self.final_ruling()?;
         let next_cost = seat_fee(self.base_fee, ft + 1) * panel_size(ft + 1) as u64;
         let mut harmed: Vec<ScriptBuf> = vec![];
+        let mut wronged: Vec<ScriptBuf> = vec![];
         let mut owed: Vec<(u64, ScriptBuf)> = vec![];
         for (x, s) in &after {
             let had = before.iter().find(|y| y.1 == *s).map(|y| y.0).unwrap_or(0);
             if *x > had {
                 owed.push((*x - had, s.clone()));
+                wronged.push(s.clone());
                 if next_cost > *x - had {
                     harmed.push(s.clone());
                 }
@@ -3914,18 +3978,27 @@ impl Replay {
             outs.push((reward, self.flagger_payout(b)));
             left -= reward;
         }
-        if left > 0 {
-            let to = if harmed.is_empty() {
-                let secp = Secp256k1::verification_only();
-                self.archivists
-                    .iter()
-                    .filter_map(|x| wire::xonly(x))
-                    .map(|k| ScriptBuf::new_p2tr(&secp, k, None))
-                    .collect()
-            } else {
-                harmed
-            };
-            let each = left / to.len().max(1) as u64;
+        // (less than one output can carry joins the largest share below)
+        if left >= bitaid_core::payouts::DUST {
+            // never the case's own archivists: whoever the guilty might have had picked. Bonded hosts a
+            // block drew share it, each for a copy it proved. A share nobody proved goes to the parties
+            // the verdict had harmed, or waits in the seizure output if it harmed none
+            let mut to = harmed;
+            if to.is_empty() {
+                if !self.hosts.settled {
+                    return None;
+                }
+                let (paid, rest) = self.hosts.split(left);
+                for (x, w) in paid {
+                    outs.push((x, ScriptBuf::new_p2tr(&secp, wire::xonly(&w)?, None)));
+                }
+                left = rest;
+                to = wronged;
+            }
+            if to.is_empty() {
+                to = vec![spk.clone()];
+            }
+            let each = left / to.len() as u64;
             for s in to {
                 outs.push((each, s));
             }
@@ -5928,6 +6001,11 @@ pub fn registered_at(l: &crate::ledger::Ledger, oracle: &XOnlyPublicKey, height:
 
 /// Whether `b` is an entry bond the chain registers (see `registered_at`), unspent at `height`.
 pub fn chain_registered(rpc: &Rpc, oracle: &XOnlyPublicKey, b: &Bond, height: u32) -> bool {
+    chain_bonded(rpc, oracle, b, height, crate::sats(ENTRY_BOND))
+}
+
+/// The same for a bond of at least `min` satoshis.
+pub fn chain_bonded(rpc: &Rpc, oracle: &XOnlyPublicKey, b: &Bond, height: u32, min: u64) -> bool {
     rpc.sync();
     rpc.ledger(|l| {
         l.registrations.iter().any(|r| {
@@ -5938,7 +6016,7 @@ pub fn chain_registered(rpc: &Rpc, oracle: &XOnlyPublicKey, b: &Bond, height: u3
                 && r.fallback == b.fallback
                 && r.at.height <= height
                 && r.at.spent.is_none_or(|s| s > height)
-                && r.at.value >= crate::sats(ENTRY_BOND)
+                && r.at.value >= min
                 && r.at.spk == b.tree(oracle).script_pubkey()
         })
     })

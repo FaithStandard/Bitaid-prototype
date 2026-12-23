@@ -5076,6 +5076,117 @@ fn quote_storage(n: &mut Node, dir: &std::path::Path, c: &str) {
     n.send_case(c, &[], Msg::StorageQuote { case_id: c.to_string(), sats_per_gib_year: price, bytes }, false);
 }
 
+/// Registers this archive as an independent host (§12 item 5, B.1): a bond on chain and its signed offer.
+fn register_host(n: &mut Node, okey: &str) {
+    let Some(oxo) = wire::xonly(okey) else { return };
+    let (bs, bc) = (random_scalar(), random_scalar());
+    let bf = n.rpc.height() + fallback_blocks();
+    let spk = outputs::bond(&Secp256k1::new(), &xo(&bs), &xo(&bc), &oxo, bf).script_pubkey();
+    keep_keys("host-bond", &name_of(n), &bs, &bc, okey, bf);
+    let value = crate::sats(crate::hosts::HOST_BOND);
+    let rec = crate::ledger::register_record(&xo(&bs), &xo(&bc), bf, 0);
+    let op = match n.rpc.fund_with_record(&spk, value, &rec) {
+        Ok(op) if op.vout == 0 => op.to_string(),
+        Ok(_) => return n.check("host bond posted", false, "not the first output"),
+        Err(e) => return n.check("host bond posted", false, &e.to_string()),
+    };
+    n.rpc.mine(1).ok();
+    let reg = arb::registry_case();
+    let d = crate::hosts::offer_digest(&n.me(), &op);
+    let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(&Secp256k1::new(), &bs.serialize()).unwrap();
+    let sig = Secp256k1::new().sign_schnorr(&bitcoin::secp256k1::Message::from_digest(d), &kp);
+    n.send_case(&reg, &[], Msg::HostOffer {
+        case_id: reg.clone(),
+        bond: op,
+        value,
+        scoped: xo(&bs).to_string(),
+        cold: xo(&bc).to_string(),
+        fallback: bf,
+        sig: hex::encode(sig.serialize()),
+    }, false);
+    n.log(&format!("registered as an independent host with a bond of {value} sats"));
+}
+
+/// A case this archive was drawn to host: what to copy, and when to show it.
+struct HostJob {
+    challenge: u32,
+    items: Vec<crate::hosts::Item>,
+    copied: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shown: bool,
+}
+
+/// The most a host copies for one case it is drawn for.
+const HOST_MAX_BYTES: u64 = 16 << 30;
+
+/// Copies a case's evidence from whichever archive serves it, off the message thread.
+fn copy_case(n: &Node, dir: &std::path::Path, challenge: u32, items: Vec<crate::hosts::Item>) -> HostJob {
+    let copied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done, urls, dir, want) = (copied.clone(), n.archives.clone(), dir.to_path_buf(), items.clone());
+    std::thread::spawn(move || {
+        let mut left: Vec<(String, u64)> = want.into_iter().flat_map(|i| i.blobs).collect();
+        for pass in 0..20u64 {
+            left.retain(|(h, size)| {
+                let at = dir.join(h);
+                if std::fs::metadata(&at).is_ok_and(|m| m.len() == *size) {
+                    return false;
+                }
+                !urls.iter().any(|u| {
+                    blossom::fetch(u, h).is_ok_and(|b| b.len() as u64 == *size && std::fs::write(&at, &b).is_ok())
+                })
+            });
+            if left.is_empty() {
+                break;
+            }
+            std::thread::sleep(secs(crate::slow(5 + 5 * pass)));
+        }
+        // whatever could be had is shown: an upload no archive holds is nobody's fault
+        done.store(true, std::sync::atomic::Ordering::Release);
+    });
+    HostJob { challenge, items, copied, shown: false }
+}
+
+/// Once the block that picks the slices is buried, shows them for every upload held.
+fn show_copies(n: &mut Node, dir: &std::path::Path, jobs: &mut HashMap<String, HostJob>) {
+    let tip = n.rpc.height();
+    for (c, j) in jobs.iter_mut() {
+        if j.shown || !j.copied.load(std::sync::atomic::Ordering::Acquire) || tip < j.challenge + crate::draw_depth() {
+            continue;
+        }
+        let Some(hash) = n.rpc.block_hash(j.challenge) else { continue };
+        let me = n.me();
+        let mut k = 0;
+        for i in &j.items {
+            if let Some(shown) = i.show(&hash, &me, |h| std::fs::read(dir.join(h)).ok()) {
+                n.send_case(c, &[], Msg::HostProof { case_id: c.clone(), item: i.id(), shown }, false);
+                k += 1;
+            }
+        }
+        j.shown = true;
+        n.log(&format!("case {}: hosting a copy, {k} of {} uploads shown for block {}", crate::pre(c, 8), j.items.len(), j.challenge));
+    }
+}
+
+/// Tells a reviewed case's drawn hosts what to copy, again every minute until their proofs are due.
+fn call_hosts(n: &mut Node, rp: &arb::Replay, first_seen: &mut HashMap<String, Instant>) {
+    let (c, d) = (rp.case.clone(), rp.hosts.clone());
+    let key = format!("hosts:{c}");
+    if d.hosts.is_empty() || d.settled || first_seen.get(&key).is_some_and(|t| t.elapsed() < secs(60)) {
+        return;
+    }
+    let items = {
+        let mine: Vec<&wire::Envelope> = n.history.iter().filter(|e| e.msg.case_id() == Some(c.as_str())).collect();
+        rp.evidence_items(&mine)
+    };
+    if items.is_empty() {
+        return;
+    }
+    if first_seen.insert(key, Instant::now()).is_none() {
+        n.log(&format!("case {}: {} independent host(s) drawn to copy its evidence", crate::pre(&c, 8), d.hosts.len()));
+    }
+    let items = items.into_iter().take(crate::hosts::MAX_ITEMS).collect();
+    n.send_case(&c, &[], Msg::HostCall { case_id: c.clone(), hosts: d.hosts, challenge: d.challenge, items }, false);
+}
+
 fn archivist(mut n: Node) -> i32 {
     let listen = arg("--listen").unwrap_or("0.0.0.0:7480".into());
     let dir = arg("--dir")
@@ -5124,7 +5235,9 @@ fn archivist(mut n: Node) -> i32 {
     n.subscribe("all", vec![Filter::kinds(&[kind::ALERT, kind::CASE])]);
     std::thread::sleep(Duration::from_millis(300));
     let me = n.me();
-    announce(&mut n, "archivist", &me, &url);
+    // --host-only: hosts what it is drawn for, and no caller picks it for a case of its own
+    let role = if flag("--host-only") { "host" } else { "archivist" };
+    announce(&mut n, role, &me, &url);
     n.log(&format!("Blossom server at {url}"));
     // the pool's key, to check alerts: the archivists co-sign a case's seizure output with the pool
     n.subscribe("svc", vec![Filter::kinds(&[kind::ANNOUNCE]).recent(3600)]);
@@ -5134,6 +5247,10 @@ fn archivist(mut n: Node) -> i32 {
         secs(num("--setup-wait", 3600u64)),
     );
     let opid = view.as_ref().map(|v| v.pool_id()).unwrap_or_default();
+    if let Some(v) = view.as_ref().filter(|_| flag("--host-bond")) {
+        register_host(&mut n, &v.key_hex());
+    }
+    let mut jobs: HashMap<String, HostJob> = HashMap::new();
     let mut alerts: HashMap<String, Alerted> = HashMap::new();
     let mut rosters: HashMap<String, Rostered> = HashMap::new();
     let idle = num("--exit-after", 900u64);
@@ -5154,7 +5271,7 @@ fn archivist(mut n: Node) -> i32 {
     loop {
         if announced.elapsed() >= every {
             announced = Instant::now();
-            announce(&mut n, "archivist", &me, &url);
+            announce(&mut n, role, &me, &url);
         }
         if last.elapsed() > secs(idle) {
             n.log(&format!(
@@ -5170,6 +5287,7 @@ fn archivist(mut n: Node) -> i32 {
         let next = if idle_due { None } else { n.wait(secs(1), |env, _| Some(env.clone())) };
         let Some(env) = next else {
             idle_ran = Instant::now();
+            show_copies(&mut n, &archive_dir, &mut jobs);
             // idle: sign/assemble/replicate protected distribution children (B.1) before review work
             if let Some(v) = view.as_ref() {
                 let prot_cases: Vec<String> = rosters
@@ -5300,6 +5418,22 @@ fn archivist(mut n: Node) -> i32 {
                     if let Some(r) = alerts.get(case_id).and_then(|a| arb::pinned_roster(&n.history, a, &n.rpc)) {
                         rosters.insert(case_id.clone(), r);
                     }
+                }
+            }
+            // drawn to host a case under review: only one of the case's own archivists may say what to
+            // copy, and what it says is checked against the record by whoever counts the proof
+            Msg::HostCall { case_id, hosts, challenge, items } => {
+                let size = items.iter().fold(0u64, |s, i| s.saturating_add(i.bytes()));
+                if flag("--host-bond")
+                    && hosts.contains(&me)
+                    && !jobs.contains_key(case_id)
+                    && rosters.get(case_id).is_some_and(|r| r.archivists.contains(&env.sender))
+                    && items.len() <= crate::hosts::MAX_ITEMS
+                    && items.iter().all(|i| i.well_formed())
+                    && size <= HOST_MAX_BYTES
+                {
+                    let j = copy_case(&n, &archive_dir, *challenge, items.clone());
+                    jobs.insert(case_id.clone(), j);
                 }
             }
             // §12: sign the seizure output's distribution only as this archivist's own replay computes it,
@@ -8834,6 +8968,7 @@ fn convene_review(
                 .join("; ")
         ));
     }
+    call_hosts(n, &rp, first_seen);
     match rp.review_state(a, &n.rpc) {
         // passed over: nothing to convene unless a bonded arbitrator flags it later
         arb::ReviewState::NotDrawn => {
@@ -10154,6 +10289,12 @@ fn collect_review_seizure(
         return true;
     }
     let Some((mut dist, prev)) = rp.review_distribution(a, r, &pens) else {
+        if !rp.hosts.settled {
+            if first_seen.insert(format!("hostwait:{c}"), Instant::now()).is_none() {
+                n.log(&format!("case {}: its distribution waits for the drawn hosts' proofs", crate::pre(&c, 8)));
+            }
+            return false;
+        }
         n.log("review seizure: positive balance but distribution unavailable, retrying");
         return false;
     };
@@ -10183,6 +10324,8 @@ fn collect_review_seizure(
                     .any(|w| t.offers.get(w).is_some_and(|b| b.payout == o.script_pubkey))
             }) {
                 "to a reviewer"
+            } else if voters.iter().any(|(k, w)| rp.tiers.get(k).and_then(|t| t.offers.get(w)).is_some_and(|b| b.payout == o.script_pubkey)) {
+                "back to an arbitrator, above its share of what is owed"
             } else if rp
                 .tiers
                 .values()
@@ -10195,6 +10338,10 @@ fn collect_review_seizure(
                     == Some(o.script_pubkey.clone())
             }) {
                 "to the archivist (retention of the case's evidence)"
+            } else if rp.hosts.held.iter().any(|x| wire::xonly(x).is_some_and(|k| bitcoin::ScriptBuf::new_p2tr(&Secp256k1::verification_only(), k, None) == o.script_pubkey)) {
+                "to an independent host"
+            } else if rp.seizure_spk().as_ref() == Some(&o.script_pubkey) {
+                "kept in the seizure output (nobody proved a copy, and nobody was harmed)"
             } else {
                 "to the caller"
             };
