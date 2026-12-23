@@ -66,14 +66,20 @@ pub const MAX_LOCKED: usize = 5_000;
 pub const MAX_HISTORY: usize = 100_000;
 pub const PER_SENDER_SEALED: usize = 256;
 pub const PER_SENDER_OPEN: usize = 64;
-/// The case's archivists and the pool's members do the case's work: one relayer seats, replaces and
-/// pays whole review panels, and each signing round takes several messages. Under a stranger's bound a
-/// long review silenced its own relayer, on every node, for good. They get a bound of their own that
-/// grows with the chain, so no outage, however long, uses it up.
-pub const PER_OFFICE: usize = 4_096;
-pub const PER_OFFICE_BLOCK: usize = 16;
+/// The case's archivists and its pool do the case's work: one relayer seats, replaces and pays whole
+/// review panels, and each signing round takes several messages. Under a stranger's bound a long review
+/// silenced its own relayer, on every node, for good. They get a bound of their own that grows with the
+/// chain, so no outage, however long, uses it up - but only the archivists of the roster the chain
+/// confirmed and the pool whose key the case is under, only for the messages that work takes
+/// (`office_msg`), and a long message counts as several (`weight`).
+pub const PER_OFFICE: usize = 1_536;
+pub const PER_OFFICE_BLOCK: usize = 4;
 /// Archivists a case's roster can give that bound to: a caller names them, so not without end.
 pub const OFFICE_ARCHIVISTS: usize = 16;
+/// Blocks a review's missing log is waited for before the node goes on without it (`reviews_unread`).
+pub const UNREAD_WAIT: u32 = 144;
+/// How long after its commitment a review can still have bills to collect, for reading it again.
+const REVIEW_LIVE: u32 = 1_008;
 pub const OPEN_SENDERS: usize = 1_024;
 pub const SEALED_SENDERS: usize = 256;
 
@@ -84,9 +90,25 @@ struct Kept {
     open: HashMap<String, usize>,
     /// the case's oracle key, when known: what a bond offered for the case must be under
     oracle: Option<bitcoin::secp256k1::XOnlyPublicKey>,
-    /// the archivists its caller's roster named, and the block this node first recorded the case at
+    /// the archivists of its confirmed roster, the block they were last looked for at, and the block
+    /// this node first recorded the case at
     archivists: Vec<String>,
+    looked: Option<u32>,
     since: Option<u32>,
+}
+
+/// The messages the case's work takes: seating, disclosing and signing. An archivist or a pool member
+/// sends anything else under a stranger's bound.
+fn office_msg(m: &Msg) -> bool {
+    matches!(m, Msg::Escalate { .. } | Msg::Seated { .. } | Msg::Reseated { .. } | Msg::ReviewSeats { .. }
+        | Msg::ReviewKey { .. } | Msg::FeePaid { .. } | Msg::TierCommitted { .. } | Msg::SeizureRequest { .. }
+        | Msg::SeizureSig { .. } | Msg::CosignRequest { .. } | Msg::PoolCommit { .. } | Msg::PoolPackage { .. }
+        | Msg::PoolSigShare { .. } | Msg::AttestShare { .. } | Msg::ForfeitCosignReply { .. } | Msg::WithdrawalAuth { .. })
+}
+
+/// What a message of `bytes` counts for against its sender's bound.
+fn weight(bytes: usize) -> usize {
+    1 + bytes / 8_192
 }
 
 /// How many plain messages of one case a sender may record.
@@ -294,8 +316,12 @@ pub struct Node {
     cases_asked: Option<Instant>,
     /// cases whose messages other traffic never pushes out, with their per-sender counts
     kept: HashMap<String, Kept>,
-    /// the members of the pool this node works with (see PER_OFFICE)
-    pub pool_members: std::collections::HashSet<String>,
+    /// the pool this node works with: its co-signing key and its members (see PER_OFFICE)
+    pub pool_members: (String, std::collections::HashSet<String>),
+    /// signing rounds under way for this node's distributions, polled and never waited on
+    pub rounds: crate::pool::BillRounds,
+    /// reviewed cases whose log this node lacks, and since which block (see `reviews_unread`)
+    unread_since: HashMap<String, u32>,
     pub t0: Instant,
     last_sent: Instant,
     pace_ms: u64,
@@ -678,6 +704,8 @@ impl Node {
             cases_asked: None,
             kept: HashMap::new(),
             pool_members: Default::default(),
+            rounds: Default::default(),
+            unread_since: HashMap::new(),
             t0: Instant::now(),
             last_sent: Instant::now() - Duration::from_secs(10),
             pace_ms: crate::config::var("BITAID_PACE_MS")
@@ -1088,27 +1116,18 @@ impl Node {
             // case acts on it. Anything else read twice is dropped
             return self.arch_ids.remove(&e.id).then_some(env);
         }
-        self.keep_log(e, &env);
         if let Some(f) = self.observer.as_mut() {
             f(&env);
         }
-        if let (Msg::Roster { case_id, .. }, true) = (&env.msg, env.msg.case_id().is_some_and(|c| self.kept.contains_key(c))) {
-            // only the case's own caller names its archivists
-            let caller = self.history.iter().any(|x| x.sender == env.sender && matches!(&x.msg, Msg::Alert { case_id: c, .. } if c == case_id));
-            if let (true, Some(r)) = (caller, crate::case::Rostered::from_msg(&env.msg)) {
-                if let Some(k) = self.kept.get_mut(case_id.as_str()) {
-                    k.archivists = r.archivists.into_iter().take(OFFICE_ARCHIVISTS).collect();
-                }
-            }
-        }
         let now = if self.kept.is_empty() { 0 } else { self.height() };
+        let size = weight(e.content.len());
+        let office = e.tag("enc") != Some("1") && self.in_office(&env, size, now);
         if let Some(case) = env.msg.case_id() {
             let record = match self.kept.get_mut(case) {
                 // a kept case records each sender up to its bound; past it, the newest is not recorded
                 Some(k) => {
                     let oracle = k.oracle;
                     let sealed = e.tag("enc") == Some("1");
-                    let office = self.pool_members.contains(&env.sender) || k.archivists.contains(&env.sender);
                     let since = *k.since.get_or_insert(now);
                     let (m, cap) = if sealed {
                         (&mut k.sealed, PER_SENDER_SEALED)
@@ -1125,7 +1144,7 @@ impl Node {
                         || (m.len() < 4 * bound
                             && oracle.is_some_and(|o| crate::arb::offer_backed(&self.rpc, &o, &env.msg)));
                     if room && m.get(&env.sender).copied().unwrap_or(0) < cap {
-                        *m.entry(env.sender.clone()).or_default() += 1;
+                        *m.entry(env.sender.clone()).or_default() += if office { size } else { 1 };
                         true
                     } else {
                         false
@@ -1134,6 +1153,9 @@ impl Node {
                 None => true,
             };
             if record {
+                // the archive's log holds what the record holds, and no more: past its bound a sender
+                // fills neither
+                self.keep_log(e, &env);
                 self.history.push(env.clone());
                 if self.history.len() > MAX_HISTORY {
                     self.trim_history();
@@ -1141,6 +1163,87 @@ impl Node {
             }
         }
         Some(env)
+    }
+
+    /// Whether this message is the case's own work (see PER_OFFICE). Asked only of a sender past a
+    /// stranger's bound, and of the chain at most once a block per case.
+    fn in_office(&mut self, env: &Envelope, size: usize, now: u32) -> bool {
+        let Some(case) = env.msg.case_id().map(|c| c.to_string()) else { return false };
+        let Some(k) = self.kept.get(&case) else { return false };
+        if !office_msg(&env.msg) || k.open.get(&env.sender).copied().unwrap_or(0) + size <= PER_SENDER_OPEN {
+            return false;
+        }
+        let pool = k.oracle.is_none_or(|o| o.to_string() == self.pool_members.0);
+        if (pool && self.pool_members.1.contains(&env.sender)) || k.archivists.contains(&env.sender) {
+            return true;
+        }
+        if !k.archivists.is_empty() || k.looked == Some(now) {
+            return false;
+        }
+        let found = self.confirmed_archivists(&case);
+        let k = self.kept.get_mut(&case).unwrap();
+        k.looked = Some(now);
+        k.archivists = found;
+        k.archivists.contains(&env.sender)
+    }
+
+    /// The archivists of the one roster the case's caller signed and the chain confirmed: whoever else
+    /// sends an alert or a roster under the case's name changes nothing.
+    fn confirmed_archivists(&self, case: &str) -> Vec<String> {
+        self.history
+            .iter()
+            .filter(|e| matches!(&e.msg, Msg::Alert { case_id, .. } if case_id == case))
+            .filter_map(|e| crate::relock::decode_alert(e, &self.rpc))
+            .filter(|a| a.case_hex == case)
+            .find_map(|a| {
+                let r = crate::arb::pinned_roster(&self.history, &a, &self.rpc)?;
+                self.rpc.tx_height(&r.incident_txid.to_string())?;
+                Some(r.archivists.into_iter().take(OFFICE_ARCHIVISTS).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Reviewed cases of the pool `oracle` whose record this node lacks and is still asking the
+    /// archive for. What their seats reserved on a bond is unknown until then, so a new draw, and any
+    /// move of a bond, waits. A record no archivist produces within UNREAD_WAIT blocks is nobody's, so
+    /// one that is hidden delays and never stops.
+    pub fn reviews_unread(&mut self, oracle: &str) -> Vec<String> {
+        let Some(o) = wire::xonly(oracle) else { return vec![] };
+        let tip = self.rpc.height();
+        let mut v = self.unread_reviews(Some(&o));
+        self.unread_since.retain(|c, _| v.contains(c));
+        v.retain(|c| *self.unread_since.entry(c.clone()).or_insert(tip) + UNREAD_WAIT > tip);
+        v
+    }
+
+    fn unread_reviews(&self, oracle: Option<&bitcoin::secp256k1::XOnlyPublicKey>) -> Vec<String> {
+        if self.archives.is_empty() {
+            return vec![];
+        }
+        let mut v: Vec<(String, bool)> = self.rpc.ledger(|l| {
+            let tip = l.tip().unwrap_or(0);
+            l.tiers
+                .iter()
+                .filter(|t| crate::arb::is_review(t.tier) && t.height + 3 <= tip && t.height + REVIEW_LIVE > tip)
+                .filter(|t| match oracle {
+                    Some(o) => l.incident(&t.case, o).is_some(),
+                    None => l.incidents.iter().any(|i| i.case == t.case),
+                })
+                .map(|t| (t.case.clone(), self.no_panel(&t.txid.to_string(), &t.case, t.tier, t.height)))
+                .collect()
+        });
+        let gone = |c: &String| self.archive_list.as_ref().is_some_and(|(h, _)| !h.contains(c));
+        v.retain(|(c, read)| !gone(c) && (!read || self.lost_basis(c)));
+        let mut v: Vec<String> = v.into_iter().map(|x| x.0).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// A case whose alert or roster is no longer in the record: nothing of it can be replayed.
+    fn lost_basis(&self, case: &str) -> bool {
+        let has = |f: fn(&Msg) -> bool| self.history.iter().any(|e| f(&e.msg) && e.msg.case_id().is_some_and(|c| c == case));
+        !has(|m| matches!(m, Msg::Alert { .. })) || !has(|m| matches!(m, Msg::Roster { .. }))
     }
 
     /// An archivist's record of a case: its open messages as signed, appended as they are read.
@@ -1229,12 +1332,27 @@ impl Node {
         let c = c.to_string();
         {
             let mut got = 0;
+            // a case that has aged out of the record is read again whole, less what is still there
+            let lost = self.lost_basis(&c);
+            let key = |e: &Envelope| (e.sender.clone(), serde_json::to_string(&e.msg).unwrap_or_default());
+            let mut here: std::collections::HashSet<(String, String)> = if lost {
+                self.history.iter().filter(|e| e.msg.case_id().is_some_and(|x| x == c)).map(key).collect()
+            } else {
+                Default::default()
+            };
             for url in self.archives.clone() {
                 let Ok(b) = crate::blossom::fetch_log(&url, &c) else { continue };
                 for line in b.split(|x| *x == b'\n').filter(|l| !l.is_empty()) {
                     let Ok(e) = serde_json::from_slice::<Event>(line) else { continue };
-                    if self.ids.contains(&e.id) || !e.verify() {
+                    if !e.verify() {
                         continue;
+                    }
+                    if self.ids.contains(&e.id) {
+                        let held = !lost || unb64(&e.content).and_then(|b| wire::verify(&b).ok()).is_none_or(|x| !here.insert(key(&x)));
+                        if held {
+                            continue;
+                        }
+                        self.ids.remove(&e.id);
                     }
                     if let Some(env) = self.decode(&e) {
                         // older than any relay keeps: no link will bring it, so whoever works the case
@@ -1349,6 +1467,8 @@ impl Node {
                 .collect()
         });
         cases.extend(fresh);
+        // and recent reviews whose alert or roster has aged out: bills may still rest on them
+        cases.extend(self.unread_reviews(None));
         cases.sort();
         cases.dedup();
         cases
@@ -1377,8 +1497,9 @@ impl Node {
     }
 
     /// Drops the oldest tenth of the history that belongs to no kept case. If kept cases alone
-    /// overfill it, the case kept longest is kept no more (it ages out like the rest) and the sweep
-    /// runs again.
+    /// overfill it, the one holding the most is kept no more (it ages out like the rest) and the sweep
+    /// runs again: filling one case never pushes another out. A review dropped this way is read again
+    /// from the archive (`unread_reviews`).
     fn trim_history(&mut self) {
         loop {
             let mut drop = (self.history.len() - MAX_HISTORY).max(MAX_HISTORY / 10);
@@ -1394,11 +1515,12 @@ impl Node {
             if self.history.len() <= MAX_HISTORY {
                 return;
             }
-            let oldest = self
-                .history
-                .iter()
-                .find_map(|x| x.msg.case_id().filter(|c| self.kept.contains_key(*c)).map(String::from));
-            match oldest {
+            let mut held: HashMap<&str, usize> = HashMap::new();
+            for c in self.history.iter().filter_map(|x| x.msg.case_id()).filter(|c| self.kept.contains_key(*c)) {
+                *held.entry(c).or_default() += 1;
+            }
+            let largest = held.into_iter().max_by_key(|x| (x.1, x.0)).map(|x| x.0.to_string());
+            match largest {
                 Some(c) => {
                     self.kept.remove(&c);
                 }
@@ -2761,6 +2883,9 @@ mod tests {
         // a full review: 90 seats and as many replacements, with a key, a notice and a reseating each,
         // and three messages for every input of its seizure
         assert!(open_bound(true, 100, 100) > 180 * 3 + 200 * 3);
+        assert!(OFFICE_ARCHIVISTS * PER_OFFICE < MAX_HISTORY / 3, "a case's whole roster cannot fill the record");
+        assert_eq!((weight(500), weight(100_000)), (1, 13), "a long message counts for several");
+        assert!(office_msg(&Msg::ReviewSeats { case_id: "c".into(), tier: 100, seats: vec![] }));
         assert!(open_bound(true, 100, 1_000) > open_bound(true, 100, 999), "an outage never uses it up");
     }
 

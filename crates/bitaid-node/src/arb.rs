@@ -644,6 +644,12 @@ pub fn holding_move(
     holding_move_from(oracle, preferred, holders, cold, OutPoint::new(seized.compute_txid(), 0), value, seizure, keep)
 }
 
+/// What a move pays the case's seizure output: the input its distribution spends. A remainder or a due
+/// too small to relay changes it from what was asked for, so it is read from the move itself.
+fn paid_into(mv: &Transaction, seizure: &ScriptBuf) -> u64 {
+    mv.output.first().filter(|o| o.script_pubkey == *seizure).map_or(0, |o| o.value.to_sat())
+}
+
 /// The same from any output under the holding's script.
 #[allow(clippy::too_many_arguments)]
 fn holding_move_from(
@@ -1151,6 +1157,8 @@ pub struct Tier {
     pub unstaked: Vec<String>,
     /// review stages: seats that accepted (or took the seat by replacement), so owe a finding (§10.3)
     pub accepted: Vec<String>,
+    /// review stages: seats taken from a leaver that pays for it, with the leaver and the agreed fee
+    pub paid_in: HashMap<String, (String, u64)>,
     /// the offers the draw was made from, as the Seated message lists them (replacements are drawn
     /// from what is left of these, not from offers that arrived later)
     pub listed: Vec<String>,
@@ -1726,7 +1734,7 @@ pub struct Replay {
     /// payments of those bills the case holds, each with where it goes
     pub noshow_deposits: Vec<noshow::Deposit>,
     /// entry bonds whose overdue bills were collected: that move, whose last output holds the rest
-    pub bills_taken: HashMap<String, Transaction>,
+    pub bills_taken: HashMap<String, (Transaction, OutPoint, u64)>,
     /// each registered arbitrator's payout
     pub registry_spks: HashMap<String, ScriptBuf>,
     /// per-outpoint co-signing oracle key for re-locked bonds (handles oracle_key rotation)
@@ -1933,10 +1941,12 @@ impl Replay {
             let pref = rp.entry_preferred(a, w, &b.op, &bo);
             let mv = b.entry_seizure(&bo, pref.as_ref(), holders).and_then(|(tx, _)| {
                 let (tree, _) = holding_tree_with(&bo, pref.as_ref(), holders, &b.cold)?;
-                noshow::move_from_holding(&tree, &tx, b.value, 0, &spk, pay)
+                let (mv, _, _) = noshow::move_from_holding(&tree, &tx, b.value, 0, &spk, pay)?;
+                let (left, sats) = noshow::left_in_holding(&tree, &mv)?;
+                Some((mv, left, sats))
             });
-            if let Some((mv, _, _)) = mv.filter(|x| rpc.tx_confirmed(&x.0.compute_txid()) == Ok(true)) {
-                rp.bills_taken.insert(w.clone(), mv);
+            if let Some(t) = mv.filter(|x| rpc.tx_confirmed(&x.0.compute_txid()) == Ok(true)) {
+                rp.bills_taken.insert(w.clone(), t);
             }
         }
         rp.mark_gone_entries(a, r, rpc);
@@ -3387,13 +3397,11 @@ impl Replay {
                 // its overdue bills were already collected: a later claim takes what that move left in
                 // the holding, so a small unpaid bill never shelters a bond from its review
                 if let (Some(taken), true) = (self.bills_taken.get(&w), part != Some(0)) {
-                    let vout = taken.output.len() - 1;
-                    let rest = taken.output[vout].value.to_sat();
-                    let claim = part.unwrap_or(rest).min(rest);
-                    let (mv, d2) = holding_move_from(&bo, pref.as_ref(), &holders, &b.cold,
-                        OutPoint::new(taken.compute_txid(), vout as u32), rest, &spk,
+                    let (taken, op, rest) = taken;
+                    let (mv, d2) = holding_move_from(&bo, pref.as_ref(), &holders, &b.cold, *op, *rest, &spk,
                         part.map(|p| (p, b.tree(&bo).script_pubkey())))?;
-                    let left = Bond { value: rest, ..b };
+                    let claim = paid_into(&mv, &spk);
+                    let left = Bond { value: *rest, ..b };
                     return Some((w, left, pre, taken.clone(), d, mv, d2, claim, holders));
                 }
                 if !pay.is_empty() {
@@ -3406,8 +3414,32 @@ impl Replay {
                 let keep = part.map(|p| (p, b.tree(&bo).script_pubkey()));
                 let (mv, d2) =
                     holding_move(&bo, pref.as_ref(), &holders, &b.cold, &tx, b.value, &spk, keep)?;
-                let paid = part.map(|p| p.min(b.value)).unwrap_or(b.value);
+                let paid = paid_into(&mv, &spk);
                 Some((w, b, pre, tx, d, mv, d2, paid, holders))
+            })
+            .collect()
+    }
+
+    /// Whether this arbitrator's own vote on tier `k` was wrong on a question of direction: who was at
+    /// fault, or whether the outcome was achieved (FaithStandard). Wrong only on how acts were
+    /// classified, it owes its share of the correction and nothing more.
+    fn misjudged(&self, k: u32, w: &str) -> bool {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling()) else { return false };
+        self.tiers.get(&k).and_then(|t| t.reveals.iter().find(|x| x.0 == w)).is_some_and(|(_, v)| {
+            (fault_key(cv) != fault_key(&fv) && fault_key(v) == fault_key(&fv))
+                || (cv.outcome_achieved != fv.outcome_achieved && v.outcome_achieved == fv.outcome_achieved)
+        })
+    }
+
+    /// What each held unit seized for a wrong split of the pay holds above its share of what is owed.
+    fn above_share(&self, a: &Alerted, r: &Rostered, pens: &[Penalty]) -> Vec<(u64, ScriptBuf)> {
+        let voters = self.overturned_voters();
+        let share = self.due_before_excess(a, r).div_ceil(voters.len().max(1) as u64);
+        pens.iter()
+            .filter(|p| voters.contains(&(p.tier, p.arbitrator.clone())) && !self.misjudged(p.tier, &p.arbitrator))
+            .filter_map(|p| {
+                let b = self.tiers.get(&p.tier)?.offers.get(&p.arbitrator)?;
+                Some((p.amount.saturating_sub(share), b.payout.clone()))
             })
             .collect()
     }
@@ -3418,7 +3450,7 @@ impl Replay {
         let due = self.due_before_excess(a, r);
         let mut who: Vec<(String, Option<u64>)> = vec![];
         for (k, w) in &voters {
-            if self.prior_overturns.get(w).copied().unwrap_or(0) >= 1 && self.review_strong() {
+            if self.prior_overturns.get(w).copied().unwrap_or(0) >= 1 && self.review_strong() && self.fault_wrong(*k, w) {
                 // a second confirmed overturn, this one at 80% at every stage: the whole entry bond,
                 // and the arbitrator is out (§12)
                 who.push((w.clone(), None));
@@ -3434,7 +3466,7 @@ impl Replay {
                 // a flag proven right is repaid and takes what is left (FaithStandard). On misconduct
                 // the entry bond then answers for the whole unit, as if it had never been released; on
                 // a pay correction only for its share of what is owed, the flagger's cost included
-                let owed = match (&self.budget, self.fault_overturned()) {
+                let owed = match (&self.budget, self.misjudged(*k, w)) {
                     (Some(_), true) => share.max(unit),
                     (Some(_), false) => share,
                     _ => share.min(unit),
@@ -3504,12 +3536,12 @@ impl Replay {
         })
     }
 
-    /// The review found misconduct, not only a different split of the pay (§10.3).
-    fn fault_overturned(&self) -> bool {
-        match (&self.review, self.final_ruling()) {
-            (ReviewState::Confirmed(cv), Some((_, fv))) => fault_key(cv) != fault_key(&fv),
-            _ => false,
-        }
+    /// Whether this arbitrator voted for the fault finding the review overturned: the one ground for
+    /// expulsion (§10.3).
+    fn fault_wrong(&self, k: u32, w: &str) -> bool {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling()) else { return false };
+        fault_key(cv) != fault_key(&fv)
+            && self.tiers.get(&k).is_some_and(|t| t.reveals.iter().any(|x| x.0 == w && fault_key(&x.1) == fault_key(&fv)))
     }
 
     /// What the overturned arbitrators owe the flagger before any excess: what its budget paid the
@@ -3760,27 +3792,28 @@ impl Replay {
         let (ft, _) = self.final_ruling()?;
         let next_cost = seat_fee(self.base_fee, ft + 1) * panel_size(ft + 1) as u64;
         let mut harmed: Vec<ScriptBuf> = vec![];
+        let mut owed: Vec<(u64, ScriptBuf)> = vec![];
         for (x, s) in &after {
             let had = before.iter().find(|y| y.1 == *s).map(|y| y.0).unwrap_or(0);
             if *x > had {
-                let owed = (*x - had).min(left);
-                outs.push((owed, s.clone()));
-                left -= owed;
+                owed.push((*x - had, s.clone()));
                 if next_cost > *x - had {
                     harmed.push(s.clone());
                 }
             }
         }
+        outs.extend(prorated(&mut left, owed));
         let fault_chg = fault_key(cv) != fault_key(&fv);
         let pay_chg = pay_key(cv) != pay_key(&fv);
         let cfk = fault_key(cv);
         let cpk = pay_key(cv);
         let first = self.penalties();
+        let mut owed: Vec<(u64, ScriptBuf)> = vec![];
         for (k, t) in &self.tiers {
             for (w, v) in &t.reveals {
                 let backed_overturn =
                     (!fault_chg || fault_key(v) == cfk) && (!pay_chg || pay_key(v) == cpk);
-                if !backed_overturn || left == 0 {
+                if !backed_overturn {
                     continue;
                 }
                 let Some(b) = t.offers.get(w) else { continue };
@@ -3790,11 +3823,10 @@ impl Replay {
                     .map(|p| p.amount)
                     .sum::<u64>()
                     + seat_fee(self.base_fee, *k);
-                let x = back.min(left);
-                outs.push((x, b.payout.clone()));
-                left -= x;
+                owed.push((back, b.payout.clone()));
             }
         }
+        outs.extend(prorated(&mut left, owed));
         // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
         // retention of the case's evidence (§12 item 5): a case overturned on review is precedent and
         // review material, and its seizure pays for keeping it, to the base-slot archivists
@@ -3815,6 +3847,13 @@ impl Replay {
                 }
             }
         }
+        // a unit still held is forfeited whole, there being no smaller forfeiture for it: whoever was
+        // wrong only on the split of the pay gets back what is above its share of what is owed (§12),
+        // after the flagger has its own money back
+        let mut spare = left.saturating_sub(self.budget.as_ref().map_or(0, |b| b.sats));
+        let above = spare;
+        outs.extend(prorated(&mut spare, self.above_share(a, r, pens)));
+        left -= above - spare;
         // the residual, whole, to the flag that uncovered it (§12 item 5)
         if let (Some(b), true) = (&self.budget, left > 0) {
             outs.push((left, self.flagger_payout(b)));
@@ -4442,6 +4481,9 @@ fn read_tier(
                     t.forfeited.push(replaced.clone());
                 }
                 t.seats[pos] = seat.clone();
+                if let Some(fee) = agreed_fee(mine, e, replaced, k).filter(|_| !from.is_empty()) {
+                    t.paid_in.insert(seat.clone(), (replaced.clone(), fee));
+                }
                 let told = if is_review { *height } else { (*height).max(e.height) };
                 t.seat_height.insert(seat.clone(), told);
             }
@@ -4866,6 +4908,33 @@ fn split_even(sats: u64, to: &[(String, ScriptBuf)]) -> Vec<(u64, ScriptBuf)> {
 }
 
 /// Spends outputs of the seizure script to `outs`, as the pool and half the case's archivists sign it.
+/// One class of §12's claims paid from `left`: whole if it reaches, otherwise each in proportion to what
+/// it is owed, the odd satoshis in the order of the payees' scripts, so no order of the claims matters.
+fn prorated(left: &mut u64, mut claims: Vec<(u64, ScriptBuf)>) -> Vec<(u64, ScriptBuf)> {
+    claims.retain(|c| c.0 > 0);
+    claims.sort_by(|x, y| (&x.1, x.0).cmp(&(&y.1, y.0)));
+    let total: u128 = claims.iter().map(|c| c.0 as u128).sum();
+    let have = *left;
+    if total <= have as u128 {
+        *left -= total as u64;
+        return claims;
+    }
+    for c in &mut claims {
+        c.0 = (c.0 as u128 * have as u128 / total) as u64;
+    }
+    let mut odd = have - claims.iter().map(|c| c.0).sum::<u64>();
+    for c in &mut claims {
+        if odd == 0 {
+            break;
+        }
+        c.0 += 1;
+        odd -= 1;
+    }
+    *left = 0;
+    claims.retain(|c| c.0 > 0);
+    claims
+}
+
 fn dist_tx_from(
     ins: &[(OutPoint, u64)],
     outs: Vec<(u64, ScriptBuf)>,
@@ -4937,6 +5006,26 @@ fn entry_gone(bond: &OutPoint, tx: &Transaction, mv: &Transaction, rpc: &Rpc) ->
         return Ok(false);
     };
     Ok(rpc.confirmed_spent(&holding)? && !rpc.tx_confirmed(&mv.compute_txid())?)
+}
+
+#[cfg(test)]
+mod prorated_tests {
+    use super::*;
+    #[test]
+    fn a_short_balance_is_shared_in_proportion_whatever_the_order() {
+        let (a, b) = (ScriptBuf::from_bytes(vec![1]), ScriptBuf::from_bytes(vec![2]));
+        for claims in [vec![(80_000, a.clone()), (40_000, b.clone())], vec![(40_000, b.clone()), (80_000, a.clone())]] {
+            let mut left = 60_000;
+            assert_eq!(prorated(&mut left, claims), vec![(40_000, a.clone()), (20_000, b.clone())]);
+            assert_eq!(left, 0);
+        }
+        let mut left = 11;
+        let v = prorated(&mut left, vec![(10, b.clone()), (10, a.clone())]);
+        assert_eq!((v, left), (vec![(6, a.clone()), (5, b.clone())], 0));
+        let mut left = 50;
+        assert_eq!((prorated(&mut left, vec![(20, a.clone()), (10, b)]).len(), left), (2, 20));
+        assert!(prorated(&mut 0, vec![(20, a)]).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -5103,6 +5192,19 @@ pub fn registry_at(hist: &[Envelope], height: u32) -> HashMap<String, Bond> {
 
 /// The entry bond's floor, 0.1 BTC provisional (§2.2, §10.2).
 pub const ENTRY_BOND: u64 = 10_000_000;
+
+/// What a leaver owes whoever took its seat: the most it had posted when it was replaced (a fee only
+/// rises, and one posted afterwards binds nobody).
+pub fn agreed_fee(mine: &[&Envelope], reseated: &Envelope, leaver: &str, k: u32) -> Option<u64> {
+    mine.iter()
+        .take_while(|x| !std::ptr::eq(**x, reseated))
+        .filter(|x| x.sender == leaver)
+        .filter_map(|x| match &x.msg {
+            Msg::ReviewAnswer { tier, accept: false, fee, .. } if *tier == k => Some(*fee),
+            _ => None,
+        })
+        .max()
+}
 
 /// The case's roster as the chain pins it: the caller's roster whose incident transaction confirmed
 /// (every version spends the same funding output, so at most one can). Before any confirms, the
