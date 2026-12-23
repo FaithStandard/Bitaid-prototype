@@ -590,7 +590,7 @@ pub fn observe_history_entry_holdings(
         let Some(rp) = arb::Replay::build(hist, &a, &r, rpc) else {
             continue;
         };
-        for (w, b, _pre, es_tx, _d, mv, _d2, _paid, holders) in rp.entry_seizures(&a, &r) {
+        for (w, b, _pre, _es_tx, _d, mv, _d2, _paid, holders) in rp.entry_seizures(&a, &r) {
             let bo = rp.bond_oracle(&b.op);
             let Some(pref) = rp.entry_preferred(&a, &w, &b.op, &bo) else {
                 continue; // legacy one-door holding
@@ -608,7 +608,8 @@ pub fn observe_history_entry_holdings(
             if mined.compute_txid() != mv_id {
                 continue;
             }
-            let holding_op = OutPoint::new(es_tx.compute_txid(), 0);
+            // the holding, or what an earlier collection of no-show bills left in it
+            let Some(holding_op) = mv.input.first().map(|i| i.previous_output) else { continue };
             let Some(inp) = mined.input.iter().find(|i| i.previous_output == holding_op) else {
                 continue;
             };

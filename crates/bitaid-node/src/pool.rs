@@ -85,7 +85,7 @@ fn send_pool(n: &mut Node, name: &str, m: Msg) {
 /// and qualified dealers, the nonce batch rebuilt from the dealers' commitments.
 pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView> {
     let v = find(n, name, timeout)?;
-    n.pool_members = v.identities().into_iter().collect();
+    n.pool_members = (v.key_hex(), v.identities().into_iter().collect());
     Some(v)
 }
 
@@ -325,7 +325,7 @@ fn collect_pool<T>(
 /// Key generation and the nonce batch, over the relays.
 pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     let m = join(n, cfg)?;
-    n.pool_members = m.view.identities().into_iter().collect();
+    n.pool_members = (m.view.key_hex(), m.view.identities().into_iter().collect());
     Ok(m)
 }
 
@@ -1477,6 +1477,8 @@ mod tests {
 #[derive(Default)]
 pub struct BillRounds {
     pending: BTreeMap<[u8; 32], BillRound>,
+    /// signatures made for a transaction whose other inputs still wait
+    done: BTreeMap<[u8; 32], [u8; 64]>,
 }
 struct BillRound {
     session: u32,
@@ -1484,14 +1486,40 @@ struct BillRound {
     package: Option<(frost::SigningPackage, Vec<u16>)>,
 }
 impl BillRounds {
+    pub fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Every input of one transaction, each with its own round, all at once: None until all are signed.
+    pub fn poll_all(&mut self, n: &mut Node, view: &PoolView, case: &str, tx: &str, digests: &[[u8; 32]]) -> Option<Vec<[u8; 64]>> {
+        for (i, d) in digests.iter().enumerate() {
+            if !self.done.contains_key(d) {
+                if let Some(sig) = self.poll_input(n, view, case, tx, i as u32, d, false) {
+                    self.done.insert(*d, sig);
+                }
+            }
+        }
+        let all = digests.iter().map(|d| self.done.get(d).copied()).collect::<Option<Vec<_>>>()?;
+        for d in digests {
+            self.done.remove(d);
+        }
+        Some(all)
+    }
+
     pub fn poll(&mut self, n: &mut Node, view: &PoolView, case: &str,
         tx: &str, digest: &[u8;32], preferred: bool) -> Option<[u8;64]> {
+        self.poll_input(n, view, case, tx, 0, digest, preferred)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_input(&mut self, n: &mut Node, view: &PoolView, case: &str,
+        tx: &str, input: u32, digest: &[u8;32], preferred: bool) -> Option<[u8;64]> {
         self.pending.retain(|_, r| r.start.elapsed() < Duration::from_secs(crate::reply(120)));
         let threshold = if preferred { view.preferred_threshold()? } else { view.t };
         let Some(round) = self.pending.get_mut(digest) else {
             let session = rand::random::<u32>() | 0x80000000;
             n.send_case(case, &view.identities(), Msg::CosignRequest {
-                case_id: case.into(), session, tx: tx.into(), input: 0,
+                case_id: case.into(), session, tx: tx.into(), input,
                 door: if preferred { "preferred".into() } else { String::new() },
             }, false);
             self.pending.insert(*digest, BillRound { session, start: Instant::now(), package: None });

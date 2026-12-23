@@ -3935,12 +3935,21 @@ fn pool_member(mut n: Node) -> i32 {
                                     .unwrap_or_default();
                                 later_due.insert(case_id.clone(), (Instant::now(), rev, rel));
                             }
-                            let (_, rev, rel) = later_due[case_id].clone();
-                            // the preferred door co-signs only what its own replay lists for it
+                let (_, mut rev, rel) = later_due[case_id].clone();                            // the preferred door co-signs only what its own replay lists for it
                             let rev = if preferred_door {
                                 arb::Replay::build(&n.history, a, r, &n.rpc)
                                     .map(|rp| rp.preferred_review_due(a, r))
                                     .unwrap_or_default()
+                            } else {
+                                std::mem::take(&mut rev)
+                            };
+                            // an entry bond answers for every reviewed case at once: nothing moves
+                            // one while the record of another is still being read
+                            let rev = if !rev.is_empty() && !n.reviews_unread(&a.oracle_key).is_empty() {
+                                let bonds: Vec<bitcoin::Txid> = arb::Replay::build(&n.history, a, r, &n.rpc)
+                                    .map(|rp| rp.entry_seizures(a, r).iter().flat_map(|x| [x.3.compute_txid(), x.5.compute_txid()]).collect())
+                                    .unwrap_or_default();
+                                rev.into_iter().filter(|x| !bonds.contains(&x.0)).collect()
                             } else {
                                 rev
                             };
@@ -5161,7 +5170,7 @@ fn archivist(mut n: Node) -> i32 {
                 let back = flagged.into_iter().find(|c| {
                     rosters.get(c).is_some_and(|r| r.archivists.contains(&me))
                         && first_seen.get(&format!("flagdone:{c}")).is_none_or(|t| t.elapsed() > secs(600))
-                        && first_seen.get(&format!("flaglook:{c}")).is_none_or(|t| t.elapsed() > secs(30))
+                        && first_seen.get(&format!("flaglook:{c}")).is_none_or(|t| t.elapsed() > secs(if n.rounds.idle() { 30 } else { 3 }))
                 });
                 if let Some(c) = back {
                     first_seen.insert(format!("flaglook:{c}"), Instant::now());
@@ -5293,7 +5302,7 @@ fn archivist(mut n: Node) -> i32 {
                         .entries
                         .get(&w)
                         .is_some_and(|e| e.2.contains(&me));
-                    if !mine {
+                    if !mine || !n.reviews_unread(&a.oracle_key).is_empty() {
                         continue;
                     }
                     let g = Secp256k1::new()
@@ -9280,6 +9289,12 @@ fn review_stage(
     }
     let mut eligible: Vec<String> = replay.eligible_reviewers(&n.history, &n.rpc, draw_h, &excluded).into_keys().collect();
     eligible.sort();
+    // a reviewed case whose log is still being fetched may have reserved the same bonds: no new draw
+    // until it is read (it delays a while and never stops: `reviews_unread`)
+    let unread = n.reviews_unread(&a.oracle_key);
+    if !resuming && !unread.is_empty() {
+        return StageRun::Waiting(format!("the record of {} other reviewed case(s) is still being read", unread.len()));
+    }
     if !resuming && eligible.len() < size {
         return StageRun::Waiting(format!("{} eligible arbitrators in the pool, {size} needed", eligible.len()));
     }
@@ -9325,7 +9340,10 @@ fn review_stage(
         state: seats
             .iter()
             .map(|x| {
-                (x.clone(), match seat_paid_for(&n.history, &c, k, x, |txid| payouts.get(x).map_or(0, |o| n.rpc.paid_to(txid, &o.payout))) {
+                let owed = replay.reviews.get(&k).and_then(|t| t.paid_in.get(x)).filter(|o| {
+                    leaver_paid(&n.history, &c, k, o, |txid| payouts.get(x).map_or(0, |b| n.rpc.paid_to(txid, &b.payout)))
+                });
+                (x.clone(), match owed.cloned() {
                     // its leaver's payment is on record and hands it the key again below
                     Some((leaver, fee)) => RelaySeat::AwaitPay(leaver, fee),
                     None => RelaySeat::Drawn(Instant::now()),
@@ -9353,31 +9371,15 @@ fn review_stage(
     StageRun::InProgress
 }
 
-/// Whether `seat` holds its place because a leaver paid it to: the leaver and the fee, once the record
-/// has the replacement and the chain has the payment. Such a seat took the place with its offer and
-/// never accepts again, so a relayer resuming the panel must not take it for a silent one. Until the
-/// payment is there it is an ordinary seat, silent past the window like any other.
-fn seat_paid_for(hist: &[crate::wire::Envelope], case: &str, k: u32, seat: &str, paid: impl Fn(&str) -> u64) -> Option<(String, u64)> {
-    let leaver = hist.iter().rev().find_map(|e| match &e.msg {
-        Msg::Reseated { case_id, tier, seat: s, replaced, from, .. } if *case_id == case && *tier == k && *s == seat => {
-            Some((!from.is_empty()).then(|| replaced.to_string()))
-        }
-        _ => None,
-    })??;
-    let fee = hist
-        .iter()
-        .filter(|e| e.sender == leaver)
-        .filter_map(|e| match &e.msg {
-            Msg::ReviewAnswer { case_id, tier, accept: false, fee, .. } if *case_id == case && *tier == k => Some(*fee),
-            _ => None,
-        })
-        .max()?;
-    hist.iter()
-        .any(|e| {
-            e.sender == leaver
-                && matches!(&e.msg, Msg::FeePaid { case_id, tier, txid } if *case_id == case && *tier == k && paid(txid) >= fee)
-        })
-        .then_some((leaver, fee))
+/// Whether the leaver whose seat a replacement took has paid it the agreed fee (`Tier::paid_in`, the
+/// change replay accepted, never a discarded one). Such a seat took the place with its offer and never
+/// accepts again, so a relayer resuming the panel must not take it for a silent one. Until the payment
+/// is there it is an ordinary seat, silent past the window like any other.
+fn leaver_paid(hist: &[crate::wire::Envelope], case: &str, k: u32, (leaver, fee): &(String, u64), paid: impl Fn(&str) -> u64) -> bool {
+    hist.iter().any(|e| {
+        e.sender == *leaver
+            && matches!(&e.msg, Msg::FeePaid { case_id, tier, txid } if *case_id == case && *tier == k && paid(txid) >= *fee)
+    })
 }
 
 /// One non-blocking step of a seated panel (see `review_stage`).
@@ -9479,7 +9481,12 @@ fn relay_step(n: &mut Node, a: &Alerted, r: &Rostered, k: u32, rl: &mut Relay) -
         }
         let ready: Vec<(String, u32, Option<u64>)> = rl.pending.iter().filter(|p| n.rpc.height() >= p.1 + crate::draw_depth()).cloned().collect();
         rl.pending.retain(|p| n.rpc.height() < p.1 + crate::draw_depth());
+        let unread = !ready.is_empty() && !n.reviews_unread(&a.oracle_key).is_empty();
         for (m, h, fee) in ready {
+            if unread {
+                rl.pending.push((m, h, fee));
+                continue;
+            }
             if !rl.state.contains_key(&m) {
                 continue;
             }
@@ -9871,7 +9878,6 @@ fn sign_distribution(
     r: &Rostered,
     dist: &mut Transaction,
     prev: &[bitcoin::TxOut],
-    mut session: u32,
     first_seen: &mut HashMap<String, Instant>,
 ) -> Option<(usize, usize)> {
     let c = rp.case.clone();
@@ -9880,20 +9886,15 @@ fn sign_distribution(
     keys.dedup();
     let digests = (0..dist.input.len()).map(|i| rp.distribution_digest(dist, prev, i)).collect::<Option<Vec<_>>>()?;
     let sigs = seizure_signatures(n, &c, dist, &digests, &keys, first_seen)?;
-    for (i, &d) in digests.iter().enumerate() {
-        match pool::cosign(n, view, &c, &serialize_hex(dist), i as u32, &d, session) {
-            Ok((osig, _, _)) => {
-                if rp.distribution_witness(dist, i, &osig, &sigs[i]).is_none() {
-                    n.check("distribution witness", false, "too few archivist signatures");
-                    return None;
-                }
-            }
-            Err(e) => {
-                n.log(&format!("pool co-signing the distribution: {e}; tried again on a later pass"));
-                return None;
-            }
+    // the pool's part, one round per input, polled: the archivist goes on with its other cases
+    let mut rounds = std::mem::take(&mut n.rounds);
+    let osigs = rounds.poll_all(n, view, &c, &serialize_hex(dist), &digests);
+    n.rounds = rounds;
+    for (i, osig) in osigs?.iter().enumerate() {
+        if rp.distribution_witness(dist, i, osig, &sigs[i]).is_none() {
+            n.check("distribution witness", false, "too few archivist signatures");
+            return None;
         }
-        session += 10;
     }
     Some((keys.len().div_ceil(2), keys.len()))
 }
@@ -9916,10 +9917,7 @@ fn settle_deposits(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered, fir
             n.rpc.mine(1).ok();
             return false;
         }
-        // a session range per pass, never reused, apart from the seizure's
-        let pass = first_seen.keys().filter(|x| x.starts_with(&format!("flagpass:{c}:"))).count() as u32;
-        first_seen.insert(format!("flagpass:{c}:{pass}"), Instant::now());
-        if sign_distribution(n, view, &rp, r, &mut tx, &prev, 600_000 + pass * 100, first_seen).is_some() {
+        if sign_distribution(n, view, &rp, r, &mut tx, &prev, first_seen).is_some() {
             match n.rpc.package(&tx) {
                 Ok(_) => n.rpc.mine(1).ok(),
                 Err(e) => { n.log(&format!("case {}: {what}: not relayed: {e}; tried again", crate::pre(&c, 8))); None }
@@ -10118,7 +10116,7 @@ fn collect_review_seizure(
         return true;
     }
     if n.rpc.knows(&dtxid) { return false; }
-    let Some((need, held)) = sign_distribution(n, view, &rp, r, &mut dist, &prev, session, first_seen) else {
+    let Some((need, held)) = sign_distribution(n, view, &rp, r, &mut dist, &prev, first_seen) else {
         return false;
     };
     let res = n.rpc.package(&dist);
@@ -16875,25 +16873,24 @@ mod resumed_panel_tests {
     fn posted(fee: u64) -> crate::wire::Envelope {
         env("leaver", Msg::ReviewAnswer { case_id: "c".into(), tier: K, accept: false, fee, seat: "".into() })
     }
-    fn reseated(from: Vec<&str>) -> crate::wire::Envelope {
-        env("relayer", Msg::Reseated {
-            case_id: "c".into(), tier: K, height: 1, block_hash: "".into(), replaced: "leaver".into(), seat: "new".into(),
-            sealed_key: String::new(), from: from.into_iter().map(Into::into).collect(),
-        })
-    }
     fn paid(who: &str) -> crate::wire::Envelope {
         env(who, Msg::FeePaid { case_id: "c".into(), tier: K, txid: "t".into() })
     }
     #[test]
     fn a_resuming_relayer_keeps_a_replacement_its_leaver_paid() {
-        let of = |h: &[crate::wire::Envelope], sats: u64| seat_paid_for(h, "c", K, "new", |_| sats);
-        let h = vec![posted(500), posted(700), reseated(vec!["new", "x"]), paid("leaver")];
-        assert_eq!(of(&h, 700), Some(("leaver".into(), 700)));
-        assert_eq!(of(&h, 699), None, "a payment short of the fee it posted seats nobody");
-        assert_eq!(of(&h[..3], 700), None, "never paid: an ordinary seat, replaced once silent");
-        assert_eq!(of(&[posted(700), reseated(vec!["new"]), paid("other")], 700), None, "paid by someone else");
-        assert_eq!(of(&[posted(700), reseated(vec![]), paid("leaver")], 700), None, "drawn for a silent one: it must accept");
-        assert_eq!(seat_paid_for(&h, "c", K, "x", |_| 700), None);
+        let owed = ("leaver".to_string(), 700);
+        let of = |h: &[crate::wire::Envelope], sats: u64| leaver_paid(h, "c", K, &owed, |_| sats);
+        assert!(of(&[paid("leaver")], 700));
+        assert!(!of(&[paid("leaver")], 699), "short of the fee it posted");
+        assert!(!of(&[], 700), "never paid: an ordinary seat, replaced once silent");
+        assert!(!of(&[paid("other")], 700), "paid by someone else");
+    }
+    #[test]
+    fn the_fee_owed_is_the_one_posted_when_the_seat_was_taken() {
+        let h = [posted(500), posted(700), paid("x"), posted(900)];
+        let mine: Vec<&crate::wire::Envelope> = h.iter().collect();
+        assert_eq!(arb::agreed_fee(&mine, &h[2], "leaver", K), Some(700), "a higher fee posted afterwards binds nobody");
+        assert_eq!(arb::agreed_fee(&mine, &h[2], "other", K), None);
     }
 }
 
@@ -16945,6 +16942,7 @@ fn bill_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered,
     let c = &a.case_hex;
     if !n.history.iter().any(|e| matches!(&e.msg, Msg::Seated { case_id, tier, .. }
         if case_id == c && arb::is_review(*tier))) { return true; }
+    if !n.reviews_unread(&a.oracle_key).is_empty() { return false; }
     let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { return false };
     let mut waiting = rp.bills_pending() || rp.pending_claims(a,r);
     // a bond already spent, here or by the case that collects for this one, is done with

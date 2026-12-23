@@ -1223,12 +1223,19 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
     assert_eq!(paid_to(&rdist, &r0), 300_000, "r0 gets exact restitution difference from pay-only overturn");
     assert_eq!(paid_to(&rdist, &r1), 100_000, "r1 too: 50,000 before, 30% of both pots after");
     assert_eq!((120..125).map(|i| paid_to(&rdist, &kp(i))).sum::<u64>(), 450_000, "every served seat earns three fees");
-    assert_eq!(paid_to(&rdist, &arb1), 0, "the overturned arbitrator gets nothing");
-    assert_eq!(
-        paid_to(&rdist, &flagger),
-        unit_val + 480_000 - 450_000 - 400_000 - bitaid_node::sats(arb::RETENTION_SATS),
-        "its unused budget and the rest of the seizure"
-    );
+    let owed = 450_000 + 400_000 + bitaid_node::sats(arb::RETENTION_SATS);
+    assert_eq!(rp.due_before_excess(&alerted, &rostered), owed);
+    assert_eq!(paid_to(&rdist, &arb1), unit_val - owed, "a wrong split of the pay costs what is owed; the rest of its unit comes back");
+    assert_eq!(paid_to(&rdist, &flagger), 480_000, "its whole budget back, and no more");
+
+    // The same ruling turned on whether the outcome was achieved is a question of direction: the unit
+    // is gone whole.
+    let ReviewState::Confirmed(over) = rp.review.clone() else { panic!() };
+    let turned = Ballot { outcome_achieved: !fv_orig.outcome_achieved, ..over };
+    let kept = std::mem::replace(&mut rp.review, ReviewState::Confirmed(turned));
+    let (d, _) = rp.review_distribution(&alerted, &rostered, &rev_pens).unwrap();
+    assert_eq!(paid_to(&d, &arb1), 0, "a flipped outcome is no estimate");
+    rp.review = kept;
 
     // The same review clearing the ruling: the budget settles on its own.
     let kept = std::mem::replace(&mut rp.review, ReviewState::Cleared(3));
