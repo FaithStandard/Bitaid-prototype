@@ -352,6 +352,7 @@ fn l0_01_preferred_door_shared_buffer_and_pool_health() {
         &funding_a,
         0,
         &caller_id,
+        110,
         &comm_pks,
         &xo(&oracle),
         &xo(&preferred),
@@ -513,6 +514,7 @@ fn l0_02_fallback_door_ratio_threshold_and_invalid_witnesses_rejected() {
         &funding_a,
         0,
         &caller_id,
+        110,
         &comm_pks,
         &xo(&oracle),
         &xo(&preferred),
@@ -766,6 +768,7 @@ fn l0_04_partial_draw_unused_return_dust_clamp_and_refusals() {
         &funding_a,
         0,
         &caller_id,
+        110,
         &comm_pks,
         &xo(&oracle),
         &xo(&preferred),
@@ -811,6 +814,7 @@ fn l0_04_partial_draw_unused_return_dust_clamp_and_refusals() {
         &funding_a,
         0,
         &caller_id,
+        110,
         &comm_pks,
         &xo(&oracle),
         &xo(&preferred),
@@ -823,6 +827,51 @@ fn l0_04_partial_draw_unused_return_dust_clamp_and_refusals() {
     assert!(c_ret.effective.is_empty());
     assert!(c_ret.warnings[0].contains("stall insurer cover unbacked"));
 
+    // Retired only after the alert (108 anchored it): the cover stands.
+    let late = |auths: &[AnchoredInsurerAuth], retires: &[AnchoredInsurerRetire], alert: u32| {
+        verify_insurer_sources(
+            &rt.rpc, "regtest", &funding_a, 0, &caller_id, alert, &comm_pks, &xo(&oracle),
+            &xo(&preferred), cold_delay, auths, retires, None, &buf_map,
+        )
+    };
+    let retire_at = |h: u32| AnchoredInsurerRetire {
+        anchor_height: h,
+        caller: caller_id.clone(),
+        funding_a: funding_a.to_string(),
+        a_version: 0,
+        source_op: src_op.to_string(),
+        parent_txid: auth_main.auth.parent_txid.clone(),
+        insurer_key: h32(&insurer),
+        retire_sig: hex::encode(sign(&insurer, &rdig)),
+    };
+    assert_eq!(late(&[auth_main.clone()], &[retire_at(109)], 108).effective.len(), 1);
+    assert!(late(&[auth_main.clone()], &[retire_at(108)], 108).effective.is_empty());
+    // Authorized only after the alert: not cover for it.
+    assert!(late(&[auth_main.clone()], &[], auth_main.anchor_height - 1).effective.is_empty());
+
+    // A stranger "authorizes" the insurer's buffer with its own key: refused, and the insurer's own
+    // authorization is not voided by the conflict.
+    let stranger = kp(0x77);
+    let mut forged = auth_main.clone();
+    forged.auth.insurer_key = h32(&stranger);
+    let tpl = InsurerProtectedTemplate::new_with_delay(
+        comm_pks.clone(), xo(&oracle), xo(&preferred), xo(&insurer_cold), cold_delay,
+    )
+    .unwrap();
+    let parent = build_insurer_parent_tx(
+        src_op, forged.auth.source_value,
+        &ScriptBuf::from_hex(&forged.auth.insurer_return_spk).unwrap(),
+        forged.auth.authorized_amount, &tpl.script_pubkey(),
+    )
+    .unwrap();
+    let dig = insurer_parent_sighash(&buf_map[&src_op], &parent, forged.auth.source_value);
+    forged.auth.insurer_parent_sig = hex::encode(sign(&stranger, &dig));
+    forged.auth_sig = hex::encode(sign(&stranger, &forged.auth.digest()));
+    let c = late(&[forged, auth_main.clone()], &[], 110);
+    assert_eq!(c.effective.len(), 1);
+    assert_eq!(c.effective[0].insurer_key, xo(&insurer));
+    assert!(c.warnings[0].contains("does not own the insurer buffer"));
+
     // Stale auth (A_v0 checked against A_v1 after re-lock) excluded.
     let c_stale = verify_insurer_sources(
         &rt.rpc,
@@ -830,6 +879,7 @@ fn l0_04_partial_draw_unused_return_dust_clamp_and_refusals() {
         &funding_a,
         1,
         &caller_id,
+        110,
         &comm_pks,
         &xo(&oracle),
         &xo(&preferred),
@@ -853,11 +903,12 @@ fn l0_04_partial_draw_unused_return_dust_clamp_and_refusals() {
         &funding_a,
         0,
         &caller_id,
+        110,
         &comm_pks,
         &xo(&oracle),
         &xo(&preferred),
         cold_delay,
-        &[auth_main],
+        &[auth_main.clone()],
         &[],
         Some(&slog),
         &buf_map,
@@ -904,66 +955,28 @@ fn l0_04_partial_draw_unused_return_dust_clamp_and_refusals() {
     assert_eq!(rt.rpc.paid_to(&ctxid.to_string(), &w0_spk), 250_000);
     assert_eq!(rt.rpc.paid_to(&ctxid.to_string(), &buf_spk), 150_000);
 
-    // Already-spent source_op is now rejected with "stall insurer cover unbacked".
-    let c_spent = verify_insurer_sources(
-        &rt.rpc,
-        "regtest",
-        &funding_a,
-        0,
-        &caller_id,
-        &comm_pks,
-        &xo(&oracle),
-        &xo(&preferred),
-        cold_delay,
-        &[AnchoredInsurerAuth {
-            anchor_height: 105,
-            auth: InsurerStallAuthData {
-                chain: "regtest".into(),
-                caller: caller_id.clone(),
-                funding_a: funding_a.to_string(),
-                a_version: 0,
-                committee: committee.iter().map(h32).collect(),
-                oracle_key: h32(&oracle),
-                preferred_key: h32(&preferred),
-                insurer_key: h32(&insurer),
-                insurer_cold_key: h32(&insurer_cold),
-                cold_delay,
-                source_op: src_op.to_string(),
-                source_value: 400_000,
-                authorized_amount: 400_000,
-                insurer_return_spk: buf_spk.to_hex_string(),
-                parent_txid: ptxid.to_string(),
-                insurer_parent_sig: hex::encode(src.insurer_parent_sig),
-            },
-            auth_sig: hex::encode(sign(
-                &insurer,
-                &InsurerStallAuthData {
-                    chain: "regtest".into(),
-                    caller: caller_id.clone(),
-                    funding_a: funding_a.to_string(),
-                    a_version: 0,
-                    committee: committee.iter().map(h32).collect(),
-                    oracle_key: h32(&oracle),
-                    preferred_key: h32(&preferred),
-                    insurer_key: h32(&insurer),
-                    insurer_cold_key: h32(&insurer_cold),
-                    cold_delay,
-                    source_op: src_op.to_string(),
-                    source_value: 400_000,
-                    authorized_amount: 400_000,
-                    insurer_return_spk: buf_spk.to_hex_string(),
-                    parent_txid: ptxid.to_string(),
-                    insurer_parent_sig: hex::encode(src.insurer_parent_sig),
-                }
-                .digest(),
-            )),
-        }],
-        &[],
-        Some(&slog),
-        &buf_map,
-    );
+    // The source is spent now. For anyone else it backs nothing; for the decision that spent it, a
+    // retry after a restart finds the same sources, the same plan and the same child.
+    let again = |log: Option<&InsurerSourceLog>| {
+        verify_insurer_sources(
+            &rt.rpc, "regtest", &funding_a, 0, &caller_id, 110, &comm_pks, &xo(&oracle),
+            &xo(&preferred), cold_delay, &[auth_main.clone()], &[], log, &buf_map,
+        )
+    };
+    let c_spent = again(None);
     assert!(c_spent.effective.is_empty());
-    assert!(c_spent.warnings[0].contains("stall insurer cover unbacked"));
+    assert!(c_spent.warnings[0].contains("already spent or missing"));
+    let c_retry = again(Some(&slog));
+    assert!(!c_retry.undecided);
+    let plan2 = resolve(&active_facts(vec!["w0".into()], 250_000, to_stall_source_inputs(&c_retry.effective)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan2.digest(), plan.digest());
+    let (c2, _) = prepare_insurer_children(
+        &tlog, &slog, &funding_a, 0, &plan2, &"aa".repeat(32), &c_retry.effective, &winner_spks,
+    )
+    .expect("the identical decision may be retried");
+    assert_eq!(c2[&src_op].compute_txid(), child.compute_txid());
 
     // Incident terminal authorization refuses insurer parent release.
     let fa_inc = OutPoint::new(Txid::from_byte_array([0xdd; 32]), 0);

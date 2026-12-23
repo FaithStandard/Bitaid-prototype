@@ -12,10 +12,12 @@ use bitaid_core::layer0::{
     verify_insurer_parent_sig, InsurerProtectedTemplate, InsurerSourceLog, InsurerStallAuthData,
 };
 use bitaid_core::oracle::verify_bip340;
+use bitaid_core::outputs::buffer_leaf;
+use bitaid_core::scripts::two_keys;
 use bitaid_core::stall::{Door, InsurerSourceInput, StallPlan, StallRow, Terminal, TerminalLog};
 use bitaid_core::tree::ScriptTree;
 use bitcoin::secp256k1::XOnlyPublicKey;
-use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
@@ -65,6 +67,9 @@ pub struct InsurerCoverCheck {
     pub effective: Vec<VerifiedInsurerSource>,
     /// Plain-words warnings (each contains `"stall insurer cover unbacked"`). Never blocks A's exit.
     pub warnings: Vec<String>,
+    /// The chain node could not be asked about a source: whether it backs the alert is unknown, so no
+    /// plan may be resolved from this check. Asked again later.
+    pub undecided: bool,
 }
 
 fn parse_sig64(hex_sig: &str) -> Option<[u8; 64]> {
@@ -80,6 +85,10 @@ fn unbacked_warn(source_op: &str, why: &str) -> String {
 /// committee, pool keys, `cold_delay`, retirement records, confirmed unspent buffer UTXOs,
 /// pre-signed parent transactions, and optional durable `source_log`.
 ///
+/// `alert_height` is the block that anchored the alert. Cover is what the insurer had authorized, and
+/// not retired, by then ("before dispatch", B.1): nobody adds or withdraws it once a stall is under way,
+/// and every node reads the same list whenever it looks.
+///
 /// Conflicting active authorizations for the same `source_op` are all rejected (fail closed) so
 /// the same backing output is never counted twice.
 #[allow(clippy::too_many_arguments)]
@@ -89,6 +98,7 @@ pub fn verify_insurer_sources(
     funding_a: &OutPoint,
     a_version: u32,
     caller: &str,
+    alert_height: u32,
     expected_committee: &[XOnlyPublicKey],
     expected_oracle: &XOnlyPublicKey,
     expected_preferred: &XOnlyPublicKey,
@@ -99,6 +109,7 @@ pub fn verify_insurer_sources(
     buffer_trees: &BTreeMap<OutPoint, ScriptTree>,
 ) -> InsurerCoverCheck {
     let mut warnings = Vec::new();
+    let mut undecided = false;
     let fa_str = funding_a.to_string();
     let exp_comm_hex: Vec<String> = expected_committee
         .iter()
@@ -110,7 +121,7 @@ pub fn verify_insurer_sources(
     // Index valid retirements by (source_op, parent_txid, insurer_key).
     let mut retired_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
     for r in retires {
-        if r.caller != caller || r.funding_a != fa_str || r.a_version != a_version {
+        if r.anchor_height > alert_height || r.caller != caller || r.funding_a != fa_str || r.a_version != a_version {
             continue;
         }
         let Some(ins_pk) = wire::xonly(&r.insurer_key) else {
@@ -143,6 +154,10 @@ pub fn verify_insurer_sources(
         let a = &entry.auth;
         let op_label = a.source_op.as_str();
 
+        if entry.anchor_height > alert_height {
+            warnings.push(unbacked_warn(op_label, "authorized only after the alert"));
+            continue;
+        }
         if a.chain != chain {
             warnings.push(unbacked_warn(op_label, "authorization is for a different chain"));
             continue;
@@ -197,20 +212,42 @@ pub fn verify_insurer_sources(
             warnings.push(unbacked_warn(op_label, "missing buffer script descriptor"));
             continue;
         };
+        // the key that signs must be the one the buffer's own script names: otherwise anyone could
+        // "authorize" somebody else's buffer, and by conflicting with the real one void it
+        if buffer_tree.scripts.get(buffer_leaf::WITHDRAW) != Some(&two_keys(&insurer_key, expected_oracle)) {
+            warnings.push(unbacked_warn(op_label, "signed by a key that does not own the insurer buffer"));
+            continue;
+        }
         let Ok(insurer_return_spk) = ScriptBuf::from_hex(&a.insurer_return_spk) else {
             warnings.push(unbacked_warn(op_label, "invalid insurer return script"));
             continue;
         };
-        let Some((utxo, confs)) = rpc.utxo_state(&source_op).ok().flatten() else {
-            warnings.push(unbacked_warn(op_label, "backing output is already spent or missing"));
-            continue;
+        // already locked to this very parent: a retry after the parent went out must find the same
+        // sources again, or the plan would change and the recorded decision could never be finished
+        let locked = source_log.and_then(|l| l.get(&source_op).ok().flatten()).is_some_and(|p| {
+            p.funding_a == fa_str && p.version == a_version && p.parent_txid == a.parent_txid
+        });
+        let utxo = match rpc.utxo_state(&source_op) {
+            Ok(Some((_, 0))) => {
+                warnings.push(unbacked_warn(op_label, "backing output is not yet confirmed"));
+                continue;
+            }
+            Ok(Some((o, _))) => o,
+            Ok(None) if locked && Txid::from_str(&a.parent_txid).is_ok_and(|t| rpc.knows(&t)) => TxOut {
+                value: Amount::from_sat(a.source_value),
+                script_pubkey: buffer_tree.script_pubkey(),
+            },
+            Ok(None) => {
+                warnings.push(unbacked_warn(op_label, "backing output is already spent or missing"));
+                continue;
+            }
+            Err(e) => {
+                undecided = true;
+                warnings.push(unbacked_warn(op_label, &format!("the chain node did not answer ({e}); asked again")));
+                continue;
+            }
         };
-        if confs == 0 {
-            warnings.push(unbacked_warn(op_label, "backing output is not yet confirmed"));
-            continue;
-        }
-        let expected_buf_spk = buffer_tree.script_pubkey();
-        if utxo.script_pubkey != expected_buf_spk {
+        if utxo.script_pubkey != buffer_tree.script_pubkey() {
             warnings.push(unbacked_warn(
                 op_label,
                 "backing output script does not match the insurer buffer",
@@ -353,6 +390,7 @@ pub fn verify_insurer_sources(
     InsurerCoverCheck {
         effective,
         warnings,
+        undecided,
     }
 }
 
