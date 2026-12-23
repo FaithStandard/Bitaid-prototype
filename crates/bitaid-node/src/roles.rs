@@ -10324,6 +10324,8 @@ fn collect_review_seizure(
                     .any(|w| t.offers.get(w).is_some_and(|b| b.payout == o.script_pubkey))
             }) {
                 "to a reviewer"
+            } else if voters.iter().any(|(k, w)| rp.tiers.get(k).and_then(|t| t.offers.get(w)).is_some_and(|b| b.payout == o.script_pubkey)) {
+                "back to an arbitrator, above its share of what is owed"
             } else if rp
                 .tiers
                 .values()
