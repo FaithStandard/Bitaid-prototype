@@ -101,10 +101,17 @@ pub const REVIEW_PRELIM: usize = 3;
 /// Panels of the staged review: 30 in production, 5 at prototype scale.
 pub const REVIEW_PANEL: usize = 5;
 pub const REVIEW_STAGES: u32 = 3;
-/// What a seizure prepays for keeping its case's evidence (§12 item 5): up to 20 years beyond the
-/// standard five at the case's cold-storage rate. One fixed figure at prototype scale, standing in for
-/// the rate the base-slot holders quote.
-pub const RETENTION_SATS: u64 = 200_000;
+/// Years a seizure prepays for keeping its case's evidence, beyond the standard five (§12 item 4).
+pub const RETENTION_YEARS: u64 = 20;
+/// The most a case's archivists are prepaid together. §12 caps each at its own bond; the prototype's
+/// archivists post none, so this stands in for it: a quote can never empty a seizure.
+pub const RETENTION_MAX_SATS: u64 = 200_000;
+
+/// What keeping `bytes` for the prepaid years costs at a quoted price.
+pub fn storage_cost(sats_per_gib_year: u64, bytes: u64) -> u64 {
+    let c = (sats_per_gib_year as u128 * bytes as u128).saturating_mul(RETENTION_YEARS as u128).div_ceil(1 << 30);
+    c.min(RETENTION_MAX_SATS as u128) as u64
+}
 
 pub fn is_review(tier: u32) -> bool {
     tier >= REVIEW_BASE
@@ -495,15 +502,17 @@ pub fn unit_value(case_value: u64, max: u64, fee: u64) -> u64 {
     (2 * case_value).max(max * fee / 10)
 }
 
-/// The review sampling rate in basis points (§10.3): 5% up to 0.01 BTC, 10% up to 0.1 BTC, 20% up to
-/// 1 BTC, 40% above, and at least 40% when the final panel was split.
+/// The review sampling rate in basis points at launch (§10.3): 2.5% up to 0.01 BTC, 5% up to 0.1 BTC,
+/// 10% up to 1 BTC, 40% above, and at least 40% when the final panel was split. The first three are half
+/// their reference values. They stay so for two years; following the cost of judging after that needs
+/// a history no test network has, and is not implemented.
 pub fn review_rate_bp(case_value: u64, split: bool) -> u64 {
     // the bands are in full-size sats: a run with divided amounts (BITAID_SAT_SCALE) keeps its rates
     let k = 1_000_000 / crate::sats(1_000_000).max(1);
     let r = match case_value * k {
-        0..=1_000_000 => 500,
-        1_000_001..=10_000_000 => 1_000,
-        10_000_001..=100_000_000 => 2_000,
+        0..=1_000_000 => 250,
+        1_000_001..=10_000_000 => 500,
+        10_000_001..=100_000_000 => 1_000,
         _ => 4_000,
     };
     if split {
@@ -1657,6 +1666,9 @@ pub struct Replay {
     pub base_fee: u64,
     pub oracle: XOnlyPublicKey,
     pub archivists: Vec<String>,
+    /// what each archivist is owed for keeping the evidence of a case overturned on review, at the price
+    /// it quoted before anyone disputed the case (`StorageQuote`)
+    pub storage: Vec<(String, u64)>,
     /// the case's parties' aggregate key: the seizure output's fallback
     pub parties_key: XOnlyPublicKey,
     /// the parties' keys one by one (the seizure output's pool leaf)
@@ -1986,6 +1998,7 @@ impl Replay {
             base_fee: a.template.arb_fee,
             oracle,
             archivists: r.archivists.clone(),
+            storage: vec![],
             parties_key: crate::case::parties_key(a, r),
             party_keys: crate::case::party_keys(a, r),
             parties,
@@ -2225,6 +2238,7 @@ impl Replay {
         // the staged review (§10.3): convened only on a case the draw selected, each stage only after
         // the one before found a different verdict at 80%
         let reg_all = registry(hist);
+        rp.read_storage(a, &mine, rpc);
         rp.read_flags(a, r, hist, rpc, &reg_all);
         // one eligibility rule throughout (Astra's review): the case's own parties never count
         let parties: std::collections::HashSet<String> =
@@ -3463,12 +3477,11 @@ impl Replay {
                     .map(|x| x.0.value)
                     .unwrap_or(0);
                 let share = due.div_ceil(n);
-                // a flag proven right is repaid and takes what is left (FaithStandard). On misconduct
-                // the entry bond then answers for the whole unit, as if it had never been released; on
-                // a pay correction only for its share of what is owed, the flagger's cost included
+                // a flag that found an error of direction: the entry bond answers for the whole unit,
+                // as if it had never been released, and never for more (twice the value in dispute,
+                // FaithStandard). Otherwise only for its share of what is owed
                 let owed = match (&self.budget, self.misjudged(*k, w)) {
-                    (Some(_), true) => share.max(unit),
-                    (Some(_), false) => share,
+                    (Some(_), true) => unit,
                     _ => share.min(unit),
                 };
                 who.push((w.clone(), Some(owed)));
@@ -3513,7 +3526,7 @@ impl Replay {
             }
         }
         // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
-        due + self.flagger_due() + crate::sats(RETENTION_SATS)
+        due + self.flagger_due() + self.storage.iter().map(|x| x.1).sum::<u64>()
     }
 
     /// The seats of a flagged review that served: a valid vote on one of its own panels. A seat a
@@ -3544,11 +3557,18 @@ impl Replay {
             && self.tiers.get(&k).is_some_and(|t| t.reveals.iter().any(|x| x.0 == w && fault_key(&x.1) == fault_key(&fv)))
     }
 
-    /// What the overturned arbitrators owe the flagger before any excess: what its budget paid the
-    /// reviewers who proved it right, on fault or on pay (FaithStandard). The rest of its reward is
-    /// whatever is left of the seizures.
+    /// Whether the review overturned the verdict on a question of direction: who was at fault, or
+    /// whether the outcome was achieved. Only that repays and rewards a flag (FaithStandard): one that
+    /// turned up nothing but another split of the pay lost its bet.
+    pub fn directional(&self) -> bool {
+        let (ReviewState::Confirmed(cv), Some((_, fv))) = (&self.review, self.final_ruling()) else { return false };
+        fault_key(cv) != fault_key(&fv) || cv.outcome_achieved != fv.outcome_achieved
+    }
+
+    /// What the overturned arbitrators owe the flagger before its reward: what its budget paid the
+    /// reviewers who proved it right on a question of direction.
     pub fn flagger_due(&self) -> u64 {
-        if matches!(self.review, ReviewState::Confirmed(_)) { self.seats_pay() } else { 0 }
+        if self.directional() { self.seats_pay() } else { 0 }
     }
 
     /// The arbitrators a flagged review cleared: who voted for the ruling it left standing.
@@ -3620,6 +3640,48 @@ impl Replay {
             )));
         }
         v
+    }
+
+    /// Each archivist's price, from its first quote anchored before the case was disputed: it cannot
+    /// raise it once it sees one coming. The bytes, from its last before the review draw, never more
+    /// than the evidence on record. No quote in time, nothing prepaid.
+    fn read_storage(&mut self, a: &Alerted, mine: &[&Envelope], rpc: &Rpc) {
+        let parties: Vec<&str> = self.parties.iter().map(|p| p.0.as_str()).collect();
+        let Some(disputed) = tier1_posted(rpc, &self.oracle, &self.case, &parties) else { return };
+        let Some(d) = self.review_draw(a, rpc) else { return };
+        let mut blobs: HashMap<&str, u64> = HashMap::new();
+        for e in mine.iter().filter(|e| parties.contains(&e.sender.as_str())) {
+            if let Msg::Evidence { blobs: b, .. } = &e.msg {
+                for (h, n) in b {
+                    blobs.entry(h.as_str()).or_insert(*n);
+                }
+            }
+        }
+        let known = blobs.values().fold(0u64, |s, n| s.saturating_add(*n));
+        self.storage = self
+            .archivists
+            .iter()
+            .filter_map(|w| {
+                let quotes: Vec<(u32, u64, u64)> = mine
+                    .iter()
+                    .filter(|e| e.sender == *w)
+                    .filter_map(|e| match &e.msg {
+                        Msg::StorageQuote { sats_per_gib_year, bytes, .. } => Some((e.height, *sats_per_gib_year, *bytes)),
+                        _ => None,
+                    })
+                    .collect();
+                let price = quotes.iter().filter(|q| q.0 <= disputed).min()?.1;
+                let bytes = quotes.iter().filter(|q| q.0 <= d.height).map(|q| (q.0, q.2)).max()?.1.min(known);
+                Some((w.clone(), storage_cost(price, bytes)))
+            })
+            .filter(|x| x.1 > 0)
+            .collect();
+        let total: u64 = self.storage.iter().map(|x| x.1).sum();
+        if total > RETENTION_MAX_SATS {
+            for x in &mut self.storage {
+                x.1 = (x.1 as u128 * RETENTION_MAX_SATS as u128 / total as u128) as u64;
+            }
+        }
     }
 
     /// Reads the case's funded flags from the chain (§10.3): the first valid one, in chain order, is
@@ -3772,14 +3834,14 @@ impl Replay {
         };
         let spk = self.seizure_spk()?;
         let (_, fv) = self.final_ruling()?;
-        // a flagged review's budget is part of the balance: its reviewers first, then the unused part
-        // joins what was seized (§10.3)
+        // a flagged review's budget pays its reviewers, and what they did not need goes back to the
+        // flagger: its own money never makes good what others owe (§10.3)
         let mut ins = seized(pens);
         let mut left: u64 = pens.iter().map(|p| p.amount).sum();
         let mut outs: Vec<(u64, ScriptBuf)> = self.budget_outs(false);
         if let Some(b) = &self.budget {
             ins.push((b.op, b.sats));
-            left += b.sats - self.seats_pay();
+            outs.push((b.sats - self.seats_pay(), self.flagger_payout(b)));
         }
         if ins.iter().all(|x| x.1 == 0) {
             return None;
@@ -3830,34 +3892,27 @@ impl Replay {
         // Sampled review duty is unpaid (PR #64 Amendment 1): no 3x per-reviewer bonus.
         // retention of the case's evidence (§12 item 5): a case overturned on review is precedent and
         // review material, and its seizure pays for keeping it, to the base-slot archivists
-        let keep = crate::sats(RETENTION_SATS).min(left);
-        if keep > 0 {
-            let secp = Secp256k1::verification_only();
-            let ks: Vec<ScriptBuf> = self
-                .archivists
-                .iter()
-                .filter_map(|x| wire::xonly(x))
-                .map(|k| ScriptBuf::new_p2tr(&secp, k, None))
-                .collect();
-            if !ks.is_empty() {
-                let each = keep / ks.len() as u64;
-                for k in ks {
-                    outs.push((each, k));
-                    left -= each;
-                }
-            }
+        let secp = Secp256k1::verification_only();
+        let keep = self
+            .storage
+            .iter()
+            .filter_map(|(w, x)| Some((*x, ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None))))
+            .collect();
+        outs.extend(prorated(&mut left, keep));
+        // the flagger's cost, back from the guilty: only for an error of direction (§10.3)
+        if let Some(b) = &self.budget {
+            let back = self.flagger_due().min(left);
+            outs.push((back, self.flagger_payout(b)));
+            left -= back;
         }
         // a unit still held is forfeited whole, there being no smaller forfeiture for it: whoever was
-        // wrong only on the split of the pay gets back what is above its share of what is owed (§12),
-        // after the flagger has its own money back
-        let mut spare = left.saturating_sub(self.budget.as_ref().map_or(0, |b| b.sats));
-        let above = spare;
-        outs.extend(prorated(&mut spare, self.above_share(a, r, pens)));
-        left -= above - spare;
-        // the residual, whole, to the flag that uncovered it (§12 item 5)
-        if let (Some(b), true) = (&self.budget, left > 0) {
-            outs.push((left, self.flagger_payout(b)));
-            left = 0;
+        // wrong only on the split of the pay gets back what is above its share of what is owed (§12)
+        outs.extend(prorated(&mut left, self.above_share(a, r, pens)));
+        // and its reward, as much again as the budget the flag had to put up, from what is left
+        if let (Some(b), true) = (&self.budget, self.directional()) {
+            let reward = b.sats.min(flag_budget(self.base_fee, b.eligible)).min(left);
+            outs.push((reward, self.flagger_payout(b)));
+            left -= reward;
         }
         if left > 0 {
             let to = if harmed.is_empty() {
@@ -5006,6 +5061,27 @@ fn entry_gone(bond: &OutPoint, tx: &Transaction, mv: &Transaction, rpc: &Rpc) ->
         return Ok(false);
     };
     Ok(rpc.confirmed_spent(&holding)? && !rpc.tx_confirmed(&mv.compute_txid())?)
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    #[test]
+    fn random_reviews_start_at_half_their_reference_rate() {
+        let r = |sats: u64| (review_rate_bp(crate::sats(sats), false), review_rate_bp(crate::sats(sats), true));
+        assert_eq!(r(1_000_000), (250, 4_000));
+        assert_eq!(r(10_000_000), (500, 4_000));
+        assert_eq!(r(100_000_000), (1_000, 4_000));
+        assert_eq!(r(200_000_000), (4_000, 4_000));
+    }
+
+    #[test]
+    fn storage_is_paid_by_size_years_and_quote_up_to_a_ceiling() {
+        assert_eq!(storage_cost(1_000, 1 << 30), 20_000, "a GiB for twenty years at 1,000 a year");
+        assert_eq!(storage_cost(1_000, 1 << 29), 10_000);
+        assert_eq!(storage_cost(0, 1 << 40), 0);
+        assert_eq!(storage_cost(u64::MAX, u64::MAX), RETENTION_MAX_SATS, "no quote empties a seizure");
+    }
 }
 
 #[cfg(test)]

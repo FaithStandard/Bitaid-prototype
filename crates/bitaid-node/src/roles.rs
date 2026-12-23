@@ -5043,6 +5043,39 @@ fn process_protected_children(
     }
 }
 
+/// Publishes this archive's price for a case once, and again whenever it holds more of its evidence.
+/// `BITAID_STORAGE_PRICE`: satoshis per GiB and year.
+fn quote_storage(n: &mut Node, dir: &std::path::Path, c: &str) {
+    let me = n.me();
+    let mut held: HashMap<String, u64> = HashMap::new();
+    let mut last: Option<(u64, u64)> = None;
+    for e in n.history.iter().filter(|e| e.msg.case_id().is_some_and(|x| x == c)) {
+        match &e.msg {
+            Msg::Evidence { blobs, .. } => {
+                for (h, _) in blobs {
+                    let size = (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| std::fs::metadata(dir.join(h)).ok().map(|m| m.len()))
+                        .flatten();
+                    if let Some(x) = size {
+                        held.insert(h.clone(), x);
+                    }
+                }
+            }
+            Msg::StorageQuote { sats_per_gib_year, bytes, .. } if e.sender == me => last = Some((*sats_per_gib_year, *bytes)),
+            _ => {}
+        }
+    }
+    let bytes: u64 = held.values().sum();
+    if last.is_some_and(|l| l.1 >= bytes) {
+        return;
+    }
+    // the price of the case is its first quote's: a later one only says what is held
+    let price = last.map(|l| l.0).unwrap_or_else(|| {
+        crate::config::var("BITAID_STORAGE_PRICE").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000)
+    });
+    n.send_case(c, &[], Msg::StorageQuote { case_id: c.to_string(), sats_per_gib_year: price, bytes }, false);
+}
+
 fn archivist(mut n: Node) -> i32 {
     let listen = arg("--listen").unwrap_or("0.0.0.0:7480".into());
     let dir = arg("--dir")
@@ -5179,6 +5212,20 @@ fn archivist(mut n: Node) -> i32 {
                             first_seen.insert(format!("flagdone:{c}"), Instant::now());
                         }
                     }
+                }
+                // this archive's price for keeping each case's evidence, fixed before anyone disputes it,
+                // then what it came to hold (§12 item 4)
+                let quote: Vec<String> = rosters
+                    .iter()
+                    .filter(|(c, r)| {
+                        r.archivists.contains(&me)
+                            && first_seen.get(&format!("quote:{c}")).is_none_or(|t| t.elapsed() > secs(20))
+                    })
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                for c in quote {
+                    first_seen.insert(format!("quote:{c}"), Instant::now());
+                    quote_storage(&mut n, &archive_dir, &c);
                 }
                 // one case per idle second, so a slow replay never starves the archive's own work
                 if let Some(c) = due.into_iter().next() {
@@ -11446,7 +11493,8 @@ fn arbitrator(mut n: Node) -> i32 {
                     .collect();
                 let verdict = Ballot {
                     acts,
-                    outcome_achieved: true,
+                    // (tests) BITAID_TEST_OUTCOME_LIE: the corrupt also deny that the outcome was achieved
+                    outcome_achieved: !(corrupt && crate::config::var("BITAID_TEST_OUTCOME_LIE").is_ok()),
                     misuse: false,
                     // (tests) what the footage shows of a responder's conduct: BITAID_TEST_FAULT
                     faults: test_faults(),
