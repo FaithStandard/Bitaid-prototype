@@ -103,7 +103,16 @@ fn office_msg(m: &Msg) -> bool {
     matches!(m, Msg::Escalate { .. } | Msg::Seated { .. } | Msg::Reseated { .. } | Msg::ReviewSeats { .. }
         | Msg::ReviewKey { .. } | Msg::FeePaid { .. } | Msg::TierCommitted { .. } | Msg::SeizureRequest { .. }
         | Msg::SeizureSig { .. } | Msg::CosignRequest { .. } | Msg::PoolCommit { .. } | Msg::PoolPackage { .. }
-        | Msg::PoolSigShare { .. } | Msg::AttestShare { .. } | Msg::ForfeitCosignReply { .. } | Msg::WithdrawalAuth { .. })
+        | Msg::PoolSigShare { .. } | Msg::AttestShare { .. } | Msg::ForfeitCosignReply { .. } | Msg::WithdrawalAuth { .. }
+        | Msg::StorageQuote { .. })
+}
+
+/// Of the reviews whose log is missing at `tip`, those missing for less than UNREAD_WAIT blocks. One that
+/// arrived is forgotten; one waited for in vain stays given up on for as long as it is missing.
+fn still_waited_for(since: &mut HashMap<String, u32>, mut missing: Vec<String>, tip: u32) -> Vec<String> {
+    since.retain(|c, _| missing.contains(c));
+    missing.retain(|c| *since.entry(c.clone()).or_insert(tip) + UNREAD_WAIT > tip);
+    missing
 }
 
 /// What a message of `bytes` counts for against its sender's bound.
@@ -1210,10 +1219,8 @@ impl Node {
     pub fn reviews_unread(&mut self, oracle: &str) -> Vec<String> {
         let Some(o) = wire::xonly(oracle) else { return vec![] };
         let tip = self.rpc.height();
-        let mut v = self.unread_reviews(Some(&o));
-        self.unread_since.retain(|c, _| v.contains(c));
-        v.retain(|c| *self.unread_since.entry(c.clone()).or_insert(tip) + UNREAD_WAIT > tip);
-        v
+        let v = self.unread_reviews(Some(&o));
+        still_waited_for(&mut self.unread_since, v, tip)
     }
 
     fn unread_reviews(&self, oracle: Option<&bitcoin::secp256k1::XOnlyPublicKey>) -> Vec<String> {
@@ -2876,6 +2883,18 @@ pub fn scalar_from(s: &str) -> Option<Scalar> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_log_delays_and_never_stops() {
+        let mut since = HashMap::new();
+        let mut at = |missing: &[&str], tip: u32| still_waited_for(&mut since, missing.iter().map(|c| c.to_string()).collect(), tip);
+        assert_eq!(at(&["a"], 100), ["a"]);
+        assert_eq!(at(&["a", "b"], 100 + UNREAD_WAIT - 1), ["a", "b"]);
+        assert_eq!(at(&["a", "b"], 100 + UNREAD_WAIT), ["b"], "a is nobody's by now, b still has time");
+        assert_eq!(at(&["a"], 100 + 10 * UNREAD_WAIT), [""; 0], "given up on once, not waited for again");
+        assert_eq!(at(&[], 5_000), [""; 0]);
+        assert_eq!(at(&["b"], 5_001), ["b"], "one that was read and went missing again starts afresh");
+    }
 
     #[test]
     fn a_long_review_never_silences_its_own_relayer() {
