@@ -1276,6 +1276,38 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_proof: Option<String>,
     },
+    /// Pre-incident insurer layer-0 stall authorization (Appendix B.1, §3.6, C4.9).
+    /// Timed: anchor height determines the deterministic `(anchor_height, source_op)` draw order.
+    InsurerStallAuth {
+        case_id: Hex32,
+        caller: Hex32,
+        funding_a: String,
+        a_version: u32,
+        committee: Vec<Hex32>,
+        oracle_key: Hex32,
+        preferred_key: Hex32,
+        insurer_key: Hex32,
+        insurer_cold_key: Hex32,
+        cold_delay: u32,
+        source_op: String,
+        source_value: u64,
+        authorized_amount: u64,
+        insurer_return_spk: String,
+        parent_txid: Hex32,
+        insurer_parent_sig: String,
+        auth_sig: String,
+    },
+    /// Retirement of a pre-incident insurer layer-0 stall authorization, signed by `insurer_key`.
+    /// Timed: anchor height establishes retirement cutoff relative to any stall decision.
+    InsurerStallAuthRetire {
+        case_id: Hex32,
+        caller: Hex32,
+        funding_a: String,
+        a_version: u32,
+        source_op: String,
+        parent_txid: Hex32,
+        retire_sig: String,
+    },
 }
 
 /// Hard bounds on `LightAsk` / `LightAnswer` payloads so a hostile peer cannot exhaust memory or
@@ -1493,7 +1525,9 @@ impl Msg {
             | Msg::RelockRequest { .. }
             | Msg::WithdrawalRequest { .. }
             | Msg::TwoFaEnrol { .. }
-            | Msg::TwoFaRemove { .. } => true,
+            | Msg::TwoFaRemove { .. }
+            | Msg::InsurerStallAuth { .. }
+            | Msg::InsurerStallAuthRetire { .. } => true,
             // the attending vote (§9): a ballot's commitment and its reveal each count within a
             // window the chain measures from resolution (on-scene majority, post-arrival caller
             // safe, or template endpoint); on-scene arrival and resolution are anchored too (§11.5)
@@ -1596,6 +1630,8 @@ impl Msg {
             Msg::WithdrawalAuth { .. } => "withdrawal-auth",
             Msg::TwoFaEnrol { .. } => "twofa-enrol",
             Msg::TwoFaRemove { .. } => "twofa-remove",
+            Msg::InsurerStallAuth { .. } => "insurer-stall-auth",
+            Msg::InsurerStallAuthRetire { .. } => "insurer-stall-auth-retire",
         }
     }
     pub fn case_id(&self) -> Option<&str> {
@@ -1675,7 +1711,9 @@ impl Msg {
             | Msg::WithdrawalRequest { case_id, .. }
             | Msg::WithdrawalAuth { case_id, .. }
             | Msg::TwoFaEnrol { case_id, .. }
-            | Msg::TwoFaRemove { case_id, .. } => Some(case_id),
+            | Msg::TwoFaRemove { case_id, .. }
+            | Msg::InsurerStallAuth { case_id, .. }
+            | Msg::InsurerStallAuthRetire { case_id, .. } => Some(case_id),
         }
     }
 }
@@ -1740,7 +1778,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {

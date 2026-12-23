@@ -12,6 +12,7 @@ pub mod endings;
 pub mod eventlog;
 pub mod hashes;
 pub mod indemnity;
+pub mod layer0;
 pub mod light;
 pub mod musig;
 pub mod oracle;
