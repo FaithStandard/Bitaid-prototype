@@ -502,15 +502,17 @@ pub fn unit_value(case_value: u64, max: u64, fee: u64) -> u64 {
     (2 * case_value).max(max * fee / 10)
 }
 
-/// The review sampling rate in basis points (§10.3): 5% up to 0.01 BTC, 10% up to 0.1 BTC, 20% up to
-/// 1 BTC, 40% above, and at least 40% when the final panel was split.
+/// The review sampling rate in basis points at launch (§10.3): 2.5% up to 0.01 BTC, 5% up to 0.1 BTC,
+/// 10% up to 1 BTC, 40% above, and at least 40% when the final panel was split. The first three are half
+/// their reference values. They stay so for two years; following the cost of judging after that needs
+/// a history no test network has, and is not implemented.
 pub fn review_rate_bp(case_value: u64, split: bool) -> u64 {
     // the bands are in full-size sats: a run with divided amounts (BITAID_SAT_SCALE) keeps its rates
     let k = 1_000_000 / crate::sats(1_000_000).max(1);
     let r = match case_value * k {
-        0..=1_000_000 => 500,
-        1_000_001..=10_000_000 => 1_000,
-        10_000_001..=100_000_000 => 2_000,
+        0..=1_000_000 => 250,
+        1_000_001..=10_000_000 => 500,
+        10_000_001..=100_000_000 => 1_000,
         _ => 4_000,
     };
     if split {
@@ -5064,6 +5066,15 @@ fn entry_gone(bond: &OutPoint, tx: &Transaction, mv: &Transaction, rpc: &Rpc) ->
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    #[test]
+    fn random_reviews_start_at_half_their_reference_rate() {
+        let r = |sats: u64| (review_rate_bp(crate::sats(sats), false), review_rate_bp(crate::sats(sats), true));
+        assert_eq!(r(1_000_000), (250, 4_000));
+        assert_eq!(r(10_000_000), (500, 4_000));
+        assert_eq!(r(100_000_000), (1_000, 4_000));
+        assert_eq!(r(200_000_000), (4_000, 4_000));
+    }
+
     #[test]
     fn storage_is_paid_by_size_years_and_quote_up_to_a_ceiling() {
         assert_eq!(storage_cost(1_000, 1 << 30), 20_000, "a GiB for twenty years at 1,000 a year");
