@@ -39,6 +39,8 @@ pub struct Alerted {
     /// the pool's preferred co-signing key (B.1 two doors), empty if the pool has none
     pub preferred_key: String,
     pub fallback_height: u32,
+    /// the stall exit's draw and committee (§3.6), if this A has one
+    pub stall: Option<crate::stall_live::StallReg>,
 }
 
 /// The bond a responder needs to accept this case: twice the most it could capture (the reward and
@@ -98,6 +100,7 @@ impl Alerted {
             preferred_key,
             fallback_height,
             template: rt,
+            stall,
             wallet_sig,
         } = reg.msg
         else {
@@ -125,14 +128,18 @@ impl Alerted {
         }
         let op = OutPoint::from_str(&funding).map_err(|e| e.to_string())?;
         let secp = Secp256k1::verification_only();
+        if stall.is_some() != rt.stall.is_some() {
+            return Err("stall terms and stall committee must come together".into());
+        }
+        if rt.stall.as_ref().is_some_and(|t| t.stall_commission_sats > 0) {
+            return Err("a signing commission has no recipient yet".into());
+        }
         let x = |h: &str| wire::xonly(h).ok_or("bad key");
-        let tree = outputs::funding(
-            &secp,
-            &x(&wallet_key)?,
-            &x(&scoped_key)?,
-            &x(&oracle_key)?,
-            fallback_height,
-        );
+        let tree = match &stall {
+            Some(s) => crate::stall_live::a_tree(&wallet_key, &scoped_key, &oracle_key, &preferred_key, fallback_height, &s.committee)
+                .ok_or("bad stall committee or keys")?,
+            None => outputs::funding(&secp, &x(&wallet_key)?, &x(&scoped_key)?, &x(&oracle_key)?, fallback_height),
+        };
         let (v, spk) = chain(&op).ok_or("funding output missing or spent")?;
         if spk != tree.script_pubkey() {
             return Err("funding output's script is not the registered one".into());
@@ -161,10 +168,16 @@ impl Alerted {
             attest_key,
             preferred_key,
             fallback_height,
+            stall,
         })
     }
 
     pub fn funding_tree(&self) -> bitaid_core::tree::ScriptTree {
+        if let Some(s) = &self.stall {
+            // checked when the alert was read
+            return crate::stall_live::a_tree(&self.wallet_key, &self.scoped_key, &self.oracle_key, &self.preferred_key, self.fallback_height, &s.committee)
+                .expect("a checked stall registration");
+        }
         let secp = Secp256k1::verification_only();
         outputs::funding(
             &secp,
@@ -2546,6 +2559,7 @@ mod tests {
             attest_key: xo_hex(&attest_kp),
             preferred_key: String::new(),
             fallback_height: bf + 500,
+            stall: None,
         };
 
         let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>| AcceptInfo {
@@ -2712,6 +2726,7 @@ mod tests {
             attest_key: xo_hex(&attest_kp),
             preferred_key: String::new(),
             fallback_height: bf + 500,
+            stall: None,
         };
         let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, pkgs: Vec<PackageCode>, ah: &str| AcceptInfo {
             musig_key: hex::encode(mk.public_key().serialize()),
@@ -2947,6 +2962,7 @@ mod tests {
             attest_key: xo_hex(&attest_kp),
             preferred_key: String::new(),
             fallback_height: bf + 500,
+            stall: None,
         };
         let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, ah: &str| AcceptInfo {
             musig_key: hex::encode(mk.public_key().serialize()),
@@ -3300,6 +3316,7 @@ mod tests {
             attest_key: xo_hex(&attest_kp),
             preferred_key: String::new(),
             fallback_height: bf + 500,
+            stall: None,
         };
         let mk_acc = |mk: &Keypair, sc: &Keypair, c: &Keypair, op: OutPoint, ah: &str| AcceptInfo {
             musig_key: hex::encode(mk.public_key().serialize()),

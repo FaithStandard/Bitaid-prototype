@@ -176,6 +176,11 @@ impl Template {
             if t.stall_deadline_secs != want {
                 return Err(format!("stall_deadline_secs must be {want} for a {} s joining window", self.joining_window));
             }
+            if self.service_offer.is_some() || !self.seat_classes.is_empty() {
+                return Err("the stall exit does not handle service packages or seat classes yet".into());
+            }
+            // two outputs may pay the caller and its responders: each must be large enough to relay
+            bitaid_core::stall::check_economics(self.pots[2], t.stall_commission_sats, self.max_signers as usize, bitaid_core::payouts::DUST, bitaid_core::payouts::DUST)?;
         }
         let dust = bitaid_core::payouts::DUST;
         if self.pots.iter().any(|p| *p != 0 && *p < dust) {
@@ -473,6 +478,9 @@ pub enum Msg {
         preferred_key: Hex32,
         fallback_height: u32,
         template: Template,
+        /// With a stall exit (§3.6): the coin its draw is anchored for and the committee drawn
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stall: Option<crate::stall_live::StallReg>,
         /// wallet key's BIP340 signature over (scoped key, template hash, funding outpoint)
         wallet_sig: String,
     },
@@ -995,6 +1003,17 @@ pub enum Msg {
         cold: Hex32,
         fallback: u32,
         sig: String,
+    },
+    /// A bonded archive's notice, every `stall_live::ALIVE_BLOCKS`, that it is there (registry case).
+    HostAlive {
+        case_id: Hex32,
+    },
+    /// A caller's request, before it funds A, for the committee of its stall exit (registry case). It
+    /// counts from the block that anchors it: the next one's hash draws (§3.6, B.1).
+    StallDraw {
+        case_id: Hex32,
+        funding_identity: String,
+        output_index: u32,
     },
     /// A case's archivist, once its review opens: the independent hosts drawn, the block whose hash
     /// picks the slices they show, and what to copy. A convenience: replay draws and checks again.
@@ -1548,6 +1567,8 @@ impl Msg {
             | Msg::Flag { .. }
             | Msg::StorageQuote { .. }
             | Msg::HostOffer { .. }
+            | Msg::HostAlive { .. }
+            | Msg::StallDraw { .. }
             | Msg::HostProof { .. }
             | Msg::RelockRequest { .. }
             | Msg::WithdrawalRequest { .. }
@@ -1633,6 +1654,8 @@ impl Msg {
             Msg::Flag { .. } => "flag",
             Msg::StorageQuote { .. } => "storage-quote",
             Msg::HostOffer { .. } => "host-offer",
+            Msg::HostAlive { .. } => "host-alive",
+            Msg::StallDraw { .. } => "stall-draw",
             Msg::HostCall { .. } => "host-call",
             Msg::HostProof { .. } => "host-proof",
             Msg::ReviewSeats { .. } => "review-seats",
@@ -1731,6 +1754,8 @@ impl Msg {
             | Msg::Flag { case_id, .. }
             | Msg::StorageQuote { case_id, .. }
             | Msg::HostOffer { case_id, .. }
+            | Msg::HostAlive { case_id, .. }
+            | Msg::StallDraw { case_id, .. }
             | Msg::HostCall { case_id, .. }
             | Msg::HostProof { case_id, .. }
             | Msg::ReviewSeats { case_id, .. }
@@ -1811,7 +1836,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {

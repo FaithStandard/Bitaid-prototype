@@ -6492,6 +6492,7 @@ mod record_tests {
             attest_key: String::new(),
             preferred_key: String::new(),
             fallback_height: 500,
+            stall: None,
         };
         let r_one = vec![s1.clone()];
         let r_two = vec![s1.clone(), s2.clone()];
