@@ -1959,6 +1959,7 @@ fn pool_member(mut n: Node) -> i32 {
     let mut protected_cosign: HashMap<(String, bitcoin::Txid), ([u8; 32], u8)> = HashMap::new();
     let mut last_prot_fetch: HashMap<String, Instant> = HashMap::new();
     let mut stalls = stall_live::Tracker::default();
+    let mut intake_sent: std::collections::HashSet<String> = Default::default();
     let terminal = terminal_log(&n);
     let mut exit_store = pool::ExitStore::open(&m.cosign_key)
         .unwrap_or_else(|e| crate::stop(1, format!("pool exit store unreadable: {e}")));
@@ -2132,25 +2133,23 @@ fn pool_member(mut n: Node) -> i32 {
             released.insert(c.clone());
             n.log(&format!("case {}: no incident co-signed in {RELEASE_BLOCKS} blocks; its nonces go back to the batch", crate::pre(&c, 8)));
         }
-        // the stall exit (§3.6): each member's own clock, and its own reading of the record, vote that
-        // the deadline passed without a roster
+        // the unsigned-case exit (§3.6): this member's list of who came in time, for the log, once its
+        // window has closed; then what the log makes of the case
         for c in stalls.open_cases() {
             let Some(a) = alerts.get(&c) else { continue };
-            let ids = m.view.identities();
-            // the lists this member holds, its own among them
-            for raw in accept_witness_raw.get(&(c.clone(), 0)).into_iter().flat_map(|x| x.values()) {
-                if let Ok(e) = wire::verify(raw) {
-                    stalls.read(Some(a), &e, raw, &ids);
-                }
+            let me = n.me();
+            if let Some(mine) = accept_witnesses.get(&(c.clone(), 0)).and_then(|x| x.get(&me)).filter(|_| !intake_sent.contains(&c)) {
+                let raws = accepted_raw.get(&c);
+                let mut accepts: Vec<(String, String)> = mine
+                    .iter()
+                    .filter_map(|w| Some((w.clone(), signed_accept_hash(raws?.get(w)?))))
+                    .collect();
+                accepts.sort();
+                intake_sent.insert(c.clone());
+                n.send_case(&c, &[], Msg::IntakeList { case_id: c.clone(), accepts }, false);
             }
-            let confirmed = rosters.contains_key(&c) || cosigned.contains(&c);
-            let vote = stalls.look(a, &n.history, &n.rpc, &ids, confirmed, case::exposure_bond(a, crate::sats(BOND_FLOOR)), fallback_blocks() / 2);
-            if let Some(v) = vote {
-                n.log(&format!("case {}: the roster deadline has passed on this member's clock with no roster; voting so", crate::pre(&c, 8)));
-                let (_, raw) = n.send_case_raw(&c, &[], v);
-                if let Ok(e) = wire::verify(&raw) {
-                    stalls.read(Some(a), &e, &raw, &ids);
-                }
+            if let Some(why) = stalls.look(a, &n.history, &n.rpc, &m.view.identities()) {
+                n.log(&format!("case {}: {why}", crate::pre(&c, 8)));
             }
         }
         // Publish each member's signed AcceptWitness list for set_version 0 at its local
@@ -2630,7 +2629,7 @@ fn pool_member(mut n: Node) -> i32 {
         last = Instant::now();
         let s = env.sender.clone();
         if let Some(c) = env.msg.case_id().filter(|c| stalls.follows(c)) {
-            stalls.read(alerts.get(c), &env, &event_raw_bytes(c, None, &ev), &m.view.identities());
+            stalls.read(alerts.get(c), &env, &event_raw_bytes(c, None, &ev));
         }
         match &env.msg {
             Msg::Alert { .. } => match Alerted::check(&s, &env.msg, chain_view(&n.rpc), &opid) {
@@ -2650,7 +2649,7 @@ fn pool_member(mut n: Node) -> i32 {
                         a.cell
                     ));
                     n.keep_under(&a.case_hex, &a.oracle_key);
-                    stalls.open(&a, env.height);
+                    stalls.open(&a);
                     alerts.insert(a.case_hex.clone(), a);
                 }
                 Err(e) => n.log(&format!("alert ignored: {e}")),
@@ -3008,7 +3007,7 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 }
                 if stalls.ruling(case_id).is_some() {
-                    n.log(&format!("roster for {} refused: the pool already found it stalled", crate::pre(case_id, 8)));
+                    n.log(&format!("roster for {} refused: its deadline passed unsigned", crate::pre(case_id, 8)));
                     continue;
                 }
                 // Verify any self-contained BIP340-signed Msg::Release proofs attached to the
@@ -3440,9 +3439,6 @@ fn pool_member(mut n: Node) -> i32 {
                                     .entry((case_id.clone(), r.set_version, r.reissue))
                                     .or_default()
                                     .insert(dig);
-                                if let Ok(e) = wire::verify(&raw_om) {
-                                    stalls.read(Some(a), &e, &raw_om, &pool_ids);
-                                }
                             }
                             continue;
                         }
@@ -3906,7 +3902,11 @@ fn pool_member(mut n: Node) -> i32 {
                     // the template's incident transaction for this roster, whose roster this member
                     // checked; from now on the roster cannot be replaced
                     if a.stall.is_some() {
-                        // and A pays this incident or a stall, never both (§3.6)
+                        // only what the caller's side has signed, and A pays this one transaction ever (§3.6)
+                        if let Err(e) = stalls.may_sign(a, &n.history, &m.view.identities(), &t.compute_txid(), n.rpc.height()) {
+                            n.log(&format!("incident of {} not co-signed: {e}", crate::pre(case_id, 8)));
+                            continue;
+                        }
                         let t = bitaid_core::stall::Terminal::Incident { txid: t.compute_txid().to_string() };
                         if let Err(e) = stall_live::authorize(&terminal, a, t) {
                             n.log(&format!("incident of {} not co-signed: {e}", crate::pre(&case_id, 8)));
@@ -5317,15 +5317,14 @@ fn stall_step(
             .raw_tx_and_block(&id.to_string())
             .and_then(|r| bitcoin::consensus::deserialize::<Transaction>(&r.0).ok())
             .and_then(|t| bitaid_core::stall::door_of(&a.funding_tree(), &t.input[0].witness));
-        let paid: u64 = x.plan.from_a.iter().map(|w| w.1).sum();
         n.check(
             &format!(
-                "case {}: stall exit paid on chain through the {} door ({:?}): {} responder(s) got {paid} sats, the caller got {} back",
+                "case {}: unsigned case paid out on chain through the {} door ({:?}): {} host(s) share the deposit, {:?} sats in all outputs",
                 crate::pre(&c, 8),
                 door.map_or("unknown".into(), |d| format!("{d:?}")),
-                x.plan.row,
-                x.plan.from_a.len(),
-                x.plan.to_wallet
+                x.record.row,
+                x.record.hosts.len(),
+                x.record.outs.iter().map(|o| o.0).collect::<Vec<_>>()
             ),
             door.is_some(),
             &id.to_string(),
@@ -5510,11 +5509,8 @@ fn archivist(mut n: Node) -> i32 {
                 let ids = v.identities();
                 for c in stalls.open_cases() {
                     let Some(a) = alerts.get(&c) else { continue };
-                    let _ = stalls.look(a, &n.history, &n.rpc, &ids, false, case::exposure_bond(a, crate::sats(BOND_FLOOR)), fallback_blocks() / 2);
-                    if let Some(e) = stalls.refused(&c) {
-                        if first_seen.insert(format!("noexit:{c}"), Instant::now()).is_none() {
-                            n.log(&format!("case {}: no stall exit: {e}", crate::pre(&c, 8)));
-                        }
+                    if let Some(why) = stalls.look(a, &n.history, &n.rpc, &ids) {
+                        n.log(&format!("case {}: {why}", crate::pre(&c, 8)));
                     }
                 }
                 for c in stalls.ruled() {
@@ -5611,8 +5607,8 @@ fn archivist(mut n: Node) -> i32 {
             continue;
         };
         last = Instant::now();
-        if let (Some(c), Some(v)) = (env.msg.case_id().filter(|c| stalls.follows(c)), view.as_ref()) {
-            stalls.read(alerts.get(c), &env, &event_raw_bytes(c, None, &ev), &v.identities());
+        if let Some(c) = env.msg.case_id().filter(|c| stalls.follows(c)) {
+            stalls.read(alerts.get(c), &env, &event_raw_bytes(c, None, &ev));
         }
         match &env.msg {
             Msg::Alert { case_id, .. } => {
@@ -5623,7 +5619,7 @@ fn archivist(mut n: Node) -> i32 {
                     if let Some(r) = arb::pinned_roster(&n.history, &a, &n.rpc) {
                         rosters.insert(a.case_hex.clone(), r);
                     }
-                    stalls.open(&a, env.height);
+                    stalls.open(&a);
                     alerts.insert(a.case_hex.clone(), a);
                 }
             }
@@ -5999,11 +5995,7 @@ fn wait_caller_roster_acks(
     let mut missing_witnesses: Vec<String> = Vec::new();
     let mut omission_digests: Vec<String> = Vec::new();
     let mut first_omission_at: Option<Instant> = None;
-    let mut quorum_impossible_nacks = ids.len().saturating_sub(view.t) + 1;
-    if flag("--leave-out") {
-        // (a test) it owns up to notices from a majority, which is what proves it was told (§3.6)
-        quorum_impossible_nacks = quorum_impossible_nacks.max(ids.len() / 2 + 1);
-    }
+    let quorum_impossible_nacks = ids.len().saturating_sub(view.t) + 1;
     let deadline = Instant::now() + secs(crate::slow(60));
     enum CallerAckEv {
         Ack(String),
@@ -12250,32 +12242,65 @@ fn arbitrator(mut n: Node) -> i32 {
 
 // =================================================================== caller
 
-/// The committee of a new escrow's stall exit (§3.6, B.1): names the coin that will pay for the escrow,
+/// What the draw's coin holds above the escrow, for the fee of the transaction that funds it.
+const EXIT_FUNDING_FEE: u64 = 5_000;
+
+/// Funds A from the draw's coin alone, as `bind_output` requires.
+fn fund_exit(n: &Node, coin: &OutPoint, spk: &bitcoin::ScriptBuf, total: u64) -> Result<OutPoint, String> {
+    use bitcoin::key::TapTweak;
+    let secp = Secp256k1::new();
+    let from = n.rpc.output(coin).ok_or("the draw's coin")?;
+    let mut tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn { previous_output: *coin, sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME, ..Default::default() }],
+        output: vec![txbuild::txout(total, spk.clone())],
+    };
+    let h = bitcoin::sighash::SighashCache::new(&tx)
+        .taproot_key_spend_signature_hash(0, &bitcoin::sighash::Prevouts::All(&[txbuild::txout(from.0, from.1)]), bitcoin::TapSighashType::Default)
+        .map_err(|e| e.to_string())?;
+    let kp = n.keys.tap_tweak(&secp, None).to_keypair();
+    let g = secp.sign_schnorr(&bitcoin::secp256k1::Message::from_digest(bitcoin::hashes::Hash::to_byte_array(h)), &kp);
+    tx.input[0].witness = Witness::from_slice(&[g.serialize().to_vec()]);
+    n.rpc.send_raw(&tx)?;
+    Ok(OutPoint { txid: tx.compute_txid(), vout: 0 })
+}
+
+/// The committee of a new escrow's unsigned-case exit (§3.6, B.1): names the coin that will pay for the escrow,
 /// waits for the request's anchor and for the block that draws, and reads the draw.
-fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64) -> Result<(OutPoint, stall_live::StallReg), String> {
+fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64, kept: &mut Option<OutPoint>) -> Result<stall_live::StallReg, String> {
     view.preferred_hex().ok_or("the pool has no preferred key")?;
     let oracle = wire::xonly(&view.key_hex()).ok_or("pool key")?;
-    let coin = n.rpc.own_coin(total + 20_000)?;
+    let me = n.me();
+    // a coin only this case's key can spend, so nobody else can ask for a draw in its name
+    let coin = n.rpc.fund(&stall_live::identity_spk(&me).ok_or("caller key")?, total + EXIT_FUNDING_FEE)?;
+    *kept = Some(coin);
     let reg = arb::registry_case();
     n.subscribe_history("registry", vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&reg)).recent(86_400)]);
     // enough archivists, old enough: asked before the request, since a coin gets one draw only
     let end = Instant::now() + secs(num("--exit-wait", 600u64));
-    let lag = stall_live::senior_lag(&n.rpc);
-    loop {
-        let h = n.rpc.height().saturating_sub(lag);
-        let have = stall_live::statuses(&n.history, &n.rpc, &oracle, h).len();
-        if have >= bitaid_core::stall::COMMITTEE_SIZE {
-            break;
+    let ids = view.identities();
+    let (snapshot_height, root) = loop {
+        let snap = n.rpc.height().saturating_sub(crate::draw_depth());
+        let have = stall_live::eligible_at(&n.history, &n.rpc, &oracle, &ids, snap).unwrap_or_default();
+        if have.len() >= bitaid_core::stall::COMMITTEE_SIZE && n.rpc.confirmations(&coin.txid) > 0 {
+            break (snap, hex::encode(bitaid_core::stall::eligibility_root(&have)));
         }
         if Instant::now() > end {
-            return Err(format!("{have} bonded archivists old enough, {} needed", bitaid_core::stall::COMMITTEE_SIZE));
+            return Err(format!("{} bonded archivists old enough, {} needed", have.len(), bitaid_core::stall::COMMITTEE_SIZE));
         }
         n.pull(Duration::from_secs(2));
-    }
-    let m = Msg::StallDraw { case_id: reg.clone(), funding_identity: coin.to_string(), output_index: 0 };
+    };
+    let m = Msg::StallDraw {
+        case_id: reg.clone(),
+        funding_identity: coin.to_string(),
+        output_index: 0,
+        pool: oracle.to_string(),
+        snapshot_height,
+        root,
+    };
     let id = n.send_case(&reg, &[], m, false);
     n.wait_anchored(&id, secs(crate::slow(1800))).ok_or("the draw request was not anchored")?;
-    let me = n.me();
     let end = Instant::now() + secs(crate::slow(1800));
     loop {
         match stall_live::committee_for(&n.history, &n.rpc, &oracle, &view.identities(), &me, &coin, 0) {
@@ -12285,15 +12310,12 @@ fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64) -> Result<(OutPoin
                     committee.reverse();
                 }
                 n.log("stall exit: a committee of 5 archivists drawn for this escrow");
-                return Ok((coin, stall_live::StallReg { identity: coin.to_string(), output_index: 0, committee }));
+                return Ok(stall_live::StallReg { identity: coin.to_string(), output_index: 0, committee });
             }
             Err(e) if (e.contains("buried") || e.contains("no draw request")) && Instant::now() < end => {
                 n.pull(Duration::from_secs(1));
             }
-            Err(e) => {
-                n.rpc.release_coin(&coin);
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -12555,14 +12577,11 @@ fn caller(mut n: Node) -> i32 {
         let nfb = tip_now + fallback_blocks();
         // --stall-exit: whoever comes is paid even if this caller then goes silent (§3.6). The
         // committee is drawn first; without one the escrow is an ordinary one, and says so
-        let mut identity = None;
+        let mut coin = None;
         if flag("--stall-exit") && !flag("--ask-alert") {
-            match draw_exit(&mut n, &view, total) {
-                Ok((op, s)) => {
-                    identity = Some(op);
-                    stall_reg = Some(s);
-                }
-                Err(e) => n.log(&format!("no stall exit for this escrow: {e}")),
+            match draw_exit(&mut n, &view, total, &mut coin) {
+                Ok(s) => stall_reg = Some(s),
+                Err(e) => n.log(&format!("no unsigned-case exit for this escrow: {e}")),
             }
         }
         let pref = view.preferred_hex().unwrap_or_default();
@@ -12579,14 +12598,16 @@ fn caller(mut n: Node) -> i32 {
             .unwrap(),
             None => outputs::funding(&secp, &xo(&nw), &xo(&nk), &wire::xonly(&okey).unwrap(), nfb),
         };
+        // (the coin kept for a draw funds the escrow even if the draw came to nothing)
+        let exit_funded = coin.map(|c| fund_exit(&n, &c, &ntree.script_pubkey(), total));
         // Fund off the message thread so Tor wallet RPC latency never stalls incoming events.
         let nfop = {
             let rpc = n.rpc.clone();
             let spk = ntree.script_pubkey();
             let (tx_f, rx_f) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx_f.send(match identity {
-                    Some(coin) => rpc.fund_from(&coin, &spk, total),
+                let _ = tx_f.send(match exit_funded {
+                    Some(r) => r,
                     None => rpc.fund(&spk, total),
                 });
             });
@@ -12694,11 +12715,7 @@ fn caller(mut n: Node) -> i32 {
         endpoint_blocks,
         service_offer,
         seat_classes,
-        stall: stall_reg.as_ref().map(|_| wire::StallTerms {
-            stall_deadline_secs: bitaid_core::stall::deadline_secs(joining_window),
-            stall_corrections: bitaid_core::stall::CORRECTIONS,
-            stall_commission_sats: 0,
-        }),
+        stall: stall_reg.as_ref().map(|_| wire::StallTerms { sign_blocks: stall_live::sign_blocks() }),
     };
     if let Err(e) = template.check() {
         n.check("template within protocol bounds", false, &e);
@@ -13480,6 +13497,16 @@ fn caller(mut n: Node) -> i32 {
         n.log("(test) going silent before any roster");
         return watch_stall(&mut n, &a);
     }
+    // --sign-late N (a test): jammed for N blocks; the responders act meanwhile, and it signs once back
+    let late = num("--sign-late", 0u32);
+    if late > 0 {
+        let until = n.rpc.height() + late;
+        n.log(&format!("(test) out of reach until block {until}"));
+        while n.rpc.height() < until {
+            n.pull(Duration::from_secs(2));
+        }
+        n.log("(test) back in reach; signing now");
+    }
     // --leave-out (a test): the last responder to accept is left out of every roster
     let left_out: Option<String> = flag("--leave-out").then(|| accepts.pop()).flatten().map(|x| x.0);
 
@@ -13636,6 +13663,8 @@ fn caller(mut n: Node) -> i32 {
         return n.summary();
     }
     let mut version = 0u32;
+    // the roster last sent, as it was signed: what the caller's side signs for with the exit (§3.6)
+    let mut roster_signed: Vec<u8> = vec![];
     let mut reissue: u8 = 0;
     let mut faulted_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fault_proofs: Vec<wire::SigningFaultProof> = Vec::new();
@@ -13733,6 +13762,7 @@ fn caller(mut n: Node) -> i32 {
             answered_omissions: answered_omissions.clone(),
         };
         r.sealed_keys = sealed;
+        roster_signed = wire::sign(&n.keys, n.rpc.height(), msg.clone());
         n.send_case(&c, &r.seats.clone(), msg, false);
         n.log(&format!(
             "ROSTER v{version} (reissue {reissue}): {} seat(s), incident {}",
@@ -14175,6 +14205,14 @@ fn caller(mut n: Node) -> i32 {
         &[txbuild::txout(total, tree.script_pubkey())],
         leaf,
     );
+    if a.stall.is_some() {
+        // the caller's side has signed (§3.6): once for the pool to act on, once for the log
+        let sig = hex::encode(sign_bip340(&k, &dd));
+        for early in [true, false] {
+            let m = Msg::CallerSigned { case_id: c.clone(), roster: b64(&roster_signed), sig: sig.clone(), early };
+            n.send_case(&c, &[], m, false);
+        }
+    }
     let t_co = Instant::now();
     let osig = match pool::cosign(&mut n, &view, &c, &serialize_hex(&inc), 0, &dd, cosign_session) {
         Ok((sig, sessions, signers)) => {
@@ -14237,7 +14275,8 @@ fn caller(mut n: Node) -> i32 {
         .and_then(|cl| crate::light_client::ChainSource::tx_height(cl.as_ref(), &roster.incident_txid))
         .is_some()
         || n.rpc.confirmations(&roster.incident_txid) >= 1;
-    if confirmed_now || version >= 3 {
+    // (an escrow with the exit funds one incident ever, so its roster is final here, §3.6)
+    if confirmed_now || version >= 3 || a.stall.is_some() {
         break (set, roster);
     }
     let mut changed = false;
@@ -16056,6 +16095,7 @@ fn responder(mut n: Node) -> i32 {
     let mut saw_standby = false;
     let roster_case_key = n.case_keys.get(&c).copied();
     let mut pending_roster: Option<(Rostered, Vec<u8>)> = None;
+    let waited = Instant::now();
     let (set, r, my_seat, inc) = loop {
         // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
         if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =
@@ -16084,6 +16124,9 @@ fn responder(mut n: Node) -> i32 {
                 status: "released".into(),
                 detail: "Seat released cleanly before deadline".into(),
             });
+            if a.stall.is_some() {
+                n.send_case(&c, &[], Msg::IntakeRelease { case_id: c.clone() }, false);
+            }
             n.log(&format!("RELEASE sent ({reason}) at height {h}"));
             return n.summary();
         }
@@ -16102,15 +16145,16 @@ fn responder(mut n: Node) -> i32 {
                         })
                         .flatten()
                 }) else {
-                    // no roster ever came: with a stall exit, whoever came in time is paid anyway
+                    // no roster yet: with the exit the caller's side has a week to sign, and the log
+                    // already says who came. Nothing is lost by waiting
                     if a.stall.is_some() {
-                        let end = Instant::now() + secs(crate::slow(900));
-                        while n.rpc.confirmed_spent(&a.funding) != Ok(true) && Instant::now() < end {
-                            n.pull(Duration::from_secs(3));
+                        if n.rpc.confirmed_spent(&a.funding) == Ok(true) {
+                            n.check("the escrow of a case nobody signed was settled by the log", true, "");
+                            return n.summary();
                         }
-                        let got = received_soon(&mut n, &payout);
-                        n.check(&format!("the caller stalled; paid {got} sats by the stall exit"), got > 0, "");
-                        return n.summary();
+                        if waited.elapsed() < secs(crate::slow(num("--unsigned-wait", 1800u64))) {
+                            continue;
+                        }
                     }
                     if saw_standby {
                         n.log("standby: case proceeded without needing my seat");
@@ -16538,6 +16582,9 @@ fn responder(mut n: Node) -> i32 {
                         status: "released".into(),
                         detail: "Seat released cleanly before deadline".into(),
                     });
+                    if a.stall.is_some() {
+                        n.send_case(&c, &[], Msg::IntakeRelease { case_id: c.clone() }, false);
+                    }
                     n.log(&format!("RELEASE sent ({reason}) at height {h}"));
                     return n.summary();
                 }
@@ -16777,6 +16824,9 @@ fn responder(mut n: Node) -> i32 {
                     status: "released".into(),
                     detail: "Seat released cleanly before deadline".into(),
                 });
+                if a.stall.is_some() {
+                    n.send_case(&c, &[], Msg::IntakeRelease { case_id: c.clone() }, false);
+                }
                 n.log(&format!("RELEASE sent ({reason}) at height {h}"));
                 return n.summary();
             }

@@ -419,47 +419,6 @@ impl Rpc {
     }
 
     /// The unspent output at `op`, if it exists (mempool included).
-    /// A confirmed coin of this wallet holding at least `min` sats, kept for `fund_from`.
-    pub fn own_coin(&self, min: u64) -> Result<OutPoint, String> {
-        let v = self.wcall("listunspent", json!([1]))?;
-        let c = v
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|c| c["spendable"].as_bool() == Some(true))
-            .filter(|c| (c["amount"].as_f64().unwrap_or(0.0) * 1e8).round() as u64 >= min)
-            .min_by_key(|c| (c["amount"].as_f64().unwrap_or(0.0) * 1e8).round() as u64)
-            .ok_or_else(|| format!("no confirmed coin of {min} sats in the wallet"))?;
-        let op: OutPoint = format!("{}:{}", c["txid"].as_str().unwrap_or(""), c["vout"]).parse().map_err(|_| "coin")?;
-        self.wcall("lockunspent", json!([false, [{"txid": op.txid.to_string(), "vout": op.vout}]]))?;
-        Ok(op)
-    }
-
-    /// Gives back a coin `own_coin` kept.
-    pub fn release_coin(&self, op: &OutPoint) {
-        self.wcall("lockunspent", json!([true, [{"txid": op.txid.to_string(), "vout": op.vout}]])).ok();
-    }
-
-    /// Pays `sats` to `spk` from exactly the coin `op`, as the transaction's first output.
-    pub fn fund_from(&self, op: &OutPoint, spk: &ScriptBuf, sats: u64) -> Result<OutPoint, String> {
-        let addr = Address::from_script(spk, self.network()).map_err(|e| e.to_string())?;
-        let raw = self.call(
-            "createrawtransaction",
-            json!([[{"txid": op.txid.to_string(), "vout": op.vout}], [{addr.to_string(): format!("{:.8}", sats as f64 / 1e8)}]]),
-        )?;
-        self.release_coin(op);
-        let mut opts = json!({"changePosition": 1, "add_inputs": false});
-        if let Some(r) = self.wallet_fee_rate() {
-            opts["fee_rate"] = json!(r);
-        }
-        let funded = self.wcall("fundrawtransaction", json!([raw, opts]))?;
-        let signed = self.wcall("signrawtransactionwithwallet", json!([funded["hex"]]))?;
-        let txid = self.call("sendrawtransaction", json!([signed["hex"]]))?;
-        self.note_sent(txid.as_str());
-        let txid = Txid::from_str(txid.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        Ok(OutPoint { txid, vout: 0 })
-    }
-
     pub fn utxo(&self, op: &OutPoint) -> Option<TxOut> {
         let v = self
             .call("gettxout", json!([op.txid.to_string(), op.vout, true]))
