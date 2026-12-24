@@ -6,6 +6,8 @@
 #                  rest back to the caller's wallet
 #   MODE=leaveout  the caller only ever signs rosters without the last responder: that is not signing
 #   MODE=ordinary  the caller signs at once
+#   MODE=opened    the caller opens the right roster in time and the set is never completed: nobody is
+#                  charged for it, and the case stays pending
 #   MODE=forged    the escrow names a committee the chain did not draw: no exit
 #   WITHHOLD_PREF=1  two of the four pool members withhold their preferred shares: the same payout goes
 #                  through the ordinary key and three of the five archivists
@@ -16,7 +18,7 @@ export BITAID_TWO_DOORS=1 BITAID_INDEX_FROM=$($CLI getblockcount) BITAID_CHECKPO
 # the committee's seniority, 90 days in production, is a few blocks here (honoured on regtest only)
 export BITAID_TEST_SENIOR_LAG=5
 # and the week to sign (and to open a panel) a few minutes of blocks
-export BITAID_TEST_SIGN_BLOCKS=${SIGN_BLOCKS:-60}
+export BITAID_TEST_SIGN_BLOCKS=${SIGN_BLOCKS:-75}
 export BITAID_LINK_DIR=$PWD/$L/home; mkdir -p "$BITAID_LINK_DIR"
 for w in caller r1 r2 r3; do
   $CLI createwallet $w >/dev/null 2>&1 || $CLI loadwallet $w >/dev/null 2>&1
@@ -47,6 +49,14 @@ if [ $MODE = forged ]; then
   sleep 60; n=$(grep -l "no exit yet: its committee is not" $L/host*.log | wc -l)
   { [ $n -ge ${HOSTS:-7} ] && echo "[PASS] all $n archivists refuse a committee the chain did not draw" || echo "[FAIL] only $n refused"
     grep -hq "co-signing the stall" $L/pool*.log && echo "[FAIL] a pool member acted on it" || echo "[PASS] no pool member signed"; } | tee stall_result.txt
+  kill $PIDS $RP 2>/dev/null; grep -q FAIL stall_result.txt && exit 1; exit 0
+fi
+if [ $MODE = opened ]; then
+  BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit --open-only --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log & RP="$RP $!"
+  for i in $(seq 1 280); do [ $(grep -l "opened the roster in time" $L/host*.log 2>/dev/null | wc -l) -ge ${HOSTS:-7} ] && break; sleep 2; done
+  sleep $((${SIGN_BLOCKS:-75} * ${BLOCK:-2} + 40)); n=$(grep -l "opened the roster in time" $L/host*.log | wc -l)
+  { [ $n -ge ${HOSTS:-7} ] && echo "[PASS] all $n archivists leave the deposit alone" || echo "[FAIL] only $n found the roster opened"
+    grep -hq "co-signing the stall" $L/pool*.log && echo "[FAIL] a pool member paid it out" || echo "[PASS] no pool member signed"; } | tee stall_result.txt
   kill $PIDS $RP 2>/dev/null; grep -q FAIL stall_result.txt && exit 1; exit 0
 fi
 BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit $T --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log

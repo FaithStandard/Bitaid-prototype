@@ -1001,21 +1001,29 @@ pub enum Msg {
     IntakeList {
         case_id: Hex32,
         accepts: Vec<(Hex32, Hex32)>,
+        /// the same accepts, in the same order, as they were signed (base64): whoever reads the log later
+        /// needs nothing else to derive the seats
+        raw: Vec<String>,
     },
     /// A responder's release, for the log: it counts if anchored before the intake closes.
     IntakeRelease {
         case_id: Hex32,
     },
-    /// The caller's side has signed (§3.6): its roster as it was signed (base64) and its scoped key's
-    /// signature over that roster's incident transaction. Anchored by the deadline, the deposit is safe.
+    /// The caller's side is there and asks the seats to sign (§3.6): its roster as it was signed (base64).
+    /// Anchored with time to spare, a set left incomplete is not held against it.
+    CallerOpened {
+        case_id: Hex32,
+        roster: String,
+    },
+    /// The caller's side has signed (§3.6), with everything needed to check it: its roster as it was signed,
+    /// every signer's signed nonces, its own signed partial signatures (all base64), and its scoped key's
+    /// signature over the roster's incident transaction. Anchored by the deadline, the deposit is safe.
     CallerSigned {
         case_id: Hex32,
         roster: String,
+        nonces: Vec<String>,
+        partials: String,
         sig: String,
-        /// a copy sent at once, for the pool to act on; the other one waits for its anchor and is what
-        /// the deadline is read against
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        early: bool,
     },
     /// A case's archivist, once its review opens: the independent hosts drawn, the block whose hash
     /// picks the slices they show, and what to copy. A convenience: replay draws and checks again.
@@ -1573,7 +1581,8 @@ impl Msg {
             | Msg::StallDraw { .. }
             | Msg::IntakeList { .. }
             | Msg::IntakeRelease { .. }
-            | Msg::CallerSigned { early: false, .. }
+            | Msg::CallerOpened { .. }
+            | Msg::CallerSigned { .. }
             | Msg::HostProof { .. }
             | Msg::RelockRequest { .. }
             | Msg::WithdrawalRequest { .. }
@@ -1662,6 +1671,7 @@ impl Msg {
             Msg::StallDraw { .. } => "stall-draw",
             Msg::IntakeList { .. } => "intake-list",
             Msg::IntakeRelease { .. } => "intake-release",
+            Msg::CallerOpened { .. } => "caller-opened",
             Msg::CallerSigned { .. } => "caller-signed",
             Msg::HostCall { .. } => "host-call",
             Msg::HostProof { .. } => "host-proof",
@@ -1764,6 +1774,7 @@ impl Msg {
             | Msg::StallDraw { case_id, .. }
             | Msg::IntakeList { case_id, .. }
             | Msg::IntakeRelease { case_id, .. }
+            | Msg::CallerOpened { case_id, .. }
             | Msg::CallerSigned { case_id, .. }
             | Msg::HostCall { case_id, .. }
             | Msg::HostProof { case_id, .. }

@@ -1435,6 +1435,12 @@ impl Node {
         })
     }
 
+    /// Whether this node can account for everything the chain anchors in blocks `from..=to`. A record
+    /// that nobody has produced UNREAD_WAIT blocks later is nobody's: hiding one delays and never stops.
+    pub fn knows_log(&self, from: u32, to: u32) -> bool {
+        self.rpc.height() > to.saturating_add(UNREAD_WAIT) || self.unexplained_anchors(from, to) + self.missing_listed(from, to) == 0
+    }
+
     /// Cases with a message of the named kind (an appeal, say) held here until a block anchors it:
     /// received, but not yet counted.
     pub fn parked_cases(&self, name: &str) -> std::collections::HashSet<String> {

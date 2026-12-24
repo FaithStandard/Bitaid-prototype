@@ -1012,6 +1012,37 @@ pub fn locally_witnessed_accepts(
     out
 }
 
+/// Whether signer `idx` of a roster's set gave a valid partial signature for every one of its messages: from
+/// every signer's own signed nonces and that signer's signed partials (base64 envelopes).
+pub fn verify_partials(a: &Alerted, r: &Rostered, idx: usize, sig_nonces: &[String], sig_partial: &str) -> Result<(), String> {
+    let parties: Vec<&String> = std::iter::once(&a.caller).chain(r.seats.iter()).collect();
+    if sig_nonces.len() != parties.len() || idx >= parties.len() {
+        return Err("the nonces of every signer, once each".into());
+    }
+    let mut all: Vec<Option<Vec<musig2::PubNonce>>> = vec![None; parties.len()];
+    for b in sig_nonces {
+        let e = wire::verify(&wire::unb64(b).ok_or("nonces: base64")?).map_err(|_| "nonces: signature")?;
+        let Msg::SigNonces { case_id, set_version, signer, nonces } = &e.msg else { return Err("not nonces".into()) };
+        let i = *signer as usize;
+        if *case_id != a.case_hex || *set_version != r.set_version || parties.get(i) != Some(&&e.sender) || all[i].is_some() {
+            return Err("nonces of another case, version or signer".into());
+        }
+        let n: Option<Vec<_>> = nonces.iter().map(|h| musig2::PubNonce::from_bytes(&hex::decode(h).ok()?).ok()).collect();
+        all[i] = Some(n.ok_or("nonces: bytes")?);
+    }
+    let all: Vec<Vec<musig2::PubNonce>> = all.into_iter().collect::<Option<_>>().ok_or("a signer's nonces are missing")?;
+    let e = wire::verify(&wire::unb64(sig_partial).ok_or("partials: base64")?).map_err(|_| "partials: signature")?;
+    let Msg::SigPartials { case_id, set_version, signer, partials, .. } = &e.msg else { return Err("not partials".into()) };
+    if *case_id != a.case_hex || *set_version != r.set_version || *signer as usize != idx || e.sender != *parties[idx] {
+        return Err("partials of another case, version or signer".into());
+    }
+    let ps: Option<Vec<musig2::PartialSignature>> = partials
+        .iter()
+        .map(|h| musig2::secp::MaybeScalar::from_slice(&hex::decode(h).ok()?).ok())
+        .collect();
+    build_set(a, r).verify_signer_partials(idx, &all, &ps.ok_or("partials: bytes")?)
+}
+
 /// Verifies an unforgeable pre-signing fault proof permitting pre-confirmation replacement
 /// of a faulty seat without a signed `Msg::Release`.
 pub fn verify_signing_fault_proof(
@@ -3375,6 +3406,12 @@ mod tests {
                 seen: view_hex,
             },
         ));
+        assert!(verify_partials(&alerted, &r_re1_ok, 1, &sig_nonces_b64, &p1_honest_b64).is_ok());
+        assert!(verify_partials(&alerted, &r_re1_ok, 2, &sig_nonces_b64, &p2_bad_b64).is_err(), "swapped partials");
+        assert!(verify_partials(&alerted, &r_re1_ok, 1, &sig_nonces_b64, &p2_bad_b64).is_err(), "another signer's");
+        assert!(verify_partials(&alerted, &r_re1_ok, 1, &sig_nonces_b64[..2], &p1_honest_b64).is_err(), "a signer's nonces missing");
+        let twice = vec![sig_nonces_b64[0].clone(), sig_nonces_b64[1].clone(), sig_nonces_b64[1].clone()];
+        assert!(verify_partials(&alerted, &r_re1_ok, 1, &twice, &p1_honest_b64).is_err());
         let bad_proof = wire::SigningFaultProof::BadPartial {
             seat: xo_hex(&r1_id),
             set_version: 0,
@@ -3392,6 +3429,76 @@ mod tests {
             sig_partial: p1_honest_b64,
         };
         assert!(verify_signing_fault_proof(&alerted, &r_re1_ok, &forged_proof, &|_| false).is_err());
+
+        // 5. What counts as the caller's side having signed (§3.6): the whole bundle, or nothing
+        {
+            use crate::stall_live::bundle;
+            let mut r = r_re1_ok.clone();
+            r.incident_txid = incident_tx(&alerted, &r).compute_txid();
+            let set = build_set(&alerted, &r);
+            let mut st: Vec<_> = secrets.iter().map(|k| set.round1(k)).collect();
+            let all: Vec<_> = st.iter().map(|x| x.pubnonces.clone()).collect();
+            let nonces: Vec<String> = (0..3)
+                .map(|i| {
+                    let nonces = all[i].iter().map(|p| hex::encode(p.serialize())).collect();
+                    wire::b64(&wire::sign(signers_kp[i], tip, Msg::SigNonces { case_id: alerted.case_hex.clone(), set_version: 0, signer: i as u8, nonces }))
+                })
+                .collect();
+            let mine: Vec<String> = set.round2(&secrets[0], &mut st[0], &all).unwrap().iter().map(|p| hex::encode(p.serialize())).collect();
+            let partials = |v: Vec<String>| wire::b64(&wire::sign(&caller, tip, Msg::SigPartials { case_id: alerted.case_hex.clone(), set_version: 0, signer: 0, partials: v, seen: String::new() }));
+            let roster = |who: &Keypair, spks: Vec<String>, seats: Vec<String>| {
+                wire::b64(&wire::sign(who, tip, Msg::Roster {
+                    case_id: alerted.case_hex.clone(),
+                    set_version: 0,
+                    seats,
+                    musig_keys: r.musig_keys.iter().map(crate::node::point_hex).collect(),
+                    payout_spks: spks,
+                    oracle_nonces: r.oracle_nonces.iter().map(crate::node::point_hex).collect(),
+                    refund_height: r.refund_height,
+                    incident_txid: r.incident_txid.to_string(),
+                    sealed_keys: vec![],
+                    archivists: r.archivists.clone(),
+                    caller_musig: crate::node::point_hex(&r.caller_musig.unwrap()),
+                    dropped_releases: vec![],
+                    pot_slices: None,
+                    slice_nonces_reward: vec![],
+                    slice_nonces_bounty: vec![],
+                    candidates: r.candidates.clone(),
+                    reissue: r.reissue,
+                    dropped_faults: vec![],
+                    witness_lists: vec![],
+                    answered_omissions: r.answered_omissions.clone(),
+                }))
+            };
+            let spks: Vec<String> = r.payout_spks.iter().map(|x| x.to_hex_string()).collect();
+            let t = alerted.funding_tree();
+            let tx = incident_tx(&alerted, &r);
+            let d = txbuild::scriptspend_digest(&tx, 0, &[txbuild::txout(alerted.funding_value, t.script_pubkey())], &t.scripts[bitaid_core::outputs::funding_leaf::ACCEPT]);
+            let sg = |k: &Keypair| hex::encode(secp.sign_schnorr_no_aux_rand(&bitcoin::secp256k1::Message::from_digest(d), k).as_ref());
+            let msg = |roster: String, nonces: Vec<String>, partials: String, sig: String| wire::Envelope {
+                v: 1,
+                height: tip,
+                sender: xo_hex(&caller),
+                msg: Msg::CallerSigned { case_id: alerted.case_hex.clone(), roster, nonces, partials, sig },
+            };
+            let good = roster(&caller, spks.clone(), r.seats.clone());
+            let ok = msg(good.clone(), nonces.clone(), partials(mine.clone()), sg(&caller));
+            assert_eq!(bundle(&alerted, &ok).expect("the whole bundle").txid, r.incident_txid);
+            let no = |m: wire::Envelope, why: &str| assert!(bundle(&alerted, &m).is_none(), "{why}");
+            no(msg(good.clone(), nonces.clone(), partials(mine[..mine.len() - 1].to_vec()), sg(&caller)), "one payout unsigned");
+            no(msg(good.clone(), nonces.clone(), partials(vec![]), sg(&caller)), "only the incident signed");
+            let mut swapped = mine.clone();
+            swapped.swap(0, 1);
+            no(msg(good.clone(), nonces.clone(), partials(swapped), sg(&caller)), "a payout signed wrongly");
+            no(msg(good.clone(), nonces[..2].to_vec(), partials(mine.clone()), sg(&caller)), "a seat's nonces missing");
+            no(msg(good, nonces.clone(), partials(mine.clone()), sg(&r0_id)), "another key's incident signature");
+            // a destination nobody can read must not be dropped on the way to a match
+            let mut odd = spks.clone();
+            odd.push("zz".into());
+            no(msg(roster(&caller, odd, r.seats.clone()), nonces.clone(), partials(mine.clone()), sg(&caller)), "a destination too many");
+            no(msg(roster(&caller, spks.clone(), vec![r.seats[0].clone(); 2]), nonces.clone(), partials(mine.clone()), sg(&caller)), "a seat twice");
+            no(msg(roster(&r0_id, spks, r.seats.clone()), nonces, partials(mine), sg(&caller)), "not the caller's roster");
+        }
 
         let silent_r1 = wire::SigningFaultProof::SilentTimeout { seat: xo_hex(&r1_id), set_version: 0 };
         assert!(verify_signing_fault_proof(&alerted, &r_re1_ok, &silent_r1, &|s| s == xo_hex(&r1_id)).is_ok());
