@@ -420,7 +420,7 @@ pub fn canonical(a: &Alerted, hist: &[Envelope], rpc: &Rpc, pool: &[String], kno
     if i.close + crate::draw_depth() > rpc.height() {
         return Err(format!("the intake closes at block {}", i.close));
     }
-    if !known(i.first, i.close) {
+    if !known(since(a, rpc)?, i.close) {
         return Err("a part of the log is missing here".into());
     }
     let seats = derive(a, hist, rpc, &i)?.0;
@@ -450,10 +450,44 @@ fn roster_of(a: &Alerted, roster: &str) -> Option<case::Rostered> {
     (once && r.musig_keys.len() == k && r.payout_spks.len() == k && r.caller_musig.is_some()).then_some(r)
 }
 
-/// Whether `env` anchors the caller's roster for exactly these seats.
-fn opened(a: &Alerted, env: &Envelope, seats: &[Seat]) -> bool {
-    matches!(&env.msg, Msg::CallerOpened { case_id, roster } if *case_id == a.case_hex && env.sender == a.caller
-        && roster_of(a, roster).is_some_and(|r| seats_match(&r, seats)))
+/// The exit stays on regtest until it is whole: a claimed or a half-signed case has no way out yet.
+pub fn allowed(regtest: bool) -> Result<(), String> {
+    regtest.then_some(()).ok_or_else(|| "the unsigned-case exit runs on regtest only for now".into())
+}
+
+/// Seats that kept the caller's side from finishing: it opened the one roster by `by`, and these had not
+/// anchored their part `span` blocks after that. Empty if the caller never opened it in time, or if every
+/// seat did its part and only the caller's is missing.
+fn silent_seats(a: &Alerted, hist: &[Envelope], seats: &[Seat], by: u32, span: u32) -> Vec<String> {
+    let first = hist
+        .iter()
+        .filter(|e| e.height <= by && e.sender == a.caller)
+        .filter_map(|e| match &e.msg {
+            Msg::CallerOpened { case_id, roster } if *case_id == a.case_hex => Some((e.height, roster_of(a, roster).filter(|r| seats_match(r, seats))?)),
+            _ => None,
+        })
+        .min_by_key(|x| (x.0, x.1.incident_txid));
+    let Some((at, r)) = first else { return vec![] };
+    if r.incident_txid != case::incident_tx(a, &r).compute_txid() {
+        return vec![];
+    }
+    let want = case::build_set(a, &r).messages().len();
+    let id = r.incident_txid.to_string();
+    let did = |w: &str| {
+        hist.iter().any(|e| {
+            e.sender == w
+                && e.height <= at + span
+                && matches!(&e.msg, Msg::SeatPart { case_id, incident, nonces } if *case_id == a.case_hex && *incident == id && nonces.len() == want
+                    && nonces.iter().all(|h| hex::decode(h).ok().is_some_and(|b| musig2::PubNonce::from_bytes(&b).is_ok())))
+        })
+    };
+    seats.iter().filter(|s| !did(&s.who)).map(|s| s.who.clone()).collect()
+}
+
+/// The block that confirmed A: every node reads the case's log from there.
+fn since(a: &Alerted, rpc: &Rpc) -> Result<u32, String> {
+    let n = rpc.confirmations(&a.funding.txid);
+    (n > 0).then(|| rpc.height().saturating_sub(n - 1)).ok_or_else(|| "the escrow is not confirmed".into())
 }
 
 /// The caller's side has signed: its roster, its valid partial signature for every payout and refund of
@@ -521,7 +555,7 @@ impl Tracker {
         let (i, seats) = canonical(a, hist, rpc, pool, known)?;
         let buried = rpc.height().saturating_sub(crate::draw_depth());
         let (h, first) = c.first_bundle(a, hist, &seats, buried.min(i.h0 + blocks)).ok_or("the caller's side has no complete signature anchored and buried")?;
-        if !known(i.first, h) {
+        if !known(since(a, rpc)?, h) {
             return Err("a part of the log is missing here".into());
         }
         (first == *txid).then_some(()).ok_or_else(|| "the caller's side signed another incident first".into())
@@ -588,7 +622,8 @@ impl CaseRecord {
             c.gap = true;
             Err("a part of the log is missing here".to_string())
         };
-        if !known(i.first, deadline) {
+        let from = since(a, rpc)?;
+        if !known(from, deadline) {
             return gap(self);
         }
         let (seats, ranking) = derive(a, hist, rpc, &i)?;
@@ -603,14 +638,15 @@ impl CaseRecord {
             outs.push((a.funding_value, wallet));
             Row::NobodyToPay
         } else {
-            // the caller had opened this very roster with time to spare: a seat may have withheld its
-            // part, and then the deposit is not the caller's to lose (§3.6, the replacement)
-            if hist.iter().any(|e| e.height + blocks / 7 <= deadline && opened(a, e, &seats)) {
-                return Err("the caller opened the roster in time and the set was not completed; telling which side failed is not built yet, so it stays pending".into());
+            // a seat that withheld its part: the deposit is not the caller's to lose (§3.6). An opening
+            // alone excuses nobody: if every seat did its part, the caller's side is what is missing
+            let silent = silent_seats(a, hist, &seats, deadline - blocks / 7, blocks / 7);
+            if !silent.is_empty() {
+                return Err(format!("{} seat(s) did not do their part in the roster the caller opened; replacing them by the record is not built yet, so it stays pending", silent.len()));
             }
             let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
             let whos: Vec<&str> = seats.iter().map(|s| s.who.as_str()).collect();
-            if !known(i.first, buried.min(deadline + blocks)) {
+            if !known(from, buried.min(deadline + blocks)) {
                 return gap(self);
             }
             if crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, &whos, deadline, deadline + blocks) {

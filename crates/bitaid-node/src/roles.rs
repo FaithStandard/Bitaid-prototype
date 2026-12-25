@@ -691,6 +691,16 @@ fn fallback_blocks() -> u32 {
         .unwrap_or(if crate::sats(100) < 100 { 144 } else { 52_560 })
 }
 
+/// The secret a participant signs one case with: its own key, the case and the role, hashed. It is
+/// different in every case and tells nobody which cases are the same person's.
+fn case_scalar(own: [u8; 32], case: &str, what: &str) -> Scalar {
+    let mut m = own.to_vec();
+    m.extend(what.as_bytes());
+    m.push(0);
+    m.extend(case.as_bytes());
+    Scalar::from_slice(&tagged("Bitaid/case-key", &m)).expect("a hash is a valid scalar but once in 2^128")
+}
+
 /// How far ahead a funding output's wallet-alone fallback must be when an alert is accepted: 30 days
 /// (Specification §3.1), or half the fallback window on a test chain whose outputs fall back in a day.
 /// Keeps a per-case secret on disk next to the link keys: the seizure output's fallback, after its
@@ -6154,6 +6164,13 @@ fn sign_set(
         .iter()
         .map(|p| hex::encode(p.serialize()))
         .collect();
+    if a.stall.is_some() && my_index > 0 {
+        // --no-part (a test): a seat that takes its place and then says nothing
+        if flag("--no-part") {
+            return Err(err_plain("(test) this seat does not do its part".into()));
+        }
+        n.send_case(&c, &[], Msg::SeatPart { case_id: c.clone(), incident: r.incident_txid.to_string(), nonces: my_nonces.clone() }, false);
+    }
     n.send_case(
         &c,
         &[],
@@ -12279,6 +12296,7 @@ fn fund_exit(n: &Node, coin: &OutPoint, spk: &bitcoin::ScriptBuf, total: u64) ->
 /// The committee of a new escrow's unsigned-case exit (§3.6, B.1): names the coin that will pay for the escrow,
 /// waits for the request's anchor and for the block that draws, and reads the draw.
 fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64, kept: &mut Option<OutPoint>) -> Result<stall_live::StallReg, String> {
+    stall_live::allowed(n.rpc.chain() == "regtest")?;
     view.preferred_hex().ok_or("the pool has no preferred key")?;
     let oracle = wire::xonly(&view.key_hex()).ok_or("pool key")?;
     let me = n.me();
@@ -13721,7 +13739,8 @@ fn caller(mut n: Node) -> i32 {
     let mut answered_omissions: Vec<String> = Vec::new();
     let mut cosign_session = 1u32;
     // the caller's pot key: fresh for this case, never the scoped key (review finding 16)
-    let pot_k = random_scalar();
+    // but made from it and the case, so that whoever restores the scoped key restores this one too
+    let pot_k = case_scalar(k.serialize(), &c, "pot");
     keep_case_key(&n, &c, "pot", &pot_k);
     #[allow(unused_assignments)]
     let (mut set_nonces, mut set_partials): (Vec<String>, String) = Default::default();
@@ -14126,14 +14145,10 @@ fn caller(mut n: Node) -> i32 {
         }
         if canon.is_some() {
             n.send_case(&c, &[], Msg::CallerOpened { case_id: c.clone(), roster: b64(&roster_signed) }, false);
-            // --open-only (a test): the set is never completed after that
+            // --open-only (a test): the caller's side never signs after that
             if flag("--open-only") {
                 n.log("(test) opened the roster; signing nothing");
-                let end = Instant::now() + secs(crate::slow(900));
-                while n.rpc.confirmed_spent(&a.funding) != Ok(true) && Instant::now() < end {
-                    n.pull(Duration::from_secs(3));
-                }
-                return n.summary();
+                return watch_stall(&mut n, &a);
             }
         }
         match sign_set(&mut n, &a, &r, 0, &pot_k, false) {
@@ -16055,7 +16070,9 @@ fn responder(mut n: Node) -> i32 {
     // every case, into the history only: arbitrators' momentum is read from all of them (§10.4)
     n.subscribe_history("ledger", vec![Filter::kinds(&[kind::ALERT, kind::CASE])]);
     std::thread::sleep(Duration::from_millis(300 + delay));
-    let sk = random_scalar();
+    // made from this responder's own key and the case, so that any device that holds that key can make it
+    // again; the signing nonces never are
+    let sk = case_scalar(n.keys.secret_key().secret_bytes(), &c, "seat");
     keep_case_key(&n, &c, "seat", &sk);
     let payout = if let Some(spk) = crate::commands::take_payout_spk(&c, n.rpc.network()) {
         n.log("payout address taken from PayoutAddressQueue (own-wallet derived)");
@@ -17468,6 +17485,24 @@ fn unused(_: OutPoint) -> Option<Scalar> {
 #[cfg(test)]
 mod auto_accept_tests {
     use super::*;
+
+    #[test]
+    fn a_case_key_is_made_again_from_the_owners_key() {
+        let own = |b: u8| [b; 32];
+        // another device holding the same key makes the same one; another case, role or owner does not
+        assert_eq!(super::case_scalar(own(1), "aa", "seat"), super::case_scalar(own(1), "aa", "seat"));
+        let others = [super::case_scalar(own(1), "ab", "seat"), super::case_scalar(own(1), "aa", "pot"), super::case_scalar(own(2), "aa", "seat")];
+        assert!(others.iter().all(|k| *k != super::case_scalar(own(1), "aa", "seat")));
+        // the nonces are new each time: the same key signs a repeated round without showing itself
+        let (k, m) = (super::case_scalar(own(1), "aa", "seat"), [7u8; 32]);
+        assert_ne!(bitaid_core::musig::nonce(&k, &m).public_nonce(), bitaid_core::musig::nonce(&k, &m).public_nonce());
+    }
+
+    #[test]
+    fn the_exit_is_refused_off_regtest() {
+        assert!(crate::stall_live::allowed(false).is_err());
+        assert!(crate::stall_live::allowed(true).is_ok());
+    }
 
     #[test]
     fn auto_accept_enforces_true_distance_pots_freshness_and_trust() {

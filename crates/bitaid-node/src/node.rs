@@ -1435,10 +1435,11 @@ impl Node {
         })
     }
 
-    /// Whether this node can account for everything the chain anchors in blocks `from..=to`. A record
-    /// that nobody has produced UNREAD_WAIT blocks later is nobody's: hiding one delays and never stops.
+    /// Whether this node can account for everything the chain anchors in blocks `from..=to`. Time
+    /// never turns a no into a yes: "not found here" is not "never sent", and two nodes that each gave up
+    /// on a different message would read two different cases (Astra's review of 25 December).
     pub fn knows_log(&self, from: u32, to: u32) -> bool {
-        self.rpc.height() > to.saturating_add(UNREAD_WAIT) || self.unexplained_anchors(from, to) + self.missing_listed(from, to) == 0
+        self.unexplained_anchors(from, to) + self.missing_listed(from, to) == 0
     }
 
     /// Cases with a message of the named kind (an appeal, say) held here until a block anchors it:
@@ -2577,6 +2578,10 @@ impl Node {
                 due(&self.lagged).and_then(|i| self.lagged.remove(i)).map(|x| (x.1, x.2))
             }
         };
+        // BITAID_TEST_LOSE: messages of this kind never reach this node, whoever sends them (regtest)
+        let got = got.filter(|(_, e)| {
+            !crate::config::var("BITAID_TEST_LOSE").is_ok_and(|k| e.tag("t") == Some(k.as_str()) && crate::chain::on_regtest())
+        });
         // BITAID_DEAF_AFTER: past the named kind, case messages from the links are lost
         let got = match got {
             Some((_, e)) if self.deaf.1 && e.tag("c").is_some() => None,

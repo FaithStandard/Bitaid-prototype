@@ -168,6 +168,7 @@ impl Template {
     /// floors (BITAID_PRODUCTION=1) add the spec's windows and forbid a set review rate.
     pub fn check(&self) -> Result<(), String> {
         if let Some(t) = &self.stall {
+            crate::stall_live::allowed(cfg!(test) || crate::chain::on_regtest())?;
             let want = crate::stall_live::sign_blocks();
             if t.sign_blocks != want {
                 return Err(format!("sign_blocks must be {want}"));
@@ -1015,6 +1016,13 @@ pub enum Msg {
         case_id: Hex32,
         roster: String,
     },
+    /// A seat's part in the roster the caller opened (§3.6): its nonces for that roster's set, named by its
+    /// incident. Anchored, it shows that the seat was there; its absence is what drops a seat.
+    SeatPart {
+        case_id: Hex32,
+        incident: Hex32,
+        nonces: Vec<String>,
+    },
     /// The caller's side has signed (§3.6), with everything needed to check it: its roster as it was signed,
     /// every signer's signed nonces, its own signed partial signatures (all base64), and its scoped key's
     /// signature over the roster's incident transaction. Anchored by the deadline, the deposit is safe.
@@ -1582,6 +1590,7 @@ impl Msg {
             | Msg::IntakeList { .. }
             | Msg::IntakeRelease { .. }
             | Msg::CallerOpened { .. }
+            | Msg::SeatPart { .. }
             | Msg::CallerSigned { .. }
             | Msg::HostProof { .. }
             | Msg::RelockRequest { .. }
@@ -1672,6 +1681,7 @@ impl Msg {
             Msg::IntakeList { .. } => "intake-list",
             Msg::IntakeRelease { .. } => "intake-release",
             Msg::CallerOpened { .. } => "caller-opened",
+            Msg::SeatPart { .. } => "seat-part",
             Msg::CallerSigned { .. } => "caller-signed",
             Msg::HostCall { .. } => "host-call",
             Msg::HostProof { .. } => "host-proof",
@@ -1775,6 +1785,7 @@ impl Msg {
             | Msg::IntakeList { case_id, .. }
             | Msg::IntakeRelease { case_id, .. }
             | Msg::CallerOpened { case_id, .. }
+            | Msg::SeatPart { case_id, .. }
             | Msg::CallerSigned { case_id, .. }
             | Msg::HostCall { case_id, .. }
             | Msg::HostProof { case_id, .. }
@@ -1856,7 +1867,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "intake-list", "intake-release", "caller-opened", "caller-signed", "on-scene", "resolve", "withdrawal-request", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "intake-list", "intake-release", "caller-opened", "seat-part", "caller-signed", "on-scene", "resolve", "withdrawal-request", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {
