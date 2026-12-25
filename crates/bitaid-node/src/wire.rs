@@ -1856,7 +1856,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "intake-list", "intake-release", "caller-signed", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "intake-list", "intake-release", "caller-opened", "caller-signed", "on-scene", "resolve", "withdrawal-request", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {
@@ -1926,6 +1926,24 @@ pub fn h32(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A timed message whose name is not in `timed_name` is dropped when it arrives before its block, which
+    /// is the usual order. Read from this file, so that a new one cannot be forgotten.
+    #[test]
+    fn every_timed_message_waits_for_its_anchor() {
+        let src = include_str!("wire.rs");
+        let body = src.split("pub fn timed(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let names = src.split("pub fn name(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let mut n = 0;
+        for v in body.split("Msg::").skip(1).filter_map(|x| x.split([' ', '{']).next()) {
+            let Some(rest) = names.split(&format!("Msg::{v} {{ .. }} => \"")).nth(1) else { continue };
+            let name = rest.split('"').next().unwrap();
+            assert!(timed_name(name), "{name} is timed but not in timed_name");
+            n += 1;
+        }
+        assert!(n > 20, "read {n}");
+    }
+
 
     fn kp() -> Keypair {
         Keypair::new(&Secp256k1::new(), &mut rand::thread_rng())
