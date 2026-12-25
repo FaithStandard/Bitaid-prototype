@@ -550,6 +550,11 @@ pub fn link_credential(name: &str, rpc: &Rpc) -> Option<Credential> {
     Some(Credential { keys: kp, stake })
 }
 
+/// (tests, regtest only) Whether this node is told to lose messages of this kind.
+fn lost(var: &str, e: &Event) -> bool {
+    crate::config::var(var).is_ok_and(|k| e.tag("t") == Some(k.as_str()) && crate::chain::on_regtest())
+}
+
 impl Node {
     pub fn new(name: &str, relays: &[String], rpc: Rpc, secret: Option<[u8; 32]>) -> Node {
         let secp = Secp256k1::new();
@@ -1044,6 +1049,10 @@ impl Node {
     }
 
     fn decode(&mut self, e: &Event) -> Option<Envelope> {
+        // BITAID_TEST_LOSE_ALL: nor from anywhere else
+        if lost("BITAID_TEST_LOSE_ALL", e) {
+            return None;
+        }
         let raw = unb64(&e.content)?;
         let bytes = if e.tag("enc") == Some("1") {
             let case = e.tag("c")?.to_string();
@@ -2578,10 +2587,8 @@ impl Node {
                 due(&self.lagged).and_then(|i| self.lagged.remove(i)).map(|x| (x.1, x.2))
             }
         };
-        // BITAID_TEST_LOSE: messages of this kind never reach this node, whoever sends them (regtest)
-        let got = got.filter(|(_, e)| {
-            !crate::config::var("BITAID_TEST_LOSE").is_ok_and(|k| e.tag("t") == Some(k.as_str()) && crate::chain::on_regtest())
-        });
+        // BITAID_TEST_LOSE: messages of this kind never come over this node's links (the archive has them)
+        let got = got.filter(|(_, e)| !lost("BITAID_TEST_LOSE", e));
         // BITAID_DEAF_AFTER: past the named kind, case messages from the links are lost
         let got = match got {
             Some((_, e)) if self.deaf.1 && e.tag("c").is_some() => None,

@@ -9,8 +9,8 @@
 #   MODE=opened    the caller opens the right roster, every seat does its part, and the caller's side
 #                  never signs: that is not signing, and the deposit is lost as in MODE=silent
 #   MODE=nopart    the same, but one seat does nothing: nobody is charged, and the case stays pending
-#   MODE=partial   as opened, but two archivists never receive the seats' parts, which the chain says exist:
-#                  they say so and sign nothing, however long it lasts; the others settle it
+#   MODE=partial   as opened, but two archivists never receive the seats' parts, which the chain says exist.
+#                  One finds them in the archive and rules like the rest. The other cannot, and so never rules
 #   MODE=forged    the escrow names a committee the chain did not draw: no exit
 #   WITHHOLD_PREF=1  two of the four pool members withhold their preferred shares: the same payout goes
 #                  through the ordinary key and three of the five archivists
@@ -38,8 +38,8 @@ for i in 1 2 3 4; do
 done
 BITAID_WALLET=w $BIN/bitaid-node --role archivist --name archivist $P --listen 127.0.0.1:7481 --exit-after 900 >$L/archivist.out 2>$L/archivist.log & PIDS="$PIDS $!"
 for i in $(seq 1 ${HOSTS:-7}); do
-  LOSE=""; [ $MODE = partial ] && [ $i -le 2 ] && LOSE=seat-part
-  BITAID_TEST_LOSE=$LOSE BITAID_WALLET=w $BIN/bitaid-node --role archivist --name host$i $P --host-bond --host-only --listen 127.0.0.1:$((7580 + i)) --exit-after 900 >$L/host$i.out 2>$L/host$i.log & PIDS="$PIDS $!"
+  LOSE=""; ALL=""; [ $MODE = partial ] && { [ $i = 1 ] && LOSE=seat-part; [ $i = 2 ] && ALL=seat-part; }
+  BITAID_TEST_LOSE=$LOSE BITAID_TEST_LOSE_ALL=$ALL BITAID_WALLET=w $BIN/bitaid-node --role archivist --name host$i $P --host-bond --host-only --listen 127.0.0.1:$((7580 + i)) --exit-after 900 >$L/host$i.out 2>$L/host$i.log & PIDS="$PIDS $!"
 done
 R3=""; [ $MODE = nopart ] && R3="--no-part"
 COMMON="$P --mine --archivists 1 --settle-wait 300"
@@ -75,9 +75,11 @@ kill $PIDS 2>/dev/null
   else
     door=Preferred; [ -n "$WITHHOLD_PREF" ] && door=Fallback
     grep -hq "unsigned case paid out on chain through the $door door (NoClaim): 2 host" $L/host*.out && echo "[PASS] paid through the $door door: deposit to 2 drawn hosts" || echo "[FAIL] not paid through the $door door to 2 drawn hosts"
-    if [ $MODE = partial ]; then for i in 1 2; do
-      grep -q "a part of the log is missing here" $L/host$i.log && ! grep -q "nobody signed for the caller\|did not do their part" $L/host$i.log && echo "[PASS] all quiet at host$i, which misses messages: no ruling" || echo "[FAIL] host$i ruled on a partial log"
-    done; fi
+    if [ $MODE = partial ]; then
+      for i in 1 2; do grep -q "a part of the log is missing here" $L/host$i.log && echo "[PASS] all right: host$i sees that messages are missing" || echo "[FAIL] host$i did not notice the gap"; done
+      grep -q "read from the archive" $L/host1.log && grep -q "(NoClaim\|: NoClaim" $L/host1.log && echo "[PASS] all right: host1 read them from the archive and ruled like the rest" || echo "[FAIL] host1 did not recover"
+      grep -q "nobody signed for the caller\|did not do their part" $L/host2.log && echo "[FAIL] host2 ruled on a partial log" || echo "[PASS] all right: host2 never ruled"
+    fi
   fi; } > $L/expect.out
 cat $L/caller.out $L/r1.out $L/r2.out $L/r3.out $L/host*.out $L/expect.out | tee stall_result.txt
 grep -q "FAIL" stall_result.txt && exit 1 || exit 0
