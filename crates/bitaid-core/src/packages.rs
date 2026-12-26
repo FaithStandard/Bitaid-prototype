@@ -1151,13 +1151,6 @@ pub struct SignedClip {
     pub end_secs: u64,
 }
 
-/// Arbitrator's selection of a valid signed clip (without hand-typed durations).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct MonitoringClipRef {
-    pub clip_id: String,
-    pub source: ClipSource,
-}
-
 /// One paid bond's continuous recording view during a monitoring interval.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitoringView {
@@ -1173,6 +1166,10 @@ pub struct MonitoringInterval {
     pub declared_system: bool,
     pub undeclared_system: bool,
 }
+
+/// The longest pause between two clips of one recorder that is still one recording: a phone closes a
+/// file every minute and needs a moment to start the next (provisional).
+pub const CLIP_JOIN_SECS: u64 = 10;
 
 /// Derives contiguous monitoring intervals from signed clip timestamps and the restrainer set.
 ///
@@ -1233,7 +1230,8 @@ pub fn derive_monitoring_intervals(
         ));
     }
 
-    // Merge touching or overlapping clips per seat into maximal unbroken runs.
+    // Merge clips of one recorder into maximal unbroken runs: overlapping, touching, or apart by no
+    // more than its device takes to start the next file. A pause between two recorders is a gap.
     let mut seat_raw: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
     let mut sys_declared: Vec<(u64, u64)> = Vec::new();
     let mut sys_undeclared: Vec<(u64, u64)> = Vec::new();
@@ -1252,21 +1250,22 @@ pub fn derive_monitoring_intervals(
         }
     }
 
-    let mut seat_runs: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
-    for (seat, mut segs) in seat_raw {
+    let join = |mut segs: Vec<(u64, u64)>| {
         segs.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::new();
         for (s, e) in segs {
             if let Some(last) = merged.last_mut() {
-                if s <= last.1 {
+                if s <= last.1.saturating_add(CLIP_JOIN_SECS) {
                     last.1 = last.1.max(e);
                     continue;
                 }
             }
             merged.push((s, e));
         }
-        seat_runs.insert(seat, merged);
-    }
+        merged
+    };
+    let seat_runs: BTreeMap<usize, Vec<(u64, u64)>> = seat_raw.into_iter().map(|(seat, segs)| (seat, join(segs))).collect();
+    let (sys_declared, sys_undeclared) = (join(sys_declared), join(sys_undeclared));
 
     let sorted_pts: Vec<u64> = pts.into_iter().collect();
     let mut out: Vec<MonitoringInterval> = Vec::new();
@@ -1331,9 +1330,10 @@ pub struct AggressorOutcome {
     /// When `monitoring_clips` is non-empty, nodes derive this field deterministically from signed clips.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitoring_intervals: Vec<MonitoringInterval>,
-    /// Signed clip references selected by the arbitrator for the transfer wait (no typed seconds).
+    /// The signed clips the arbitrator found valid for the wait, each with the times its recorder signed.
+    /// The ballot carries them so that what a recorder signs later cannot change what was judged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub monitoring_clips: Vec<MonitoringClipRef>,
+    pub monitoring_clips: Vec<SignedClip>,
 }
 
 impl AggressorOutcome {
@@ -1341,24 +1341,21 @@ impl AggressorOutcome {
     /// Rejects missing clips or hand-typed `monitoring_intervals` that disagree with the derived set.
     pub fn resolve_monitoring_clips(
         &mut self,
-        catalog: &BTreeMap<(String, ClipSource), SignedClip>,
+        catalog: &BTreeSet<SignedClip>,
     ) -> Result<(), String> {
         if self.tier != ApprehensionTier::Transfer || self.monitoring_clips.is_empty() {
             return Ok(());
         }
-        let mut refs = self.monitoring_clips.clone();
-        refs.sort();
-        refs.dedup();
-        let mut resolved = Vec::with_capacity(refs.len());
-        for r in &refs {
-            let key = (r.clip_id.clone(), r.source);
-            let clip = catalog.get(&key).ok_or_else(|| {
-                format!(
-                    "referenced monitoring clip {} ({:?}) not found in signed evidence",
-                    r.clip_id, r.source
-                )
-            })?;
-            resolved.push(clip.clone());
+        let mut resolved = self.monitoring_clips.clone();
+        resolved.sort();
+        resolved.dedup();
+        for (k, c) in resolved.iter().enumerate() {
+            if !catalog.contains(c) {
+                return Err(format!("monitoring clip {} ({:?}) is not in the signed evidence with these times", c.clip_id, c.source));
+            }
+            if resolved[..k].iter().any(|x| (&x.clip_id, x.source) == (&c.clip_id, c.source)) {
+                return Err(format!("monitoring clip {} named with two different times", c.clip_id));
+            }
         }
         let restrainers: BTreeSet<usize> = self
             .apprehenders
@@ -1394,13 +1391,8 @@ impl AggressorOutcome {
                 iv.undeclared_system = true; // recorded, by nobody who is paid
             }
         }
-        for r in &mut self.monitoring_clips {
-            if let ClipSource::Seat(s) = r.source {
-                if zero.contains(&s) {
-                    r.source = ClipSource::UndeclaredSystem;
-                }
-            }
-        }
+        // (the clips were already read into the intervals, which are what is paid)
+        self.monitoring_clips.clear();
     }
 
     /// The same finding written one way, so that equal findings make equal votes: no zero weights,
@@ -1492,7 +1484,7 @@ impl PackageBallot {
     /// Resolves any clip-referenced monitoring waits in this ballot against `catalog`.
     pub fn resolve_monitoring_clips(
         &mut self,
-        catalog: &BTreeMap<(String, ClipSource), SignedClip>,
+        catalog: &BTreeSet<SignedClip>,
     ) -> Result<(), String> {
         if let Some(ref mut app) = self.apprehension {
             for ag in &mut app.aggressors {
@@ -3581,11 +3573,19 @@ mod tests {
         assert!(derive_monitoring_intervals(
             &[
                 clip("g1", ClipSource::Seat(0), 100, 200),
-                clip("g2", ClipSource::Seat(0), 201, 300),
+                clip("g2", ClipSource::Seat(0), 211, 300),
             ],
             &BTreeSet::new(),
         )
         .is_err());
+        // A phone's pause between two of its files is no gap, and does not break its run; the same
+        // pause between two recorders is a gap.
+        let minute = [clip("m1", ClipSource::Seat(0), 100, 160), clip("m2", ClipSource::Seat(0), 163, 223), clip("m3", ClipSource::Seat(0), 224, 284)];
+        let one = derive_monitoring_intervals(&minute, &BTreeSet::new()).unwrap();
+        assert_eq!((one.len(), one[0].duration_secs, one[0].views[&0].began_secs), (1, 184, 100));
+        let mut two = minute.clone();
+        two[1].source = ClipSource::Seat(1);
+        assert!(derive_monitoring_intervals(&two, &BTreeSet::new()).is_err());
 
         // Wait exceeding 6 hours is rejected.
         assert!(derive_monitoring_intervals(
@@ -3599,9 +3599,10 @@ mod tests {
         assert!(derive_monitoring_intervals(&[clip("bad", ClipSource::Seat(0), 10, 9)], &BTreeSet::new()).is_err());
 
         // Resolution rejects missing clip and mismatched hand-typed intervals.
-        let mut catalog = BTreeMap::new();
         let c1 = clip("r1", ClipSource::Seat(1), 1000, 1600);
-        catalog.insert((c1.clip_id.clone(), c1.source), c1);
+        // (its recorder signed other times for the same clip as well: only the ones judged count)
+        let c1b = clip("r1", ClipSource::Seat(1), 1000, 9000);
+        let catalog: BTreeSet<SignedClip> = [c1.clone(), c1b.clone()].into();
 
         let mut missing = AggressorOutcome {
             tier: ApprehensionTier::Transfer,
@@ -3612,12 +3613,13 @@ mod tests {
             identifiers: BTreeMap::new(),
             apprehenders: [(1, 2)].into(),
             monitoring_intervals: vec![],
-            monitoring_clips: vec![MonitoringClipRef {
-                clip_id: "unknown".into(),
-                source: ClipSource::Seat(1),
-            }],
+            monitoring_clips: vec![clip("unknown", ClipSource::Seat(1), 1000, 1600)],
         };
         assert!(missing.resolve_monitoring_clips(&catalog).is_err());
+        missing.monitoring_clips = vec![clip("r1", ClipSource::Seat(1), 1000, 1700)];
+        assert!(missing.resolve_monitoring_clips(&catalog).is_err(), "times nobody signed");
+        missing.monitoring_clips = vec![c1.clone(), c1b];
+        assert!(missing.resolve_monitoring_clips(&catalog).is_err(), "one clip, two times");
 
         let mut ok_ag = AggressorOutcome {
             tier: ApprehensionTier::Transfer,
@@ -3628,10 +3630,7 @@ mod tests {
             identifiers: BTreeMap::new(),
             apprehenders: [(1, 2)].into(),
             monitoring_intervals: vec![],
-            monitoring_clips: vec![MonitoringClipRef {
-                clip_id: "r1".into(),
-                source: ClipSource::Seat(1),
-            }],
+            monitoring_clips: vec![c1.clone()],
         };
         ok_ag.resolve_monitoring_clips(&catalog).unwrap();
         assert_eq!(ok_ag.monitoring_intervals.len(), 1);
@@ -3644,9 +3643,9 @@ mod tests {
         spoof.monitoring_intervals[0].duration_secs = 601;
         assert!(spoof.resolve_monitoring_clips(&catalog).is_err());
 
-        // strip_seats converts faulted seat clip ref to UndeclaredSystem too.
+        // a faulted recorder's view stays as proof and is paid to nobody
         ok_ag.strip_seats(&[1]);
-        assert_eq!(ok_ag.monitoring_clips[0].source, ClipSource::UndeclaredSystem);
+        assert!(ok_ag.monitoring_clips.is_empty());
         assert!(ok_ag.monitoring_intervals[0].undeclared_system);
         assert!(ok_ag.monitoring_intervals[0].views.is_empty());
     }

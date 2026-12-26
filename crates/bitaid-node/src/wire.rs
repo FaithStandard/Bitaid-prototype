@@ -1956,7 +1956,8 @@ mod tests {
     /// is the usual order. Read from this file, so that a new one cannot be forgotten.
     #[test]
     fn every_timed_message_waits_for_its_anchor() {
-        let src = include_str!("wire.rs");
+        // (a Windows checkout may have CRLF line ends)
+        let src = include_str!("wire.rs").replace("\r\n", "\n");
         let body = src.split("pub fn timed(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let names = src.split("pub fn name(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let mut n = 0;

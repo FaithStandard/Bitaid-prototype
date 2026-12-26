@@ -7,8 +7,8 @@ use bitaid_core::oracle::Oracle;
 use bitaid_core::outputs::{buffer, buffer_leaf, funding, funding_leaf, PROTECTED_COLD_DELAY};
 use bitaid_core::packages::{
     AggressorOutcome, AggressorState, ApprehensionBallot, ApprehensionTier, ClipSource, FundingPot,
-    FundingRole, InsurerLayerSpec, LayerReservation, MonitoringClipRef, MonitoringInterval,
-    MonitoringView, ObjectiveOutcome, PackageBallot, PackageCode, PackageSpec, ServiceOffer,
+    FundingRole, InsurerLayerSpec, LayerReservation, MonitoringInterval,
+    MonitoringView, ObjectiveOutcome, PackageBallot, PackageCode, PackageSpec, ServiceOffer, SignedClip,
     UnitOutcome, DEFAULT_CAPTURE_SHARE_BPS, MAX_CAPTURE_SHARE_BPS, SP1_CATALOGUE_VERSION,
 };
 use bitaid_core::payouts::caller_refund_spk;
@@ -918,7 +918,7 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
     .unwrap();
     let cat = arb::clip_catalog(&[&ev_r2, &ev_r0_late, &ev_home], &alerted, &rostered);
 
-    let make_ballot = |refs: Vec<MonitoringClipRef>| Ballot {
+    let make_ballot = |refs: Vec<SignedClip>| Ballot {
         acts: vec![],
         outcome_achieved: true,
         misuse: false,
@@ -954,16 +954,16 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
         disputed_items: vec![],
     };
     let b1 = make_ballot(vec![
-        MonitoringClipRef { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2) },
-        MonitoringClipRef { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem },
-        MonitoringClipRef { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0) },
-        MonitoringClipRef { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2) },
+        SignedClip { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
+        SignedClip { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
+        SignedClip { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0), start_secs: 1200, end_secs: 1600 },
+        SignedClip { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
     ]);
     let b2 = make_ballot(vec![
-        MonitoringClipRef { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2) },
-        MonitoringClipRef { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2) },
-        MonitoringClipRef { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0) },
-        MonitoringClipRef { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem },
+        SignedClip { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
+        SignedClip { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
+        SignedClip { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0), start_secs: 1200, end_secs: 1600 },
+        SignedClip { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
     ]);
     assert_eq!(arb::pay_key(&b1), arb::pay_key(&b2));
     assert_eq!(arb::verdict_key(&b1), arb::verdict_key(&b2));

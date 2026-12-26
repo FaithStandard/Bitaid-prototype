@@ -345,12 +345,13 @@ pub fn canon_package_ballots_tally(v: &Ballot) -> Vec<bitaid_core::packages::Pac
 }
 
 /// Builds the case's signed clip catalog from `Msg::Evidence` messages in `mine`.
-/// First-seen `(clip_id, source)` wins so a later uploader cannot overwrite original timestamps.
+/// Everything signed is in it, two different times for one clip too: which of them was judged is in the
+/// ballot, so the order in which a node received them decides nothing.
 pub fn clip_catalog(
     mine: &[&Envelope],
     a: &Alerted,
     r: &Rostered,
-) -> BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip> {
+) -> std::collections::BTreeSet<bitaid_core::packages::SignedClip> {
     clip_catalog_for(&a.case_hex, &r.seats, mine)
 }
 
@@ -358,7 +359,7 @@ fn clip_catalog_for(
     case_hex: &str,
     seats: &[String],
     mine: &[&Envelope],
-) -> BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip> {
+) -> std::collections::BTreeSet<bitaid_core::packages::SignedClip> {
     use bitaid_core::packages::{ClipSource, SignedClip};
     let mut delegations: HashMap<String, (usize, String)> = HashMap::new();
     let mut device_owner: HashMap<String, usize> = HashMap::new();
@@ -394,7 +395,7 @@ fn clip_catalog_for(
         }
     }
 
-    let mut out: BTreeMap<(String, ClipSource), SignedClip> = BTreeMap::new();
+    let mut out = std::collections::BTreeSet::new();
     for e in mine {
         if let Msg::Evidence {
             case_id,
@@ -433,13 +434,7 @@ fn clip_catalog_for(
                 if c.clip_id.is_empty() || c.end_secs < c.start_secs {
                     continue;
                 }
-                let key = (c.clip_id.clone(), source);
-                out.entry(key).or_insert_with(|| SignedClip {
-                    clip_id: c.clip_id.clone(),
-                    source,
-                    start_secs: c.start_secs,
-                    end_secs: c.end_secs,
-                });
+                out.insert(SignedClip { clip_id: c.clip_id.clone(), source, start_secs: c.start_secs, end_secs: c.end_secs });
             }
         }
     }
@@ -449,7 +444,7 @@ fn clip_catalog_for(
 /// Resolves clip-referenced monitoring waits on every SP1 package ballot in `b`.
 pub fn resolve_ballot_monitoring(
     b: &Ballot,
-    catalog: &BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip>,
+    catalog: &std::collections::BTreeSet<bitaid_core::packages::SignedClip>,
 ) -> Result<Ballot, String> {
     let mut out = b.clone();
     for pb in &mut out.package_ballots {
@@ -462,7 +457,7 @@ pub fn resolve_ballot_monitoring(
 /// clip-referenced `Transfer` outcome if resolution fails so settlement never trusts spoofed times.
 pub fn resolve_ballot_or_clear(
     b: &Ballot,
-    catalog: &BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip>,
+    catalog: &std::collections::BTreeSet<bitaid_core::packages::SignedClip>,
 ) -> Ballot {
     match resolve_ballot_monitoring(b, catalog) {
         Ok(resolved) => resolved,
@@ -1922,7 +1917,7 @@ pub struct Replay {
     pub fallback_seed: Option<(String, String)>,
     /// Signed clip catalog built from `Msg::Evidence` records for clip-derived monitoring (§11.4.1).
     pub clip_catalog:
-        BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip>,
+        std::collections::BTreeSet<bitaid_core::packages::SignedClip>,
 }
 
 impl Replay {
@@ -2217,7 +2212,7 @@ impl Replay {
             loser_pays_alts: HashMap::new(),
             entry_alts: HashMap::new(),
             fallback_seed: None,
-            clip_catalog: BTreeMap::new(),
+            clip_catalog: Default::default(),
         };
         let mine: Vec<&Envelope> = hist
             .iter()
@@ -6140,10 +6135,10 @@ mod tests {
         ];
         let mine: Vec<&Envelope> = envs.iter().collect();
         let cat = clip_catalog_for(&cid, &seats, &mine);
-        assert_eq!(cat[&("c2a".into(), ClipSource::Seat(2))].end_secs, 1600);
-        assert!(cat.contains_key(&("c2a".into(), ClipSource::DeclaredSystem)));
+        let back: Vec<&Envelope> = envs.iter().rev().collect();
+        assert_eq!(cat, clip_catalog_for(&cid, &seats, &back), "whatever order they came in");
 
-        let make_ballot = |refs: Vec<MonitoringClipRef>| Ballot {
+        let make_ballot = |refs: Vec<SignedClip>| Ballot {
             acts: vec![],
             outcome_achieved: true,
             misuse: false,
@@ -6172,14 +6167,14 @@ mod tests {
             disputed_items: vec![],
         };
         let b1 = make_ballot(vec![
-            MonitoringClipRef { clip_id: "home1".into(), source: ClipSource::DeclaredSystem },
-            MonitoringClipRef { clip_id: "c2b".into(), source: ClipSource::Seat(2) },
-            MonitoringClipRef { clip_id: "c2a".into(), source: ClipSource::Seat(2) },
+            SignedClip { clip_id: "home1".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
+            SignedClip { clip_id: "c2b".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
+            SignedClip { clip_id: "c2a".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
         ]);
         let b2 = make_ballot(vec![
-            MonitoringClipRef { clip_id: "c2a".into(), source: ClipSource::Seat(2) },
-            MonitoringClipRef { clip_id: "c2b".into(), source: ClipSource::Seat(2) },
-            MonitoringClipRef { clip_id: "home1".into(), source: ClipSource::DeclaredSystem },
+            SignedClip { clip_id: "c2a".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
+            SignedClip { clip_id: "c2b".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
+            SignedClip { clip_id: "home1".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
         ]);
         assert_eq!(pay_key(&b1), pay_key(&b2));
         assert_eq!(verdict_key(&b1), verdict_key(&b2));
