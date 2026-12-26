@@ -322,6 +322,10 @@ pub fn canon_acts(v: &Ballot) -> Vec<wire::Act> {
 pub fn canon_package_ballots(v: &Ballot) -> Vec<bitaid_core::packages::PackageBallot> {
     let mut pb = v.package_ballots.clone();
     pb.sort_by_key(|b| b.code);
+    for app in pb.iter_mut().filter_map(|b| b.apprehension.as_mut()) {
+        app.aggressors.iter_mut().for_each(|a| a.canonicalize());
+        app.aggressors.sort_by_cached_key(|a| format!("{a:?}"));
+    }
     pb
 }
 
@@ -5808,6 +5812,55 @@ mod tests {
     }
 
     #[test]
+    fn equal_capture_findings_make_equal_votes() {
+        use bitaid_core::packages::*;
+        use std::collections::BTreeMap;
+        let iv = |secs, seat: usize| MonitoringInterval {
+            duration_secs: secs,
+            views: [(seat, MonitoringView { restrained: false, began_secs: 0 })].into(),
+            declared_system: false,
+            undeclared_system: false,
+        };
+        let ag = |tier, w: BTreeMap<usize, u8>, ivs| AggressorOutcome {
+            tier,
+            attempt: false,
+            killed: false,
+            released: false,
+            signed: true,
+            identifiers: BTreeMap::new(),
+            apprehenders: w,
+            monitoring_intervals: ivs,
+        };
+        let vote = |aggressors| Ballot {
+            acts: vec![],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+            package_ballots: vec![PackageBallot {
+                code: PackageCode::PersonalSecurity,
+                intervention_weights: BTreeMap::new(),
+                documentation_grades: BTreeMap::new(),
+                objectives: vec![],
+                apprehension: Some(ApprehensionBallot { aggressor: AggressorState::Proven, aggressors }),
+            }],
+            disputed_items: vec![],
+        };
+        use ApprehensionTier::*;
+        let a = vote(vec![ag(Transfer, [(1, 2)].into(), vec![iv(1200, 2)]), ag(Restraint, [(0, 1)].into(), vec![])]);
+        let b = vote(vec![
+            ag(Restraint, [(0, 1), (3, 0)].into(), vec![iv(5, 1)]),
+            ag(Transfer, [(1, 2), (2, 0)].into(), vec![iv(600, 2), iv(0, 3), iv(600, 2)]),
+        ]);
+        assert_eq!(pay_key(&a), pay_key(&b));
+        // a different recorder, or a second nobody recorded, is a different finding
+        for ivs in [vec![iv(1200, 3)], vec![iv(1200, 2), MonitoringInterval { views: BTreeMap::new(), ..iv(0, 0) }]] {
+            let c = vote(vec![ag(Transfer, [(1, 2)].into(), ivs), ag(Restraint, [(0, 1)].into(), vec![])]);
+            assert_ne!(pay_key(&a), pay_key(&c));
+        }
+    }
+
+    #[test]
     fn sizes_fees_penalties() {
         assert_eq!(
             (panel_size(1), panel_size(2), panel_size(3), panel_size(4)),
@@ -6281,6 +6334,20 @@ pub fn tier1_posted(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&
     })
 }
 
+/// Whether one of an unsigned case's `seats` opened a panel after block `after` and by block `by` (§3.6).
+/// Such a case has no incident on the chain for the posting to follow.
+pub fn claimed_unsigned(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, seats: &[&str], after: u32, by: u32) -> bool {
+    rpc.ledger(|l| l.postings.iter().any(|p| claims_unsigned(p, oracle, case, seats, after, by)))
+}
+
+fn claims_unsigned(p: &crate::ledger::Posting, oracle: &XOnlyPublicKey, case: &str, seats: &[&str], after: u32, by: u32) -> bool {
+    p.case == case
+        && p.at.height > after
+        && p.at.height <= by
+        && seats.contains(&hex::encode(p.poster.serialize()).as_str())
+        && posting_valid(p, oracle)
+}
+
 /// Every party with a valid posting for the case confirmed by `close` (any height if None), in the
 /// chain's order: each may carry tier 1 (§10.5).
 pub fn tier1_posters(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&str], close: Option<u32>) -> Vec<String> {
@@ -6353,6 +6420,22 @@ mod record_tests {
             at: Anchor { op: op(1), value: fee * panel_size(1) as u64, spk: spk.clone(), height: 1_000, pos: 0, spent: None, released: false },
         };
         assert!(posting_valid(&good, &oracle));
+        // a claim in an unsigned case (§3.6): after the deadline D, by D + 1,008, by a seat. No incident is
+        // on the chain in such a case, and none is asked for
+        let seat = hex::encode(poster.serialize());
+        let at = |h: u32| {
+            let mut p = good.clone();
+            p.at.height = h;
+            // (its lock counts from its block)
+            p.lock = h + post_lock();
+            p.at.spk = escrow(&poster, p.lock, op(1), 0, ScriptBuf::new()).tree(&oracle).script_pubkey();
+            p
+        };
+        let d = 2_000;
+        let claims = |p: &Posting, who: &str| claims_unsigned(p, &oracle, &good.case, &[who], d, d + 1_008);
+        assert_eq!([d, d + 1, d + 1_008, d + 1_009].map(|h| claims(&at(h), &seat)), [false, true, true, false]);
+        assert!(!claims(&at(d + 1), "the caller"));
+        assert!([at(d - 5), at(d + 5)].iter().any(|p| claims(p, &seat)), "an early posting does not hide a later one");
         // the record names a fee its escrow does not hold
         let mut p = good.clone();
         p.at.value -= 1;
@@ -6492,6 +6575,7 @@ mod record_tests {
             attest_key: String::new(),
             preferred_key: String::new(),
             fallback_height: 500,
+            stall: None,
         };
         let r_one = vec![s1.clone()];
         let r_two = vec![s1.clone(), s2.clone()];

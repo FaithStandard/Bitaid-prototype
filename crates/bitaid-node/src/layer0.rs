@@ -406,7 +406,7 @@ pub fn to_stall_source_inputs(effective: &[VerifiedInsurerSource]) -> Vec<Insure
         .collect()
 }
 
-/// Builds the canonical `StallDecision::insurer_sources` list: `(source_op, parent_txid, draw)`,
+/// Builds the canonical insurer source list: `(source_op, parent_txid, draw)`,
 /// ordered by `(anchor_height, source_op)`.
 pub fn to_decision_sources(
     plan: &StallPlan,
