@@ -142,6 +142,7 @@ class BitaidService : Service() {
         val callerDeposit: Long = 100_000L,
         val callerBounty: Long = 300_000L,
         val callerIntervenerPct: Int = 70,
+        val callerCapturePct: Int = 50,
         val callerReward: Long = 600_000L,
         val callerSeatClass: String = "",
     )
@@ -216,6 +217,7 @@ class BitaidService : Service() {
                     callerDeposit = intent.getLongExtra(EXTRA_CALLER_DEPOSIT, 100_000L),
                     callerBounty = intent.getLongExtra(EXTRA_CALLER_BOUNTY, 300_000L),
                     callerIntervenerPct = intent.getIntExtra(EXTRA_CALLER_INTERVENER_PCT, 70).coerceIn(50, 90),
+                    callerCapturePct = intent.getIntExtra(EXTRA_CALLER_CAPTURE_PCT, 50).coerceIn(0, 50),
                     callerReward = intent.getLongExtra(EXTRA_CALLER_REWARD, 600_000L),
                     callerSeatClass = intent.getStringExtra(EXTRA_CALLER_SEAT_CLASS) ?: "",
                 )
@@ -463,6 +465,7 @@ class BitaidService : Service() {
                 put("--deposit"); put(cfg.callerDeposit.toString())
                 put("--bounty"); put(cfg.callerBounty.toString())
                 put("--intervener-pct"); put(cfg.callerIntervenerPct.toString())
+                put("--capture-share-pct"); put(cfg.callerCapturePct.coerceIn(0, 50).toString())
                 // 20 s ranking window (capped stretch 60 s, §5.2): closes early only once max_signers
                 // established responders accept; otherwise waits out the window, ranks all accepts
                 // (labor -> ETA band -> bond -> hash), seats top N, and puts the rest on standby.
@@ -898,6 +901,7 @@ class BitaidService : Service() {
             put("caller_deposit", cfg.callerDeposit)
             put("caller_bounty", cfg.callerBounty)
             put("caller_intervener_pct", cfg.callerIntervenerPct)
+            put("caller_capture_pct", cfg.callerCapturePct.coerceIn(0, 50))
             put("caller_reward", cfg.callerReward)
             put("caller_seat_class", cfg.callerSeatClass)
         }
@@ -1618,6 +1622,7 @@ class BitaidService : Service() {
         const val EXTRA_CALLER_DEPOSIT = "caller_deposit"
         const val EXTRA_CALLER_BOUNTY = "caller_bounty"
         const val EXTRA_CALLER_INTERVENER_PCT = "caller_intervener_pct"
+        const val EXTRA_CALLER_CAPTURE_PCT = "caller_capture_pct"
         const val EXTRA_CALLER_REWARD = "caller_reward"
         const val EXTRA_CALLER_SEAT_CLASS = "caller_seat_class"
         /** COUNT:MIN_BOND_SATS:MIN_LABOR, e.g. 1:3000000:0 */

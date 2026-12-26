@@ -2389,6 +2389,22 @@ fn pool_member(mut n: Node) -> i32 {
                 ballots = vec![v];
                 ruled = true;
             }
+            if !ballots.is_empty() {
+                if let Some(rp) = rp_opt.as_ref() {
+                    ballots = ballots.into_iter().map(|b| rp.resolve_ballot(&b)).collect();
+                } else {
+                    let mine: Vec<&wire::Envelope> = n
+                        .history
+                        .iter()
+                        .filter(|e| e.msg.case_id() == Some(c.as_str()))
+                        .collect();
+                    let cat = arb::clip_catalog(&mine, a, r);
+                    ballots = ballots
+                        .into_iter()
+                        .map(|b| arb::resolve_ballot_or_clear(&b, &cat))
+                        .collect();
+                }
+            }
             let fb_seed = arb::fallback_draw_seed(&n.history, a, r, &n.rpc, rp_opt.as_ref());
             let seed_ref = fb_seed.as_ref().map(|(h, id)| (h.as_str(), id.as_str()));
             // a panel's ruling settles by the panel rules (a misuse ruling seizes); ballots by §9
@@ -4905,6 +4921,7 @@ fn archivist_final_protected_plans(
         if tip < fin_h {
             return None;
         }
+        let verdict = rp.resolve_ballot(&verdict);
         let fb_seed = arb::fallback_draw_seed(&n.history, a, r, &n.rpc, Some(rp));
         let seed_ref = fb_seed.as_ref().map(|(h, id)| (h.as_str(), id.as_str()));
         let Decision::Settled(ends) = crate::settle::decide_panel_with_seed(
@@ -7083,6 +7100,9 @@ fn parse_package_code(s: &str) -> Option<bitaid_core::packages::PackageCode> {
         "essential" | "assistance" | "essential-assistance" | "essential_assistance" => {
             Some(PackageCode::EssentialAssistance)
         }
+        "witness" | "deterrence" | "witness-and-deterrence" | "witness_and_deterrence" => {
+            Some(PackageCode::WitnessAndDeterrence)
+        }
         _ => None,
     }
 }
@@ -7099,11 +7119,33 @@ fn parse_package_list(spec: &str) -> Vec<bitaid_core::packages::PackageCode> {
     out
 }
 
+fn parse_capture_share_arg() -> Result<Option<u16>, String> {
+    if let Some(raw) = arg("--capture-share-bps") {
+        let bps: u16 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --capture-share-bps \"{raw}\""))?;
+        return Ok(Some(bps));
+    }
+    if let Some(raw) = arg("--capture-share-pct") {
+        let pct: u16 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --capture-share-pct \"{raw}\""))?;
+        if pct > 50 {
+            return Err(format!("capture share {pct}% exceeds maximum 50%"));
+        }
+        return Ok(Some(pct * 100));
+    }
+    Ok(None)
+}
+
 fn parse_sp1_offer(
     spec: &str,
     pots: [u64; 3],
     intervener_pct: u8,
     good_faith_pct: u8,
+    capture_share_bps: Option<u16>,
     max_seats: usize,
 ) -> Result<bitaid_core::packages::ServiceOffer, String> {
     let mut packages = Vec::new();
@@ -7129,6 +7171,14 @@ fn parse_sp1_offer(
             split_bps,
         });
     }
+    let has_p01 = packages
+        .iter()
+        .any(|p| p.code == bitaid_core::packages::PackageCode::PersonalSecurity);
+    let effective_capture_bps = match capture_share_bps {
+        Some(v) => v,
+        None if has_p01 => bitaid_core::packages::DEFAULT_CAPTURE_SHARE_BPS,
+        None => 0,
+    };
     let offer = bitaid_core::packages::ServiceOffer {
         catalogue_version: bitaid_core::packages::SP1_CATALOGUE_VERSION,
         packages,
@@ -7136,6 +7186,7 @@ fn parse_sp1_offer(
         caller_reward: pots[1],
         intervener_pct,
         good_faith_pct,
+        capture_share_bps: effective_capture_bps,
         max_seats,
         frozen: false,
         insurer_layers: vec![],
@@ -7294,6 +7345,7 @@ fn upload_evidence(
             archivists: urls,
             source_declaration: None,
             unit_member_note_hash: None,
+            clips: vec![],
         },
         true,
     );
@@ -12864,7 +12916,14 @@ fn caller(mut n: Node) -> i32 {
     let service_offer = match arg("--sp1-offer") {
         Some(spec) => {
             let ms = max_seats_opt.unwrap_or(max_signers as usize);
-            match parse_sp1_offer(&spec, pots, intervener_pct, good_faith_pct, ms) {
+            let capture_share_bps = match parse_capture_share_arg() {
+                Ok(v) => v,
+                Err(e) => {
+                    n.check("valid SP1 offer", false, &e);
+                    return n.summary();
+                }
+            };
+            match parse_sp1_offer(&spec, pots, intervener_pct, good_faith_pct, capture_share_bps, ms) {
                 Ok(offer) => Some(offer),
                 Err(e) => {
                     n.check("valid SP1 offer", false, &e);
@@ -14944,6 +15003,7 @@ fn caller(mut n: Node) -> i32 {
                         archivists: sum.archivists,
                         source_declaration: Some(decl),
                         unit_member_note_hash: None,
+                        clips: sum.clips,
                     },
                     true,
                 );
@@ -17968,4 +18028,33 @@ fn bill_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered,
     }
     !waiting || (!settled.is_empty() && rp.noshow_bills.iter()
         .all(|bill| bill.paid || settled.contains(&bill.debtor)))
+}
+
+#[cfg(test)]
+mod sp1_offer_tests {
+    use super::*;
+    use bitaid_core::packages::DEFAULT_CAPTURE_SHARE_BPS;
+
+    #[test]
+    fn parse_sp1_offer_reads_capture_share_and_defaults_p01_to_50pct() {
+        let pots = [100_000, 600_000, 300_000];
+        let p01_def = parse_sp1_offer("01:10000", pots, 70, 50, None, 4).unwrap();
+        assert_eq!(p01_def.capture_share_bps, DEFAULT_CAPTURE_SHARE_BPS);
+        assert_eq!(parse_sp1_offer("01:10000", pots, 70, 50, Some(0), 4).unwrap().capture_share_bps, 0);
+        assert_eq!(parse_sp1_offer("01:10000", pots, 70, 50, Some(2_500), 4).unwrap().capture_share_bps, 2_500);
+        assert_eq!(parse_sp1_offer("01:10000", pots, 70, 50, Some(5_000), 4).unwrap().capture_share_bps, 5_000);
+        assert!(parse_sp1_offer("01:10000", pots, 70, 50, Some(5_001), 4).is_err());
+
+        assert_eq!(parse_sp1_offer("03:10000", pots, 70, 50, None, 4).unwrap().capture_share_bps, 0);
+        assert_eq!(parse_sp1_offer("09:10000", pots, 70, 50, None, 4).unwrap().capture_share_bps, 0);
+        assert!(parse_sp1_offer("03:10000", pots, 70, 50, Some(1_000), 4).is_err());
+        assert!(parse_sp1_offer("09:10000", pots, 70, 50, Some(1_000), 4).is_err());
+
+        assert_eq!(
+            parse_sp1_offer("01:5000,03:5000", pots, 70, 50, None, 4)
+                .unwrap()
+                .capture_share_bps,
+            DEFAULT_CAPTURE_SHARE_BPS
+        );
+    }
 }

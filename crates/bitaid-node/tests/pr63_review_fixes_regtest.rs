@@ -1206,6 +1206,8 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         loser_pays_alts: HashMap::new(),
         entry_alts: HashMap::new(),
         fallback_seed: None,
+        clip_catalog: Default::default(),
+        barred: vec![],
     };
     rp.reviews.get_mut(&(REVIEW_BASE + 1)).unwrap().offers.insert(h32(&flagger), Bond::single(entry_op, entry_val, xo(&arb1_sc), xo(&arb1_c), tip + 20_000, p2tr_spk(&flagger)));
 

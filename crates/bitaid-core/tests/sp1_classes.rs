@@ -16,6 +16,7 @@ fn offer(codes: &[(u8, u16)], max_seats: usize) -> ServiceOffer {
         caller_reward: 400_000,
         intervener_pct: 80,
         good_faith_pct: 50,
+        capture_share_bps: 0,
         max_seats,
         frozen: false,
         insurer_layers: vec![],

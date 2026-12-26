@@ -16,6 +16,7 @@ fn offer(codes: &[(u8, u16)], bounty: u64, reward: u64, intervener_pct: u8, max_
         caller_reward: reward,
         intervener_pct,
         good_faith_pct: 50,
+        capture_share_bps: 0,
         max_seats,
         frozen: false,
         insurer_layers: vec![],
@@ -36,6 +37,7 @@ fn ballot(code: u8, int: &[(usize, u8)], doc: &[(usize, u8)], objectives: Vec<Ob
         intervention_weights: w(int),
         documentation_grades: w(doc),
         objectives,
+        apprehension: None,
     }
 }
 

@@ -16,7 +16,7 @@ use bitaid_node::events::{self, Event};
 use bitaid_node::secrets::{self, SecretStore};
 use bitaid_tor::Tor;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, jdouble, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jdouble, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -1008,6 +1008,8 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_queueEvidenceSegment(
     path: JString,
     camera: JString,
     sha256: JString,
+    start_secs: jlong,
+    end_secs: jlong,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let (Some(case), Some(p), Some(cam), Some(sha)) = (
@@ -1016,11 +1018,15 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_queueEvidenceSegment(
             get_string(&mut env, &camera),
             get_string(&mut env, &sha256),
         ) {
+            let start = start_secs.max(0) as u64;
+            let end = (end_secs.max(0) as u64).max(start);
             commands::send(Command::QueueEvidenceSegment {
                 case,
                 path: p,
                 camera: cam,
                 sha256: sha,
+                start_secs: start,
+                end_secs: end,
             });
         }
     }));

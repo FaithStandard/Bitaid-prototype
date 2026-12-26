@@ -822,16 +822,16 @@ fn agreed_sp1_package_ballots(
     if ballots.is_empty() {
         return Err("SP1 settlement requires at least one ballot".into());
     }
-    let canon: Vec<Vec<bitaid_core::packages::PackageBallot>> = ballots
+    let tally_canon: Vec<Vec<bitaid_core::packages::PackageBallot>> = ballots
         .iter()
-        .map(crate::arb::canon_package_ballots)
+        .map(crate::arb::canon_package_ballots_tally)
         .collect();
     let mut best: Option<(usize, usize)> = None;
-    for (idx, pbs) in canon.iter().enumerate() {
+    for (idx, pbs) in tally_canon.iter().enumerate() {
         if pbs.is_empty() {
             continue;
         }
-        let cnt = canon.iter().filter(|x| *x == pbs).count();
+        let cnt = tally_canon.iter().filter(|x| *x == pbs).count();
         if best.is_none_or(|(_, bcnt)| cnt > bcnt) {
             best = Some((idx, cnt));
         }
@@ -842,7 +842,26 @@ fn agreed_sp1_package_ballots(
     if 5 * best_cnt < 4 * of.max(1) {
         return Err("no 80% agreement on SP1 package ballots".into());
     }
-    Ok(canon[best_idx].clone())
+    // Prefer an agreeing ballot whose clip-referenced Transfer intervals are already resolved.
+    let target = &tally_canon[best_idx];
+    let pick = tally_canon
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| *x == target)
+        .map(|(i, _)| i)
+        .find(|&i| {
+            ballots[i].package_ballots.iter().all(|pb| {
+                pb.apprehension.as_ref().is_none_or(|app| {
+                    app.aggressors.iter().all(|ag| {
+                        ag.tier != bitaid_core::packages::ApprehensionTier::Transfer
+                            || ag.monitoring_clips.is_empty()
+                            || !ag.monitoring_intervals.is_empty()
+                    })
+                })
+            })
+        })
+        .unwrap_or(best_idx);
+    Ok(crate::arb::canon_package_ballots(&ballots[pick]))
 }
 
 fn strip_zero_seats(
@@ -876,6 +895,11 @@ fn strip_zero_seats(
                             }
                         }
                     }
+                }
+            }
+            if let Some(ref mut app) = out.apprehension {
+                for ag in &mut app.aggressors {
+                    ag.strip_seats(zero);
                 }
             }
             out
@@ -1423,6 +1447,62 @@ mod tests {
     }
 
     #[test]
+    fn a_faulted_recorder_loses_its_part_of_the_wait() {
+        use bitaid_core::packages::*;
+        use std::collections::BTreeMap;
+        let offer = ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![PackageSpec { code: PackageCode::PersonalSecurity, endpoint: "safe".into(), split_bps: 10_000 }],
+            caller_bounty: 0,
+            caller_reward: 600_000,
+            intervener_pct: 100,
+            good_faith_pct: 0,
+            capture_share_bps: 5_000,
+            max_seats: 4,
+            frozen: true,
+            insurer_layers: vec![],
+        };
+        let view = |began_secs| MonitoringView { restrained: false, began_secs };
+        // seat 0 protected, seat 1 restrained him, seat 2 filmed all of it, seat 3 the second half
+        let ballot = |second: BTreeMap<usize, MonitoringView>| PackageBallot {
+            code: PackageCode::PersonalSecurity,
+            intervention_weights: BTreeMap::new(),
+            documentation_grades: BTreeMap::new(),
+            objectives: vec![ObjectiveOutcome::Equal {
+                units: vec![UnitOutcome { applicable: true, achieved: true, good_faith_eligible: false, contributors: [(0, 2)].into() }],
+            }],
+            apprehension: Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::Transfer,
+                    attempt: false,
+                    killed: false,
+                    released: false,
+                    signed: true,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: [(1, 2)].into(),
+                    monitoring_intervals: vec![
+                        MonitoringInterval { duration_secs: 600, views: [(2, view(0))].into(), declared_system: false, undeclared_system: false },
+                        MonitoringInterval { duration_secs: 600, views: second, declared_system: false, undeclared_system: false },
+                    ],
+                    monitoring_clips: vec![],
+                }],
+            }),
+        };
+        let both = ballot([(2, view(0)), (3, view(600))].into());
+        let pay = |b: &PackageBallot, zero: &[usize]| {
+            let r = settle_sp1_with_faults(&offer, 4, std::slice::from_ref(b), zero, &[]).unwrap();
+            (r.seat_reward_sats, r.caller_unearned_reward)
+        };
+        assert_eq!(pay(&both, &[]), (vec![300_000, 201_000, 99_000, 0], 0));
+        // the faulted recorder is paid nothing: seat 3 takes the half it also filmed, the rest returns
+        assert_eq!(pay(&both, &[2]), (vec![300_000, 201_000, 0, 49_500], 49_500));
+        // nobody else filmed: the transfer is still proven, and the whole 33% returns
+        let alone = ballot([(2, view(0))].into());
+        assert_eq!(pay(&alone, &[2]), (vec![300_000, 201_000, 0, 0], 99_000));
+    }
+
+    #[test]
     fn unanimous_two_interveners_one_documenter() {
         use Class::*;
         let b = ballot(&[Intervention, Intervention, Documentation], true);
@@ -1910,6 +1990,7 @@ mod tests {
             caller_reward: 400_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 3,
             frozen: false,
             insurer_layers: vec![],
@@ -1932,6 +2013,7 @@ mod tests {
                     contributors: [(0, 2), (2, 1)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let tr_fail = PackageBallot {
             code: PackageCode::RescueAndTransport,
@@ -1945,6 +2027,7 @@ mod tests {
                     contributors: [(1, 2)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let b_agree = Ballot {
             acts: vec![],
@@ -2065,6 +2148,7 @@ mod tests {
             caller_reward: 100_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 2,
             frozen: true,
             insurer_layers: vec![
@@ -2081,6 +2165,8 @@ mod tests {
                         pot: FundingPot::Reward,
                         amount_sats: 450_000,
                     }],
+                    max_capture_share_bps: bitaid_core::packages::MAX_CAPTURE_SHARE_BPS,
+                    max_good_faith_pct: 100,
                 },
                 InsurerLayerSpec {
                     layer_id: "livestock-layer".into(),
@@ -2095,6 +2181,8 @@ mod tests {
                         pot: FundingPot::Reward,
                         amount_sats: 150_000,
                     }],
+                    max_capture_share_bps: bitaid_core::packages::MAX_CAPTURE_SHARE_BPS,
+                    max_good_faith_pct: 100,
                 },
             ],
         };
@@ -2110,6 +2198,7 @@ mod tests {
                     contributors: [(0, 2)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let b_live = PackageBallot {
             code: PackageCode::AnimalRescue,
@@ -2121,6 +2210,7 @@ mod tests {
                     UnitOutcome { applicable: true, achieved: false, good_faith_eligible: false, contributors: BTreeMap::new() },
                 ],
             }],
+            apprehension: None,
         };
 
         let ms = exact_sp1_multi_source_outputs(
@@ -2180,8 +2270,8 @@ mod tests {
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![
-                PackageBallot { code: PackageCode::FireAndHazards, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![] },
-                PackageBallot { code: PackageCode::AnimalRescue, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![] },
+                PackageBallot { code: PackageCode::FireAndHazards, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![], apprehension: None },
+                PackageBallot { code: PackageCode::AnimalRescue, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![], apprehension: None },
             ],
             disputed_items: vec![],
         };

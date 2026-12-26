@@ -509,11 +509,15 @@ class RecordingService : LifecycleService() {
                             }
                             val activeCase = BitaidState.snapshot.callerActiveCase
                             if (!activeCase.isNullOrBlank()) {
+                                val startSecs = (startedMs / 1000L).coerceAtLeast(0L)
+                                val endSecs = (finMs / 1000L).coerceAtLeast(startSecs)
                                 NativeBridge.queueEvidenceSegment(
                                     activeCase,
                                     outFile.absolutePath,
                                     cameraTag,
                                     digest,
+                                    startSecs,
+                                    endSecs,
                                 )
                             }
                         } }.onFailure { logRec("could not hash ${outFile.name}: ${it.message}") }

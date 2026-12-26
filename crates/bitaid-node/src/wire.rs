@@ -449,6 +449,17 @@ pub struct MovedForfeit {
     pub sigs: Vec<String>,
 }
 
+/// Signed clip timestamp record carried in `Msg::Evidence` so nodes derive Package 01 monitoring
+/// intervals directly from signed clip times instead of hand-typed arbitrator seconds (§11.4.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceClip {
+    pub clip_id: Hex32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub camera: String,
+    pub start_secs: u64,
+    pub end_secs: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Msg {
     /// A service announcing itself: the oracle its attestation key, an archivist its Blossom URL.
@@ -876,6 +887,9 @@ pub enum Msg {
         /// hash so archivist receipt order proves delegation preceded footage (§5.2, PR #49).
         #[serde(default)]
         unit_member_note_hash: Option<Hex32>,
+        /// Signed clip intervals (Unix epoch seconds) for clip-derived monitoring (§11.4.1).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clips: Vec<EvidenceClip>,
     },
     /// Attendee, blind ballot commitment, then the reveal.
     BallotCommit {
@@ -1950,7 +1964,8 @@ mod tests {
     /// is the usual order. Read from this file, so that a new one cannot be forgotten.
     #[test]
     fn every_timed_message_waits_for_its_anchor() {
-        let src = include_str!("wire.rs");
+        // (a Windows checkout may have CRLF line ends)
+        let src = include_str!("wire.rs").replace("\r\n", "\n");
         let body = src.split("pub fn timed(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let names = src.split("pub fn name(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let mut n = 0;
