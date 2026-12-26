@@ -370,6 +370,7 @@ fn m3_two_package_medical_and_transport_single_source() {
                 preferred_key: String::new(),
                 fallback_height: fb,
                 template: tmpl.clone(),
+                stall: None,
                 wallet_sig: hex::encode(reg_sig),
             },
         );
@@ -1113,6 +1114,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
             preferred_key: String::new(),
             fallback_height: bf,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );

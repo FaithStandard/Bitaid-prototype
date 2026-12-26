@@ -383,6 +383,7 @@ fn setup_responder_case(
             preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );
@@ -1465,6 +1466,7 @@ fn w10_caller_funding_output_withdrawal_psbt() {
             preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );

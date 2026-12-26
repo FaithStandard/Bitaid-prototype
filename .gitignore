@@ -13,3 +13,5 @@ arb_release.txt
 arb_result.txt
 sim/*_results.json
 crash-relayer-*
+stalllogs/
+stall_result.txt
