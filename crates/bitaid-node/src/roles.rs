@@ -2177,6 +2177,21 @@ fn pool_member(mut n: Node) -> i32 {
                 last_fetch.insert(c.clone(), tip_r);
                 n.fetch_case(&c, tip_r, true);
             }
+            adopt_unsigned(&n, &alerts, &mut rosters, &c);
+        }
+        // a panel's ruling on such a case is final: nothing is attested, since no payout was signed
+        // beforehand, but what the ruling owes the arbitrators and takes from them is co-signed as always
+        for c in stalls.ruled() {
+            if done.contains(&c) || !stalls.ruling(&c).is_some_and(|x| x.record.row == stall_live::Row::Panel) {
+                continue;
+            }
+            let (Some(a), Some(r)) = (alerts.get(&c), rosters.get(&c)) else { continue };
+            let list = arb_due(&n, a, r);
+            n.log(&format!("case {}: a panel ruled on a case nobody signed; {} co-signature(s) due besides its payout", crate::pre(&c, 8), list.len()));
+            due_arb.insert(c.clone(), list);
+            due_arb_at.insert(c.clone(), n.tip());
+            ruled_at.entry(c.clone()).or_insert(n.tip());
+            done.insert(c);
         }
         // Publish each member's signed AcceptWitness list for set_version 0 at its local
         // joining-window close (Addendum 2 #2), so callers can embed them before issuing Roster v0.
@@ -3029,7 +3044,7 @@ fn pool_member(mut n: Node) -> i32 {
                 if a.caller != s {
                     continue;
                 }
-                if stalls.ruling(case_id).is_some() {
+                if stalls.ruling(case_id).is_some() || stalls.unsigned(case_id).is_some() {
                     n.log(&format!("roster for {} refused: its deadline passed unsigned", crate::pre(case_id, 8)));
                     continue;
                 }
@@ -3778,7 +3793,9 @@ fn pool_member(mut n: Node) -> i32 {
                 }
                 // the stall exit (§3.6): only the one transaction this member's own record comes to, and
                 // only once a majority found the deadline passed
-                if let Some((a, x)) = alerts.get(case_id).zip(stalls.ruling(case_id)) {
+                // (a panel's own payments and forfeitures spend other outputs, and are checked below)
+                let spends_a = |a: &Alerted| deserialize_hex::<Transaction>(tx).is_ok_and(|t| t.input.iter().any(|i| i.previous_output == a.funding));
+                if let Some((a, x)) = alerts.get(case_id).filter(|a| spends_a(a)).zip(stalls.ruling(case_id)) {
                     let id = x.tx.compute_txid();
                     if *input != 0 || deserialize_hex::<Transaction>(tx).ok().map(|t| t.compute_txid()) != Some(id) {
                         n.log(&format!("co-signature refused for {}: not the stall payout its record comes to", crate::pre(case_id, 8)));
@@ -4254,7 +4271,11 @@ fn pool_member(mut n: Node) -> i32 {
             | Msg::Reseated { tier, .. }
                 if arb::is_review(*tier) => {}
             Msg::Escalate { case_id, tier, .. } => {
+                adopt_unsigned(&n, &alerts, &mut rosters, case_id);
                 let (Some(a), Some(r)) = (alerts.get(case_id), rosters.get(case_id)) else {
+                    if alerts.get(case_id).is_some_and(|a| a.stall.is_some()) {
+                        later!(); // the certificate is not read here yet
+                    }
                     continue;
                 };
                 let cur = esc.get(case_id).map(|x| x.0).unwrap_or(0);
@@ -5569,6 +5590,12 @@ fn archivist(mut n: Node) -> i32 {
                     let tip = n.rpc.height();
                     if stalls.wants_log(&c) && stall_read.insert(c.clone(), tip) != Some(tip) {
                         n.fetch_case(&c, tip, true);
+                    }
+                    if !rosters.get(&c).is_some_and(arb::is_unsigned) {
+                        adopt_unsigned(&n, &alerts, &mut rosters, &c);
+                        if let Some(r) = rosters.get(&c).filter(|r| arb::is_unsigned(r)) {
+                            r.seats.iter().for_each(|s| srv.policy.allow(&c, s));
+                        }
                     }
                 }
                 for c in stalls.ruled() {
@@ -7625,31 +7652,71 @@ fn market(n: &Node, oracle: &bitcoin::secp256k1::XOnlyPublicKey, height: u32) ->
 /// its posting if its fee met the market's, else the step at which the fee came down to its bid
 /// (§10.7: a case posted below the fee waits as a standing bid). None if the posting's escrow
 /// unlocks first (the case then ends by refund).
-/// A seat's claim in a case nobody signed (§3.6, §10.7): the posting with the panel's fees, which alone
-/// keeps the deposit from being paid out, and then the pool's certificate, which gives the case its one
-/// place in the queue. The panel itself is not wired yet, so the case stays pending after this.
-fn claim_unsigned(n: &mut Node, a: &Alerted, view: &PoolView, found: &crate::ledger::UnsignedClaim) {
+/// In a case nobody signed, the roster comes from the pool's certificate, not from the caller (§3.6): taken
+/// up as soon as this node reads it on the chain, in place of any the caller sent.
+fn adopt_unsigned(n: &Node, alerts: &HashMap<String, Alerted>, rosters: &mut HashMap<String, Rostered>, case: &str) {
+    let Some(a) = alerts.get(case).filter(|a| a.stall.is_some()) else { return };
+    if rosters.get(case).is_some_and(arb::is_unsigned) {
+        return;
+    }
+    if let Some(r) = arb::unsigned_roster(&n.history, a, &n.rpc) {
+        n.log(&format!("case {}: nobody signed for the caller; its {} seat(s) come from the pool's certificate", crate::pre(case, 8), r.seats.len()));
+        rosters.insert(case.to_string(), r);
+    }
+}
+
+/// The evidence key of a case nobody signed, as the seat whose claim came first on the chain gave it.
+fn claim_key(n: &Node, a: &Alerted) -> Option<[u8; 32]> {
+    let r = arb::unsigned_roster(&n.history, a, &n.rpc)?;
+    let me = r.seats.iter().position(|s| *s == n.me())?;
+    let parties: Vec<&str> = r.seats.iter().map(|s| s.as_str()).collect();
+    let first = arb::tier1_posters(&n.rpc, &wire::xonly(&a.oracle_key)?, &a.case_hex, &parties, None).into_iter().next()?;
+    n.history.iter().find_map(|e| match &e.msg {
+        Msg::ClaimKey { case_id, sealed_keys } if *case_id == a.case_hex && e.sender == first => {
+            let k = wire::unseal(&n.keys, &wire::xonly(&first)?, case_id.as_bytes(), &hex::decode(sealed_keys.get(me)?).ok()?)?;
+            <[u8; 32]>::try_from(k.as_slice()).ok()
+        }
+        _ => None,
+    })
+}
+
+/// This seat's footage in a case nobody signed, to the archives of A's committee (simulated footage only,
+/// as everywhere in these runs).
+fn upload_unsigned(n: &mut Node, a: &Alerted) {
+    let committee = a.stall.as_ref().map(|s| s.committee.clone()).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let to = n.collect(
+        Duration::from_secs(10),
+        |env, _| match &env.msg {
+            Msg::Announce { key, url, .. } if committee.contains(&env.sender) && !url.is_empty() && seen.insert(env.sender.clone()) => {
+                Some((env.sender.clone(), key.clone(), url.clone()))
+            }
+            _ => None,
+        },
+        |v| v.len() >= committee.len(),
+    );
+    if crate::production() || to.is_empty() {
+        n.log(&format!("no footage uploaded ({} archive(s) of the committee known)", to.len()));
+        return;
+    }
+    upload_evidence(n, a, &to, num("--footage-kib", 512usize) * 1024);
+}
+
+/// A seat's claim in a case nobody signed (§3.6, §10.7), once its posting is confirmed: the posting alone
+/// already keeps the deposit from being paid out. The pool's certificate gives the case its one place in
+/// the queue, and the evidence key goes to the other seats.
+fn after_claim(n: &mut Node, a: &Alerted, view: &PoolView, found: &crate::ledger::UnsignedClaim) {
     let (c, me) = (a.case_hex.clone(), n.keys.x_only_public_key().0);
-    let fee = arb::seat_fee(a.template.arb_fee, 1);
-    let lock = n.rpc.height() + arb::post_lock() + 6;
-    let back = n.rpc.new_spk().unwrap_or_default();
-    let e = arb::escrow(&me, lock, bitcoin::OutPoint::null(), fee * arb::panel_size(1) as u64, back);
-    let rec = crate::ledger::post_record(&wire::h32(&c).unwrap_or_default(), 1, fee.min(u32::MAX as u64) as u32, &me, lock);
-    let posted = n.rpc.fund_with_record(&e.tree(&found.pool).script_pubkey(), e.value, &rec);
-    n.check("the seat's claim is posted, the panel's fees locked", matches!(&posted, Ok(op) if op.vout == 0), &format!("{posted:?}"));
-    let Ok(op) = posted else { return };
-    n.rpc.mine(1).ok();
-    n.rpc.confirm(&[op.txid]);
     n.pull(Duration::from_secs(3));
-    let active = |n: &Node| {
+    let certified = |n: &Node| n.rpc.ledger(|l| l.unsigned(&c, &found.pool).is_some());
+    if !certified(n) {
         let h = n.rpc.height();
-        market(n, &found.pool, h).is_active(&c)
-    };
-    n.check("without the pool's certificate the claim has no place in the queue", !active(n), "");
+        n.check("without the pool's certificate the claim has no place in the queue", !market(n, &found.pool, h).is_active(&c), "");
+    }
     // another seat may have brought it already; if not, this one asks. Sessions of its own
-    let first = 12_000 + 100 * found.seats.iter().position(|k| *k == me).unwrap_or(31) as u32;
+    let first = 12_000 + 100 * found.seats.iter().position(|k| k.0 == me).unwrap_or(31) as u32;
     for round in 0..10 {
-        if n.rpc.ledger(|l| l.unsigned(&c, &found.pool).is_some()) {
+        if certified(n) {
             break;
         }
         match pool::certify(n, view, found, first + 5 * round, 2) {
@@ -7667,14 +7734,19 @@ fn claim_unsigned(n: &mut Node, a: &Alerted, view: &PoolView, found: &crate::led
         }
         n.pull(Duration::from_secs(5));
     }
-    n.check("the pool certified on chain that nobody signed for the caller", n.rpc.ledger(|l| l.unsigned(&c, &found.pool).is_some()), "");
-    for _ in 0..20 {
-        if active(n) {
-            break;
+    n.check("the pool certified on chain that nobody signed for the caller", certified(n), "");
+    // the first claim's key, or this seat's own if it is the first
+    let key = match claim_key(n, a) {
+        Some(k) => k,
+        None => {
+            let k: [u8; 32] = rand::random();
+            let sealed_keys = found.seats.iter().map(|s| hex::encode(wire::seal(&n.keys, &s.0, c.as_bytes(), &k))).collect();
+            n.send_case(&c, &[], Msg::ClaimKey { case_id: c.clone(), sealed_keys }, false);
+            k
         }
-        n.pull(Duration::from_secs(3));
-    }
-    n.check("the claim took the case's place in the arbitration queue", active(n), "");
+    };
+    n.add_case_key(&c, key);
+    upload_unsigned(n, a);
 }
 
 fn wait_for_market(
@@ -7809,6 +7881,8 @@ thread_local! {
     static SENT_ESC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// this node carried a tier another appellant opened and never drew
     static CARRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// what this seat's record finds of a case nobody signed, for the claim it is about to post
+    static CLAIM: std::cell::RefCell<Option<crate::ledger::UnsignedClaim>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A party whose posting stood down asks the pool to let its escrow go, once the case holds no place
@@ -7942,6 +8016,9 @@ fn escalate_tier(
         Some(e) => {
             n.rpc.mine(1).ok();
             n.rpc.confirm(&[e.op.txid]);
+            if let Some(found) = CLAIM.with(|x| x.borrow_mut().take()) {
+                after_claim(n, a, view, &found);
+            }
             let fee1 = arb::seat_fee(a.template.arb_fee, 1);
             let Some(h) = wait_for_market(n, &oxo, &c, fee1, e.fallback) else {
                 return None;
@@ -11508,6 +11585,10 @@ fn arbitrator(mut n: Node) -> i32 {
             },
         };
         let env_again = matches!(env.msg, Msg::FeePaid { .. }).then(|| env.clone());
+        if let Msg::Escalate { case_id, .. } | Msg::Seated { case_id, .. } | Msg::Reseated { case_id, .. } | Msg::FeePaid { case_id, .. } = &env.msg {
+            let c = case_id.clone();
+            adopt_unsigned(&n, &alerts, &mut rosters, &c);
+        }
         last = Instant::now();
         let s = env.sender.clone();
         match env.msg {
@@ -16294,14 +16375,15 @@ fn responder(mut n: Node) -> i32 {
     let roster_case_key = n.case_keys.get(&c).copied();
     let mut pending_roster: Option<(Rostered, Vec<u8>)> = None;
     let waited = Instant::now();
-    let claiming = a.stall.is_some() && flag("--claim");
+    // nobody signed for the caller (§3.6): a seat may claim, and every seat gives its footage to the panel
     let mut stalls = stall_live::Tracker::default();
-    if claiming {
+    let mut claim_due = a.stall.is_some() && flag("--claim");
+    let mut footage_due = a.stall.is_some();
+    if claim_due {
         stalls.open(&a);
     }
     let (set, r, my_seat, inc) = loop {
-        // nobody signed for the caller: this seat asks for a panel (§3.6)
-        if claiming {
+        if claim_due {
             let ids = view.identities();
             if let Some(why) = stalls.look(&a, &n.history, &n.rpc, &ids, &|f, t| n.knows_log(f, t)) {
                 n.log(&why);
@@ -16311,8 +16393,16 @@ fn responder(mut n: Node) -> i32 {
                 n.fetch_case(&c, tip, true);
             }
             if let Some(found) = stalls.unsigned(&c).cloned() {
-                claim_unsigned(&mut n, &a, &view, &found);
-                return n.summary();
+                (claim_due, footage_due) = (false, false);
+                CLAIM.with(|x| *x.borrow_mut() = Some(found));
+                let v = escalate_tier(&mut n, &a, &view, 1, "nobody signed for the caller");
+                n.check("a panel ruled on the claim", v.is_some(), &v.as_ref().map(verdict_classes).unwrap_or_default());
+            }
+        } else if footage_due {
+            if let Some(k) = claim_key(&n, &a) {
+                footage_due = false;
+                n.add_case_key(&c, k);
+                upload_unsigned(&mut n, &a);
             }
         }
         // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
@@ -16352,7 +16442,7 @@ fn responder(mut n: Node) -> i32 {
         // first acceptance, or longer on slow links) and the pool has reserved nonces: the window
         // and then a reply's worth, never less
         let roster_wait = Duration::from_secs(3 * a.template.joining_window as u64) + secs(120);
-        let roster_wait = if claiming { Duration::from_secs(5) } else { roster_wait };
+        let roster_wait = if a.stall.is_some() { Duration::from_secs(5) } else { roster_wait };
         let (r, roster_raw) = match pending_roster.take() {
             Some(pair) => pair,
             None => {
@@ -16369,6 +16459,9 @@ fn responder(mut n: Node) -> i32 {
                     if a.stall.is_some() {
                         if n.rpc.confirmed_spent(&a.funding) == Ok(true) {
                             n.check("the escrow of a case nobody signed was settled by the log", true, "");
+                            if let Some(r) = arb::unsigned_roster(&n.history, &a, &n.rpc) {
+                                n.log(&format!("a panel ruled on a case nobody signed: {} sats arrived at my payout address (seat {:?})", n.rpc.received(&payout), r.seats.iter().position(|s| *s == me)));
+                            }
                             return n.summary();
                         }
                         if waited.elapsed() < secs(num("--unsigned-wait", 3 * 7 * 86_400u64)) {

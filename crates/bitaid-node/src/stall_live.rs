@@ -10,8 +10,10 @@
 //! A seat that claims takes its place in the arbitration queue with a certificate of the pool, which stands
 //! in for the incident such a case never has (§10.7).
 //!
-//! Not here yet: the panel that rules on an unsigned case. A case whose seat claims stays pending; so far
-//! only a case with nobody to pay, or that nobody claims, pays out. Nor the proofs of storage. Also a first A only (no
+//! From there the panel is the ordinary one: the certificate gives the roster, the seat that claims the
+//! evidence key, and every node computes the payout from the ruling that stands.
+//!
+//! Not here yet: the proofs of storage and the second draw. Also a first A only (no
 //! re-lock), no service packages or seat classes, and every archivist weighing the same in the draw.
 
 use crate::case::{self, Alerted};
@@ -341,6 +343,8 @@ pub enum Row {
     NobodyToPay,
     /// no seat opened a panel in time
     NoClaim,
+    /// a panel ruled
+    Panel,
 }
 
 /// Everything an unsigned case's payout rests on. Its digest is what a node commits to before it signs:
@@ -360,6 +364,8 @@ pub struct Record {
     pub ranking: Vec<(String, u32, bool, u32, u64)>,
     pub row: Row,
     pub hosts: Vec<String>,
+    /// the tier whose ruling stands, and that ruling's identity
+    pub ruling: Option<(u32, String)>,
     pub outs: Vec<(u64, String)>,
 }
 
@@ -443,7 +449,7 @@ pub fn intake(hist: &[Envelope], case: &str, pool: &[String]) -> Option<Intake> 
 
 /// The signed accept of this hash, from any list that carries it: what a node needs of the intake is in
 /// the log, so a restart loses nothing.
-fn listed_accept(hist: &[Envelope], a: &Alerted, who: &str, hash: &str) -> Option<case::AcceptInfo> {
+pub fn listed_accept(hist: &[Envelope], a: &Alerted, who: &str, hash: &str) -> Option<case::AcceptInfo> {
     hist.iter()
         .filter_map(|e| match &e.msg {
             Msg::IntakeList { case_id, accepts, raw } if *case_id == a.case_hex && raw.len() == accepts.len() => {
@@ -720,6 +726,7 @@ impl CaseRecord {
         let [deposit, reward, bounty] = a.template.pots;
         let mut outs: Vec<(u64, ScriptBuf)> = vec![];
         let mut hosts: Vec<String> = vec![];
+        let mut ruling = None;
         let row = if seats.is_empty() {
             outs.push((a.funding_value, wallet));
             Row::NobodyToPay
@@ -741,15 +748,17 @@ impl CaseRecord {
                 deadline_hash: rpc.block_hash(deadline).ok_or("a block hash")?,
                 claim_by: deadline + blocks,
                 record: sha256(&serde_json::to_vec(&(&a.case_hex, a.funding.to_string(), i.h0, deadline, &i.lists, seats.iter().map(|s| (&s.who, &s.accept, &s.spk)).collect::<Vec<_>>(), &i.released, &ranking)).expect("a finding serializes")),
-                seats: whos.iter().map(|w| wire::xonly(w)).collect::<Option<_>>().ok_or("a seat's key")?,
+                seats: seats
+                    .iter()
+                    .map(|s| Some((wire::xonly(&s.who)?, wire::h32(&s.accept)?)))
+                    .collect::<Option<_>>()
+                    .ok_or("a seat's key")?,
             });
             if !known(from, buried.min(deadline + blocks)) {
                 return gap(self);
             }
-            if crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, &whos, deadline, deadline + blocks) {
-                return Err("a panel was opened on it; paying by a panel's ruling is not built yet, so it stays pending".into());
-            }
-            if buried <= deadline + blocks {
+            let claimed = crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, &whos, deadline, deadline + blocks);
+            if !claimed && buried <= deadline + blocks {
                 return Err(format!("nobody signed for the caller by block {deadline}; a seat may open a panel until block {}", deadline + blocks));
             }
             // the deposit pays archival nodes that the block after the deadline draws, none of them a
@@ -760,16 +769,32 @@ impl CaseRecord {
             out.insert(a.caller.clone());
             out.extend(pool.iter().cloned());
             out.extend(a.stall.iter().flat_map(|s| s.committee.iter().cloned()));
-            hosts = crate::hosts::order(&crate::hosts::registered(hist, rpc, &oracle, i.h0, deadline), &out, &a.case_hex, &hash);
+            hosts = crate::hosts::order(&crate::hosts::registered(hist, rpc, &oracle, deadline, deadline), &out, &a.case_hex, &hash);
             hosts.truncate(SLOTS);
             let slots: Vec<Slot> = hosts
                 .iter()
                 .map(|w| Some((ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None), crate::sats(crate::hosts::HOST_BOND))))
                 .collect();
+            if claimed {
+                let (r, rp, tier, v, end) = ruled_by_panel(a, hist, rpc)?;
+                if buried <= end {
+                    return Err(format!("tier {tier} ruled; its ruling can be appealed until block {end}"));
+                }
+                if !known(from, end) {
+                    return gap(self);
+                }
+                let fees = upheld_fees(a, &r, &rp, &v, &wallet)?;
+                let (n, o) = panel_outs(a.template.pots, &a.template, &r.payout_spks, &wallet, &v, &fees, &slots)?;
+                hosts.truncate(n);
+                outs = o;
+                ruling = Some((tier, hex::encode(sha256(&crate::arb::verdict_key(&v)))));
+                Row::Panel
+            } else {
             let (n, d) = deposit_outs(deposit, &[], &slots, &wallet);
             hosts.truncate(n);
             outs = payouts::merge_outputs(d.into_iter().chain([(reward + bounty, wallet)]).collect());
             Row::NoClaim
+            }
         };
         if outs.iter().map(|o| o.0).sum::<u64>() != a.funding_value {
             return Err("the payout does not add up to the escrow".into());
@@ -785,10 +810,67 @@ impl CaseRecord {
             ranking,
             row,
             hosts,
+            ruling,
             outs: outs.iter().map(|(x, s)| (*x, s.to_hex_string())).collect(),
         };
         Ok(Some(Ruling { record, tx: txbuild::payout(a.funding, &outs) }))
     }
+}
+
+/// The panel's standing ruling in a claimed case, and the last block in which it can still be appealed. An
+/// error is a reason to wait: no certificate yet, a tier still open, or no panel that reached a verdict.
+fn ruled_by_panel(a: &Alerted, hist: &[Envelope], rpc: &Rpc) -> Result<(case::Rostered, crate::arb::Replay, u32, wire::Ballot, u32), String> {
+    let r = crate::arb::unsigned_roster(hist, a, rpc).ok_or("a seat claims; the pool's certificate is not on the chain yet")?;
+    let rp = crate::arb::Replay::build(hist, a, &r, rpc).ok_or("the panel's record")?;
+    let (k, t) = rp.tiers.last_key_value().ok_or("a seat claims; no panel is drawn yet")?;
+    let closed = match (t.committed, t.commit_txid.as_ref().and_then(|x| rpc.tx_height(x)), t.lapsed_at) {
+        (true, Some(h), _) => h,
+        (_, _, Some(l)) => l,
+        _ => return Err(format!("a panel is hearing it (tier {k})")),
+    };
+    let end = closed + a.template.dispute_blocks;
+    let (tier, v) = rp.final_ruling().ok_or("no panel reached a verdict; it stays pending")?;
+    Ok((r, rp, tier, v, end))
+}
+
+/// The panel fees the deposit gives back (§3.6), in the order of the tiers: what a seat paid for a tier
+/// whose claim was upheld. That is, the standing ruling pays that seat something, and the tier it paid for
+/// is the first or changed the ruling below it.
+fn upheld_fees(a: &Alerted, r: &case::Rostered, rp: &crate::arb::Replay, v: &wire::Ballot, wallet: &ScriptBuf) -> Result<Vec<(u64, ScriptBuf)>, String> {
+    let pots = a.template.pots;
+    // (the deposit left out: only what the ruling itself pays a seat upholds its claim)
+    let (_, paid) = panel_outs([0, pots[1], pots[2]], &a.template, &r.payout_spks, wallet, v, &[], &[])?;
+    let key = |b: &wire::Ballot| crate::arb::verdict_key(b);
+    Ok(rp
+        .tiers
+        .iter()
+        .filter(|(k, t)| {
+            let changed = **k == 1 || rp.tiers.get(&(**k - 1)).and_then(|p| p.verdict()).is_none_or(|p| key(&p) != key(v));
+            t.fee_paid && changed && t.verdict().is_some_and(|x| key(&x) == key(v))
+        })
+        .filter_map(|(k, t)| {
+            let spk = &r.payout_spks[r.seats.iter().position(|s| *s == t.escalator)?];
+            paid.iter().any(|o| o.1 == *spk && o.0 > 0).then(|| {
+                (crate::arb::panel_size(*k) as u64 * crate::arb::seat_fee(a.template.arb_fee, *k), spk.clone())
+            })
+        })
+        .collect())
+}
+
+/// The archival nodes that may not sit on a panel of an unsigned case: whoever the draw may name for its
+/// slots, both candidates and a margin for the pool members the draw passes over, whom a reader of the
+/// panel's record alone does not know.
+pub fn barred(hist: &[Envelope], a: &Alerted, r: &case::Rostered, rpc: &Rpc) -> Vec<String> {
+    let find = || {
+        let oracle = wire::xonly(&a.oracle_key)?;
+        let d = rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).map(|u| u.claim.deadline))?;
+        let hash = rpc.block_hash(d + 1)?;
+        let out: HashSet<String> = r.seats.iter().chain([&a.caller]).chain(&r.archivists).cloned().collect();
+        let mut v = crate::hosts::order(&crate::hosts::registered(hist, rpc, &oracle, d, d), &out, &a.case_hex, &hash);
+        v.truncate(2 * SLOTS + 32);
+        Some(v)
+    };
+    find().unwrap_or_default()
 }
 
 /// What a door's signatures sign.
@@ -1042,7 +1124,7 @@ mod tests {
             deadline_hash: "cd".repeat(32),
             claim_by: 3_008,
             record: [r; 32],
-            seats: vec![x(1), x(2), x(3)],
+            seats: vec![(x(1), [1; 32]), (x(2), [2; 32]), (x(3), [3; 32])],
         };
         let sign = |c: &UnsignedClaim, b: u8| c.record(&s.sign_schnorr_no_aux_rand(&Message::from_digest(c.digest().unwrap()), &k(b)).serialize()).unwrap();
         let rec = sign(&c(1, 1), 9);

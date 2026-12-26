@@ -83,8 +83,9 @@ pub struct UnsignedClaim {
     pub claim_by: u32,
     /// commits to the whole replay: lists, ranking, and each seat's accept and payout destination
     pub record: [u8; 32],
-    /// the derived seats' keys, in order
-    pub seats: Vec<XOnlyPublicKey>,
+    /// the derived seats in order: each one's key and the hash of its signed accept, which fixes the key
+    /// it signs with and where it is paid
+    pub seats: Vec<(XOnlyPublicKey, [u8; 32])>,
 }
 
 impl UnsignedClaim {
@@ -106,7 +107,10 @@ impl UnsignedClaim {
         v.extend(self.claim_by.to_le_bytes());
         v.extend(self.record);
         v.push(self.seats.len() as u8);
-        self.seats.iter().for_each(|k| v.extend(k.serialize()));
+        for (k, accept) in &self.seats {
+            v.extend(k.serialize());
+            v.extend(accept);
+        }
         Some(v)
     }
 
@@ -130,7 +134,7 @@ impl UnsignedClaim {
             return None;
         }
         let n = p[HEAD - 1] as usize;
-        if n == 0 || n > UNSIGNED_SEATS || p.len() != HEAD + 32 * n + 64 {
+        if n == 0 || n > UNSIGNED_SEATS || p.len() != HEAD + 64 * n + 64 {
             return None;
         }
         let c = Self {
@@ -141,9 +145,12 @@ impl UnsignedClaim {
             deadline_hash: hex::encode(&p[110..142]),
             claim_by: le32(&p[142..146]),
             record: p[146..178].try_into().ok()?,
-            seats: p[HEAD..HEAD + 32 * n].chunks(32).map(|k| XOnlyPublicKey::from_slice(k).ok()).collect::<Option<_>>()?,
+            seats: p[HEAD..HEAD + 64 * n]
+                .chunks(64)
+                .map(|x| Some((XOnlyPublicKey::from_slice(&x[..32]).ok()?, x[32..].try_into().ok()?)))
+                .collect::<Option<_>>()?,
         };
-        let sig = schnorr::Signature::from_slice(&p[HEAD + 32 * n..]).ok()?;
+        let sig = schnorr::Signature::from_slice(&p[HEAD + 64 * n..]).ok()?;
         Secp256k1::verification_only().verify_schnorr(&sig, &Message::from_digest(c.digest()?), &c.pool).ok()?;
         Some(c)
     }

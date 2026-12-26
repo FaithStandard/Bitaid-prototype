@@ -1759,6 +1759,8 @@ pub struct Replay {
     pub entry_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Option<XOnlyPublicKey>, String, Vec<XOnlyPublicKey>)>>,
     /// chain-anchored `(block_hash, case_id)` seed for systematic fallback integer rounding (§11.11)
     pub fallback_seed: Option<(String, String)>,
+    /// archival nodes that may not sit on this case's panels (§3.6)
+    pub barred: Vec<String>,
 }
 
 impl Replay {
@@ -2046,6 +2048,7 @@ impl Replay {
             loser_pays_alts: HashMap::new(),
             entry_alts: HashMap::new(),
             fallback_seed: None,
+            barred: if is_unsigned(r) { crate::stall_live::barred(hist, a, r, rpc) } else { vec![] },
         };
         let mine: Vec<&Envelope> = hist
             .iter()
@@ -2716,9 +2719,11 @@ impl Replay {
     }
 
     /// Every arbitrator seated on an arbitration tier of the case so far that put up no stake: no
-    /// later tier of the case draws them (review of issue #1).
+    /// later tier of the case draws them (review of issue #1). With them, in a case nobody signed, the
+    /// archival nodes drawn to keep its record: what they are paid is what a rejected claim leaves (§3.6).
     pub fn nonstakers(&self) -> Vec<String> {
         let mut v: Vec<String> = self.tiers.values().flat_map(|t| t.nonstakers.iter().cloned()).collect();
+        v.extend(self.barred.iter().cloned());
         v.sort();
         v.dedup();
         v
@@ -5355,6 +5360,54 @@ pub fn agreed_fee(mine: &[&Envelope], reseated: &Envelope, leaver: &str, k: u32)
         .max()
 }
 
+/// The roster of a case nobody signed for the caller (§3.6): the seats the pool's certificate names, with
+/// the keys and destinations of the very accepts it names. No incident goes with it, and the case's
+/// archivists are A's committee, since the caller chose none. None until the certificate is on the chain
+/// and this node holds each of those accepts.
+pub fn unsigned_roster(hist: &[Envelope], a: &Alerted, rpc: &Rpc) -> Option<Rostered> {
+    use bitcoin::hashes::Hash;
+    let committee = a.stall.as_ref()?.committee.clone();
+    let oracle = wire::xonly(&a.oracle_key)?;
+    let claim = rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).map(|u| u.claim.clone()))?;
+    if claim.funding != a.funding {
+        return None;
+    }
+    let mut r = Rostered {
+        set_version: 0,
+        seats: vec![],
+        musig_keys: vec![],
+        payout_spks: vec![],
+        oracle_nonces: [a.caller_point(); 3],
+        refund_height: 0,
+        incident_txid: bitcoin::Txid::all_zeros(),
+        sealed_keys: vec![],
+        archivists: committee,
+        caller_musig: None,
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
+        candidates: vec![],
+        reissue: 0,
+        dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
+    };
+    for (k, accept) in &claim.seats {
+        let who = hex::encode(k.serialize());
+        let info = crate::stall_live::listed_accept(hist, a, &who, &hex::encode(accept))?;
+        r.musig_keys.push(info.musig_key.parse().ok()?);
+        r.payout_spks.push(ScriptBuf::from_hex(&info.payout_spk).ok()?);
+        r.seats.push(who);
+    }
+    Some(r)
+}
+
+/// Whether a roster is that of a case nobody signed.
+pub fn is_unsigned(r: &Rostered) -> bool {
+    use bitcoin::hashes::Hash;
+    r.incident_txid == bitcoin::Txid::all_zeros()
+}
+
 /// The case's roster as the chain pins it: the caller's roster whose incident transaction confirmed
 /// (every version spends the same funding output, so at most one can). Before any confirms, the
 /// caller's latest. Every role reads the roster through this, so a roster the caller publishes after
@@ -5373,7 +5426,8 @@ pub fn pinned_roster(hist: &[Envelope], a: &Alerted, rpc: &Rpc) -> Option<Roster
             latest.get_or_insert(r);
         }
     }
-    latest
+    // no incident: once the pool has certified that nobody signed, no roster of the caller's counts
+    unsigned_roster(hist, a, rpc).or(latest)
 }
 
 /// One tier-1 panel fee: what an attendee whose ballot a panel rules against pays (§9, loser pays).
@@ -5981,7 +6035,7 @@ pub fn posting_place(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, orac
         return inc.is_some_and(|i| (i.height, i.pos) < own).then_some(own);
     };
     let c = &u.claim;
-    if !c.seats.contains(&p.poster) {
+    if !c.seats.iter().any(|x| x.0 == p.poster) {
         return None;
     }
     let timely = |q: &crate::ledger::Posting| q.at.height > c.deadline && q.at.height <= c.claim_by;
@@ -6393,7 +6447,7 @@ mod record_tests {
                 deadline_hash: "00".repeat(32),
                 claim_by: by,
                 record: [1; 32],
-                seats: vec![key(5), key(1)],
+                seats: vec![(key(5), [5; 32]), (key(1), [1; 32])],
             };
             let mut u = Unsigned { claim, txid: op(h as u8).txid, height: h, pos: 0, real: Some(true) };
             change(&mut u);
@@ -6417,7 +6471,7 @@ mod record_tests {
             &(|u: &mut Unsigned| u.real = None) as &dyn Fn(&mut Unsigned),
             &|u| u.real = Some(false),
             &|u| u.claim.pool = key(8),
-            &|u| u.claim.seats = vec![key(5)],
+            &|u| u.claim.seats.truncate(1),
             &|u| u.height = d,
         ] {
             assert_eq!(one(at(d + 1), cert(d + 9, f)), None);

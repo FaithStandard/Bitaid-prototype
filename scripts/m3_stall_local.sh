@@ -11,8 +11,8 @@
 #   MODE=nopart    the same, but one seat does nothing: nobody is charged, and the case stays pending
 #   MODE=partial   as opened, but two archivists never receive the seats' parts, which the chain says exist.
 #                  One finds them in the archive and rules like the rest. The other cannot, and so never rules
-#   MODE=claim     nobody signs, and one seat opens a panel: the pool certifies it, the claim gets its
-#                  place in the queue, and nothing is paid out while no panel has ruled
+#   MODE=claim     nobody signs, and one seat claims: the pool certifies it, a panel of three rules on the
+#                  seats' footage, and the escrow is paid by that ruling without the caller
 #   MODE=forged    the escrow names a committee the chain did not draw: no exit
 #   WITHHOLD_PREF=1  two of the four pool members withhold their preferred shares: the same payout goes
 #                  through the ordinary key and three of the five archivists
@@ -24,6 +24,8 @@ export BITAID_TWO_DOORS=1 BITAID_INDEX_FROM=$($CLI getblockcount) BITAID_CHECKPO
 export BITAID_TEST_SENIOR_LAG=5
 # and the week to sign (and to open a panel) a few minutes of blocks
 export BITAID_TEST_SIGN_BLOCKS=${SIGN_BLOCKS:-75}
+# with a panel, time for arbitrators to offer: the same for every node, or they read different deadlines
+[ $MODE = claim ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-40}
 export BITAID_LINK_DIR=$PWD/$L/home; mkdir -p "$BITAID_LINK_DIR"
 for w in caller r1 r2 r3; do
   $CLI createwallet $w >/dev/null 2>&1 || $CLI loadwallet $w >/dev/null 2>&1
@@ -43,12 +45,18 @@ for i in $(seq 1 ${HOSTS:-7}); do
   LOSE=""; ALL=""; [ $MODE = partial ] && { [ $i = 1 ] && LOSE=seat-part; [ $i = 2 ] && ALL=seat-part; }
   BITAID_TEST_LOSE=$LOSE BITAID_TEST_LOSE_ALL=$ALL BITAID_WALLET=w $BIN/bitaid-node --role archivist --name host$i $P --host-bond --host-only --listen 127.0.0.1:$((7580 + i)) --exit-after 900 >$L/host$i.out 2>$L/host$i.log & PIDS="$PIDS $!"
 done
+if [ $MODE = claim ]; then
+  for i in 1 2 3 4 5; do
+    BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name arb$i $P --offer-window 8 --exit-after 900 >$L/arb$i.out 2>$L/arb$i.log & PIDS="$PIDS $!"
+  done
+fi
 R3=""; [ $MODE = nopart ] && R3="--no-part"; R1=""; [ $MODE = claim ] && R1="--claim"
 COMMON="$P --mine --archivists 1 --settle-wait 300"
-BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1 $COMMON --act I $R1 >$L/r1.out 2>$L/r1.log & RP="$!"
+[ $MODE = claim ] && COMMON="$COMMON --unsigned-wait 800"
+BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1 $COMMON --act ${ACT1:-I} $R1 >$L/r1.out 2>$L/r1.log & RP="$!"
 BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON --act D --accept-delay-ms 300 >$L/r2.out 2>$L/r2.log & RP="$RP $!"
 BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --act D --accept-delay-ms 1500 $R3 >$L/r3.out 2>$L/r3.log & RP="$RP $!"
-T=""; [ $MODE = late ] && T="--sign-late 25"; [ $MODE = silent ] && T="--go-silent"; [ $MODE = leaveout ] && T="--leave-out"; { [ $MODE = opened ] || [ $MODE = partial ]; } && T="--open-only"
+T=""; [ $MODE = late ] && T="--sign-late 25"; [ $MODE = silent ] && T="--go-silent"; [ $MODE = claim ] && T="--go-silent --commit-blocks 12 --dispute-blocks 6"; [ $MODE = leaveout ] && T="--leave-out"; { [ $MODE = opened ] || [ $MODE = partial ]; } && T="--open-only"
 [ $MODE = forged ] && T="--go-silent --own-committee"
 if [ $MODE = forged ]; then
   BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit $T --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log & RP="$RP $!"
@@ -66,17 +74,6 @@ if [ $MODE = nopart ]; then
     grep -hq "co-signing the stall" $L/pool*.log && echo "[FAIL] a pool member paid it out" || echo "[PASS] no pool member signed"; } | tee stall_result.txt
   kill $PIDS $RP 2>/dev/null; grep -q FAIL stall_result.txt && exit 1; exit 0
 fi
-if [ $MODE = claim ]; then
-  BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit --go-silent --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log & RP="$RP $!"
-  for i in $(seq 1 400); do grep -q "passed, .* failed" $L/r1.out 2>/dev/null && break; sleep 2; done
-  # past the end of the claim period, when an unclaimed case would have been paid out
-  sleep $((${SIGN_BLOCKS:-75} * ${BLOCK:-2} + 60)); n=$(grep -l "a panel was opened on it" $L/host*.log | wc -l)
-  { cat $L/r1.out
-    grep -q "PASS.*took the case's place" $L/r1.out && echo "[PASS] the claim is in the queue" || echo "[FAIL] the claim is not in the queue"
-    [ $n -ge ${HOSTS:-7} ] && echo "[PASS] all $n archivists leave the deposit alone" || echo "[FAIL] only $n saw the claim"
-    grep -hq "co-signing the stall" $L/pool*.log && echo "[FAIL] a pool member paid it out" || echo "[PASS] no pool member signed a payout"; } | tee stall_result.txt
-  kill $PIDS $RP 2>/dev/null; grep -q FAIL stall_result.txt && exit 1; exit 0
-fi
 BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit $T --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log
 for p in $RP; do wait $p; done
 sleep 5
@@ -85,6 +82,19 @@ kill $PIDS 2>/dev/null
     grep -q "committee of 5 archivists drawn" $L/caller.log && echo "[PASS] the escrow has an unsigned-case exit" || echo "[FAIL] the escrow has no exit"
     grep -hq "stall payout\|unsigned case paid" $L/*.log $L/*.out && echo "[FAIL] a signed case was paid as unsigned" || echo "[PASS] nothing but the incident was signed"
     if [ $MODE = late ]; then grep -q "back in reach; signing now" $L/caller.log && grep -q "incident transaction: scoped key" $L/caller.out && echo "[PASS] signed late, and the case ran" || echo "[FAIL] not signed late"; fi
+  elif [ $MODE = claim ]; then
+    door=Preferred; [ -n "$WITHHOLD_PREF" ] && door=Fallback
+    # r1 intervened, r2 and r3 documented: 70/30 of 900,000. Its panel's 60,000 come back out of the deposit,
+    # two storage budgets of 2,000 are paid, and the other eighteen go back to the caller
+    want="690000 135000 135000 2000 2000 36000"
+    # ACT1=N: the claimant's own footage shows it never came. It is paid nothing and its fees stay lost; the
+    # two that documented share what is due, and the deposit's budgets are 5,000 each
+    [ "$ACT1" = N ] && want="${WANT_N:-450000 450000 5000 5000 90000}"
+    for x in $L/host*.out; do grep -h "through the $door door (Panel)" $x; done | head -1 > $L/panel.txt
+    got=$(sed -n 's/.*budget, \[\(.*\)\] sats.*/\1/p' $L/panel.txt | tr -d ,)
+    [ "$(echo $got | tr ' ' '\n' | sort -n | tr '\n' ' ')" = "$(echo $want | tr ' ' '\n' | sort -n | tr '\n' ' ')" ] && echo "[PASS] paid by the panel's ruling through the $door door: $got" || echo "[FAIL] paid \"$got\", expected \"$want\""
+    grep -q "PASS.*a panel ruled on the claim" $L/r1.out && echo "[PASS] a panel ruled on the claim" || echo "[FAIL] no panel ruled"
+    grep -hq "(NoClaim)" $L/host*.out && echo "[FAIL] it was paid out as unclaimed" || echo "[PASS] never treated as unclaimed"
   else
     door=Preferred; [ -n "$WITHHOLD_PREF" ] && door=Fallback
     grep -hq "unsigned case paid out on chain through the $door door (NoClaim): 2 host" $L/host*.out && echo "[PASS] paid through the $door door: two storage budgets paid" || echo "[FAIL] not paid through the $door door to two storage nodes"
@@ -94,5 +104,5 @@ kill $PIDS 2>/dev/null
       grep -q "nobody signed for the caller\|did not do their part" $L/host2.log && echo "[FAIL] host2 ruled on a partial log" || echo "[PASS] all right: host2 never ruled"
     fi
   fi; } > $L/expect.out
-cat $L/caller.out $L/r1.out $L/r2.out $L/r3.out $L/host*.out $L/expect.out | tee stall_result.txt
+cat $L/caller.out $L/r1.out $L/r2.out $L/r3.out $L/host*.out $(ls $L/arb*.out 2>/dev/null) $L/expect.out | tee stall_result.txt
 grep -q "FAIL" stall_result.txt && exit 1 || exit 0
