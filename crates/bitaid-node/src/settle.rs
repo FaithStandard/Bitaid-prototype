@@ -878,6 +878,14 @@ fn strip_zero_seats(
                     }
                 }
             }
+            if let Some(ref mut app) = out.apprehension {
+                for ag in &mut app.aggressors {
+                    for &s in zero {
+                        ag.identifiers.remove(&s);
+                        ag.apprehenders.remove(&s);
+                    }
+                }
+            }
             out
         })
         .collect()
@@ -1910,6 +1918,7 @@ mod tests {
             caller_reward: 400_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 3,
             frozen: false,
             insurer_layers: vec![],
@@ -1932,6 +1941,7 @@ mod tests {
                     contributors: [(0, 2), (2, 1)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let tr_fail = PackageBallot {
             code: PackageCode::RescueAndTransport,
@@ -1945,6 +1955,7 @@ mod tests {
                     contributors: [(1, 2)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let b_agree = Ballot {
             acts: vec![],
@@ -2065,6 +2076,7 @@ mod tests {
             caller_reward: 100_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 2,
             frozen: true,
             insurer_layers: vec![
@@ -2081,6 +2093,8 @@ mod tests {
                         pot: FundingPot::Reward,
                         amount_sats: 450_000,
                     }],
+                    max_capture_share_bps: bitaid_core::packages::MAX_CAPTURE_SHARE_BPS,
+                    max_good_faith_pct: 100,
                 },
                 InsurerLayerSpec {
                     layer_id: "livestock-layer".into(),
@@ -2095,6 +2109,8 @@ mod tests {
                         pot: FundingPot::Reward,
                         amount_sats: 150_000,
                     }],
+                    max_capture_share_bps: bitaid_core::packages::MAX_CAPTURE_SHARE_BPS,
+                    max_good_faith_pct: 100,
                 },
             ],
         };
@@ -2110,6 +2126,7 @@ mod tests {
                     contributors: [(0, 2)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let b_live = PackageBallot {
             code: PackageCode::AnimalRescue,
@@ -2121,6 +2138,7 @@ mod tests {
                     UnitOutcome { applicable: true, achieved: false, good_faith_eligible: false, contributors: BTreeMap::new() },
                 ],
             }],
+            apprehension: None,
         };
 
         let ms = exact_sp1_multi_source_outputs(
@@ -2180,8 +2198,8 @@ mod tests {
             faults: vec![],
             q4_faults: vec![],
             package_ballots: vec![
-                PackageBallot { code: PackageCode::FireAndHazards, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![] },
-                PackageBallot { code: PackageCode::AnimalRescue, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![] },
+                PackageBallot { code: PackageCode::FireAndHazards, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![], apprehension: None },
+                PackageBallot { code: PackageCode::AnimalRescue, intervention_weights: BTreeMap::new(), documentation_grades: BTreeMap::new(), objectives: vec![], apprehension: None },
             ],
             disputed_items: vec![],
         };

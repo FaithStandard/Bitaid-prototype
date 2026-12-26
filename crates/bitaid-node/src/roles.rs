@@ -6731,6 +6731,9 @@ fn parse_package_code(s: &str) -> Option<bitaid_core::packages::PackageCode> {
         "essential" | "assistance" | "essential-assistance" | "essential_assistance" => {
             Some(PackageCode::EssentialAssistance)
         }
+        "witness" | "deterrence" | "witness-and-deterrence" | "witness_and_deterrence" => {
+            Some(PackageCode::WitnessAndDeterrence)
+        }
         _ => None,
     }
 }
@@ -6784,6 +6787,7 @@ fn parse_sp1_offer(
         caller_reward: pots[1],
         intervener_pct,
         good_faith_pct,
+        capture_share_bps: 0,
         max_seats,
         frozen: false,
         insurer_layers: vec![],

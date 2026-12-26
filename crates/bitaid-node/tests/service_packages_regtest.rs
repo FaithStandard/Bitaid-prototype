@@ -216,6 +216,7 @@ fn m3_two_package_medical_and_transport_single_source() {
         caller_reward: pots[1],
         intervener_pct: 100,
         good_faith_pct: 0,
+        capture_share_bps: 0,
         max_seats: 3,
         frozen: false,
         insurer_layers: vec![],
@@ -311,6 +312,7 @@ fn m3_two_package_medical_and_transport_single_source() {
                 contributors: [(0, 2)].into(),
             }],
         }],
+        apprehension: None,
     };
     let tr_ballot = PackageBallot {
         code: PackageCode::RescueAndTransport,
@@ -324,6 +326,7 @@ fn m3_two_package_medical_and_transport_single_source() {
                 contributors: [(1, 2)].into(),
             }],
         }],
+        apprehension: None,
     };
     let sp1 = settle_single_source(&offer, 3, &[med_ballot.clone(), tr_ballot.clone()]).unwrap();
     assert_eq!(sp1.seat_total_sats, vec![260_000, 60_000, 0]);
@@ -644,6 +647,7 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
                 contributors: [(0, 2)].into(),
             }],
         }],
+        apprehension: None,
     };
     let tr_ballot = PackageBallot {
         code: PackageCode::RescueAndTransport,
@@ -657,6 +661,7 @@ fn m3_live_sp1_two_package_reserve_seats_and_protected_settlement() {
                 contributors: [(1, 2)].into(),
             }],
         }],
+        apprehension: None,
     };
     let ballots_path = work_dir.join("sp1_ballots.json");
     fs::write(
@@ -1017,6 +1022,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         caller_reward: pots[1],
         intervener_pct: 70,
         good_faith_pct: 0,
+        capture_share_bps: 0,
         max_seats: 2,
         frozen: false,
         insurer_layers: vec![
@@ -1033,6 +1039,8 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
                     pot: FundingPot::Reward,
                     amount_sats: 450_000,
                 }],
+                max_capture_share_bps: bitaid_core::packages::MAX_CAPTURE_SHARE_BPS,
+                max_good_faith_pct: 100,
             },
             InsurerLayerSpec {
                 layer_id: "livestock-insurer".into(),
@@ -1047,6 +1055,8 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
                     pot: FundingPot::Reward,
                     amount_sats: 150_000,
                 }],
+                max_capture_share_bps: bitaid_core::packages::MAX_CAPTURE_SHARE_BPS,
+                max_good_faith_pct: 100,
             },
         ],
     };
@@ -1342,6 +1352,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
                 contributors: [(0, 2)].into(),
             }],
         }],
+        apprehension: None,
     };
     let b_live = PackageBallot {
         code: PackageCode::AnimalRescue,
@@ -1353,6 +1364,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
                 UnitOutcome { applicable: true, achieved: false, good_faith_eligible: false, contributors: BTreeMap::new() },
             ],
         }],
+        apprehension: None,
     };
     let parties = case::terms(&alerted, &rostered).parties;
     let ms = exact_sp1_multi_source_outputs(

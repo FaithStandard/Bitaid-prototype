@@ -11,6 +11,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const SP1_CATALOGUE_VERSION: u16 = 1;
 pub const BPS_TOTAL: u16 = 10_000;
+/// Maximum Package 01 apprehension/capture share of the package reward (50%).
+pub const MAX_CAPTURE_SHARE_BPS: u16 = 5_000;
+/// Default Package 01 apprehension/capture share (50%, provisional).
+pub const DEFAULT_CAPTURE_SHARE_BPS: u16 = 5_000;
+/// Maximum recorded monitoring wait for the 100% transfer tier (6 hours in seconds).
+pub const MAX_MONITORING_WAIT_SECS: u64 = 6 * 3600;
+
+fn default_max_capture_share_bps() -> u16 {
+    MAX_CAPTURE_SHARE_BPS
+}
+
+fn default_max_good_faith_pct() -> u8 {
+    100
+}
+
+fn default_true_bool() -> bool {
+    true
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -23,6 +41,7 @@ pub enum PackageCode {
     RescueAndTransport = 6,
     AnimalRescue = 7,
     EssentialAssistance = 8,
+    WitnessAndDeterrence = 9,
 }
 
 impl PackageCode {
@@ -36,6 +55,7 @@ impl PackageCode {
             6 => Some(PackageCode::RescueAndTransport),
             7 => Some(PackageCode::AnimalRescue),
             8 => Some(PackageCode::EssentialAssistance),
+            9 => Some(PackageCode::WitnessAndDeterrence),
             _ => None,
         }
     }
@@ -43,6 +63,54 @@ impl PackageCode {
     pub fn as_u8(self) -> u8 {
         self as u8
     }
+}
+
+/// Checks SP1 package codes: strictly increasing unique codes, and `09 WitnessAndDeterrence`
+/// never combined with `01 PersonalSecurity` or `02 Property` for the same offer.
+pub fn check_package_codes(codes: &[PackageCode]) -> Result<(), String> {
+    let mut prev: Option<u8> = None;
+    let mut has_09 = false;
+    let mut has_01_or_02 = false;
+    for &c in codes {
+        let cn = c.as_u8();
+        if prev.is_some_and(|pv| cn <= pv) {
+            return Err("package codes must be strictly increasing with no duplicates".into());
+        }
+        prev = Some(cn);
+        if c == PackageCode::WitnessAndDeterrence {
+            has_09 = true;
+        }
+        if matches!(c, PackageCode::PersonalSecurity | PackageCode::Property) {
+            has_01_or_02 = true;
+        }
+    }
+    if has_09 && has_01_or_02 {
+        return Err("package 09 cannot be combined with package 01 or 02 in one offer".into());
+    }
+    Ok(())
+}
+
+/// Checks that `capture_share_bps` is within `0..=5_000` and only non-zero when Package 01 is present.
+pub fn check_capture_share(codes: &[PackageCode], capture_share_bps: u16) -> Result<(), String> {
+    if capture_share_bps > MAX_CAPTURE_SHARE_BPS {
+        return Err(format!(
+            "capture_share_bps {capture_share_bps} exceeds maximum {MAX_CAPTURE_SHARE_BPS}"
+        ));
+    }
+    if capture_share_bps > 0 && !codes.contains(&PackageCode::PersonalSecurity) {
+        return Err("capture_share_bps must be 0 when package 01 is not in the offer".into());
+    }
+    Ok(())
+}
+
+/// Whether an insurer layer's limits cover an offer's `capture_share_bps` and `good_faith_pct`.
+pub fn layer_covers(
+    capture_share_bps: u16,
+    good_faith_pct: u8,
+    max_capture_share_bps: u16,
+    max_good_faith_pct: u8,
+) -> bool {
+    capture_share_bps <= max_capture_share_bps && good_faith_pct <= max_good_faith_pct
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +149,8 @@ pub struct LayerReservation {
 }
 
 /// Committed SP1 insurer backing layer (§3.6): opts into catalogue version, role, explicit packages,
-/// insurer-only refund script, cap, and non-overlapping per-package/per-pot reservations.
+/// insurer-only refund script, cap, capture/good-faith limits, and non-overlapping per-package/per-pot
+/// reservations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InsurerLayerSpec {
     pub layer_id: String,
@@ -91,10 +160,27 @@ pub struct InsurerLayerSpec {
     pub refund_spk_hex: String,
     pub policy_cap_sats: u64,
     pub reservations: Vec<LayerReservation>,
+    /// Highest Package 01 capture share (bps) this layer accepts (default 5,000).
+    #[serde(default = "default_max_capture_share_bps")]
+    pub max_capture_share_bps: u16,
+    /// Highest good-faith percentage (0..=100) this layer accepts (default 100).
+    #[serde(default = "default_max_good_faith_pct")]
+    pub max_good_faith_pct: u8,
 }
 
-/// Frozen or draft SP1 offer committing package codes, endpoints, caller splits, seat cap, and
-/// optional multi-source insurer layers (§3.6).
+impl InsurerLayerSpec {
+    pub fn covers_offer(&self, offer: &ServiceOffer) -> bool {
+        layer_covers(
+            offer.capture_share_bps,
+            offer.good_faith_pct,
+            self.max_capture_share_bps,
+            self.max_good_faith_pct,
+        )
+    }
+}
+
+/// Frozen or draft SP1 offer committing package codes, endpoints, caller splits, seat cap,
+/// Package 01 capture share, and optional multi-source insurer layers (§3.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceOffer {
     pub catalogue_version: u16,
@@ -103,6 +189,10 @@ pub struct ServiceOffer {
     pub caller_reward: u64,
     pub intervener_pct: u8,
     pub good_faith_pct: u8,
+    /// Part of Package 01's reward offered for apprehension (`0..=5_000` bps; default `5_000` on
+    /// offers with Package 01, must be `0` without Package 01).
+    #[serde(default)]
+    pub capture_share_bps: u16,
     pub max_seats: usize,
     #[serde(default)]
     pub frozen: bool,
@@ -137,6 +227,7 @@ impl ServiceOffer {
             caller_reward,
             intervener_pct,
             good_faith_pct,
+            capture_share_bps: DEFAULT_CAPTURE_SHARE_BPS,
             max_seats,
             frozen: false,
             insurer_layers: vec![],
@@ -144,8 +235,9 @@ impl ServiceOffer {
     }
 
     /// Validates SP1 offer invariants (§3.6): known version, strictly increasing unique codes,
-    /// non-empty endpoints, basis-point splits summing to 10,000, valid percentages, unique
-    /// in-scope insurer layer reservations within cap, and enough seat capacity to cover funded packages.
+    /// 09 excluded with 01/02, capture share bounds & Package 01 requirement, non-empty endpoints,
+    /// basis-point splits summing to 10,000, valid percentages, unique in-scope insurer layer
+    /// reservations within cap and insurer limits, and enough seat capacity to cover funded packages.
     pub fn validate(&self) -> Result<(), String> {
         if self.catalogue_version != SP1_CATALOGUE_VERSION {
             return Err(format!(
@@ -159,16 +251,14 @@ impl ServiceOffer {
         if self.intervener_pct > 100 || self.good_faith_pct > 100 {
             return Err("intervener_pct or good_faith_pct above 100%".into());
         }
-        let mut prev: Option<u8> = None;
+        let codes: Vec<PackageCode> = self.packages.iter().map(|p| p.code).collect();
+        check_package_codes(&codes)?;
+        check_capture_share(&codes, self.capture_share_bps)?;
         let mut total_bps = 0u32;
         let mut offer_pkg_codes = BTreeSet::new();
         let mut funded_codes = BTreeSet::new();
         for p in &self.packages {
             let code_num = p.code.as_u8();
-            if prev.is_some_and(|pv| code_num <= pv) {
-                return Err("package codes must be strictly increasing with no duplicates".into());
-            }
-            prev = Some(code_num);
             offer_pkg_codes.insert(p.code);
             if p.endpoint.trim().is_empty() {
                 return Err(format!("package {} has empty endpoint", code_num));
@@ -192,6 +282,18 @@ impl ServiceOffer {
             }
             if layer.refund_spk_hex.trim().is_empty() {
                 return Err(format!("insurer layer {} missing refund script", layer.layer_id));
+            }
+            if layer.max_capture_share_bps > MAX_CAPTURE_SHARE_BPS {
+                return Err(format!(
+                    "insurer layer {} max_capture_share_bps {} exceeds {MAX_CAPTURE_SHARE_BPS}",
+                    layer.layer_id, layer.max_capture_share_bps
+                ));
+            }
+            if layer.max_good_faith_pct > 100 {
+                return Err(format!(
+                    "insurer layer {} max_good_faith_pct {} exceeds 100",
+                    layer.layer_id, layer.max_good_faith_pct
+                ));
             }
             let mut prev_cov: Option<u8> = None;
             let mut cov_set = BTreeSet::new();
@@ -217,6 +319,12 @@ impl ServiceOffer {
                     return Err(format!(
                         "insurer layer {} role {:?} cannot fund offer bounty/reward",
                         layer.layer_id, layer.role
+                    ));
+                }
+                if !layer.covers_offer(self) {
+                    return Err(format!(
+                        "insurer layer {} does not cover offer capture_share_bps {} / good_faith_pct {}",
+                        layer.layer_id, self.capture_share_bps, self.good_faith_pct
                     ));
                 }
                 let mut layer_sum = 0u64;
@@ -279,6 +387,7 @@ impl ServiceOffer {
         buf.extend_from_slice(&self.caller_reward.to_le_bytes());
         buf.push(self.intervener_pct);
         buf.push(self.good_faith_pct);
+        buf.extend_from_slice(&self.capture_share_bps.to_le_bytes());
         buf.extend_from_slice(&(self.max_seats as u32).to_le_bytes());
         buf.extend_from_slice(&(self.packages.len() as u32).to_le_bytes());
         for p in &self.packages {
@@ -298,6 +407,8 @@ impl ServiceOffer {
                     FundingRole::Liability => 2,
                     FundingRole::Misconduct => 3,
                 });
+                buf.extend_from_slice(&layer.max_capture_share_bps.to_le_bytes());
+                buf.push(layer.max_good_faith_pct);
                 buf.extend_from_slice(&(layer.covered_packages.len() as u32).to_le_bytes());
                 for &c in &layer.covered_packages {
                     buf.push(c.as_u8());
@@ -455,6 +566,7 @@ pub fn allocate_all_source_pots(
             if layer.catalogue_version != SP1_CATALOGUE_VERSION
                 || layer.role != FundingRole::Offer
                 || !layer.covered_packages.contains(&code)
+                || !layer.covers_offer(offer)
             {
                 continue;
             }
@@ -1005,6 +1117,90 @@ pub enum ObjectiveOutcome {
     Property { assets: Vec<PropertyAsset> },
 }
 
+/// Whether the incident had a proven aggressor, evidenced absence of one, or uncertain status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AggressorState {
+    Proven,
+    None,
+    Uncertain,
+}
+
+/// Highest tier reached for one proven aggressor in Package 01 (§11.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprehensionTier {
+    None,
+    Identification,
+    Restraint,
+    Transfer,
+}
+
+/// One paid bond's continuous recording view during a monitoring interval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitoringView {
+    pub restrained: bool,
+    pub began_secs: u64,
+}
+
+/// One contiguous interval of the recorded wait between restraint and police transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitoringInterval {
+    pub duration_secs: u64,
+    pub views: BTreeMap<usize, MonitoringView>,
+    pub declared_system: bool,
+    pub undeclared_system: bool,
+}
+
+/// Per-aggressor outcome inside Package 01's apprehension ballot (§11.4.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggressorOutcome {
+    pub tier: ApprehensionTier,
+    pub attempt: bool,
+    pub killed: bool,
+    pub released: bool,
+    #[serde(default = "default_true_bool")]
+    pub signed: bool,
+    /// Seat index -> contribution weight (`2` / `1` / `0`) for the 10% identification tier.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identifiers: BTreeMap<usize, u8>,
+    /// Seat index -> contribution weight (`2` / `1` / `0`) for restraint / transfer (67%) / attempt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apprehenders: BTreeMap<usize, u8>,
+    /// Continuous monitoring intervals covering restraint to transfer (required when `tier == Transfer`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monitoring_intervals: Vec<MonitoringInterval>,
+}
+
+/// Package 01 apprehension findings (`objective_ballot.py`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprehensionBallot {
+    pub aggressor: AggressorState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aggressors: Vec<AggressorOutcome>,
+}
+
+/// Which alert pays an act when transitioning from Package 09 to a linked Package 01 alert.
+/// The change happens at the earliest valid acceptance timestamp, never waiting for block confirmation.
+/// If no acceptance exists, or all views together cannot settle `began_secs`, Package 09 applies.
+pub fn package_of_change(began_secs: Option<u64>, accepted_secs: &[u64]) -> PackageCode {
+    let Some(&first) = accepted_secs.iter().min() else {
+        return PackageCode::WitnessAndDeterrence;
+    };
+    match began_secs {
+        Some(b) if b > first => PackageCode::PersonalSecurity,
+        _ => PackageCode::WitnessAndDeterrence,
+    }
+}
+
+/// Exact rational `(num, den)` monitoring shares per paid seat across `intervals`.
+/// Enforces continuity (no completely unrecorded interval) and the 6-hour recording limit.
+/// Per moment: restrainer's own views take priority, else oldest unbroken view(s).
+pub fn monitoring_shares(
+    intervals: &[MonitoringInterval],
+) -> Result<BTreeMap<usize, (u128, u128)>, String> {
+    let map = compute_monitoring_shares(intervals)?;
+    Ok(map.into_iter().map(|(k, f)| (k, (f.num, f.den))).collect())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PackageBallot {
     pub code: PackageCode,
@@ -1013,6 +1209,9 @@ pub struct PackageBallot {
     /// Seat index -> best documentation grade (`D2 = 2` / `D1 = 1` / `D0 = 0`).
     pub documentation_grades: BTreeMap<usize, u8>,
     pub objectives: Vec<ObjectiveOutcome>,
+    /// Optional Package 01 apprehension findings (`None` on non-01 packages or legacy ballots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apprehension: Option<ApprehensionBallot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1217,6 +1416,61 @@ fn round_frac_slice(total_sats: u64, fracs: &[Frac]) -> Result<Vec<u64>, String>
     Ok(floors)
 }
 
+fn compute_monitoring_shares(
+    intervals: &[MonitoringInterval],
+) -> Result<BTreeMap<usize, Frac>, String> {
+    if intervals.is_empty()
+        || intervals
+            .iter()
+            .any(|x| x.views.is_empty() && !x.declared_system && !x.undeclared_system)
+    {
+        return Err("monitoring wait is not continuous".into());
+    }
+    let mut total = 0u64;
+    for x in intervals {
+        total = total
+            .checked_add(x.duration_secs)
+            .ok_or_else(|| "monitoring wait duration overflows u64".to_string())?;
+    }
+    if total > MAX_MONITORING_WAIT_SECS {
+        return Err(format!(
+            "monitoring wait {total}s exceeds maximum {MAX_MONITORING_WAIT_SECS}s"
+        ));
+    }
+    let mut out: BTreeMap<usize, Frac> = BTreeMap::new();
+    for x in intervals {
+        if x.declared_system || x.views.is_empty() {
+            continue;
+        }
+        let mut paid: Vec<usize> = x
+            .views
+            .iter()
+            .filter(|(_, v)| v.restrained)
+            .map(|(&b, _)| b)
+            .collect();
+        if paid.is_empty() {
+            let oldest = x.views.values().map(|v| v.began_secs).min().unwrap();
+            paid = x
+                .views
+                .iter()
+                .filter(|(_, v)| v.began_secs == oldest)
+                .map(|(&b, _)| b)
+                .collect();
+        }
+        let part = if total > 0 {
+            Frac::new(x.duration_secs as u128, total as u128)?
+        } else {
+            Frac::new(1, intervals.len() as u128)?
+        };
+        let each = part.scale(1, paid.len() as u128)?;
+        for bond in paid {
+            let entry = out.entry(bond).or_insert(Frac::ZERO);
+            entry.add_assign(each)?;
+        }
+    }
+    Ok(out)
+}
+
 /// Rejects a ballot set that is not a complete, well-formed answer for the accepted offer before any
 /// money is computed (review of 4407ab8, finding 3): every funded package has exactly one ballot (an
 /// explicitly unanswered package is a ballot with no weights, grades or objectives); every seat is
@@ -1249,6 +1503,38 @@ pub fn validate_ballots(
         }
         check("intervention", &b.intervention_weights)?;
         check("documentation", &b.documentation_grades)?;
+        if let Some(ref app) = b.apprehension {
+            if b.code != PackageCode::PersonalSecurity {
+                return Err("apprehension findings are only valid on package 01".into());
+            }
+            if app.aggressor != AggressorState::Proven && !app.aggressors.is_empty() {
+                return Err("non-proven aggressor state cannot carry aggressor outcomes".into());
+            }
+            if app.aggressor == AggressorState::Proven && app.aggressors.is_empty() {
+                return Err("proven aggressor state requires at least one aggressor outcome".into());
+            }
+            for ag in &app.aggressors {
+                if (ag.killed || ag.released)
+                    && !matches!(ag.tier, ApprehensionTier::None | ApprehensionTier::Identification)
+                {
+                    return Err("killed or released aggressor cannot exceed identification tier".into());
+                }
+                check("identifier", &ag.identifiers)?;
+                check("apprehender", &ag.apprehenders)?;
+                for iv in &ag.monitoring_intervals {
+                    for &seat in iv.views.keys() {
+                        if seat >= seat_count {
+                            return Err(format!(
+                                "monitoring: seat {seat} is outside the {seat_count}-seat roster"
+                            ));
+                        }
+                    }
+                }
+                if ag.tier == ApprehensionTier::Transfer {
+                    compute_monitoring_shares(&ag.monitoring_intervals)?;
+                }
+            }
+        }
         for o in &b.objectives {
             match o {
                 ObjectiveOutcome::Equal { units } => {
@@ -1284,6 +1570,7 @@ fn compute_package_shares(
     b: &PackageBallot,
     seat_count: usize,
     good_faith_pct: u8,
+    capture_share_bps: u16,
 ) -> Result<(Vec<Frac>, Frac, Vec<Frac>, Frac, Frac, Frac), String> {
     let mut seat_bounty = vec![Frac::ZERO; seat_count];
     let mut unearned_bounty = Frac::ZERO;
@@ -1337,6 +1624,25 @@ fn compute_package_shares(
     };
 
     let gf = good_faith_pct as u128;
+    let use_capture =
+        pkg.code == PackageCode::PersonalSecurity && capture_share_bps > 0 && pkg.reward_total > 0;
+    let (prot_pot, app_pot, agg_state) = if use_capture {
+        let state = b
+            .apprehension
+            .as_ref()
+            .map(|a| a.aggressor)
+            .unwrap_or(AggressorState::Uncertain);
+        if state == AggressorState::None {
+            (Frac::int(pkg.reward_total), Frac::ZERO, state)
+        } else {
+            let a = Frac::int(pkg.reward_total).scale(capture_share_bps as u128, BPS_TOTAL as u128)?;
+            let p = Frac::int(pkg.reward_total).sub(a)?;
+            (p, a, state)
+        }
+    } else {
+        (Frac::int(pkg.reward_total), Frac::ZERO, AggressorState::None)
+    };
+
     let applicable: Vec<&ObjectiveOutcome> = b
         .objectives
         .iter()
@@ -1346,10 +1652,10 @@ fn compute_package_shares(
         })
         .collect();
     let mut pkg_r_earned = Frac::ZERO;
-    if applicable.is_empty() || pkg.reward_total == 0 {
-        unearned_reward.add_assign(Frac::int(pkg.reward_total))?;
+    if applicable.is_empty() || prot_pot.num == 0 {
+        unearned_reward.add_assign(prot_pot)?;
     } else {
-        let obj_share = Frac::new(pkg.reward_total as u128, applicable.len() as u128)?;
+        let obj_share = prot_pot.scale(1, applicable.len() as u128)?;
         let settle_unit = |share: Frac,
                            achieved: bool,
                            gf_ok: bool,
@@ -1402,6 +1708,61 @@ fn compute_package_shares(
                             &mut pkg_r_earned,
                         )?;
                     }
+                }
+            }
+        }
+    }
+
+    if app_pot.num > 0 {
+        if agg_state != AggressorState::Proven {
+            unearned_reward.add_assign(app_pot)?;
+        } else {
+            let ags = &b.apprehension.as_ref().unwrap().aggressors;
+            let per_agg = app_pot.scale(1, ags.len() as u128)?;
+            for ag in ags {
+                let mut ident = Frac::ZERO;
+                let mut caught = Frac::ZERO;
+                let mut monitors_total = Frac::ZERO;
+                match ag.tier {
+                    ApprehensionTier::Transfer => {
+                        caught = per_agg.scale(67, 100)?;
+                        let mon_pool = per_agg.scale(33, 100)?;
+                        let mon_shares = compute_monitoring_shares(&ag.monitoring_intervals)?;
+                        for (seat, frac) in mon_shares {
+                            let amt = mon_pool.scale(frac.num, frac.den)?;
+                            seat_reward[seat].add_assign(amt)?;
+                            monitors_total.add_assign(amt)?;
+                            pkg_r_earned.add_assign(amt)?;
+                        }
+                    }
+                    ApprehensionTier::Restraint => {
+                        caught = per_agg.scale(1, 2)?;
+                    }
+                    ApprehensionTier::Identification => {
+                        ident = per_agg.scale(1, 10)?;
+                        if ag.attempt && ag.signed && !ag.killed && !ag.released && gf > 0 {
+                            caught = per_agg.scale(4, 10)?.scale(gf, 100)?;
+                        }
+                    }
+                    ApprehensionTier::None => {
+                        if ag.attempt && ag.signed && !ag.killed && !ag.released && gf > 0 {
+                            caught = per_agg.scale(1, 2)?.scale(gf, 100)?;
+                        }
+                    }
+                }
+                let ret = per_agg.sub(ident)?.sub(caught)?.sub(monitors_total)?;
+                unearned_reward.add_assign(ret)?;
+                if ident.num > 0 {
+                    if ag.identifiers.values().any(|&w| w > 0) {
+                        pkg_r_earned.add_assign(ident)?;
+                    }
+                    add_pool_fraction(&mut seat_reward, &mut unearned_reward, ident, &ag.identifiers)?;
+                }
+                if caught.num > 0 {
+                    if ag.apprehenders.values().any(|&w| w > 0) {
+                        pkg_r_earned.add_assign(caught)?;
+                    }
+                    add_pool_fraction(&mut seat_reward, &mut unearned_reward, caught, &ag.apprehenders)?;
                 }
             }
         }
@@ -1485,8 +1846,13 @@ pub fn settle_single_source(
         if !pkg.funded {
             continue;
         }
-        let (sb, ub, sr, ur, eb, er) =
-            compute_package_shares(pkg, ballot_map[&code], seat_count, offer.good_faith_pct)?;
+        let (sb, ub, sr, ur, eb, er) = compute_package_shares(
+            pkg,
+            ballot_map[&code],
+            seat_count,
+            offer.good_faith_pct,
+            offer.capture_share_bps,
+        )?;
         for i in 0..seat_count {
             seat_bounty[i].add_assign(sb[i])?;
             seat_reward[i].add_assign(sr[i])?;
@@ -1590,8 +1956,13 @@ pub fn settle_multi_source(
         if !pkg.funded {
             continue;
         }
-        let (mut sb, _ub, mut sr, _ur, _eb, _er) =
-            compute_package_shares(pkg, ballot_map[&code], seat_count, offer.good_faith_pct)?;
+        let (mut sb, _ub, mut sr, _ur, _eb, _er) = compute_package_shares(
+            pkg,
+            ballot_map[&code],
+            seat_count,
+            offer.good_faith_pct,
+            offer.capture_share_bps,
+        )?;
         for &s in q4_and_q6 {
             if s < seat_count {
                 sb[s] = Frac::ZERO;
@@ -1803,6 +2174,7 @@ mod tests {
             caller_reward: 4_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 4,
             frozen: true,
             insurer_layers: vec![],
@@ -1819,6 +2191,7 @@ mod tests {
                     contributors: BTreeMap::new(),
                 }],
             }],
+            apprehension: None,
         };
         let res = settle_single_source(&offer, 4, &[b]).unwrap();
         assert_eq!(res.seat_bounty_sats, vec![20_000, 20_000, 20_000, 10_000]);
@@ -1870,6 +2243,7 @@ mod tests {
             caller_reward: 100_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 2,
             frozen: true,
             insurer_layers: vec![],
@@ -1892,6 +2266,7 @@ mod tests {
                         contributors: [(0, 2)].into(),
                     }],
                 }],
+                apprehension: None,
             },
             PackageBallot {
                 code: PackageCode::AnimalRescue,
@@ -1913,6 +2288,7 @@ mod tests {
                         },
                     ],
                 }],
+                apprehension: None,
             },
         ];
         // Single-source caller only: Fire pays 50,000, Animal pays 25,000, caller retains 25,000.
@@ -1948,6 +2324,7 @@ mod tests {
             caller_reward: 400_000,
             intervener_pct: 100,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 2,
             frozen: true,
             insurer_layers: vec![],
@@ -1965,6 +2342,7 @@ mod tests {
                     contributors: [(0, 2)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let tr_fail = PackageBallot {
             code: PackageCode::RescueAndTransport,
@@ -1978,6 +2356,7 @@ mod tests {
                     contributors: [(1, 2)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let res = settle_single_source(&offer, 2, &[med_ballot.clone(), tr_fail]).unwrap();
         assert_eq!(res.seat_bounty_sats, vec![60_000, 60_000]);
@@ -2002,6 +2381,7 @@ mod tests {
                         contributors: [(0, 2)].into(),
                     }],
                 }],
+                apprehension: None,
             },
         ];
         let full = settle_single_source(&offer, 1, &both_seat0).unwrap();
@@ -2023,6 +2403,7 @@ mod tests {
             caller_reward: 200_000,
             intervener_pct: 100,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 2,
             frozen: false,
             insurer_layers: vec![],
@@ -2045,6 +2426,7 @@ mod tests {
                 intervention_weights: [(0, 2)].into(),
                 documentation_grades: BTreeMap::new(),
                 objectives: vec![],
+                apprehension: None,
             }]
         )
         .is_err());
@@ -2061,6 +2443,7 @@ mod tests {
                     contributors: [(0, 2)].into(),
                 }],
             }],
+            apprehension: None,
         };
         let sec_res = settle_single_source(&sec_only, 1, &[sec_ballot]).unwrap();
         assert_eq!(sec_res.seat_total_sats, vec![300_000]);
@@ -2079,6 +2462,7 @@ mod tests {
             caller_reward: 400_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 2,
             frozen: true,
             insurer_layers: vec![],
@@ -2106,6 +2490,7 @@ mod tests {
                     },
                 ],
             }],
+            apprehension: None,
         };
         let pr = settle_single_source(&prop_offer, 2, &[prop_ballot]).unwrap();
         assert_eq!(pr.seat_bounty_sats, vec![70_000, 30_000]);
@@ -2166,6 +2551,7 @@ mod tests {
             caller_reward: 100_000,
             intervener_pct: 70,
             good_faith_pct: 0,
+            capture_share_bps: 0,
             max_seats: 2,
             frozen: true,
             insurer_layers: vec![
@@ -2182,6 +2568,8 @@ mod tests {
                         pot: FundingPot::Reward,
                         amount_sats: 450_000,
                     }],
+                    max_capture_share_bps: MAX_CAPTURE_SHARE_BPS,
+                    max_good_faith_pct: 100,
                 },
                 InsurerLayerSpec {
                     layer_id: "livestock-insurer".into(),
@@ -2196,6 +2584,8 @@ mod tests {
                         pot: FundingPot::Reward,
                         amount_sats: 150_000,
                     }],
+                    max_capture_share_bps: MAX_CAPTURE_SHARE_BPS,
+                    max_good_faith_pct: 100,
                 },
                 // Security-only policy with 0 reservations on Fire/Animal contributes 0
                 InsurerLayerSpec {
@@ -2206,6 +2596,8 @@ mod tests {
                     refund_spk_hex: spk_sec,
                     policy_cap_sats: 500_000,
                     reservations: vec![],
+                    max_capture_share_bps: MAX_CAPTURE_SHARE_BPS,
+                    max_good_faith_pct: 100,
                 },
             ],
         };
@@ -2225,6 +2617,7 @@ mod tests {
                         contributors: [(0, 2)].into(),
                     }],
                 }],
+                apprehension: None,
             },
             PackageBallot {
                 code: PackageCode::AnimalRescue,
@@ -2246,6 +2639,7 @@ mod tests {
                         },
                     ],
                 }],
+                apprehension: None,
             },
         ];
 
@@ -2293,5 +2687,508 @@ mod tests {
         let mut bad_cap = offer.clone();
         bad_cap.insurer_layers[0].policy_cap_sats = 449_999;
         assert!(bad_cap.validate().is_err());
+    }
+
+    #[test]
+    fn whitepaper_pr85_service_packages_vectors() {
+        use PackageCode::*;
+        // test_witness_package
+        assert!(check_package_codes(&[Medical, WitnessAndDeterrence]).is_ok());
+        assert!(check_package_codes(&[PersonalSecurity, Property, Medical]).is_ok());
+        for bad in [
+            vec![PersonalSecurity, WitnessAndDeterrence],
+            vec![Property, WitnessAndDeterrence],
+            vec![PersonalSecurity, Medical, WitnessAndDeterrence],
+            vec![Medical, Medical],
+            vec![WitnessAndDeterrence, Medical],
+        ] {
+            assert!(check_package_codes(&bad).is_err(), "should reject {bad:?}");
+        }
+        assert!(PackageCode::from_u8(10).is_none());
+        assert_eq!(PackageCode::from_u8(9), Some(WitnessAndDeterrence));
+
+        // test_share_needs_package_01
+        assert!(check_capture_share(&[PersonalSecurity, Medical], 5_000).is_ok());
+        assert!(check_capture_share(&[Medical, WitnessAndDeterrence], 0).is_ok());
+        assert!(check_capture_share(&[WitnessAndDeterrence], 1).is_err());
+        assert!(check_capture_share(&[Medical], 5_000).is_err());
+        assert!(check_capture_share(&[PersonalSecurity], 5_001).is_err());
+
+        // test_insurer_limits
+        assert!(layer_covers(2_500, 0, 2_500, 0));
+        assert!(!layer_covers(5_000, 0, 0, 100));
+        assert!(!layer_covers(0, 50, 5_000, 25));
+
+        // Enforce insurer limits on ServiceOffer::validate()
+        let spk = "51201111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let make_sec_offer = |share_bps: u16, gf: u8, max_share: u16, max_gf: u8| ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![PackageSpec {
+                code: PersonalSecurity,
+                endpoint: "safe".into(),
+                split_bps: 10_000,
+            }],
+            caller_bounty: 0,
+            caller_reward: 300_000,
+            intervener_pct: 70,
+            good_faith_pct: gf,
+            capture_share_bps: share_bps,
+            max_seats: 2,
+            frozen: true,
+            insurer_layers: vec![InsurerLayerSpec {
+                layer_id: "sec-layer".into(),
+                catalogue_version: SP1_CATALOGUE_VERSION,
+                role: FundingRole::Offer,
+                covered_packages: vec![PersonalSecurity],
+                refund_spk_hex: spk.clone(),
+                policy_cap_sats: 300_000,
+                reservations: vec![LayerReservation {
+                    outpoint: "cc".repeat(32) + ":0",
+                    package: PersonalSecurity,
+                    pot: FundingPot::Reward,
+                    amount_sats: 300_000,
+                }],
+                max_capture_share_bps: max_share,
+                max_good_faith_pct: max_gf,
+            }],
+        };
+        assert!(make_sec_offer(2_500, 0, 2_500, 0).validate().is_ok());
+        assert!(make_sec_offer(5_000, 0, 0, 100).validate().is_err());
+        assert!(make_sec_offer(0, 50, 5_000, 25).validate().is_err());
+        // Uncovered layer without validation contributes 0 in allocate_all_source_pots.
+        let mut uncov = make_sec_offer(5_000, 0, 0, 100);
+        uncov.insurer_layers[0].reservations.clear();
+        assert_eq!(
+            allocate_all_source_pots(&uncov).unwrap()[&PersonalSecurity].reward_total,
+            300_000
+        );
+    }
+
+    #[test]
+    fn whitepaper_pr85_objective_ballot_capture_vectors() {
+        let prot_ok = || {
+            vec![ObjectiveOutcome::Equal {
+                units: vec![UnitOutcome {
+                    applicable: true,
+                    achieved: true,
+                    good_faith_eligible: false,
+                    contributors: [(0, 2)].into(),
+                }],
+            }]
+        };
+        let offer_p01 = |share_bps: u16, gf: u8| ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![PackageSpec {
+                code: PackageCode::PersonalSecurity,
+                endpoint: "safe".into(),
+                split_bps: 10_000,
+            }],
+            caller_bounty: 0,
+            caller_reward: 600_000,
+            intervener_pct: 100,
+            good_faith_pct: gf,
+            capture_share_bps: share_bps,
+            max_seats: 4,
+            frozen: true,
+            insurer_layers: vec![],
+        };
+        let settle_p01 = |offer: &ServiceOffer, app: Option<ApprehensionBallot>| {
+            settle_single_source(
+                offer,
+                4,
+                &[PackageBallot {
+                    code: PackageCode::PersonalSecurity,
+                    intervention_weights: BTreeMap::new(),
+                    documentation_grades: BTreeMap::new(),
+                    objectives: prot_ok(),
+                    apprehension: app,
+                }],
+            )
+        };
+
+        // test_apprehension_share: "none" gives whole 600,000 to protection (seat 0).
+        let r_none = settle_p01(
+            &offer_p01(5_000, 50),
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::None,
+                aggressors: vec![],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_none.seat_reward_sats, vec![600_000, 0, 0, 0]);
+        assert_eq!(r_none.caller_unearned_reward, 0);
+
+        // share_bps == 0 gives whole 600,000 to protection.
+        let r_zero = settle_p01(&offer_p01(0, 50), None).unwrap();
+        assert_eq!(r_zero.seat_reward_sats, vec![600_000, 0, 0, 0]);
+
+        // share_bps == 5001 rejected.
+        assert!(offer_p01(5_001, 50).validate().is_err());
+
+        // test_uncertain_aggressor_moves_nothing (and missing apprehension defaults to Uncertain).
+        let r_unc = settle_p01(&offer_p01(5_000, 50), None).unwrap();
+        assert_eq!(r_unc.seat_reward_sats, vec![300_000, 0, 0, 0]);
+        assert_eq!(r_unc.caller_unearned_reward, 300_000);
+
+        // test_apprehension_example_table (a = 300,000, protection = 300,000 on seat 0, gf = 50%):
+        let base_o = offer_p01(5_000, 50);
+        // 1. Gone before anyone arrived: 0 / 300,000 returned.
+        let r_gone = settle_p01(
+            &base_o,
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::None,
+                    attempt: false,
+                    killed: false,
+                    released: false,
+                    signed: true,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: BTreeMap::new(),
+                    monitoring_intervals: vec![],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_gone.seat_reward_sats, vec![300_000, 0, 0, 0]);
+        assert_eq!(r_gone.caller_unearned_reward, 300_000);
+
+        // 2. Genuine attempt, escapes unidentified: 75,000 / 225,000 returned.
+        let r_att = settle_p01(
+            &base_o,
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::None,
+                    attempt: true,
+                    killed: false,
+                    released: false,
+                    signed: true,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: [(1, 2)].into(),
+                    monitoring_intervals: vec![],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_att.seat_reward_sats, vec![300_000, 75_000, 0, 0]);
+        assert_eq!(r_att.caller_unearned_reward, 225_000);
+
+        // Unsigned case pays no failed attempt.
+        let r_uns = settle_p01(
+            &base_o,
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::None,
+                    attempt: true,
+                    killed: false,
+                    released: false,
+                    signed: false,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: [(1, 2)].into(),
+                    monitoring_intervals: vec![],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_uns.seat_reward_sats, vec![300_000, 0, 0, 0]);
+        assert_eq!(r_uns.caller_unearned_reward, 300_000);
+
+        // 3. Identified on camera, no attempt (and even if released): 30,000 / 270,000 returned.
+        let r_id = settle_p01(
+            &base_o,
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::Identification,
+                    attempt: false,
+                    killed: false,
+                    released: true,
+                    signed: true,
+                    identifiers: [(2, 2)].into(),
+                    apprehenders: BTreeMap::new(),
+                    monitoring_intervals: vec![],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_id.seat_reward_sats, vec![300_000, 0, 30_000, 0]);
+        assert_eq!(r_id.caller_unearned_reward, 270_000);
+
+        // 4. Restrained, notice received, responders leave: 150,000 / 150,000 returned.
+        let r_res = settle_p01(
+            &base_o,
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::Restraint,
+                    attempt: false,
+                    killed: false,
+                    released: false,
+                    signed: true,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: [(1, 2)].into(),
+                    monitoring_intervals: vec![],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_res.seat_reward_sats, vec![300_000, 150_000, 0, 0]);
+        assert_eq!(r_res.caller_unearned_reward, 150_000);
+
+        // 5. Transfer recorded, half by declared home system: 201,000 + 49,500 / 49,500 returned.
+        let r_t_half = settle_p01(
+            &base_o,
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::Transfer,
+                    attempt: false,
+                    killed: false,
+                    released: false,
+                    signed: true,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: [(1, 2)].into(),
+                    monitoring_intervals: vec![
+                        MonitoringInterval {
+                            duration_secs: 600,
+                            views: [(2, MonitoringView { restrained: false, began_secs: 0 })].into(),
+                            declared_system: true,
+                            undeclared_system: false,
+                        },
+                        MonitoringInterval {
+                            duration_secs: 600,
+                            views: [(2, MonitoringView { restrained: false, began_secs: 0 })].into(),
+                            declared_system: false,
+                            undeclared_system: false,
+                        },
+                    ],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_t_half.seat_reward_sats, vec![300_000, 201_000, 49_500, 0]);
+        assert_eq!(r_t_half.caller_unearned_reward, 49_500);
+
+        // 6. Transfer recorded by responders with late camera: 201,000 + 99,000 / 0 returned; late gets 0.
+        let r_t_full = settle_p01(
+            &base_o,
+            Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::Transfer,
+                    attempt: false,
+                    killed: false,
+                    released: false,
+                    signed: true,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: [(1, 2)].into(),
+                    monitoring_intervals: vec![
+                        MonitoringInterval {
+                            duration_secs: 600,
+                            views: [(1, MonitoringView { restrained: true, began_secs: 0 })].into(),
+                            declared_system: false,
+                            undeclared_system: false,
+                        },
+                        MonitoringInterval {
+                            duration_secs: 600,
+                            views: [
+                                (1, MonitoringView { restrained: true, began_secs: 0 }),
+                                (3, MonitoringView { restrained: false, began_secs: 600 }),
+                            ]
+                            .into(),
+                            declared_system: false,
+                            undeclared_system: false,
+                        },
+                    ],
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_t_full.seat_reward_sats, vec![300_000, 300_000, 0, 0]);
+        assert_eq!(r_t_full.caller_unearned_reward, 0);
+
+        // test_contradictory_states_are_refused
+        for (tier, killed, released) in [
+            (ApprehensionTier::Restraint, false, true),
+            (ApprehensionTier::Transfer, false, true),
+            (ApprehensionTier::Restraint, true, false),
+        ] {
+            assert!(settle_p01(
+                &base_o,
+                Some(ApprehensionBallot {
+                    aggressor: AggressorState::Proven,
+                    aggressors: vec![AggressorOutcome {
+                        tier,
+                        attempt: false,
+                        killed,
+                        released,
+                        signed: true,
+                        identifiers: BTreeMap::new(),
+                        apprehenders: [(1, 2)].into(),
+                        monitoring_intervals: vec![],
+                    }],
+                }),
+            )
+            .is_err());
+        }
+
+        // test_a_late_camera_takes_nothing & handoff when restrainer camera dies
+        let handoff = monitoring_shares(&[
+            MonitoringInterval {
+                duration_secs: 600,
+                views: [
+                    (1, MonitoringView { restrained: true, began_secs: 0 }),
+                    (2, MonitoringView { restrained: false, began_secs: 600 }),
+                ]
+                .into(),
+                declared_system: false,
+                undeclared_system: false,
+            },
+            MonitoringInterval {
+                duration_secs: 600,
+                views: [(2, MonitoringView { restrained: false, began_secs: 600 })].into(),
+                declared_system: false,
+                undeclared_system: false,
+            },
+        ])
+        .unwrap();
+        assert_eq!(handoff[&1], (1, 2));
+        assert_eq!(handoff[&2], (1, 2));
+
+        // Without restrainer view, oldest unbroken view wins.
+        let oldest = monitoring_shares(&[MonitoringInterval {
+            duration_secs: 9,
+            views: [
+                (0, MonitoringView { restrained: false, began_secs: 5 }),
+                (1, MonitoringView { restrained: false, began_secs: 3 }),
+            ]
+            .into(),
+            declared_system: false,
+            undeclared_system: false,
+        }])
+        .unwrap();
+        assert_eq!(oldest.len(), 1);
+        assert_eq!(oldest[&1], (1, 1));
+
+        // Instant 0-second transfer counts as whole.
+        let instant = monitoring_shares(&[MonitoringInterval {
+            duration_secs: 0,
+            views: [
+                (0, MonitoringView { restrained: false, began_secs: 0 }),
+                (1, MonitoringView { restrained: false, began_secs: 0 }),
+            ]
+            .into(),
+            declared_system: false,
+            undeclared_system: false,
+        }])
+        .unwrap();
+        assert_eq!(instant[&0], (1, 2));
+        assert_eq!(instant[&1], (1, 2));
+
+        // Undeclared camera never lowers pay and alone pays nobody.
+        let undecl = monitoring_shares(&[MonitoringInterval {
+            duration_secs: 5,
+            views: [(0, MonitoringView { restrained: false, began_secs: 0 })].into(),
+            declared_system: false,
+            undeclared_system: true,
+        }])
+        .unwrap();
+        assert_eq!(undecl[&0], (1, 1));
+        assert!(monitoring_shares(&[MonitoringInterval {
+            duration_secs: 5,
+            views: BTreeMap::new(),
+            declared_system: false,
+            undeclared_system: true,
+        }])
+        .unwrap()
+        .is_empty());
+
+        // test_the_wait_is_measured_by_the_recording (6h ok, 6h+1 err)
+        assert!(monitoring_shares(&[MonitoringInterval {
+            duration_secs: MAX_MONITORING_WAIT_SECS,
+            views: [(0, MonitoringView { restrained: true, began_secs: 0 })].into(),
+            declared_system: false,
+            undeclared_system: false,
+        }])
+        .is_ok());
+        assert!(monitoring_shares(&[MonitoringInterval {
+            duration_secs: MAX_MONITORING_WAIT_SECS + 1,
+            views: [(0, MonitoringView { restrained: true, began_secs: 0 })].into(),
+            declared_system: false,
+            undeclared_system: false,
+        }])
+        .is_err());
+
+        // test_a_gap_is_no_transfer
+        assert!(monitoring_shares(&[
+            MonitoringInterval {
+                duration_secs: 1,
+                views: [(0, MonitoringView { restrained: true, began_secs: 0 })].into(),
+                declared_system: false,
+                undeclared_system: false,
+            },
+            MonitoringInterval {
+                duration_secs: 1,
+                views: BTreeMap::new(),
+                declared_system: false,
+                undeclared_system: false,
+            },
+        ])
+        .is_err());
+
+        // test_change_of_alert
+        assert_eq!(package_of_change(Some(5), &[]), PackageCode::WitnessAndDeterrence);
+        assert_eq!(package_of_change(Some(5), &[7, 9]), PackageCode::WitnessAndDeterrence);
+        assert_eq!(package_of_change(Some(8), &[9, 7]), PackageCode::PersonalSecurity);
+        assert_eq!(package_of_change(None, &[7]), PackageCode::WitnessAndDeterrence);
+
+        // test_trying_never_beats_succeeding
+        for gf in 0..=100u8 {
+            let o = offer_p01(5_000, gf);
+            for tier in [ApprehensionTier::None, ApprehensionTier::Identification] {
+                let r = settle_p01(
+                    &o,
+                    Some(ApprehensionBallot {
+                        aggressor: AggressorState::Proven,
+                        aggressors: vec![AggressorOutcome {
+                            tier,
+                            attempt: true,
+                            killed: false,
+                            released: false,
+                            signed: true,
+                            identifiers: [(2, 2)].into(),
+                            apprehenders: [(1, 2)].into(),
+                            monitoring_intervals: vec![],
+                        }],
+                    }),
+                )
+                .unwrap();
+                let app_paid = 300_000 - r.caller_unearned_reward;
+                assert!(app_paid <= 150_000, "gf={gf}, tier={tier:?}, app_paid={app_paid}");
+            }
+        }
+        // Released or killed attempt pays nothing.
+        for (killed, released) in [(false, true), (true, false)] {
+            let r = settle_p01(
+                &offer_p01(5_000, 100),
+                Some(ApprehensionBallot {
+                    aggressor: AggressorState::Proven,
+                    aggressors: vec![AggressorOutcome {
+                        tier: ApprehensionTier::None,
+                        attempt: true,
+                        killed,
+                        released,
+                        signed: true,
+                        identifiers: BTreeMap::new(),
+                        apprehenders: [(1, 2)].into(),
+                        monitoring_intervals: vec![],
+                    }],
+                }),
+            )
+            .unwrap();
+            assert_eq!(r.caller_unearned_reward, 300_000);
+        }
     }
 }
