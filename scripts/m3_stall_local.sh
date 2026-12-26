@@ -88,8 +88,9 @@ kill $PIDS 2>/dev/null
     # two storage budgets of 2,000 are paid, and the other eighteen go back to the caller
     want="690000 135000 135000 2000 2000 36000"
     # ACT1=N: the claimant's own footage shows it never came. It is paid nothing and its fees stay lost; the
-    # two that documented share what is due, and the deposit's budgets are 5,000 each
-    [ "$ACT1" = N ] && want="${WANT_N:-450000 450000 5000 5000 90000}"
+    # two that documented share the bounty, the reward goes back because nobody intervened (as in a signed
+    # case), and the deposit's budgets are 5,000 each
+    [ "$ACT1" = N ] && want="150000 150000 5000 5000 690000"
     for x in $L/host*.out; do grep -h "through the $door door (Panel)" $x; done | head -1 > $L/panel.txt
     got=$(sed -n 's/.*budget, \[\(.*\)\] sats.*/\1/p' $L/panel.txt | tr -d ,)
     [ "$(echo $got | tr ' ' '\n' | sort -n | tr '\n' ' ')" = "$(echo $want | tr ' ' '\n' | sort -n | tr '\n' ' ')" ] && echo "[PASS] paid by the panel's ruling through the $door door: $got" || echo "[FAIL] paid \"$got\", expected \"$want\""
