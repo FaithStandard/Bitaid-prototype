@@ -14,6 +14,7 @@
 use crate::case::{self, Alerted};
 use crate::chain::Rpc;
 use crate::wire::{self, Envelope, Msg};
+use bitaid_core::payouts;
 use bitaid_core::hashes::sha256;
 use bitaid_core::outputs::funding_leaf;
 use bitaid_core::stall::{self, ArchivistStatus, DrawRequest, Terminal, TerminalLog};
@@ -253,6 +254,64 @@ pub struct Seat {
 
 /// Whether this node can account for everything anchored in blocks `from..=to`.
 pub type Known<'a> = &'a dyn Fn(u32, u32) -> bool;
+
+/// Where an unsigned case's deposit goes (§3.6): first the panel fees of the seats whose claim was upheld,
+/// in order and as far as it reaches, then equal shares to the drawn hosts, odd sats to the first. Without
+/// a host, or with too little left to pay one, the rest goes back to the wallet. Returns how many hosts are
+/// paid.
+fn deposit_outs(deposit: u64, fees: &[(u64, ScriptBuf)], hosts: &[ScriptBuf], wallet: &ScriptBuf) -> (usize, Vec<(u64, ScriptBuf)>) {
+    let mut left = deposit;
+    let mut outs = vec![];
+    for (fee, to) in fees {
+        let x = left.min(*fee);
+        left -= x;
+        outs.push((x, to.clone()));
+    }
+    let n = hosts.len().min((left / payouts::DUST) as usize);
+    for (k, h) in hosts[..n].iter().enumerate() {
+        outs.push((left / n as u64 + if k == 0 { left % n as u64 } else { 0 }, h.clone()));
+    }
+    if n == 0 {
+        outs.push((left, wallet.clone()));
+    }
+    (n, outs)
+}
+
+/// What a panel's final ruling pays in a case the caller's side never signed (§3.6). Bounty and reward go
+/// by the very rules of a signed case, with two differences: an outcome not achieved pays no good-faith
+/// share, and the deposit never goes to a responder, a misuse ruling included, so that none gains by
+/// cutting the caller off. `fees` are the panel fees of the seats whose claim was upheld. The outputs add up
+/// to the escrow, or there is no payout. Returns how many hosts are paid, too.
+pub fn panel_outs(
+    pots: [u64; 3],
+    template: &wire::Template,
+    seats: &[ScriptBuf],
+    wallet: &ScriptBuf,
+    verdict: &wire::Ballot,
+    fees: &[(u64, ScriptBuf)],
+    hosts: &[ScriptBuf],
+) -> Result<(usize, Vec<(u64, ScriptBuf)>), String> {
+    if template.service_offer.is_some() {
+        return Err("service packages do not have this exit yet".into());
+    }
+    if seats.is_empty() || fees.iter().any(|f| !seats.contains(&f.1)) {
+        return Err("only a seat's fee can come back".into());
+    }
+    let [deposit, reward, bounty] = pots;
+    let parties = payouts::Parties {
+        caller: wallet.clone(),
+        responders: seats.to_vec(),
+        merit: vec![1; seats.len()],
+        good_faith_pct: 0,
+        // (never used: only exact amounts are asked for)
+        protected: ScriptBuf::new(),
+    };
+    let x = crate::settle::exact_panel_outputs(seats.len(), [0, reward, bounty], template, &parties, verdict).ok_or("the ruling gives no payout")?;
+    let (n, d) = deposit_outs(deposit, fees, hosts, wallet);
+    let outs = payouts::merge_outputs(x.reward.into_iter().chain(x.bounty).chain(d).collect());
+    let sum: u64 = outs.iter().map(|o| o.0).sum();
+    (sum == pots.iter().sum::<u64>()).then_some((n, outs)).ok_or_else(|| "the payout does not add up to the escrow".into())
+}
 
 /// How a case without the caller's side stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -663,18 +722,14 @@ impl CaseRecord {
             out.extend(pool.iter().cloned());
             out.extend(a.stall.iter().flat_map(|s| s.committee.iter().cloned()));
             hosts = crate::hosts::draw(&crate::hosts::registered(hist, rpc, &oracle, i.h0, deadline), &out, &a.case_hex, &hash);
-            hosts.truncate((deposit / bitaid_core::payouts::DUST) as usize);
-            let back = if hosts.is_empty() { a.funding_value } else { reward + bounty };
-            if !hosts.is_empty() {
-                let n = hosts.len() as u64;
-                for (k, w) in hosts.iter().enumerate() {
-                    let x = deposit / n + if k == 0 { deposit % n } else { 0 };
-                    outs.push((x, ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w).ok_or("a host's key")?, None)));
-                }
-            }
-            if back > 0 {
-                outs.push((back, wallet));
-            }
+            let to: Vec<ScriptBuf> = hosts
+                .iter()
+                .map(|w| Some(ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None)))
+                .collect::<Option<_>>()
+                .ok_or("a host's key")?;
+            let (n, d) = deposit_outs(deposit, &[], &to, &wallet);
+            hosts.truncate(n);
+            outs = payouts::merge_outputs(d.into_iter().chain([(reward + bounty, wallet)]).collect());
             Row::NoClaim
         };
         if outs.iter().map(|o| o.0).sum::<u64>() != a.funding_value {
@@ -820,6 +875,94 @@ mod tests {
         // two versions of one accept: neither inherits the other's votes
         let split = vec![list("p1", 1, &[("a", "1")]), list("p2", 1, &[("a", "1")]), list("p3", 1, &[("a", "7")]), list("p4", 1, &[("a", "7")])];
         assert!(intake(&split, "c", &pool()).unwrap().came.is_empty());
+    }
+
+    fn spk(b: u8) -> ScriptBuf {
+        ScriptBuf::from_bytes([vec![0x51, 0x20], vec![b; 32]].concat())
+    }
+
+    fn template() -> wire::Template {
+        wire::Template {
+            pots: [1, 1, 1],
+            intervener_pct: 70,
+            good_faith_pct: 50,
+            max_signers: 5,
+            joining_window: 10,
+            dispute_blocks: 2,
+            arb_fee: 20_000,
+            refund_delay: 100,
+            refund_xpub: String::new(),
+            commit_blocks: 3,
+            reveal_blocks: 2,
+            review_delay: 2,
+            review_pct: None,
+            min_labor_score: 0,
+            stepdown_if_unfilled: true,
+            endpoint_blocks: 0,
+            service_offer: None,
+            seat_classes: vec![],
+            stall: None,
+        }
+    }
+
+    fn verdict(classes: &[wire::Class], achieved: bool) -> wire::Ballot {
+        wire::Ballot {
+            acts: classes.iter().enumerate().map(|(i, c)| wire::Act { seat: i as u8, class: c.clone(), footage: None }).collect(),
+            outcome_achieved: achieved,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+            package_ballots: vec![],
+            disputed_items: vec![],
+        }
+    }
+
+    /// (seat 1, seat 2, seat 3, wallet, host 1, host 2) for pots of 100,000 / 600,000 / 300,000 sats
+    fn pays(v: &wire::Ballot, fees: &[(u64, u8)], hosts: &[u8]) -> [u64; 6] {
+        let seats = [spk(1), spk(2), spk(3)];
+        let fees: Vec<_> = fees.iter().map(|f| (f.0, spk(f.1))).collect();
+        let hosts: Vec<_> = hosts.iter().map(|h| spk(*h)).collect();
+        // a template that promises half the reward to an honest attempt: not in an unsigned case
+        let t = template();
+        let (n, o) = panel_outs([100_000, 600_000, 300_000], &t, &seats, &spk(9), v, &fees, &hosts).unwrap();
+        assert!(n <= hosts.len());
+        assert_eq!(o.iter().map(|x| x.0).sum::<u64>(), 1_000_000);
+        [1, 2, 3, 9, 21, 22].map(|b| o.iter().filter(|x| x.1 == spk(b)).map(|x| x.0).sum())
+    }
+
+    #[test]
+    fn a_panel_pays_an_unsigned_case_by_the_ordinary_rules() {
+        use wire::Class::*;
+        let v = verdict(&[Intervention, Documentation, Present], true);
+        // 70/30 of bounty and reward; the deposit to the hosts, whoever won
+        assert_eq!(pays(&v, &[], &[21, 22]), [630_000, 270_000, 0, 0, 50_000, 50_000]);
+        // not achieved: the reward goes home, with no good-faith share
+        assert_eq!(pays(&verdict(&[Intervention, Documentation, Present], false), &[], &[21, 22]), [210_000, 90_000, 0, 600_000, 50_000, 50_000]);
+        // nobody arrived: both go home
+        assert_eq!(pays(&verdict(&[None, None, None], false), &[], &[21, 22]), [0, 0, 0, 900_000, 50_000, 50_000]);
+        // the fee of an upheld claim comes out of the deposit first (the example of §3.6)
+        assert_eq!(pays(&v, &[(20_000, 1)], &[21, 22]), [650_000, 270_000, 0, 0, 40_000, 40_000]);
+        assert_eq!(pays(&v, &[(20_000, 1)], &[]), [650_000, 270_000, 0, 80_000, 0, 0]);
+        // fees beyond the deposit stay with whoever paid them, in order
+        assert_eq!(pays(&v, &[(70_000, 1), (70_000, 2)], &[21]), [700_000, 300_000, 0, 0, 0, 0]);
+        // too little left for two hosts pays one; odd sats go to the first
+        assert_eq!(pays(&v, &[(99_500, 1)], &[21, 22]), [729_500, 270_000, 0, 0, 500, 0]);
+        assert_eq!(pays(&v, &[(19_999, 1)], &[21, 22]), [649_999, 270_000, 0, 0, 40_001, 40_000]);
+    }
+
+    #[test]
+    fn no_responder_gains_the_deposit() {
+        use wire::Class::*;
+        // not even when the panel calls the alert a misuse
+        let mut v = verdict(&[Intervention, Intervention, Intervention], false);
+        v.misuse = true;
+        let p = pays(&v, &[], &[21, 22]);
+        assert_eq!((p[0] + p[1] + p[2], p[4] + p[5]), (900_000, 100_000));
+        // a fee that is not a seat's, or a case with packages, pays nothing
+        let t = template();
+        let v = verdict(&[Intervention], true);
+        assert!(panel_outs([1_000; 3], &t, &[spk(1)], &spk(9), &v, &[(10, spk(7))], &[]).is_err());
+        assert!(panel_outs([1_000; 3], &t, &[], &spk(9), &v, &[], &[]).is_err());
     }
 
     #[test]
