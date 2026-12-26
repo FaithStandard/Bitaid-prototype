@@ -1,0 +1,848 @@
+//! The unsigned-case exit in live nodes (§3.6 "Signing late", B.1 two doors). A caller whose phone was
+//! jammed, broken or taken has about a week to sign; whoever answers the alert goes on the anchored
+//! record. If nobody signs for the caller by the deadline, its funding output A is paid out without it.
+//!
+//! Everything here is read from the anchored log and the chain: which accepts came in time, where the
+//! deadline lies, whether the caller's side signed before it. Pool members and the archivists of A's
+//! committee run the same code, so there is nothing to vote on, and a node lacking a part of the record
+//! waits. Off unless the caller asks for it at registration (`Template::stall`), on a two-door pool.
+//!
+//! Not here yet: the panel that rules on an unsigned case. A case whose seat opens one stays pending; so
+//! far only a case with nobody to pay, or that nobody claims, pays out. Also a first A only (no
+//! re-lock), no service packages or seat classes, and every archivist weighing the same in the draw.
+
+use crate::case::{self, Alerted};
+use crate::chain::Rpc;
+use crate::wire::{self, Envelope, Msg};
+use bitaid_core::hashes::sha256;
+use bitaid_core::outputs::funding_leaf;
+use bitaid_core::stall::{self, ArchivistStatus, DrawRequest, Terminal, TerminalLog};
+use bitaid_core::tree::ScriptTree;
+use bitaid_core::txbuild;
+use bitcoin::secp256k1::{schnorr, Message, Secp256k1};
+use bitcoin::{OutPoint, ScriptBuf, Transaction, Witness, XOnlyPublicKey};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
+
+/// Blocks between a host's notices that it is there (§3.6: seen within `stall::ACTIVITY_WINDOW`).
+pub const ALIVE_BLOCKS: u32 = 48;
+/// Blocks after H0 in which intake lists and releases still count.
+pub const INTAKE_BLOCKS: u32 = 12;
+/// And at least this many after the first list, so that a few early lists cannot close the intake on
+/// the rest of the pool.
+pub const INTAKE_MIN_BLOCKS: u32 = 24;
+/// Without a majority's lists this many blocks after the first one, the case has no exit.
+pub const INTAKE_LAPSE_BLOCKS: u32 = 144;
+/// Blocks from H0 for the caller's side to sign, and from there for a seat to open a panel.
+pub const SIGN_BLOCKS: u32 = 1_008;
+/// What one intake list may name.
+pub const MAX_ACCEPTS: usize = 64;
+
+/// `SIGN_BLOCKS`, or a test's shorter wait (every node of the test has to agree on it). Shorter only
+/// where this process has seen that its chain is regtest.
+pub fn sign_blocks() -> u32 {
+    crate::config::var("BITAID_TEST_SIGN_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|b| (30..=SIGN_BLOCKS).contains(b) && crate::chain::on_regtest())
+        .unwrap_or(SIGN_BLOCKS)
+}
+
+/// What a registration adds when its A has the stall exit: where the draw is anchored, and its result.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StallReg {
+    /// the confirmed coin A's transaction spends: one draw per coin, so no caller draws twice
+    pub identity: String,
+    pub output_index: u32,
+    pub committee: Vec<String>,
+}
+
+/// How old a standing must be for the draw: about 90 days. Shorter only on regtest, for tests.
+pub fn senior_lag(rpc: &Rpc) -> u32 {
+    crate::config::var("BITAID_TEST_SENIOR_LAG")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|_| rpc.is_regtest())
+        .unwrap_or(stall::SENIOR_LAG)
+}
+
+/// Every bonded archive's standing at block `h`, from the anchored log.
+pub fn statuses(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, h: u32) -> Vec<ArchivistStatus> {
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    for e in hist.iter().filter(|e| e.height <= h) {
+        if matches!(e.msg, Msg::HostOffer { .. } | Msg::HostAlive { .. }) {
+            let x = seen.entry(e.sender.as_str()).or_default();
+            *x = (*x).max(e.height);
+        }
+    }
+    crate::hosts::registered(hist, rpc, oracle, h, h)
+        .into_iter()
+        .map(|key| ArchivistStatus {
+            last_available: seen.get(key.as_str()).copied(),
+            key,
+            registered: true,
+            bonded: true,
+            exited: false,
+            suspended: false,
+            labor: 1,
+        })
+        .collect()
+}
+
+/// The coin a draw is asked for: one only the caller's own case key can spend, so nobody else can ask in
+/// its name.
+pub fn identity_spk(caller: &str) -> Option<ScriptBuf> {
+    Some(ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(caller)?, None))
+}
+
+/// The eligible archivists at the finished snapshot `snap`, as every node reads them from the log.
+pub fn eligible_at(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, pool: &[String], snap: u32) -> Option<Vec<stall::Eligible>> {
+    let cohort = snap.checked_sub(senior_lag(rpc))?;
+    let pool: HashSet<String> = pool.iter().cloned().collect();
+    Some(stall::senior_eligible(&statuses(hist, rpc, oracle, cohort), cohort, &statuses(hist, rpc, oracle, snap), snap, &pool))
+}
+
+/// The committee drawn for the coin `identity` of `caller`, once its request is anchored and its seed
+/// block buried. An error is a reason to wait or to refuse, never to sign: a root other than this node's
+/// own may be a false request or history missing here.
+pub fn committee_for(
+    hist: &[Envelope],
+    rpc: &Rpc,
+    oracle: &XOnlyPublicKey,
+    pool: &[String],
+    caller: &str,
+    identity: &OutPoint,
+    output_index: u32,
+) -> Result<(DrawRequest, Vec<String>), String> {
+    let id = identity.to_string();
+    let coin = rpc.output(identity).ok_or("the draw's coin is not on chain")?;
+    if Some(coin.1) != identity_spk(caller) {
+        return Err("the draw's coin is not locked to the caller's key".into());
+    }
+    let mut asked: Vec<(u32, u32, &str, u32, &str)> = hist
+        .iter()
+        .filter(|e| e.sender == caller)
+        .filter_map(|e| match &e.msg {
+            Msg::StallDraw { funding_identity, output_index, pool, snapshot_height, root, .. } if *funding_identity == id => {
+                Some((e.height, *output_index, pool.as_str(), *snapshot_height, root.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    asked.sort();
+    asked.dedup();
+    let first = *asked.first().ok_or("no draw request is anchored for this coin")?;
+    // two different requests in the first block would let a caller pick
+    if asked.iter().filter(|x| x.0 == first.0).count() > 1 {
+        return Err("two draw requests for this coin in one block".into());
+    }
+    let (h, index, key, snapshot_height, root) = first;
+    if index != output_index || key != oracle.to_string() {
+        return Err("the first draw request for this coin is another one".into());
+    }
+    if rpc.tx_height(&identity.txid.to_string()).is_none_or(|x| x > h) {
+        return Err("the coin was not confirmed when its draw was requested".into());
+    }
+    if snapshot_height + crate::draw_depth() > h || snapshot_height + stall::ACTIVITY_WINDOW < h {
+        return Err("the draw's snapshot is not a recent finished one".into());
+    }
+    let seed_height = h + 1;
+    if rpc.height() < seed_height + crate::draw_depth() {
+        return Err("the draw's seed block is not buried yet".into());
+    }
+    let eligible = eligible_at(hist, rpc, oracle, pool, snapshot_height).ok_or("the chain is too young for the draw")?;
+    let eligibility_root = stall::eligibility_root(&eligible);
+    if hex::encode(eligibility_root) != root {
+        return Err("the eligible archivists differ from the request's: history is missing here, or it is false".into());
+    }
+    let req = DrawRequest {
+        chain: rpc.chain(),
+        funding_identity: *identity,
+        version: 0,
+        output_index,
+        caller: caller.to_string(),
+        pool: pool.to_vec(),
+        snapshot_height,
+        cohort_height: snapshot_height - senior_lag(rpc),
+        eligibility_root,
+        seed_height,
+    };
+    let seed: [u8; 32] = rpc
+        .block_hash(seed_height)
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| b.try_into().ok())
+        .ok_or("the draw's seed block cannot be read")?;
+    let c = stall::draw_committee(&req, &seed, &eligible)?;
+    Ok((req, c))
+}
+
+/// A's tree with both doors, from the registration's keys.
+pub fn a_tree(
+    wallet: &str,
+    scoped: &str,
+    oracle: &str,
+    preferred: &str,
+    fallback_height: u32,
+    committee: &[String],
+) -> Option<ScriptTree> {
+    let keys = stall::committee_keys(committee, &HashSet::new()).ok()?;
+    let (o, p) = (wire::xonly(oracle)?, wire::xonly(preferred)?);
+    if o == p {
+        return None;
+    }
+    Some(stall::funding_a(
+        &Secp256k1::verification_only(),
+        &wire::xonly(wallet)?,
+        &bitaid_core::scripts::KeyPolicy::single(wire::xonly(scoped)?),
+        &o,
+        &p,
+        fallback_height,
+        &keys,
+    ))
+}
+
+/// Whether A was made as it must be: its committee is the draw anchored for the coin it spends, and it
+/// is where the request said. A caller that chose its committee gets an ordinary case and no exit.
+pub fn check_a(hist: &[Envelope], rpc: &Rpc, a: &Alerted, pool: &[String]) -> Result<(), String> {
+    let s = a.stall.as_ref().ok_or("no stall exit was registered")?;
+    let oracle = wire::xonly(&a.oracle_key).ok_or("oracle key")?;
+    let identity: OutPoint = s.identity.parse().map_err(|_| "funding coin")?;
+    let (req, c) = committee_for(hist, rpc, &oracle, pool, &a.caller, &identity, s.output_index)?;
+    if c != s.committee {
+        return Err("its committee is not the one the chain drew".into());
+    }
+    let (raw, _, _) = rpc.raw_tx_and_block(&a.funding.txid.to_string()).ok_or("A is not confirmed")?;
+    let tx: Transaction = bitcoin::consensus::deserialize(&raw).map_err(|e| e.to_string())?;
+    if tx.input.len() != 1 {
+        return Err("A's transaction must spend the draw's coin alone".into());
+    }
+    let at = stall::bind_output(&req, &tx, &a.funding_tree().script_pubkey(), a.funding_value)?;
+    (at == a.funding).then_some(()).ok_or_else(|| "A is another output of its transaction".into())
+}
+
+/// How a followed case stands here. Nothing in it is final: every look reads the log and the chain again,
+/// and what cannot be undone is kept in the terminal log alone.
+#[derive(Default)]
+struct CaseRecord {
+    looked: Option<Instant>,
+    ruling: Option<Ruling>,
+    signed: bool,
+    /// a part of the log is missing here
+    gap: bool,
+    why: String,
+    /// bundles already checked, by hash: checking one verifies hundreds of signatures
+    bundles: HashMap<[u8; 32], Option<Bundle>>,
+}
+
+/// Everything the caller's side has to sign (§3.6), checked: the roster and its incident transaction.
+#[derive(Clone, Debug)]
+pub struct Bundle {
+    pub roster: case::Rostered,
+    pub txid: bitcoin::Txid,
+}
+
+/// A seat the closed intake gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seat {
+    pub who: String,
+    /// the hash of its accept
+    pub accept: String,
+    pub spk: String,
+    pub musig: String,
+}
+
+/// Whether this node can account for everything anchored in blocks `from..=to`.
+pub type Known<'a> = &'a dyn Fn(u32, u32) -> bool;
+
+/// How a case without the caller's side stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum Row {
+    /// every accept was released or lacked a majority
+    NobodyToPay,
+    /// no seat opened a panel in time
+    NoClaim,
+}
+
+/// Everything an unsigned case's payout rests on. Its digest is what a node commits to before it signs:
+/// two records that happen to pay the same are still two records.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Record {
+    pub case: String,
+    pub funding: String,
+    pub h0: u32,
+    pub deadline: u32,
+    /// the pool members whose lists counted, each with its list's digest
+    pub lists: Vec<(String, String)>,
+    /// derived seats in order: responder, its accept's hash, its payout script
+    pub seats: Vec<(String, String, String)>,
+    pub released: Vec<String>,
+    /// what the ranking read of each candidate: responder, labor, clean record, stated ETA, bond
+    pub ranking: Vec<(String, u32, bool, u32, u64)>,
+    pub row: Row,
+    pub hosts: Vec<String>,
+    pub outs: Vec<(u64, String)>,
+}
+
+impl Record {
+    pub fn digest(&self) -> String {
+        hex::encode(sha256(&serde_json::to_vec(self).expect("a record serializes")))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Ruling {
+    pub record: Record,
+    pub tx: Transaction,
+}
+
+/// The intake as the log closed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Intake {
+    /// the block of the first list
+    pub first: u32,
+    /// the block by which a majority of the pool had anchored its lists
+    pub h0: u32,
+    /// the last block whose lists and releases count
+    pub close: u32,
+    pub lists: Vec<(String, String)>,
+    /// (responder, hash of its accept) with a majority of the whole pool behind it
+    pub came: Vec<(String, String)>,
+    pub released: BTreeSet<String>,
+}
+
+/// Reads the intake from the anchored lists. None before a majority of the pool anchored one, and for
+/// good if none did in time. The same whatever order the messages came in, and nothing anchored after
+/// its close changes it. A member's first anchored list is its list: a second one neither moves H0 nor
+/// takes the first back.
+pub fn intake(hist: &[Envelope], case: &str, pool: &[String]) -> Option<Intake> {
+    let majority = pool.len() / 2 + 1;
+    let mut all: BTreeMap<&str, BTreeMap<u32, BTreeSet<Vec<(String, String)>>>> = BTreeMap::new();
+    for e in hist.iter().filter(|e| pool.contains(&e.sender)) {
+        if let Msg::IntakeList { case_id, accepts, .. } = &e.msg {
+            if case_id == case {
+                let mut l = accepts.clone();
+                l.sort();
+                all.entry(&e.sender).or_default().entry(e.height).or_default().insert(l);
+            }
+        }
+    }
+    // (two lists in its first block, or one responder named twice: that member has said nothing)
+    let lists: BTreeMap<&str, (u32, Vec<(String, String)>)> = all
+        .into_iter()
+        .filter_map(|(w, v)| {
+            let (h, ls) = v.into_iter().next()?;
+            let l = (ls.len() == 1).then(|| ls.into_iter().next()).flatten()?;
+            let once = l.iter().map(|x| &x.0).collect::<HashSet<_>>().len() == l.len();
+            (once && l.len() <= MAX_ACCEPTS).then_some((w, (h, l)))
+        })
+        .collect();
+    let mut hs: Vec<u32> = lists.values().map(|x| x.0).collect();
+    hs.sort();
+    let (first, h0) = (*hs.first()?, *hs.get(majority - 1)?);
+    if h0 > first + INTAKE_LAPSE_BLOCKS {
+        return None;
+    }
+    let close = (h0 + INTAKE_BLOCKS).max(first + INTAKE_MIN_BLOCKS);
+    let mut votes: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut counted = vec![];
+    for (w, (_, l)) in lists.iter().filter(|x| x.1 .0 <= close) {
+        counted.push((w.to_string(), hex::encode(sha256(&serde_json::to_vec(l).expect("a list serializes")))));
+        for x in l {
+            *votes.entry(x.clone()).or_default() += 1;
+        }
+    }
+    let came: Vec<(String, String)> = votes.into_iter().filter(|x| x.1 >= majority).map(|x| x.0).collect();
+    let released = hist
+        .iter()
+        .filter(|e| e.height <= close && matches!(&e.msg, Msg::IntakeRelease { case_id } if case_id == case))
+        .map(|e| e.sender.clone())
+        .filter(|w| came.iter().any(|c| c.0 == *w))
+        .collect();
+    Some(Intake { first, h0, close, lists: counted, came, released })
+}
+
+/// The signed accept of this hash, from any list that carries it: what a node needs of the intake is in
+/// the log, so a restart loses nothing.
+fn listed_accept(hist: &[Envelope], a: &Alerted, who: &str, hash: &str) -> Option<case::AcceptInfo> {
+    hist.iter()
+        .filter_map(|e| match &e.msg {
+            Msg::IntakeList { case_id, accepts, raw } if *case_id == a.case_hex && raw.len() == accepts.len() => {
+                raw.get(accepts.iter().position(|x| x.0 == who && x.1 == hash)?)
+            }
+            _ => None,
+        })
+        .filter_map(|b| wire::unb64(b))
+        .find(|b| case::signed_accept_hash(b) == hash)
+        .and_then(|b| case::open_signed_accept(a, who, &b))
+}
+
+type Ranking = Vec<(String, u32, bool, u32, u64)>;
+
+/// The seats the closed intake gives, in order, by the ordinary ranking read at H0. An error is a reason
+/// to wait.
+fn derive(a: &Alerted, hist: &[Envelope], rpc: &Rpc, i: &Intake) -> Result<(Vec<Seat>, Ranking), String> {
+    let past: Vec<Envelope> = hist.iter().filter(|e| e.height <= i.h0).cloned().collect();
+    let standings = crate::seat_rank::replay_responder_standings(&past);
+    let mut bonds: HashMap<String, String> = HashMap::new();
+    let mut of: HashMap<String, Seat> = HashMap::new();
+    let mut cands = vec![];
+    let mut ranking: Ranking = vec![];
+    for (w, hash) in i.came.iter().filter(|x| !i.released.contains(&x.0)) {
+        let info = listed_accept(hist, a, w, hash).ok_or("no list here carries an accept the pool counted")?;
+        let bond: OutPoint = info.bond.parse().map_err(|_| "a bond")?;
+        let bond_sats = rpc.output(&bond).ok_or("a bond's transaction is not read yet")?.0;
+        let (labor_score, clean_no_show) = standings.get(w).map_or((0, true), |(l, st)| (*l, st.is_clean_at(i.h0)));
+        ranking.push((w.clone(), labor_score, clean_no_show, info.claimed_eta_secs, bond_sats));
+        bonds.insert(w.clone(), info.bond.clone());
+        of.insert(w.clone(), Seat { who: w.clone(), accept: hash.clone(), spk: info.payout_spk.clone(), musig: info.musig_key.clone() });
+        cands.push(crate::seat_rank::SeatCandidate {
+            pubkey: w.clone(),
+            labor_score,
+            clean_no_show,
+            claimed_eta_secs: info.claimed_eta_secs,
+            bond_sats,
+            accept_hash: hash.clone(),
+        });
+    }
+    let cands = case::dedup_bond_candidates(cands, &bonds, &HashSet::new());
+    let seats = case::select_ordinary_seats(&cands, a.template.max_signers as usize, &[], &HashSet::new())
+        .into_iter()
+        .map(|w| of.get(&w).cloned().ok_or_else(|| "a seat".to_string()))
+        .collect::<Result<_, _>>()?;
+    Ok((seats, ranking))
+}
+
+/// The one roster a case with the exit may ever have, once its intake is closed and buried and this node
+/// knows all that was anchored in it. The caller signs for it, the pool co-signs for it, and the deadline
+/// is read against it: all three through this.
+pub fn canonical(a: &Alerted, hist: &[Envelope], rpc: &Rpc, pool: &[String], known: Known) -> Result<(Intake, Vec<Seat>), String> {
+    let i = intake(hist, &a.case_hex, pool).ok_or("the pool's lists have not closed the intake")?;
+    if i.close + crate::draw_depth() > rpc.height() {
+        return Err(format!("the intake closes at block {}", i.close));
+    }
+    if !known(since(a, rpc)?, i.close) {
+        return Err("a part of the log is missing here".into());
+    }
+    let seats = derive(a, hist, rpc, &i)?.0;
+    Ok((i, seats))
+}
+
+/// Whether a roster seats exactly `seats`, in order, each with the key and destination it signed for.
+fn seats_match(r: &case::Rostered, seats: &[Seat]) -> bool {
+    r.seats.len() == seats.len()
+        && r.payout_spks.len() == seats.len()
+        && r.musig_keys.len() == seats.len()
+        && r.seats.iter().zip(&r.payout_spks).zip(&r.musig_keys).zip(seats).all(|(((w, spk), k), s)| {
+            *w == s.who && spk.to_hex_string() == s.spk && crate::node::point_hex(k) == s.musig
+        })
+}
+
+/// The caller's own signed roster out of a message that carries it, nothing dropped from it.
+fn roster_of(a: &Alerted, roster: &str) -> Option<case::Rostered> {
+    let e = wire::verify(&wire::unb64(roster)?).ok()?;
+    let Msg::Roster { case_id, seats, musig_keys, payout_spks, .. } = &e.msg else { return None };
+    let (k, m, p) = (seats.len(), musig_keys.len(), payout_spks.len());
+    if e.sender != a.caller || *case_id != a.case_hex || k == 0 || m != k || p != k {
+        return None;
+    }
+    let r = case::Rostered::from_msg(&e.msg)?;
+    let once = r.seats.iter().collect::<HashSet<_>>().len() == k;
+    (once && r.musig_keys.len() == k && r.payout_spks.len() == k && r.caller_musig.is_some()).then_some(r)
+}
+
+/// The exit stays on regtest until it is whole: a claimed or a half-signed case has no way out yet.
+pub fn allowed(regtest: bool) -> Result<(), String> {
+    regtest.then_some(()).ok_or_else(|| "the unsigned-case exit runs on regtest only for now".into())
+}
+
+/// Seats that kept the caller's side from finishing: it opened the one roster by `by`, and these had not
+/// anchored their part `span` blocks after that. Empty if the caller never opened it in time, or if every
+/// seat did its part and only the caller's is missing.
+fn silent_seats(a: &Alerted, hist: &[Envelope], seats: &[Seat], by: u32, span: u32) -> Vec<String> {
+    let first = hist
+        .iter()
+        .filter(|e| e.height <= by && e.sender == a.caller)
+        .filter_map(|e| match &e.msg {
+            Msg::CallerOpened { case_id, roster } if *case_id == a.case_hex => Some((e.height, roster_of(a, roster).filter(|r| seats_match(r, seats))?)),
+            _ => None,
+        })
+        .min_by_key(|x| (x.0, x.1.incident_txid));
+    let Some((at, r)) = first else { return vec![] };
+    if r.incident_txid != case::incident_tx(a, &r).compute_txid() {
+        return vec![];
+    }
+    let want = case::build_set(a, &r).messages().len();
+    let id = r.incident_txid.to_string();
+    let did = |w: &str| {
+        hist.iter().any(|e| {
+            e.sender == w
+                && e.height <= at + span
+                && matches!(&e.msg, Msg::SeatPart { case_id, incident, nonces } if *case_id == a.case_hex && *incident == id && nonces.len() == want
+                    && nonces.iter().all(|h| hex::decode(h).ok().is_some_and(|b| musig2::PubNonce::from_bytes(&b).is_ok())))
+        })
+    };
+    seats.iter().filter(|s| !did(&s.who)).map(|s| s.who.clone()).collect()
+}
+
+/// The block that confirmed A: every node reads the case's log from there.
+fn since(a: &Alerted, rpc: &Rpc) -> Result<u32, String> {
+    let n = rpc.confirmations(&a.funding.txid);
+    (n > 0).then(|| rpc.height().saturating_sub(n - 1)).ok_or_else(|| "the escrow is not confirmed".into())
+}
+
+/// The caller's side has signed: its roster, its valid partial signature for every payout and refund of
+/// that roster's set, over nonces every signer signed for, and its scoped key's signature over the
+/// incident transaction. Anything less has not signed: it would lock the pots and pay nobody.
+pub fn bundle(a: &Alerted, env: &Envelope) -> Option<Bundle> {
+    let Msg::CallerSigned { case_id, roster, nonces, partials, sig } = &env.msg else { return None };
+    if *case_id != a.case_hex || env.sender != a.caller {
+        return None;
+    }
+    let r = roster_of(a, roster)?;
+    let tx = case::incident_tx(a, &r);
+    let t = a.funding_tree();
+    let d = txbuild::scriptspend_digest(&tx, 0, &[txbuild::txout(a.funding_value, t.script_pubkey())], &t.scripts[funding_leaf::ACCEPT]);
+    let g = schnorr::Signature::from_slice(&hex::decode(sig).ok()?).ok()?;
+    Secp256k1::verification_only().verify_schnorr(&g, &Message::from_digest(d), &wire::xonly(&a.scoped_key)?).ok()?;
+    let txid = tx.compute_txid();
+    if r.incident_txid != txid {
+        return None;
+    }
+    case::verify_partials(a, &r, 0, nonces, partials).ok()?;
+    Some(Bundle { roster: r, txid })
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    cases: HashMap<String, CaseRecord>,
+}
+
+impl Tracker {
+    /// Follows a case whose A has the exit.
+    pub fn open(&mut self, a: &Alerted) {
+        if a.stall.is_some() {
+            self.cases.entry(a.case_hex.clone()).or_default();
+        }
+    }
+
+    pub fn follows(&self, case: &str) -> bool {
+        self.cases.contains_key(case)
+    }
+
+    pub fn ruling(&self, case: &str) -> Option<&Ruling> {
+        self.cases.get(case)?.ruling.as_ref()
+    }
+
+    pub fn ruled(&self) -> Vec<String> {
+        self.cases.iter().filter(|x| x.1.ruling.is_some()).map(|x| x.0.clone()).collect()
+    }
+
+    pub fn open_cases(&self) -> Vec<String> {
+        self.cases.iter().filter(|x| x.1.ruling.is_none() && !x.1.signed).map(|x| x.0.clone()).collect()
+    }
+
+    /// The case waits for messages that the chain says exist: the archive may have them.
+    pub fn wants_log(&self, case: &str) -> bool {
+        self.cases.get(case).is_some_and(|c| c.gap)
+    }
+
+    /// Whether a pool member may co-sign the incident `txid`. It is the same question the deadline asks,
+    /// answered by the same code: the first complete bundle for the one roster, anchored in time and
+    /// buried. So no member commits to an incident that another could later call unsigned.
+    pub fn may_sign(&mut self, a: &Alerted, hist: &[Envelope], rpc: &Rpc, pool: &[String], known: Known, txid: &bitcoin::Txid) -> Result<(), String> {
+        let blocks = a.template.stall.as_ref().ok_or("no exit")?.sign_blocks;
+        let c = self.cases.get_mut(&a.case_hex).ok_or("this case is not followed here")?;
+        let (i, seats) = canonical(a, hist, rpc, pool, known)?;
+        let buried = rpc.height().saturating_sub(crate::draw_depth());
+        let (h, first) = c.first_bundle(a, hist, &seats, buried.min(i.h0 + blocks)).ok_or("the caller's side has no complete signature anchored and buried")?;
+        if !known(since(a, rpc)?, h) {
+            return Err("a part of the log is missing here".into());
+        }
+        (first == *txid).then_some(()).ok_or_else(|| "the caller's side signed another incident first".into())
+    }
+
+    /// One look at a case, at most every few seconds. Returns a line for the log when what it comes to, or
+    /// waits for, changes.
+    pub fn look(&mut self, a: &Alerted, hist: &[Envelope], rpc: &Rpc, pool: &[String], known: Known) -> Option<String> {
+        let c = self.cases.get_mut(&a.case_hex)?;
+        let every = if c.ruling.is_some() || c.signed { 30 } else { 5 };
+        if c.looked.is_some_and(|t| t.elapsed().as_secs() < every) {
+            return None;
+        }
+        c.looked = Some(Instant::now());
+        c.gap = false;
+        let found = c.decide(a, hist, rpc, pool, known);
+        c.signed = matches!(found, Ok(None));
+        let why = match &found {
+            Ok(Some(r)) => format!("nobody signed for the caller by block {}: {:?}", r.record.deadline, r.record.row),
+            Ok(None) => "the caller's side signed in time".into(),
+            Err(w) => w.clone(),
+        };
+        c.ruling = found.ok().flatten();
+        (!why.is_empty() && why != c.why).then(|| {
+            c.why = why.clone();
+            why
+        })
+    }
+}
+
+impl CaseRecord {
+    /// The first complete bundle for exactly `seats` anchored by block `by`: its block and incident. Two in
+    /// one block: the lower txid.
+    fn first_bundle(&mut self, a: &Alerted, hist: &[Envelope], seats: &[Seat], by: u32) -> Option<(u32, bitcoin::Txid)> {
+        if seats.is_empty() {
+            return None;
+        }
+        hist.iter()
+            .filter(|e| e.height <= by && e.sender == a.caller && matches!(&e.msg, Msg::CallerSigned { case_id, .. } if *case_id == a.case_hex))
+            .filter_map(|e| {
+                let k = sha256(&serde_json::to_vec(&e.msg).ok()?);
+                if self.bundles.len() >= 64 {
+                    self.bundles.clear();
+                }
+                let b = self.bundles.entry(k).or_insert_with(|| bundle(a, e)).as_ref()?;
+                seats_match(&b.roster, seats).then_some((e.height, b.txid))
+            })
+            .min()
+    }
+
+    /// What the log makes of the case: Ok(None) if the caller's side signed in time, an error while there
+    /// is something to wait for.
+    fn decide(&mut self, a: &Alerted, hist: &[Envelope], rpc: &Rpc, pool: &[String], known: Known) -> Result<Option<Ruling>, String> {
+        let blocks = a.template.stall.as_ref().ok_or("no exit")?.sign_blocks;
+        let buried = rpc.height().saturating_sub(crate::draw_depth());
+        // nobody came, or it is too early: nothing to say
+        let Some(i) = intake(hist, &a.case_hex, pool) else { return Err(String::new()) };
+        let deadline = i.h0 + blocks;
+        if buried <= deadline {
+            return Err(String::new());
+        }
+        check_a(hist, rpc, a, pool).map_err(|e| format!("no exit yet: {e}"))?;
+        let gap = |c: &mut Self| {
+            c.gap = true;
+            Err("a part of the log is missing here".to_string())
+        };
+        let from = since(a, rpc)?;
+        if !known(from, deadline) {
+            return gap(self);
+        }
+        let (seats, ranking) = derive(a, hist, rpc, &i)?;
+        if self.first_bundle(a, hist, &seats, deadline).is_some() {
+            return Ok(None);
+        }
+        let wallet = crate::arb::caller_restitution_spk(a).ok_or("the caller's destination")?;
+        let [deposit, reward, bounty] = a.template.pots;
+        let mut outs: Vec<(u64, ScriptBuf)> = vec![];
+        let mut hosts: Vec<String> = vec![];
+        let row = if seats.is_empty() {
+            outs.push((a.funding_value, wallet));
+            Row::NobodyToPay
+        } else {
+            // a seat that withheld its part: the deposit is not the caller's to lose (§3.6). An opening
+            // alone excuses nobody: if every seat did its part, the caller's side is what is missing
+            let silent = silent_seats(a, hist, &seats, deadline - blocks / 7, blocks / 7);
+            if !silent.is_empty() {
+                return Err(format!("{} seat(s) did not do their part in the roster the caller opened; replacing them by the record is not built yet, so it stays pending", silent.len()));
+            }
+            let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
+            let whos: Vec<&str> = seats.iter().map(|s| s.who.as_str()).collect();
+            if !known(from, buried.min(deadline + blocks)) {
+                return gap(self);
+            }
+            if crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, &whos, deadline, deadline + blocks) {
+                return Err("a panel was opened on it; paying by a panel's ruling is not built yet, so it stays pending".into());
+            }
+            if buried <= deadline + blocks {
+                return Err(format!("nobody signed for the caller by block {deadline}; a seat may open a panel until block {}", deadline + blocks));
+            }
+            // the deposit is lost to hosts the block after the deadline draws, none of them a party, a
+            // member of the pool or one of those who sign this
+            let hash = rpc.block_hash(deadline + 1).ok_or("a block hash")?;
+            let mut out: HashSet<String> = whos.iter().map(|p| p.to_string()).collect();
+            out.insert(a.caller.clone());
+            out.extend(pool.iter().cloned());
+            out.extend(a.stall.iter().flat_map(|s| s.committee.iter().cloned()));
+            hosts = crate::hosts::draw(&crate::hosts::registered(hist, rpc, &oracle, i.h0, deadline), &out, &a.case_hex, &hash);
+            hosts.truncate((deposit / bitaid_core::payouts::DUST) as usize);
+            let back = if hosts.is_empty() { a.funding_value } else { reward + bounty };
+            if !hosts.is_empty() {
+                let n = hosts.len() as u64;
+                for (k, w) in hosts.iter().enumerate() {
+                    let x = deposit / n + if k == 0 { deposit % n } else { 0 };
+                    outs.push((x, ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w).ok_or("a host's key")?, None)));
+                }
+            }
+            if back > 0 {
+                outs.push((back, wallet));
+            }
+            Row::NoClaim
+        };
+        if outs.iter().map(|o| o.0).sum::<u64>() != a.funding_value {
+            return Err("the payout does not add up to the escrow".into());
+        }
+        let record = Record {
+            case: a.case_hex.clone(),
+            funding: a.funding.to_string(),
+            h0: i.h0,
+            deadline,
+            lists: i.lists,
+            seats: seats.into_iter().map(|s| (s.who, s.accept, s.spk)).collect(),
+            released: i.released.into_iter().collect(),
+            ranking,
+            row,
+            hosts,
+            outs: outs.iter().map(|(x, s)| (*x, s.to_hex_string())).collect(),
+        };
+        Ok(Some(Ruling { record, tx: txbuild::payout(a.funding, &outs) }))
+    }
+}
+
+/// What a door's signatures sign.
+pub fn door_digest(a: &Alerted, tx: &Transaction, preferred: bool) -> [u8; 32] {
+    let t = a.funding_tree();
+    let leaf = if preferred { stall::PREFERRED_LEAF } else { stall::STALL_LEAF };
+    txbuild::scriptspend_digest(tx, 0, &[txbuild::txout(a.funding_value, t.script_pubkey())], &t.scripts[leaf])
+}
+
+/// The signed spend: through the pool's preferred key alone, or its ordinary key with exactly three of
+/// the committee's five.
+pub fn witness(a: &Alerted, tx: &mut Transaction, pool_sig: &[u8; 64], committee: Option<&HashMap<XOnlyPublicKey, Vec<u8>>>) -> Option<()> {
+    let t = a.funding_tree();
+    let mut w = vec![pool_sig.to_vec()];
+    let leaf = match committee {
+        None => stall::PREFERRED_LEAF,
+        Some(sigs) => {
+            let keys = stall::committee_keys(&a.stall.as_ref()?.committee, &HashSet::new()).ok()?;
+            let use_: HashSet<&XOnlyPublicKey> = keys.iter().filter(|k| sigs.contains_key(k)).take(stall::THRESHOLD).collect();
+            if use_.len() < stall::THRESHOLD {
+                return None;
+            }
+            // the first key's signature is on top of the stack
+            w.extend(keys.iter().rev().map(|k| if use_.contains(k) { sigs[k].clone() } else { vec![] }));
+            stall::STALL_LEAF
+        }
+    };
+    w.push(t.scripts.get(leaf)?.to_bytes());
+    w.push(t.control(leaf).serialize());
+    tx.input[0].witness = Witness::from_slice(&w);
+    Some(())
+}
+
+/// What this node commits to before it signs an unsigned case's payout: the whole record, not only what
+/// it pays.
+pub fn terminal_of(r: &Ruling) -> Terminal {
+    Terminal::Stall {
+        plan: r.record.digest(),
+        unsigned_txid: r.tx.compute_txid().to_string(),
+        insurer_children: Default::default(),
+    }
+}
+
+/// Records, before any signature leaves, the one transaction this node will ever sign for A. Another
+/// one, of either kind, is refused, after a restart too.
+pub fn authorize(log: &TerminalLog, a: &Alerted, t: Terminal) -> Result<(), String> {
+    log.authorize(&a.funding, 0, t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(who: &str, h: u32, msg: Msg) -> Envelope {
+        Envelope { v: 1, height: h, sender: who.into(), msg }
+    }
+    fn list(who: &str, h: u32, l: &[(&str, &str)]) -> Envelope {
+        env(who, h, Msg::IntakeList { case_id: "c".into(), accepts: l.iter().map(|x| (x.0.into(), x.1.into())).collect(), raw: vec![] })
+    }
+    fn pool() -> Vec<String> {
+        ["p1", "p2", "p3", "p4", "p5"].iter().map(|x| x.to_string()).collect()
+    }
+    fn came(i: &Intake) -> Vec<(&str, &str)> {
+        i.came.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect()
+    }
+
+    #[test]
+    fn the_intake_closes_by_the_chain_in_any_order() {
+        let mut v = vec![
+            list("p1", 100, &[("a", "1"), ("b", "2")]),
+            list("p2", 101, &[("a", "1"), ("b", "2")]),
+            // the third of five fixes H0 = 103; 24 blocks after the first list is later than H0 + 12
+            list("p3", 103, &[("a", "1")]),
+            list("p4", 124, &[("b", "2")]),
+            // one block after the intake closed
+            list("p5", 125, &[("d", "4")]),
+            list("stranger", 90, &[("x", "9")]),
+            env("a", 125, Msg::IntakeRelease { case_id: "c".into() }),
+        ];
+        let i = intake(&v, "c", &pool()).unwrap();
+        assert_eq!((i.first, i.h0, i.close, came(&i)), (100, 103, 124, vec![("a", "1"), ("b", "2")]));
+        assert!(i.released.is_empty(), "a release after the close changes nothing");
+        v.reverse();
+        assert_eq!(intake(&v, "c", &pool()).unwrap(), i);
+        v.push(env("a", 124, Msg::IntakeRelease { case_id: "c".into() }));
+        assert!(intake(&v, "c", &pool()).unwrap().released.contains("a"));
+        assert!(intake(&v[..2], "c", &pool()).is_none(), "no majority, no intake");
+    }
+
+    #[test]
+    fn a_minority_cannot_close_the_intake_on_the_rest() {
+        // two members name nobody at once; the honest three, up to 20 blocks later, all count
+        let v = vec![
+            list("p1", 100, &[]),
+            list("p2", 100, &[]),
+            list("p3", 100, &[("a", "1")]),
+            list("p4", 110, &[("a", "1")]),
+            list("p5", 120, &[("a", "1")]),
+        ];
+        let i = intake(&v, "c", &pool()).unwrap();
+        assert_eq!((i.h0, came(&i)), (100, vec![("a", "1")]));
+        // a majority that comes a day late: no exit
+        let late = vec![list("p1", 100, &[]), list("p2", 101, &[]), list("p3", 245, &[])];
+        assert!(intake(&late, "c", &pool()).is_none());
+        let late = vec![list("p1", 100, &[]), list("p2", 101, &[]), list("p3", 244, &[])];
+        assert_eq!(intake(&late, "c", &pool()).unwrap().h0, 244);
+    }
+
+    #[test]
+    fn a_members_first_list_is_its_list() {
+        let v = vec![list("p1", 100, &[("a", "1")]), list("p2", 100, &[("a", "1")]), list("p3", 100, &[("a", "1")])];
+        let i = intake(&v, "c", &pool()).unwrap();
+        // saying something else afterwards neither takes the vote back nor moves anything
+        let mut w = v.clone();
+        w.push(list("p3", 101, &[("a", "7")]));
+        assert_eq!(intake(&w, "c", &pool()).unwrap(), i);
+        // two at once, or one responder under two accepts, is nothing said: no vote and no H0
+        let mut w = v.clone();
+        w.push(list("p3", 100, &[("a", "7")]));
+        assert!(intake(&w, "c", &pool()).is_none());
+        w.push(list("p4", 100, &[("a", "1"), ("a", "7")]));
+        assert!(intake(&w, "c", &pool()).is_none());
+        // two versions of one accept: neither inherits the other's votes
+        let split = vec![list("p1", 1, &[("a", "1")]), list("p2", 1, &[("a", "1")]), list("p3", 1, &[("a", "7")]), list("p4", 1, &[("a", "7")])];
+        assert!(intake(&split, "c", &pool()).unwrap().came.is_empty());
+    }
+
+    #[test]
+    fn a_node_signs_one_transaction_ever() {
+        let dir = std::env::temp_dir().join(format!("bitaid-terminal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.json");
+        let _ = std::fs::remove_file(&path);
+        let op: OutPoint = format!("{}:0", "11".repeat(32)).parse().unwrap();
+        let inc = |t: &str| Terminal::Incident { txid: t.into() };
+        let un = |p: &str| Terminal::Stall { plan: p.into(), unsigned_txid: "u".into(), insurer_children: Default::default() };
+        {
+            let l = TerminalLog::open(&path).unwrap();
+            l.authorize(&op, 0, inc("i1")).unwrap();
+            l.authorize(&op, 0, inc("i1")).unwrap();
+            assert!(l.authorize(&op, 0, inc("i2")).is_err(), "another roster's incident");
+            assert!(l.authorize(&op, 0, un("r1")).is_err());
+        }
+        let l = TerminalLog::open(&path).unwrap();
+        assert!(l.authorize(&op, 0, un("r1")).is_err(), "nor after a restart");
+        let op2: OutPoint = format!("{}:1", "11".repeat(32)).parse().unwrap();
+        l.authorize(&op2, 0, un("r1")).unwrap();
+        assert!(l.authorize(&op2, 0, un("r2")).is_err(), "the same payout from another record");
+        assert!(l.authorize(&op2, 0, inc("i1")).is_err());
+    }
+}

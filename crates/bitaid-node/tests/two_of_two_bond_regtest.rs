@@ -301,6 +301,7 @@ fn setup_2of2_case(
             preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );

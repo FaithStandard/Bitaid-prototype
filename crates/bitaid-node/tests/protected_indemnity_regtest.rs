@@ -263,6 +263,7 @@ fn t01_protected_payout_end_to_end() {
             preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );

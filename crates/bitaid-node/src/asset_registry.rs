@@ -39,7 +39,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 // RFC 5869 HKDF-SHA256 + RFC 9180 HPKE Base Mode (secp256k1 ECDH + HKDF-SHA256 + ChaCha20Poly1305)
 // ---------------------------------------------------------------------------------------------
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_pad = [0u8; 64];
     if key.len() > 64 {
         let kh = Sha256::digest(key);

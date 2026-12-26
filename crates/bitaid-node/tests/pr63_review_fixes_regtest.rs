@@ -259,6 +259,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
             preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );
@@ -719,6 +720,7 @@ fn p02_cooperative_close_pays_exact_shares_all_three_pots_one_tx() {
         attest_key: h32(&kp(99)),
         preferred_key: String::new(),
         fallback_height: rt.rpc.height() + 1000,
+        stall: None,
     };
     let _ = refund_xpub;
     alert_coop.template.refund_xpub = tmpl.refund_xpub.clone();
@@ -853,6 +855,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
         preferred_key: String::new(),
         fallback_height: tip_s + 15_000,
         template: tmpl_s.clone(),
+        stall: None,
         wallet_sig: hex::encode(schnorr_sign(&cw, &case::registration_digest(&h32(&csc), &tmpl_s, &fop_s.to_string()))),
     });
     let rs_alert_env = wire::verify(&wire::sign(&caller, hs, Msg::Alert {
@@ -987,6 +990,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
             preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );

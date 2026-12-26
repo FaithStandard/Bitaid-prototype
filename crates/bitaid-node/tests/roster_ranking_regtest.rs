@@ -248,6 +248,7 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
             preferred_key: String::new(),
             fallback_height: bf,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );

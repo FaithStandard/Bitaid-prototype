@@ -203,6 +203,7 @@ pub mod external_bond;
 pub mod home_policy;
 pub mod relock;
 pub mod settle;
+pub mod stall_live;
 pub mod twofa;
 pub mod twofa_signer;
 pub mod wire;

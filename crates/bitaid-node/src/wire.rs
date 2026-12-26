@@ -129,9 +129,8 @@ pub struct Template {
 /// (0 in dev); whether it is economic against the bounty is checked when A is created.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StallTerms {
-    pub stall_deadline_secs: u32,
-    pub stall_corrections: u8,
-    pub stall_commission_sats: u64,
+    /// blocks from the intake's H0 for the caller's side to sign (`stall_live::SIGN_BLOCKS`)
+    pub sign_blocks: u32,
 }
 
 /// One restricted seat class (§5.2). Bars are amounts only: a class can never name an insurer,
@@ -169,12 +168,13 @@ impl Template {
     /// floors (BITAID_PRODUCTION=1) add the spec's windows and forbid a set review rate.
     pub fn check(&self) -> Result<(), String> {
         if let Some(t) = &self.stall {
-            if t.stall_corrections != bitaid_core::stall::CORRECTIONS {
-                return Err(format!("stall_corrections must be {}", bitaid_core::stall::CORRECTIONS));
+            crate::stall_live::allowed(cfg!(test) || crate::chain::on_regtest())?;
+            let want = crate::stall_live::sign_blocks();
+            if t.sign_blocks != want {
+                return Err(format!("sign_blocks must be {want}"));
             }
-            let want = bitaid_core::stall::deadline_secs(self.joining_window);
-            if t.stall_deadline_secs != want {
-                return Err(format!("stall_deadline_secs must be {want} for a {} s joining window", self.joining_window));
+            if self.service_offer.is_some() || !self.seat_classes.is_empty() {
+                return Err("the stall exit does not handle service packages or seat classes yet".into());
             }
         }
         let dust = bitaid_core::payouts::DUST;
@@ -473,6 +473,9 @@ pub enum Msg {
         preferred_key: Hex32,
         fallback_height: u32,
         template: Template,
+        /// With a stall exit (§3.6): the coin its draw is anchored for and the committee drawn
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stall: Option<crate::stall_live::StallReg>,
         /// wallet key's BIP340 signature over (scoped key, template hash, funding outpoint)
         wallet_sig: String,
     },
@@ -727,23 +730,6 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         missing_witnesses: Vec<String>,
     },
-    /// Pool member vote (§3.6 stall exit) that its own roster-deadline interval has fully elapsed,
-    /// measured by its monotonic timer from its first locally verified valid acceptance (`start_accept`,
-    /// a per-member fact: members need not agree on it). The vote is bound to the alert's A and
-    /// version, the frozen duration, and the reconciled decision record (`case::StallDecision`).
-    /// A strict majority of the designated pool on the same record is the expiry evidence.
-    StallExpiry {
-        case_id: Hex32,
-        /// A's outpoint ("txid:vout") and funding version this vote is for.
-        funding_a: String,
-        version: u32,
-        /// Canonical signed hash of the acceptance that started this member's timer.
-        start_accept: Hex32,
-        /// The template's frozen `stall_deadline_secs`.
-        deadline_secs: u32,
-        /// `StallDecision::digest` of the reconciled decision record.
-        decision: Hex32,
-    },
     /// Every signer, round 1: nonces for every message of the set (encrypted with the case key).
     SigNonces {
         case_id: Hex32,
@@ -994,6 +980,57 @@ pub enum Msg {
         scoped: Hex32,
         cold: Hex32,
         fallback: u32,
+        sig: String,
+    },
+    /// A bonded archive's notice, every `stall_live::ALIVE_BLOCKS`, that it is there (registry case).
+    HostAlive {
+        case_id: Hex32,
+    },
+    /// A caller's request, before it funds A, for the committee of its stall exit (registry case). It
+    /// counts from the block that anchors it: the next one's hash draws (§3.6, B.1).
+    StallDraw {
+        case_id: Hex32,
+        funding_identity: String,
+        output_index: u32,
+        /// the pool's key, the finished snapshot asked about and the root of who is eligible at it
+        pool: Hex32,
+        snapshot_height: u32,
+        root: Hex32,
+    },
+    /// A pool member's list of the accepts it received in time and found eligible, each by the hash of
+    /// exactly what was signed (§3.6). A majority of these, by the blocks that anchor them, is the intake.
+    IntakeList {
+        case_id: Hex32,
+        accepts: Vec<(Hex32, Hex32)>,
+        /// the same accepts, in the same order, as they were signed (base64): whoever reads the log later
+        /// needs nothing else to derive the seats
+        raw: Vec<String>,
+    },
+    /// A responder's release, for the log: it counts if anchored before the intake closes.
+    IntakeRelease {
+        case_id: Hex32,
+    },
+    /// The caller's side is there and asks the seats to sign (§3.6): its roster as it was signed (base64).
+    /// Anchored with time to spare, a set left incomplete is not held against it.
+    CallerOpened {
+        case_id: Hex32,
+        roster: String,
+    },
+    /// A seat's part in the roster the caller opened (§3.6): its nonces for that roster's set, named by its
+    /// incident. Anchored, it shows that the seat was there; its absence is what drops a seat.
+    SeatPart {
+        case_id: Hex32,
+        incident: Hex32,
+        nonces: Vec<String>,
+    },
+    /// The caller's side has signed (§3.6), with everything needed to check it: its roster as it was signed,
+    /// every signer's signed nonces, its own signed partial signatures (all base64), and its scoped key's
+    /// signature over the roster's incident transaction. Anchored by the deadline, the deposit is safe.
+    CallerSigned {
+        case_id: Hex32,
+        roster: String,
+        nonces: Vec<String>,
+        partials: String,
         sig: String,
     },
     /// A case's archivist, once its review opens: the independent hosts drawn, the block whose hash
@@ -1548,6 +1585,13 @@ impl Msg {
             | Msg::Flag { .. }
             | Msg::StorageQuote { .. }
             | Msg::HostOffer { .. }
+            | Msg::HostAlive { .. }
+            | Msg::StallDraw { .. }
+            | Msg::IntakeList { .. }
+            | Msg::IntakeRelease { .. }
+            | Msg::CallerOpened { .. }
+            | Msg::SeatPart { .. }
+            | Msg::CallerSigned { .. }
             | Msg::HostProof { .. }
             | Msg::RelockRequest { .. }
             | Msg::WithdrawalRequest { .. }
@@ -1602,7 +1646,6 @@ impl Msg {
             Msg::RosterAck { .. } => "roster-ack",
             Msg::AcceptWitness { .. } => "accept-witness",
             Msg::RosterOmission { .. } => "roster-omission",
-            Msg::StallExpiry { .. } => "stall-expiry",
             Msg::SigNonces { .. } => "sig-nonces",
             Msg::SigPartials { .. } => "sig-partials",
             Msg::CoopCloseNonces { .. } => "coop-close-nonces",
@@ -1633,6 +1676,13 @@ impl Msg {
             Msg::Flag { .. } => "flag",
             Msg::StorageQuote { .. } => "storage-quote",
             Msg::HostOffer { .. } => "host-offer",
+            Msg::HostAlive { .. } => "host-alive",
+            Msg::StallDraw { .. } => "stall-draw",
+            Msg::IntakeList { .. } => "intake-list",
+            Msg::IntakeRelease { .. } => "intake-release",
+            Msg::CallerOpened { .. } => "caller-opened",
+            Msg::SeatPart { .. } => "seat-part",
+            Msg::CallerSigned { .. } => "caller-signed",
             Msg::HostCall { .. } => "host-call",
             Msg::HostProof { .. } => "host-proof",
             Msg::ReviewSeats { .. } => "review-seats",
@@ -1702,7 +1752,6 @@ impl Msg {
             | Msg::RosterAck { case_id, .. }
             | Msg::AcceptWitness { case_id, .. }
             | Msg::RosterOmission { case_id, .. }
-            | Msg::StallExpiry { case_id, .. }
             | Msg::SigNonces { case_id, .. }
             | Msg::SigPartials { case_id, .. }
             | Msg::CoopCloseNonces { case_id, .. }
@@ -1731,6 +1780,13 @@ impl Msg {
             | Msg::Flag { case_id, .. }
             | Msg::StorageQuote { case_id, .. }
             | Msg::HostOffer { case_id, .. }
+            | Msg::HostAlive { case_id, .. }
+            | Msg::StallDraw { case_id, .. }
+            | Msg::IntakeList { case_id, .. }
+            | Msg::IntakeRelease { case_id, .. }
+            | Msg::CallerOpened { case_id, .. }
+            | Msg::SeatPart { case_id, .. }
+            | Msg::CallerSigned { case_id, .. }
             | Msg::HostCall { case_id, .. }
             | Msg::HostProof { case_id, .. }
             | Msg::ReviewSeats { case_id, .. }
@@ -1811,7 +1867,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "intake-list", "intake-release", "caller-opened", "seat-part", "caller-signed", "on-scene", "resolve", "withdrawal-request", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {
@@ -1881,6 +1937,24 @@ pub fn h32(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A timed message whose name is not in `timed_name` is dropped when it arrives before its block, which
+    /// is the usual order. Read from this file, so that a new one cannot be forgotten.
+    #[test]
+    fn every_timed_message_waits_for_its_anchor() {
+        let src = include_str!("wire.rs");
+        let body = src.split("pub fn timed(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let names = src.split("pub fn name(&self)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let mut n = 0;
+        for v in body.split("Msg::").skip(1).filter_map(|x| x.split([' ', '{']).next()) {
+            let Some(rest) = names.split(&format!("Msg::{v} {{ .. }} => \"")).nth(1) else { continue };
+            let name = rest.split('"').next().unwrap();
+            assert!(timed_name(name), "{name} is timed but not in timed_name");
+            n += 1;
+        }
+        assert!(n > 20, "read {n}");
+    }
+
 
     fn kp() -> Keypair {
         Keypair::new(&Secp256k1::new(), &mut rand::thread_rng())

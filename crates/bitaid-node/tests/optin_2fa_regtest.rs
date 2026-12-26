@@ -266,6 +266,7 @@ fn setup_case_with_accepts(
             preferred_key: String::new(),
             fallback_height: fb,
             template: tpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(schnorr_sign(&caller_wallet_kp, &digest)),
         },
     );

@@ -315,6 +315,7 @@ fn setup_closed_responder_case(
             preferred_key: String::new(),
             fallback_height: fb,
             template: tmpl.clone(),
+            stall: None,
             wallet_sig: hex::encode(reg_sig),
         },
     );

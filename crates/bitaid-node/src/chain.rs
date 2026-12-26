@@ -6,8 +6,15 @@ use bitcoin::{Address, Amount, Network, OutPoint, ScriptBuf, Transaction, TxIn, 
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+
+static ON_REGTEST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the node this process talks to said its chain is regtest. False until it has been asked.
+pub fn on_regtest() -> bool {
+    ON_REGTEST.load(Ordering::Relaxed)
+}
 
 pub struct Rpc {
     base: String,
@@ -294,6 +301,7 @@ impl Rpc {
             .unwrap_or_default();
         if !c.is_empty() {
             self.memo.lock().unwrap().insert("chain".into(), json!(c));
+            ON_REGTEST.store(c == "regtest", Ordering::Relaxed);
         }
         c
     }
