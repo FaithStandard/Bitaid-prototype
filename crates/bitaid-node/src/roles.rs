@@ -696,7 +696,8 @@ fn fallback_blocks() -> u32 {
 /// so a case key that leaks shows neither the owner's key nor any other case's. HMAC and not a plain hash
 /// with the key in front, whose output could be extended to that of a longer message without the key.
 fn case_scalar(own: [u8; 32], case: &str, what: &str) -> Scalar {
-    debug_assert!(case.len() == 64 && case.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "a case id as it is written");
+    // in release builds too: an alert with any other spelling was refused before this
+    assert!(case::canonical_case_id(case), "a case id as it is written");
     let mut m = format!("Bitaid/case-key/v1\0{what}\0{case}").into_bytes();
     let mut again = 0u8;
     loop {
@@ -17502,6 +17503,9 @@ mod auto_accept_tests {
         let others = [super::case_scalar(own(1), &"ab".repeat(32), "seat"), super::case_scalar(own(1), &"aa".repeat(32), "pot"), super::case_scalar(own(2), &"aa".repeat(32), "seat")];
         assert!(others.iter().all(|k| *k != super::case_scalar(own(1), &"aa".repeat(32), "seat")));
         // a fixed value (Python's hmac module), so that another implementation restores the same key
+        for bad in ["AB".repeat(32), "ab".repeat(31), format!("{}g0", "ab".repeat(31)), String::new()] {
+            assert!(!case::canonical_case_id(&bad));
+        }
         assert_eq!(hex::encode(super::case_scalar(own(1), &"ab".repeat(32), "seat").serialize()), "c84c1e98f09c40a06686a40aecb095e1ba2db6f268101ac8e11d821ee8e40329");
         // the nonces are new each time: the same key signs a repeated round without showing itself
         let (k, m) = (super::case_scalar(own(1), &"aa".repeat(32), "seat"), [7u8; 32]);

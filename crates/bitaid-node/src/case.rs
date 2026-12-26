@@ -66,6 +66,12 @@ pub fn place_commitment(case: &str, lat: f64, lon: f64, salt: &str) -> String {
     hex::encode(tagged("Bitaid/place", format!("{case}|{lat:.6}|{lon:.6}|{salt}").as_bytes()))
 }
 
+/// A case id as it is always written. Keys are derived from its text (B.4), so a second spelling of one
+/// case would give other keys, that nobody could make again: an alert that carries one is refused.
+pub fn canonical_case_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl Alerted {
     /// Checks an alert and the registration inside it. `chain_spk` is the funding output as the
     /// chain shows it (None if missing or spent).
@@ -86,6 +92,9 @@ impl Alerted {
         else {
             return Err("not an alert".into());
         };
+        if !canonical_case_id(case_id) {
+            return Err("a case id is 64 lowercase hex digits".into());
+        }
         let reg = wire::verify(&wire::unb64(registration).ok_or("registration encoding")?)?;
         if reg.sender != sender {
             return Err("registration is not the alerting caller's".into());
