@@ -696,8 +696,17 @@ fn fallback_blocks() -> u32 {
 /// so a case key that leaks shows neither the owner's key nor any other case's. HMAC and not a plain hash
 /// with the key in front, whose output could be extended to that of a longer message without the key.
 fn case_scalar(own: [u8; 32], case: &str, what: &str) -> Scalar {
-    let m = format!("Bitaid/case-key/v1\0{what}\0{case}");
-    Scalar::from_slice(&crate::asset_registry::hmac_sha256(&own, m.as_bytes())).expect("a hash is a valid scalar but once in 2^128")
+    debug_assert!(case.len() == 64 && case.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "a case id as it is written");
+    let mut m = format!("Bitaid/case-key/v1\0{what}\0{case}").into_bytes();
+    let mut again = 0u8;
+    loop {
+        // (an invalid scalar comes up once in 2^128: then the next byte is appended, 1, 2 and so on)
+        if let Ok(k) = Scalar::from_slice(&crate::asset_registry::hmac_sha256(&own, &m)) {
+            return k;
+        }
+        again += 1;
+        m.push(again);
+    }
 }
 
 /// How far ahead a funding output's wallet-alone fallback must be when an alert is accepted: 30 days
@@ -17489,13 +17498,13 @@ mod auto_accept_tests {
     fn a_case_key_is_made_again_from_the_owners_key() {
         let own = |b: u8| [b; 32];
         // another device holding the same key makes the same one; another case, role or owner does not
-        assert_eq!(super::case_scalar(own(1), "aa", "seat"), super::case_scalar(own(1), "aa", "seat"));
-        let others = [super::case_scalar(own(1), "ab", "seat"), super::case_scalar(own(1), "aa", "pot"), super::case_scalar(own(2), "aa", "seat")];
-        assert!(others.iter().all(|k| *k != super::case_scalar(own(1), "aa", "seat")));
+        assert_eq!(super::case_scalar(own(1), &"aa".repeat(32), "seat"), super::case_scalar(own(1), &"aa".repeat(32), "seat"));
+        let others = [super::case_scalar(own(1), &"ab".repeat(32), "seat"), super::case_scalar(own(1), &"aa".repeat(32), "pot"), super::case_scalar(own(2), &"aa".repeat(32), "seat")];
+        assert!(others.iter().all(|k| *k != super::case_scalar(own(1), &"aa".repeat(32), "seat")));
         // a fixed value (Python's hmac module), so that another implementation restores the same key
         assert_eq!(hex::encode(super::case_scalar(own(1), &"ab".repeat(32), "seat").serialize()), "c84c1e98f09c40a06686a40aecb095e1ba2db6f268101ac8e11d821ee8e40329");
         // the nonces are new each time: the same key signs a repeated round without showing itself
-        let (k, m) = (super::case_scalar(own(1), "aa", "seat"), [7u8; 32]);
+        let (k, m) = (super::case_scalar(own(1), &"aa".repeat(32), "seat"), [7u8; 32]);
         assert_ne!(bitaid_core::musig::nonce(&k, &m).public_nonce(), bitaid_core::musig::nonce(&k, &m).public_nonce());
     }
 
