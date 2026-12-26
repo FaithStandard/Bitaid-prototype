@@ -339,6 +339,7 @@ pub struct StreamedEvidenceSummary {
     pub merkle_root: String,
     pub total_chunks: usize,
     pub segments_uploaded: usize,
+    pub clips: Vec<crate::wire::EvidenceClip>,
 }
 
 /// A sealed chunk waiting for upload. The ciphertext lives in a spool file on disk, never in memory:
@@ -353,7 +354,13 @@ struct PendingChunk {
 }
 
 enum StreamerMsg {
-    Segment { path: String, camera: String },
+    Segment {
+        path: String,
+        camera: String,
+        sha256: String,
+        start_secs: u64,
+        end_secs: u64,
+    },
     FlushAndStop(std::sync::mpsc::Sender<StreamedEvidenceSummary>),
 }
 
@@ -386,6 +393,7 @@ impl EvidenceStreamer {
             let mut slice_roots: Vec<String> = Vec::new();
             let mut ok_archivists: HashSet<String> = HashSet::new();
             let mut segments_uploaded = 0usize;
+            let mut clips: Vec<crate::wire::EvidenceClip> = Vec::new();
             let mut backoff_secs = 1u64;
             let mut next_retry_at = std::time::Instant::now();
             let mut rate_window_start = std::time::Instant::now();
@@ -418,7 +426,13 @@ impl EvidenceStreamer {
                     std::time::Duration::from_millis(500)
                 };
                 match rx.recv_timeout(wait) {
-                    Ok(StreamerMsg::Segment { path, camera }) => {
+                    Ok(StreamerMsg::Segment {
+                        path,
+                        camera,
+                        sha256: seg_sha256,
+                        start_secs,
+                        end_secs,
+                    }) => {
                         // read 256 KiB at a time, seal, and spool the ciphertext next to the segment
                         let spool_dir = std::path::PathBuf::from(format!("{path}.bcaen"));
                         let res = (|| -> std::io::Result<(u64, usize)> {
@@ -462,6 +476,14 @@ impl EvidenceStreamer {
                         match res {
                             Ok((total, n_chunks)) if n_chunks > 0 => {
                                 segments_uploaded += 1;
+                                if !seg_sha256.is_empty() {
+                                    clips.push(crate::wire::EvidenceClip {
+                                        clip_id: seg_sha256,
+                                        camera: camera.clone(),
+                                        start_secs,
+                                        end_secs: end_secs.max(start_secs),
+                                    });
+                                }
                                 crate::say!(
                                     "[{node_name}] BCAEN queued {camera} segment ({} KiB, {} pending chunks)",
                                     total / 1024,
@@ -563,6 +585,7 @@ impl EvidenceStreamer {
                             merkle_root: root,
                             total_chunks: all_sealed_hashes.len(),
                             segments_uploaded,
+                            clips: clips.clone(),
                         };
                         if let Some(reply) = flush_reply.take() {
                             let _ = reply.send(summary);
@@ -589,9 +612,22 @@ impl EvidenceStreamer {
         Self { tx, queued_segments: 0 }
     }
 
-    pub fn queue_segment(&mut self, path: String, camera: String) {
+    pub fn queue_segment(
+        &mut self,
+        path: String,
+        camera: String,
+        sha256: String,
+        start_secs: u64,
+        end_secs: u64,
+    ) {
         self.queued_segments += 1;
-        let _ = self.tx.send(StreamerMsg::Segment { path, camera });
+        let _ = self.tx.send(StreamerMsg::Segment {
+            path,
+            camera,
+            sha256,
+            start_secs,
+            end_secs,
+        });
     }
 
     pub fn queued_count(&self) -> usize {

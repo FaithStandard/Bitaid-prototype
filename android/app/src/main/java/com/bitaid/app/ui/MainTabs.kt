@@ -127,6 +127,8 @@ data class AppFormState(
     val callerBounty: Long = 300_000L,
     val callerReward: Long = 600_000L,
     val callerIntervenerPct: Int = 70,
+    /** Share of the Success pot allocated to capture (0..50%, default 50%). */
+    val callerCapturePct: Int = 50,
     /** Restricted seat class "COUNT:MIN_BOND_SATS:MIN_LABOR", empty = all seats open (default). */
     val callerSeatClass: String = "",
     val sosFallback: String = "hold",
@@ -410,6 +412,9 @@ fun MainAppScaffold(
                     },
                     onChangeIntervenerPct = { pct ->
                         onFormChange(form.copy(callerIntervenerPct = pct))
+                    },
+                    onChangeCapturePct = { pct ->
+                        onFormChange(form.copy(callerCapturePct = pct.coerceIn(0, 50)))
                     },
                     onStartCaller = onStartCaller,
                     onFingerprintSos = onFingerprintSos,
@@ -912,6 +917,7 @@ private fun CallerTabBody(
     form: AppFormState,
     onChangeOffer: (Long, Long, Long) -> Unit,
     onChangeIntervenerPct: (Int) -> Unit,
+    onChangeCapturePct: (Int) -> Unit,
     onStartCaller: () -> Unit,
     onFingerprintSos: () -> Unit,
     onGestureTriggered: (String, Long) -> Unit,
@@ -1020,9 +1026,11 @@ private fun CallerTabBody(
                 bounty = form.callerBounty,
                 reward = form.callerReward,
                 intervenerPct = form.callerIntervenerPct,
+                capturePct = form.callerCapturePct,
                 fiatQuote = snap.fiatQuote,
                 onChangeAmounts = onChangeOffer,
                 onChangeIntervenerPct = onChangeIntervenerPct,
+                onChangeCapturePct = onChangeCapturePct,
                 onFundEscrows = onStartCaller,
             )
         }
