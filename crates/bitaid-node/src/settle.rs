@@ -880,10 +880,7 @@ fn strip_zero_seats(
             }
             if let Some(ref mut app) = out.apprehension {
                 for ag in &mut app.aggressors {
-                    for &s in zero {
-                        ag.identifiers.remove(&s);
-                        ag.apprehenders.remove(&s);
-                    }
+                    ag.strip_seats(zero);
                 }
             }
             out
@@ -1428,6 +1425,61 @@ mod tests {
             package_ballots: vec![],
             disputed_items: vec![],
         }
+    }
+
+    #[test]
+    fn a_faulted_recorder_loses_its_part_of_the_wait() {
+        use bitaid_core::packages::*;
+        use std::collections::BTreeMap;
+        let offer = ServiceOffer {
+            catalogue_version: SP1_CATALOGUE_VERSION,
+            packages: vec![PackageSpec { code: PackageCode::PersonalSecurity, endpoint: "safe".into(), split_bps: 10_000 }],
+            caller_bounty: 0,
+            caller_reward: 600_000,
+            intervener_pct: 100,
+            good_faith_pct: 0,
+            capture_share_bps: 5_000,
+            max_seats: 4,
+            frozen: true,
+            insurer_layers: vec![],
+        };
+        let view = |began_secs| MonitoringView { restrained: false, began_secs };
+        // seat 0 protected, seat 1 restrained him, seat 2 filmed all of it, seat 3 the second half
+        let ballot = |second: BTreeMap<usize, MonitoringView>| PackageBallot {
+            code: PackageCode::PersonalSecurity,
+            intervention_weights: BTreeMap::new(),
+            documentation_grades: BTreeMap::new(),
+            objectives: vec![ObjectiveOutcome::Equal {
+                units: vec![UnitOutcome { applicable: true, achieved: true, good_faith_eligible: false, contributors: [(0, 2)].into() }],
+            }],
+            apprehension: Some(ApprehensionBallot {
+                aggressor: AggressorState::Proven,
+                aggressors: vec![AggressorOutcome {
+                    tier: ApprehensionTier::Transfer,
+                    attempt: false,
+                    killed: false,
+                    released: false,
+                    signed: true,
+                    identifiers: BTreeMap::new(),
+                    apprehenders: [(1, 2)].into(),
+                    monitoring_intervals: vec![
+                        MonitoringInterval { duration_secs: 600, views: [(2, view(0))].into(), declared_system: false, undeclared_system: false },
+                        MonitoringInterval { duration_secs: 600, views: second, declared_system: false, undeclared_system: false },
+                    ],
+                }],
+            }),
+        };
+        let both = ballot([(2, view(0)), (3, view(600))].into());
+        let pay = |b: &PackageBallot, zero: &[usize]| {
+            let r = settle_sp1_with_faults(&offer, 4, std::slice::from_ref(b), zero, &[]).unwrap();
+            (r.seat_reward_sats, r.caller_unearned_reward)
+        };
+        assert_eq!(pay(&both, &[]), (vec![300_000, 201_000, 99_000, 0], 0));
+        // the faulted recorder is paid nothing: seat 3 takes the half it also filmed, the rest returns
+        assert_eq!(pay(&both, &[2]), (vec![300_000, 201_000, 0, 49_500], 49_500));
+        // nobody else filmed: the transfer is still proven, and the whole 33% returns
+        let alone = ballot([(2, view(0))].into());
+        assert_eq!(pay(&alone, &[2]), (vec![300_000, 201_000, 0, 0], 99_000));
     }
 
     #[test]

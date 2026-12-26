@@ -322,6 +322,10 @@ pub fn canon_acts(v: &Ballot) -> Vec<wire::Act> {
 pub fn canon_package_ballots(v: &Ballot) -> Vec<bitaid_core::packages::PackageBallot> {
     let mut pb = v.package_ballots.clone();
     pb.sort_by_key(|b| b.code);
+    for app in pb.iter_mut().filter_map(|b| b.apprehension.as_mut()) {
+        app.aggressors.iter_mut().for_each(|a| a.canonicalize());
+        app.aggressors.sort_by_cached_key(|a| format!("{a:?}"));
+    }
     pb
 }
 
@@ -5804,6 +5808,55 @@ mod tests {
             misuse: false, faults: vec![], q4_faults: vec![],
             package_ballots: vec![],
             disputed_items: vec![],
+        }
+    }
+
+    #[test]
+    fn equal_capture_findings_make_equal_votes() {
+        use bitaid_core::packages::*;
+        use std::collections::BTreeMap;
+        let iv = |secs, seat: usize| MonitoringInterval {
+            duration_secs: secs,
+            views: [(seat, MonitoringView { restrained: false, began_secs: 0 })].into(),
+            declared_system: false,
+            undeclared_system: false,
+        };
+        let ag = |tier, w: BTreeMap<usize, u8>, ivs| AggressorOutcome {
+            tier,
+            attempt: false,
+            killed: false,
+            released: false,
+            signed: true,
+            identifiers: BTreeMap::new(),
+            apprehenders: w,
+            monitoring_intervals: ivs,
+        };
+        let vote = |aggressors| Ballot {
+            acts: vec![],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+            package_ballots: vec![PackageBallot {
+                code: PackageCode::PersonalSecurity,
+                intervention_weights: BTreeMap::new(),
+                documentation_grades: BTreeMap::new(),
+                objectives: vec![],
+                apprehension: Some(ApprehensionBallot { aggressor: AggressorState::Proven, aggressors }),
+            }],
+            disputed_items: vec![],
+        };
+        use ApprehensionTier::*;
+        let a = vote(vec![ag(Transfer, [(1, 2)].into(), vec![iv(1200, 2)]), ag(Restraint, [(0, 1)].into(), vec![])]);
+        let b = vote(vec![
+            ag(Restraint, [(0, 1), (3, 0)].into(), vec![iv(5, 1)]),
+            ag(Transfer, [(1, 2), (2, 0)].into(), vec![iv(600, 2), iv(0, 3), iv(600, 2)]),
+        ]);
+        assert_eq!(pay_key(&a), pay_key(&b));
+        // a different recorder, or a second nobody recorded, is a different finding
+        for ivs in [vec![iv(1200, 3)], vec![iv(1200, 2), MonitoringInterval { views: BTreeMap::new(), ..iv(0, 0) }]] {
+            let c = vote(vec![ag(Transfer, [(1, 2)].into(), ivs), ag(Restraint, [(0, 1)].into(), vec![])]);
+            assert_ne!(pay_key(&a), pay_key(&c));
         }
     }
 

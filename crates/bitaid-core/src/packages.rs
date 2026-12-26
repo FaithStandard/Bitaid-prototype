@@ -1170,6 +1170,60 @@ pub struct AggressorOutcome {
     pub monitoring_intervals: Vec<MonitoringInterval>,
 }
 
+impl AggressorOutcome {
+    /// Takes the pay of the seats in `zero` out of this outcome. The moments a faulted seat
+    /// recorded still happened and still prove the wait, so they stay in it: the next view of the
+    /// same moment is paid, and if there is none that time goes back to the sources (§11.4.1).
+    pub fn strip_seats(&mut self, zero: &[usize]) {
+        for s in zero {
+            self.identifiers.remove(s);
+            self.apprehenders.remove(s);
+        }
+        for iv in &mut self.monitoring_intervals {
+            let had = !iv.views.is_empty();
+            iv.views.retain(|b, _| !zero.contains(b));
+            if had && iv.views.is_empty() {
+                iv.undeclared_system = true; // recorded, by nobody who is paid
+            }
+        }
+    }
+
+    /// The same finding written one way, so that equal findings make equal votes: no zero weights,
+    /// no wait on a tier that has none, and touching intervals with the same views in one piece.
+    /// It never changes what anyone is paid.
+    pub fn canonicalize(&mut self) {
+        self.identifiers.retain(|_, w| *w > 0);
+        self.apprehenders.retain(|_, w| *w > 0);
+        if self.tier != ApprehensionTier::Transfer {
+            self.monitoring_intervals.clear();
+            return;
+        }
+        // a wait of no length is split by the number of intervals: leave it as it is. An interval
+        // nobody recorded stays too, so that it is still refused.
+        if self.monitoring_intervals.iter().all(|x| x.duration_secs == 0) {
+            return;
+        }
+        let mut out: Vec<MonitoringInterval> = Vec::new();
+        for iv in std::mem::take(&mut self.monitoring_intervals) {
+            let recorded = !iv.views.is_empty() || iv.declared_system || iv.undeclared_system;
+            if iv.duration_secs == 0 && recorded {
+                continue;
+            }
+            if let Some(last) = out.last_mut() {
+                let same = last.views == iv.views
+                    && last.declared_system == iv.declared_system
+                    && last.undeclared_system == iv.undeclared_system;
+                if let (true, Some(sum)) = (same, last.duration_secs.checked_add(iv.duration_secs)) {
+                    last.duration_secs = sum;
+                    continue;
+                }
+            }
+            out.push(iv);
+        }
+        self.monitoring_intervals = out;
+    }
+}
+
 /// Package 01 apprehension findings (`objective_ballot.py`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprehensionBallot {
