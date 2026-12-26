@@ -691,14 +691,13 @@ fn fallback_blocks() -> u32 {
         .unwrap_or(if crate::sats(100) < 100 { 144 } else { 52_560 })
 }
 
-/// The secret a participant signs one case with: its own key, the case and the role, hashed. It is
-/// different in every case and tells nobody which cases are the same person's.
+/// The secret a participant signs one case with: HMAC-SHA256 keyed with its own key, over the role and the
+/// case. The case is public and need not be secret: all the secrecy is the key's 256 random bits. One way,
+/// so a case key that leaks shows neither the owner's key nor any other case's. HMAC and not a plain hash
+/// with the key in front, whose output could be extended to that of a longer message without the key.
 fn case_scalar(own: [u8; 32], case: &str, what: &str) -> Scalar {
-    let mut m = own.to_vec();
-    m.extend(what.as_bytes());
-    m.push(0);
-    m.extend(case.as_bytes());
-    Scalar::from_slice(&tagged("Bitaid/case-key", &m)).expect("a hash is a valid scalar but once in 2^128")
+    let m = format!("Bitaid/case-key/v1\0{what}\0{case}");
+    Scalar::from_slice(&crate::asset_registry::hmac_sha256(&own, m.as_bytes())).expect("a hash is a valid scalar but once in 2^128")
 }
 
 /// How far ahead a funding output's wallet-alone fallback must be when an alert is accepted: 30 days
@@ -17493,6 +17492,8 @@ mod auto_accept_tests {
         assert_eq!(super::case_scalar(own(1), "aa", "seat"), super::case_scalar(own(1), "aa", "seat"));
         let others = [super::case_scalar(own(1), "ab", "seat"), super::case_scalar(own(1), "aa", "pot"), super::case_scalar(own(2), "aa", "seat")];
         assert!(others.iter().all(|k| *k != super::case_scalar(own(1), "aa", "seat")));
+        // a fixed value (Python's hmac module), so that another implementation restores the same key
+        assert_eq!(hex::encode(super::case_scalar(own(1), &"ab".repeat(32), "seat").serialize()), "c84c1e98f09c40a06686a40aecb095e1ba2db6f268101ac8e11d821ee8e40329");
         // the nonces are new each time: the same key signs a repeated round without showing itself
         let (k, m) = (super::case_scalar(own(1), "aa", "seat"), [7u8; 32]);
         assert_ne!(bitaid_core::musig::nonce(&k, &m).public_nonce(), bitaid_core::musig::nonce(&k, &m).public_nonce());
