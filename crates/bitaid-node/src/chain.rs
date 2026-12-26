@@ -694,6 +694,19 @@ impl Rpc {
             self.ledger.lock().unwrap().absorb(h, &bh, &txs);
             ix.0 = h + 1;
         }
+        // certificates of unsigned cases name an escrow and a block: both are looked up on the chain. What
+        // cannot be answered now is asked again, and counts for nothing until then
+        let ask: Vec<crate::ledger::Unsigned> = self.ledger.lock().unwrap().unsigned.iter().filter(|u| u.real.is_none()).cloned().collect();
+        for u in ask {
+            let c = &u.claim;
+            let Some(hash) = self.block_hash_at(c.deadline) else { continue };
+            let Some((value, _)) = self.output(&c.funding) else { continue };
+            let Some(at) = self.tx_height(&c.funding.txid.to_string()) else { continue };
+            let real = hash == c.deadline_hash && value > 0 && at <= c.deadline;
+            if let Some(x) = self.ledger.lock().unwrap().unsigned.iter_mut().find(|x| x.txid == u.txid && x.height == u.height) {
+                x.real = Some(real);
+            }
+        }
     }
 
     /// Reads the ledger as the chain now stands.

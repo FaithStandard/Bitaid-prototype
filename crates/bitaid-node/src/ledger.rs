@@ -37,6 +37,11 @@
 //!   node fetches and checks against this hash (a record whose log nobody can produce, or whose log
 //!   does not replay into it, is nobody's vote).
 //!
+//! * `UNSIGNED` (§3.6, §10.7): the pool's certificate that a case's final deadline passed with seats and
+//!   without a complete signature of the caller's side. Such a case has no incident, so this stands in its
+//!   place in the queue. It carries the pool's signature, over a message no transaction can have, and the
+//!   seats that may claim, so a posting is checked against it from the chain alone. It moves no money.
+//!
 //! * `FLAG` (§10.3): a funded flag of a closed case: the flagger, and the review's whole budget in
 //!   output 0. The chain alone orders them, so every node accepts the same one.
 //!
@@ -56,6 +61,113 @@ pub const KIND_RELEASE: u8 = 4;
 pub const KIND_INCIDENT: u8 = 5;
 
 pub const KIND_TIER: u8 = 6;
+/// The pool's certificate for a case nobody signed.
+pub const KIND_UNSIGNED: u8 = 9;
+/// The rules a certificate was made under: another version's certificate is not this one's.
+pub const UNSIGNED_RULES: u8 = 1;
+/// The most seats a certificate can name.
+pub const UNSIGNED_SEATS: usize = 32;
+
+/// What the pool found of a case nobody signed. The chain is named by the hash of the deadline's block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsignedClaim {
+    pub case: String,
+    /// output A of the case
+    pub funding: OutPoint,
+    /// the pool's co-signing key, under which A is locked
+    pub pool: XOnlyPublicKey,
+    /// the final signing deadline, and its block
+    pub deadline: u32,
+    pub deadline_hash: String,
+    /// the last block in which a seat may claim
+    pub claim_by: u32,
+    /// commits to the whole replay: lists, ranking, and each seat's accept and payout destination
+    pub record: [u8; 32],
+    /// the derived seats in order: each one's key and the hash of its signed accept, which fixes the key
+    /// it signs with and where it is paid
+    pub seats: Vec<(XOnlyPublicKey, [u8; 32])>,
+}
+
+impl UnsignedClaim {
+    /// Everything but the signature. None if a field does not fit the record.
+    pub fn body(&self) -> Option<Vec<u8>> {
+        use bitcoin::hashes::Hash;
+        let h32 = |s: &str| hex::decode(s).ok().filter(|b| b.len() == 32);
+        if self.seats.is_empty() || self.seats.len() > UNSIGNED_SEATS {
+            return None;
+        }
+        let mut v = MAGIC.to_vec();
+        v.extend([KIND_UNSIGNED, UNSIGNED_RULES]);
+        v.extend(h32(&self.case)?);
+        v.extend(self.funding.txid.to_byte_array());
+        v.extend(self.funding.vout.to_le_bytes());
+        v.extend(self.pool.serialize());
+        v.extend(self.deadline.to_le_bytes());
+        v.extend(h32(&self.deadline_hash)?);
+        v.extend(self.claim_by.to_le_bytes());
+        v.extend(self.record);
+        v.push(self.seats.len() as u8);
+        for (k, accept) in &self.seats {
+            v.extend(k.serialize());
+            v.extend(accept);
+        }
+        Some(v)
+    }
+
+    /// What the pool signs. The tag keeps it apart from every signature that could spend a coin.
+    pub fn digest(&self) -> Option<[u8; 32]> {
+        Some(bitaid_core::hashes::tagged("Bitaid/unsigned-case/v1", &self.body()?))
+    }
+
+    pub fn record(&self, sig: &[u8; 64]) -> Option<Vec<u8>> {
+        let mut v = self.body()?;
+        v.extend_from_slice(sig);
+        Some(v)
+    }
+
+    /// Reads a certificate and checks its signature.
+    pub fn read(p: &[u8]) -> Option<Self> {
+        use bitcoin::hashes::Hash;
+        use bitcoin::secp256k1::{schnorr, Message, Secp256k1};
+        const HEAD: usize = 6 + 32 + 36 + 32 + 4 + 32 + 4 + 32 + 1;
+        if p.len() < HEAD || !p.starts_with(MAGIC) || p[4] != KIND_UNSIGNED || p[5] != UNSIGNED_RULES {
+            return None;
+        }
+        let n = p[HEAD - 1] as usize;
+        if n == 0 || n > UNSIGNED_SEATS || p.len() != HEAD + 64 * n + 64 {
+            return None;
+        }
+        let c = Self {
+            case: hex::encode(&p[6..38]),
+            funding: OutPoint { txid: Txid::from_byte_array(p[38..70].try_into().ok()?), vout: le32(&p[70..74]) },
+            pool: XOnlyPublicKey::from_slice(&p[74..106]).ok()?,
+            deadline: le32(&p[106..110]),
+            deadline_hash: hex::encode(&p[110..142]),
+            claim_by: le32(&p[142..146]),
+            record: p[146..178].try_into().ok()?,
+            seats: p[HEAD..HEAD + 64 * n]
+                .chunks(64)
+                .map(|x| Some((XOnlyPublicKey::from_slice(&x[..32]).ok()?, x[32..].try_into().ok()?)))
+                .collect::<Option<_>>()?,
+        };
+        let sig = schnorr::Signature::from_slice(&p[HEAD + 64 * n..]).ok()?;
+        Secp256k1::verification_only().verify_schnorr(&sig, &Message::from_digest(c.digest()?), &c.pool).ok()?;
+        Some(c)
+    }
+}
+
+/// A certificate as recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsigned {
+    pub claim: UnsignedClaim,
+    pub txid: Txid,
+    pub height: u32,
+    pub pos: usize,
+    /// whether the chain bears out what it names: A, funded before the deadline, and the deadline's
+    /// block. None until the reader has looked it up, and until then it counts for nothing
+    pub real: Option<bool>,
+}
+
 /// A no-show's bill paid into its case (§10.3): the case and the bill's own hash. 4 + 1 + 32 + 32.
 pub const KIND_NOSHOW: u8 = 7;
 
@@ -262,6 +374,8 @@ pub struct Ledger {
     /// every no-show payment recorded, in chain order
     pub bills: Vec<BillRec>,
     pub incidents: Vec<Incident>,
+    /// every certificate of a case nobody signed whose signature verifies, in chain order
+    pub unsigned: Vec<Unsigned>,
     /// every tier commitment recorded, in chain order
     pub tiers: Vec<TierRec>,
     /// every funded flag recorded, in chain order
@@ -282,12 +396,16 @@ fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// The payload of an OP_RETURN script given as hex (a single push of at most 80 bytes).
+/// The payload of an OP_RETURN script given as hex: a single push. Longer than 255 bytes, only a
+/// certificate (`UNSIGNED`) can be.
 fn op_return_payload(hex_spk: &str) -> Option<Vec<u8>> {
     let b = hex::decode(hex_spk).ok()?;
     match b.as_slice() {
         [0x6a, n, rest @ ..] if (*n as usize) <= 75 && rest.len() == *n as usize => Some(rest.to_vec()),
         [0x6a, 0x4c, n, rest @ ..] if rest.len() == *n as usize => Some(rest.to_vec()),
+        [0x6a, 0x4d, a, b, rest @ ..] if rest.len() == u16::from_le_bytes([*a, *b]) as usize => {
+            Some(rest.to_vec()).filter(|p| p.starts_with(MAGIC) && p.get(4) == Some(&KIND_UNSIGNED))
+        }
         _ => None,
     }
 }
@@ -381,6 +499,11 @@ impl Ledger {
                     height,
                     pos,
                 }),
+                (Some(&KIND_UNSIGNED), _) => {
+                    if let Some(claim) = UnsignedClaim::read(&p) {
+                        self.unsigned.push(Unsigned { claim, txid, height, pos, real: None });
+                    }
+                }
                 (Some(&KIND_INCIDENT), 37) => {
                     let signed_by: Vec<XOnlyPublicKey> = tx["vin"]
                         .as_array()
@@ -437,6 +560,7 @@ impl Ledger {
         self.anchors.retain(|a| a.1 < height);
         self.anchor_txs.retain(|a| a.2 < height);
         self.incidents.retain(|i| i.height < height);
+        self.unsigned.retain(|u| u.height < height);
         self.bills.retain(|x| x.height < height);
         self.tiers.retain(|t| t.height < height);
         self.flags.retain(|f| f.height < height);
@@ -468,6 +592,15 @@ impl Ledger {
     /// The incident of `case` co-signed by the pool `oracle`: the first on the chain, if any.
     pub fn incident(&self, case: &str, oracle: &XOnlyPublicKey) -> Option<&Incident> {
         self.incidents.iter().find(|i| i.case == case && i.signed_by.contains(oracle))
+    }
+
+    /// The certificate that `case` ended unsigned, from the pool `oracle`: the first on the chain that
+    /// the chain bears out. An escrow is one case's: a second case named for it has none.
+    pub fn unsigned(&self, case: &str, oracle: &XOnlyPublicKey) -> Option<&Unsigned> {
+        let good = |u: &&Unsigned| u.real == Some(true) && u.claim.pool == *oracle && u.height > u.claim.deadline;
+        let u = self.unsigned.iter().filter(good).find(|u| u.claim.case == case)?;
+        let first = self.unsigned.iter().filter(good).find(|x| x.claim.funding == u.claim.funding)?;
+        (first.claim.case == case).then_some(u)
     }
 
     /// The posting recorded in transaction `txid`, if any.

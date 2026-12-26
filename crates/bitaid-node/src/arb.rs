@@ -1915,6 +1915,8 @@ pub struct Replay {
     pub entry_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Option<XOnlyPublicKey>, String, Vec<XOnlyPublicKey>)>>,
     /// chain-anchored `(block_hash, case_id)` seed for systematic fallback integer rounding (§11.11)
     pub fallback_seed: Option<(String, String)>,
+    /// archival nodes that may not sit on this case's panels (§3.6)
+    pub barred: Vec<String>,
     /// Signed clip catalog built from `Msg::Evidence` records for clip-derived monitoring (§11.4.1).
     pub clip_catalog:
         std::collections::BTreeSet<bitaid_core::packages::SignedClip>,
@@ -2212,6 +2214,7 @@ impl Replay {
             loser_pays_alts: HashMap::new(),
             entry_alts: HashMap::new(),
             fallback_seed: None,
+            barred: if is_unsigned(r) { crate::stall_live::barred(hist, a, r, rpc) } else { vec![] },
             clip_catalog: Default::default(),
         };
         let mine: Vec<&Envelope> = hist
@@ -2884,9 +2887,11 @@ impl Replay {
     }
 
     /// Every arbitrator seated on an arbitration tier of the case so far that put up no stake: no
-    /// later tier of the case draws them (review of issue #1).
+    /// later tier of the case draws them (review of issue #1). With them, in a case nobody signed, the
+    /// archival nodes drawn to keep its record: what they are paid is what a rejected claim leaves (§3.6).
     pub fn nonstakers(&self) -> Vec<String> {
         let mut v: Vec<String> = self.tiers.values().flat_map(|t| t.nonstakers.iter().cloned()).collect();
+        v.extend(self.barred.iter().cloned());
         v.sort();
         v.dedup();
         v
@@ -5527,6 +5532,54 @@ pub fn agreed_fee(mine: &[&Envelope], reseated: &Envelope, leaver: &str, k: u32)
         .max()
 }
 
+/// The roster of a case nobody signed for the caller (§3.6): the seats the pool's certificate names, with
+/// the keys and destinations of the very accepts it names. No incident goes with it, and the case's
+/// archivists are A's committee, since the caller chose none. None until the certificate is on the chain
+/// and this node holds each of those accepts.
+pub fn unsigned_roster(hist: &[Envelope], a: &Alerted, rpc: &Rpc) -> Option<Rostered> {
+    use bitcoin::hashes::Hash;
+    let committee = a.stall.as_ref()?.committee.clone();
+    let oracle = wire::xonly(&a.oracle_key)?;
+    let claim = rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).map(|u| u.claim.clone()))?;
+    if claim.funding != a.funding {
+        return None;
+    }
+    let mut r = Rostered {
+        set_version: 0,
+        seats: vec![],
+        musig_keys: vec![],
+        payout_spks: vec![],
+        oracle_nonces: [a.caller_point(); 3],
+        refund_height: 0,
+        incident_txid: bitcoin::Txid::all_zeros(),
+        sealed_keys: vec![],
+        archivists: committee,
+        caller_musig: None,
+        pot_slices: None,
+        slice_nonces_reward: vec![],
+        slice_nonces_bounty: vec![],
+        candidates: vec![],
+        reissue: 0,
+        dropped_faults: vec![],
+        witness_lists: vec![],
+        answered_omissions: vec![],
+    };
+    for (k, accept) in &claim.seats {
+        let who = hex::encode(k.serialize());
+        let info = crate::stall_live::listed_accept(hist, a, &who, &hex::encode(accept))?;
+        r.musig_keys.push(info.musig_key.parse().ok()?);
+        r.payout_spks.push(ScriptBuf::from_hex(&info.payout_spk).ok()?);
+        r.seats.push(who);
+    }
+    Some(r)
+}
+
+/// Whether a roster is that of a case nobody signed.
+pub fn is_unsigned(r: &Rostered) -> bool {
+    use bitcoin::hashes::Hash;
+    r.incident_txid == bitcoin::Txid::all_zeros()
+}
+
 /// The case's roster as the chain pins it: the caller's roster whose incident transaction confirmed
 /// (every version spends the same funding output, so at most one can). Before any confirms, the
 /// caller's latest. Every role reads the roster through this, so a roster the caller publishes after
@@ -5545,7 +5598,8 @@ pub fn pinned_roster(hist: &[Envelope], a: &Alerted, rpc: &Rpc) -> Option<Roster
             latest.get_or_insert(r);
         }
     }
-    latest
+    // no incident: once the pool has certified that nobody signed, no roster of the caller's counts
+    unsigned_roster(hist, a, rpc).or(latest)
 }
 
 /// One tier-1 panel fee: what an attendee whose ballot a panel rules against pays (§9, loser pays).
@@ -6341,8 +6395,38 @@ pub fn escrow(poster: &XOnlyPublicKey, lock: u32, op: OutPoint, value: u64, payo
 /// exists, shown by an incident transaction the pool co-signed, confirmed before the posting (§10.7).
 /// A posting for a case nobody attended costs its author the escrow's lock and moves nothing.
 pub fn posting_counts(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, oracle: &XOnlyPublicKey) -> bool {
-    posting_valid(p, oracle)
-        && l.incident(&p.case, oracle).is_some_and(|i| (i.height, i.pos) < (p.at.height, p.at.pos))
+    posting_place(l, p, oracle).is_some()
+}
+
+/// The place on the chain (height, position) from which a posting counts. With an incident before it: its
+/// own. In a case nobody signed (§3.6) the pool's certificate stands in for the incident, and it may come
+/// after the claim: the posting counts once both are there and its escrow still backs it. The poster must be
+/// one of the seats the certificate names, and must have claimed within the claim period. A posting made
+/// later counts only for a seat that had claimed in time and whose escrow has run out since.
+pub fn posting_place(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, oracle: &XOnlyPublicKey) -> Option<(u32, usize)> {
+    if !posting_valid(p, oracle) {
+        return None;
+    }
+    let own = (p.at.height, p.at.pos);
+    let inc = l.incident(&p.case, oracle);
+    let cert = l.unsigned(&p.case, oracle).filter(|u| inc.is_none_or(|i| (u.height, u.pos) < (i.height, i.pos)));
+    let Some(u) = cert else {
+        return inc.is_some_and(|i| (i.height, i.pos) < own).then_some(own);
+    };
+    let c = &u.claim;
+    if !c.seats.iter().any(|x| x.0 == p.poster) {
+        return None;
+    }
+    let timely = |q: &crate::ledger::Posting| q.at.height > c.deadline && q.at.height <= c.claim_by;
+    let renews = |q: &crate::ledger::Posting| {
+        q.case == p.case && q.poster == p.poster && timely(q) && posting_valid(q, oracle) && q.lock <= p.at.height
+    };
+    if !timely(p) && !l.postings.iter().any(renews) {
+        return None;
+    }
+    let at = own.max((u.height, u.pos));
+    let backed = p.at.spent.is_none_or(|s| s > at.0) && p.lock > at.0 + crate::draw_blocks() + crate::draw_depth();
+    backed.then_some(at)
 }
 
 pub fn posting_valid(p: &crate::ledger::Posting, oracle: &XOnlyPublicKey) -> bool {
@@ -6412,10 +6496,8 @@ pub fn market_at(l: &crate::ledger::Ledger, oracle: &XOnlyPublicKey, height: u32
     // (height, place in the block, posting index, is a spend)
     let mut ev: Vec<(u32, usize, usize, bool)> = vec![];
     for (i, p) in l.postings.iter().enumerate() {
-        if !posting_counts(l, p, oracle) || p.at.height > height {
-            continue;
-        }
-        ev.push((p.at.height, p.at.pos, i, false));
+        let Some((h, pos)) = posting_place(l, p, oracle).filter(|x| x.0 <= height) else { continue };
+        ev.push((h, pos, i, false));
         if let Some(s) = p.at.spent.filter(|s| *s <= height) {
             ev.push((s, usize::MAX, i, true));
         }
@@ -6655,9 +6737,8 @@ pub fn tier1_posted(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&
     rpc.ledger(|l| {
         l.postings
             .iter()
-            .filter(|p| p.case == case && posting_counts(l, p, oracle))
-            .filter(|p| parties.contains(&hex::encode(p.poster.serialize()).as_str()))
-            .map(|p| p.at.height)
+            .filter(|p| p.case == case && parties.contains(&hex::encode(p.poster.serialize()).as_str()))
+            .filter_map(|p| posting_place(l, p, oracle).map(|x| x.0))
             .min()
     })
 }
@@ -6733,6 +6814,74 @@ mod record_tests {
 
     /// A record alone moves nothing: anyone can write one, so each counts only with the output the
     /// chain shows beside it, under the script its own fields give, holding what it claims.
+    /// An unsigned case (§10.7): `at` is a seat's valid posting made at a height.
+    fn a_certificate_stands_in_for_the_incident(oracle: &XOnlyPublicKey, at: &dyn Fn(u32) -> Posting) {
+        use crate::ledger::{Unsigned, UnsignedClaim};
+        let (d, by) = (2_000, 3_008);
+        let case = at(0).case;
+        let cert = |h: u32, change: &dyn Fn(&mut Unsigned)| {
+            let claim = UnsignedClaim {
+                case: case.clone(),
+                funding: op(40),
+                pool: *oracle,
+                deadline: d,
+                deadline_hash: "00".repeat(32),
+                claim_by: by,
+                record: [1; 32],
+                seats: vec![(key(5), [5; 32]), (key(1), [1; 32])],
+            };
+            let mut u = Unsigned { claim, txid: op(h as u8).txid, height: h, pos: 0, real: Some(true) };
+            change(&mut u);
+            u
+        };
+        let plain = |h: u32| cert(h, &|_| ());
+        let place = |ps: &[Posting], us: Vec<Unsigned>, i: usize| {
+            let mut l = Ledger::default();
+            (l.postings, l.unsigned) = (ps.to_vec(), us);
+            posting_place(&l, &ps[i], oracle).map(|x| x.0)
+        };
+        let one = |p: Posting, u: Unsigned| place(&[p], vec![u], 0);
+        // the later of the two is what counts, in either order; without a certificate there is no place
+        assert_eq!(one(at(d + 1), plain(d + 9)), Some(d + 9));
+        assert_eq!(one(at(d + 20), plain(d + 9)), Some(d + 20));
+        assert_eq!(place(&[at(d + 1)], vec![], 0), None);
+        // the claim period, both ends included
+        assert_eq!([d, d + 1, by, by + 1].map(|h| one(at(h), plain(d + 9)).is_some()), [false, true, true, false]);
+        // not yet looked up, not borne out by the chain, another pool, no such seat, before its own deadline
+        for f in [
+            &(|u: &mut Unsigned| u.real = None) as &dyn Fn(&mut Unsigned),
+            &|u| u.real = Some(false),
+            &|u| u.claim.pool = key(8),
+            &|u| u.claim.seats.truncate(1),
+            &|u| u.height = d,
+        ] {
+            assert_eq!(one(at(d + 1), cert(d + 9, f)), None);
+        }
+        // the escrow of another case is that case's
+        let other = cert(d + 5, &|u| u.claim.case = "ff".repeat(32));
+        assert_eq!(place(&[at(d + 1)], vec![other.clone(), plain(d + 9)], 0), None);
+        assert_eq!(place(&[at(d + 1)], vec![plain(d + 4), other], 0), Some(d + 4));
+        // a certificate that comes when the fee has run out finds nothing to back the claim. The same seat
+        // may then post again, though the claim period is over; one that never claimed in time may not
+        let old = at(d + 1);
+        let late = old.lock + 10;
+        let again = at(late);
+        assert_eq!(place(&[old.clone(), again.clone()], vec![plain(late - 5)], 0), None);
+        assert_eq!(place(&[old.clone(), again.clone()], vec![plain(late - 5)], 1), Some(late));
+        assert_eq!(place(&[again.clone()], vec![plain(late - 5)], 0), None);
+        assert_eq!(place(&[at(d + 1), at(by + 1)], vec![plain(d + 9)], 1), None, "its first fee still stands");
+        // spent before the certificate came
+        let mut gone = at(d + 1);
+        gone.at.spent = Some(d + 5);
+        assert_eq!(one(gone, plain(d + 9)), None);
+        // two claims, two certificates: one place in the queue, from the first block where both stand
+        let mut l = Ledger::default();
+        (l.postings, l.unsigned) = (vec![at(d + 1), at(d + 3)], vec![plain(d + 9), plain(d + 12)]);
+        let m = |h: u32| market_at(&l, oracle, h);
+        assert!(!m(d + 8).is_active(&case) && m(d + 9).is_active(&case));
+        assert_eq!(m(d + 12).backlog(), 1);
+    }
+
     #[test]
     fn a_forged_record_counts_for_nothing() {
         let (oracle, poster) = (key(9), key(1));
@@ -6800,6 +6949,7 @@ mod record_tests {
         assert!(!queue(None));
         assert!(!queue(Some(inc(990, key(8)))));
         assert!(!queue(Some(inc(1_001, oracle))));
+        a_certificate_stands_in_for_the_incident(&oracle, &at);
 
         // a registration counts as capacity only with a whole entry bond under its own keys' script
         let bond = Bond::single(op(2), crate::sats(ENTRY_BOND), key(3), key(4), 9_000, ScriptBuf::new());

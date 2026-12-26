@@ -1024,6 +1024,12 @@ pub enum Msg {
     IntakeRelease {
         case_id: Hex32,
     },
+    /// In a case nobody signed for the caller (§3.6): the key its evidence is sealed under, made by the seat
+    /// that claimed and sealed to each seat, in the certificate's order. The caller gave none.
+    ClaimKey {
+        case_id: Hex32,
+        sealed_keys: Vec<String>,
+    },
     /// The caller's side is there and asks the seats to sign (§3.6): its roster as it was signed (base64).
     /// Anchored with time to spare, a set left incomplete is not held against it.
     CallerOpened {
@@ -1694,6 +1700,7 @@ impl Msg {
             Msg::StallDraw { .. } => "stall-draw",
             Msg::IntakeList { .. } => "intake-list",
             Msg::IntakeRelease { .. } => "intake-release",
+            Msg::ClaimKey { .. } => "claim-key",
             Msg::CallerOpened { .. } => "caller-opened",
             Msg::SeatPart { .. } => "seat-part",
             Msg::CallerSigned { .. } => "caller-signed",
@@ -1798,6 +1805,7 @@ impl Msg {
             | Msg::StallDraw { case_id, .. }
             | Msg::IntakeList { case_id, .. }
             | Msg::IntakeRelease { case_id, .. }
+            | Msg::ClaimKey { case_id, .. }
             | Msg::CallerOpened { case_id, .. }
             | Msg::SeatPart { case_id, .. }
             | Msg::CallerSigned { case_id, .. }
