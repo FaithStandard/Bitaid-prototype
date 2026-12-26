@@ -78,6 +78,8 @@ object NativeBridge {
         path: String,
         camera: String,
         sha256: String,
+        startSecs: Long,
+        endSecs: Long,
     )
     external fun sendAddUnitMember(caseId: String, memberDeviceKey: String, role: String)
     external fun sendCancelAlert(caseId: String, reason: String)

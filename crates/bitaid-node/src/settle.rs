@@ -822,16 +822,16 @@ fn agreed_sp1_package_ballots(
     if ballots.is_empty() {
         return Err("SP1 settlement requires at least one ballot".into());
     }
-    let canon: Vec<Vec<bitaid_core::packages::PackageBallot>> = ballots
+    let tally_canon: Vec<Vec<bitaid_core::packages::PackageBallot>> = ballots
         .iter()
-        .map(crate::arb::canon_package_ballots)
+        .map(crate::arb::canon_package_ballots_tally)
         .collect();
     let mut best: Option<(usize, usize)> = None;
-    for (idx, pbs) in canon.iter().enumerate() {
+    for (idx, pbs) in tally_canon.iter().enumerate() {
         if pbs.is_empty() {
             continue;
         }
-        let cnt = canon.iter().filter(|x| *x == pbs).count();
+        let cnt = tally_canon.iter().filter(|x| *x == pbs).count();
         if best.is_none_or(|(_, bcnt)| cnt > bcnt) {
             best = Some((idx, cnt));
         }
@@ -842,7 +842,26 @@ fn agreed_sp1_package_ballots(
     if 5 * best_cnt < 4 * of.max(1) {
         return Err("no 80% agreement on SP1 package ballots".into());
     }
-    Ok(canon[best_idx].clone())
+    // Prefer an agreeing ballot whose clip-referenced Transfer intervals are already resolved.
+    let target = &tally_canon[best_idx];
+    let pick = tally_canon
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| *x == target)
+        .map(|(i, _)| i)
+        .find(|&i| {
+            ballots[i].package_ballots.iter().all(|pb| {
+                pb.apprehension.as_ref().is_none_or(|app| {
+                    app.aggressors.iter().all(|ag| {
+                        ag.tier != bitaid_core::packages::ApprehensionTier::Transfer
+                            || ag.monitoring_clips.is_empty()
+                            || !ag.monitoring_intervals.is_empty()
+                    })
+                })
+            })
+        })
+        .unwrap_or(best_idx);
+    Ok(crate::arb::canon_package_ballots(&ballots[pick]))
 }
 
 fn strip_zero_seats(
@@ -1466,6 +1485,7 @@ mod tests {
                         MonitoringInterval { duration_secs: 600, views: [(2, view(0))].into(), declared_system: false, undeclared_system: false },
                         MonitoringInterval { duration_secs: 600, views: second, declared_system: false, undeclared_system: false },
                     ],
+                    monitoring_clips: vec![],
                 }],
             }),
         };

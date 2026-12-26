@@ -81,9 +81,11 @@ fun CallerSetupCard(
     bounty: Long,
     reward: Long,
     intervenerPct: Int,
+    capturePct: Int = 50,
     fiatQuote: FiatQuote?,
     onChangeAmounts: (Long, Long, Long) -> Unit,
     onChangeIntervenerPct: (Int) -> Unit,
+    onChangeCapturePct: (Int) -> Unit = {},
     onFundEscrows: () -> Unit,
 ) {
     var openTier by remember { mutableStateOf<String?>("bounty") }
@@ -326,6 +328,9 @@ fun CallerSetupCard(
         }
 
         // 3 · Success (Outcome reward pot)
+        val capPct = capturePct.coerceIn(0, 50)
+        val capSats = (reward * capPct.toLong()) / 100L
+        val protSats = (reward - capSats).coerceAtLeast(0L)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -339,7 +344,11 @@ fun CallerSetupCard(
                 PaymentPacketLine(
                     icon = { TrophyIcon(size = 24.dp, color = paidColor) },
                     title = "3 · Success",
-                    hint = "Paid when resolved",
+                    hint = if (capPct > 0) {
+                        "Protection ${100 - capPct}% (${formatShortSats(protSats)}) · Capture $capPct% (${formatShortSats(capSats)})"
+                    } else {
+                        "Protection 100% · Capture 0% (off)"
+                    },
                     sats = reward,
                     fiatQuote = fiatQuote,
                     amountColor = paidColor,
@@ -347,11 +356,33 @@ fun CallerSetupCard(
                 )
                 if (openTier == "reward") {
                     Text(
-                        text = "Paid when the emergency is resolved, or at a good-faith share if responders tried but could not resolve it through no fault of their own.",
+                        text = "Paid when the emergency is resolved, or at a good-faith share if responders tried but could not resolve it through no fault of their own. Capture share is reserved from this pot (0–50%; default 50% for security alerts).",
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = BitaidMuted,
                     )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Protection ${100 - capPct}%", fontSize = 12.sp, color = BitaidMuted)
+                            Text("Capture $capPct%", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = paidColor)
+                        }
+                        Slider(
+                            value = capPct.toFloat(),
+                            onValueChange = { v ->
+                                onChangeCapturePct((((v / 5f) + 0.5f).toInt() * 5).coerceIn(0, 50))
+                            },
+                            valueRange = 0f..50f,
+                            steps = 9,
+                            colors = SliderDefaults.colors(
+                                thumbColor = BitaidOrange,
+                                activeTrackColor = BitaidOrange,
+                                inactiveTrackColor = BitaidBorder,
+                            ),
+                        )
+                    }
                     OutlinedButton(
                         onClick = {
                             editInFiat = false

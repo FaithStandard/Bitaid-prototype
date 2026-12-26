@@ -37,7 +37,14 @@ pub enum Command {
     /// short PTT voice clip (<= 15 s, <= 60 KB) on the tactical scene channel (`scene_key` only)
     SceneVoice { case: String, secs: u16, sha256: String, audio_b64: String },
     /// finalized local 60 s recording segment queued for encrypted chunked BCAEN upload (§8)
-    QueueEvidenceSegment { case: String, path: String, camera: String, sha256: String },
+    QueueEvidenceSegment {
+        case: String,
+        path: String,
+        camera: String,
+        sha256: String,
+        start_secs: u64,
+        end_secs: u64,
+    },
     /// seated unit adding a standby/recruit/drone device to its seat mid-case (§5.2, PR #49)
     AddUnitMember { case: String, member_device_key: String, role: String },
     /// caller normal-PIN cancellation ("I'm safe", §5.1 / §11.5, PR #50; never emitted on duress PIN)

@@ -1134,6 +1134,30 @@ pub enum ApprehensionTier {
     Transfer,
 }
 
+/// Who recorded a signed clip referenced during Package 01 monitoring (§11.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ClipSource {
+    Seat(usize),
+    DeclaredSystem,
+    UndeclaredSystem,
+}
+
+/// Signed clip interval metadata derived from `Msg::Evidence` records on the case log.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SignedClip {
+    pub clip_id: String,
+    pub source: ClipSource,
+    pub start_secs: u64,
+    pub end_secs: u64,
+}
+
+/// Arbitrator's selection of a valid signed clip (without hand-typed durations).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MonitoringClipRef {
+    pub clip_id: String,
+    pub source: ClipSource,
+}
+
 /// One paid bond's continuous recording view during a monitoring interval.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitoringView {
@@ -1148,6 +1172,144 @@ pub struct MonitoringInterval {
     pub views: BTreeMap<usize, MonitoringView>,
     pub declared_system: bool,
     pub undeclared_system: bool,
+}
+
+/// Derives contiguous monitoring intervals from signed clip timestamps and the restrainer set.
+///
+/// Arbitrators only select which signed clips are valid and belong to the transfer wait; the node
+/// computes exact interval lengths, unbroken run starts, and overlaps from the signed clip times
+/// so two honest arbitrators cannot disagree by a second (§11.4.1).
+pub fn derive_monitoring_intervals(
+    clips: &[SignedClip],
+    restrainers: &BTreeSet<usize>,
+) -> Result<Vec<MonitoringInterval>, String> {
+    if clips.is_empty() {
+        return Err("no valid monitoring clips selected for transfer".into());
+    }
+    for c in clips {
+        if c.end_secs < c.start_secs {
+            return Err(format!(
+                "clip {} has end_secs {} < start_secs {}",
+                c.clip_id, c.end_secs, c.start_secs
+            ));
+        }
+    }
+    let min_start = clips.iter().map(|c| c.start_secs).min().unwrap();
+    let max_end = clips.iter().map(|c| c.end_secs).max().unwrap();
+
+    if min_start == max_end {
+        let mut views = BTreeMap::new();
+        let mut declared_system = false;
+        let mut undeclared_system = false;
+        for c in clips {
+            match c.source {
+                ClipSource::Seat(s) => {
+                    views.insert(
+                        s,
+                        MonitoringView {
+                            restrained: restrainers.contains(&s),
+                            began_secs: min_start,
+                        },
+                    );
+                }
+                ClipSource::DeclaredSystem => declared_system = true,
+                ClipSource::UndeclaredSystem => undeclared_system = true,
+            }
+        }
+        return Ok(vec![MonitoringInterval {
+            duration_secs: 0,
+            views,
+            declared_system,
+            undeclared_system,
+        }]);
+    }
+
+    let span = max_end
+        .checked_sub(min_start)
+        .ok_or_else(|| "monitoring span underflow".to_string())?;
+    if span > MAX_MONITORING_WAIT_SECS {
+        return Err(format!(
+            "monitoring wait {span}s exceeds maximum {MAX_MONITORING_WAIT_SECS}s"
+        ));
+    }
+
+    // Merge touching or overlapping clips per seat into maximal unbroken runs.
+    let mut seat_raw: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut sys_declared: Vec<(u64, u64)> = Vec::new();
+    let mut sys_undeclared: Vec<(u64, u64)> = Vec::new();
+    let mut pts: BTreeSet<u64> = BTreeSet::new();
+    pts.insert(min_start);
+    pts.insert(max_end);
+    for c in clips {
+        pts.insert(c.start_secs);
+        pts.insert(c.end_secs);
+        if c.end_secs > c.start_secs {
+            match c.source {
+                ClipSource::Seat(s) => seat_raw.entry(s).or_default().push((c.start_secs, c.end_secs)),
+                ClipSource::DeclaredSystem => sys_declared.push((c.start_secs, c.end_secs)),
+                ClipSource::UndeclaredSystem => sys_undeclared.push((c.start_secs, c.end_secs)),
+            }
+        }
+    }
+
+    let mut seat_runs: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
+    for (seat, mut segs) in seat_raw {
+        segs.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (s, e) in segs {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        seat_runs.insert(seat, merged);
+    }
+
+    let sorted_pts: Vec<u64> = pts.into_iter().collect();
+    let mut out: Vec<MonitoringInterval> = Vec::new();
+    for w in sorted_pts.windows(2) {
+        let (t0, t1) = (w[0], w[1]);
+        if t1 <= t0 {
+            continue;
+        }
+        let duration_secs = t1 - t0;
+        let mut views = BTreeMap::new();
+        for (&seat, runs) in &seat_runs {
+            if let Some(&(rs, _)) = runs.iter().find(|&&(rs, re)| rs <= t0 && t1 <= re) {
+                views.insert(
+                    seat,
+                    MonitoringView {
+                        restrained: restrainers.contains(&seat),
+                        began_secs: rs,
+                    },
+                );
+            }
+        }
+        let declared_system = sys_declared.iter().any(|&(s, e)| s <= t0 && t1 <= e);
+        let undeclared_system = sys_undeclared.iter().any(|&(s, e)| s <= t0 && t1 <= e);
+        if views.is_empty() && !declared_system && !undeclared_system {
+            return Err(format!("monitoring gap between {t0} and {t1}"));
+        }
+        if let Some(last) = out.last_mut() {
+            let same = last.views == views
+                && last.declared_system == declared_system
+                && last.undeclared_system == undeclared_system;
+            if let (true, Some(sum)) = (same, last.duration_secs.checked_add(duration_secs)) {
+                last.duration_secs = sum;
+                continue;
+            }
+        }
+        out.push(MonitoringInterval {
+            duration_secs,
+            views,
+            declared_system,
+            undeclared_system,
+        });
+    }
+    Ok(out)
 }
 
 /// Per-aggressor outcome inside Package 01's apprehension ballot (§11.4.1).
@@ -1166,11 +1328,57 @@ pub struct AggressorOutcome {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apprehenders: BTreeMap<usize, u8>,
     /// Continuous monitoring intervals covering restraint to transfer (required when `tier == Transfer`).
+    /// When `monitoring_clips` is non-empty, nodes derive this field deterministically from signed clips.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitoring_intervals: Vec<MonitoringInterval>,
+    /// Signed clip references selected by the arbitrator for the transfer wait (no typed seconds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monitoring_clips: Vec<MonitoringClipRef>,
 }
 
 impl AggressorOutcome {
+    /// Resolves `monitoring_clips` against the case's signed clip catalog into `monitoring_intervals`.
+    /// Rejects missing clips or hand-typed `monitoring_intervals` that disagree with the derived set.
+    pub fn resolve_monitoring_clips(
+        &mut self,
+        catalog: &BTreeMap<(String, ClipSource), SignedClip>,
+    ) -> Result<(), String> {
+        if self.tier != ApprehensionTier::Transfer || self.monitoring_clips.is_empty() {
+            return Ok(());
+        }
+        let mut refs = self.monitoring_clips.clone();
+        refs.sort();
+        refs.dedup();
+        let mut resolved = Vec::with_capacity(refs.len());
+        for r in &refs {
+            let key = (r.clip_id.clone(), r.source);
+            let clip = catalog.get(&key).ok_or_else(|| {
+                format!(
+                    "referenced monitoring clip {} ({:?}) not found in signed evidence",
+                    r.clip_id, r.source
+                )
+            })?;
+            resolved.push(clip.clone());
+        }
+        let restrainers: BTreeSet<usize> = self
+            .apprehenders
+            .iter()
+            .filter(|(_, &w)| w > 0)
+            .map(|(&s, _)| s)
+            .collect();
+        let derived = derive_monitoring_intervals(&resolved, &restrainers)?;
+        if self.monitoring_intervals.is_empty() {
+            self.monitoring_intervals = derived;
+        } else {
+            let mut probe = self.clone();
+            probe.canonicalize();
+            if probe.monitoring_intervals != derived {
+                return Err("hand-typed monitoring_intervals disagree with signed clips".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Takes the pay of the seats in `zero` out of this outcome. The moments a faulted seat
     /// recorded still happened and still prove the wait, so they stay in it: the next view of the
     /// same moment is paid, and if there is none that time goes back to the sources (§11.4.1).
@@ -1186,6 +1394,13 @@ impl AggressorOutcome {
                 iv.undeclared_system = true; // recorded, by nobody who is paid
             }
         }
+        for r in &mut self.monitoring_clips {
+            if let ClipSource::Seat(s) = r.source {
+                if zero.contains(&s) {
+                    r.source = ClipSource::UndeclaredSystem;
+                }
+            }
+        }
     }
 
     /// The same finding written one way, so that equal findings make equal votes: no zero weights,
@@ -1196,7 +1411,12 @@ impl AggressorOutcome {
         self.apprehenders.retain(|_, w| *w > 0);
         if self.tier != ApprehensionTier::Transfer {
             self.monitoring_intervals.clear();
+            self.monitoring_clips.clear();
             return;
+        }
+        if !self.monitoring_clips.is_empty() {
+            self.monitoring_clips.sort();
+            self.monitoring_clips.dedup();
         }
         // a wait of no length is split by the number of intervals: leave it as it is. An interval
         // nobody recorded stays too, so that it is still refused.
@@ -1266,6 +1486,21 @@ pub struct PackageBallot {
     /// Optional Package 01 apprehension findings (`None` on non-01 packages or legacy ballots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apprehension: Option<ApprehensionBallot>,
+}
+
+impl PackageBallot {
+    /// Resolves any clip-referenced monitoring waits in this ballot against `catalog`.
+    pub fn resolve_monitoring_clips(
+        &mut self,
+        catalog: &BTreeMap<(String, ClipSource), SignedClip>,
+    ) -> Result<(), String> {
+        if let Some(ref mut app) = self.apprehension {
+            for ag in &mut app.aggressors {
+                ag.resolve_monitoring_clips(catalog)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2900,6 +3135,7 @@ mod tests {
                     identifiers: BTreeMap::new(),
                     apprehenders: BTreeMap::new(),
                     monitoring_intervals: vec![],
+                    monitoring_clips: vec![],
                 }],
             }),
         )
@@ -2921,6 +3157,7 @@ mod tests {
                     identifiers: BTreeMap::new(),
                     apprehenders: [(1, 2)].into(),
                     monitoring_intervals: vec![],
+                    monitoring_clips: vec![],
                 }],
             }),
         )
@@ -2942,6 +3179,7 @@ mod tests {
                     identifiers: BTreeMap::new(),
                     apprehenders: [(1, 2)].into(),
                     monitoring_intervals: vec![],
+                    monitoring_clips: vec![],
                 }],
             }),
         )
@@ -2963,6 +3201,7 @@ mod tests {
                     identifiers: [(2, 2)].into(),
                     apprehenders: BTreeMap::new(),
                     monitoring_intervals: vec![],
+                    monitoring_clips: vec![],
                 }],
             }),
         )
@@ -2984,6 +3223,7 @@ mod tests {
                     identifiers: BTreeMap::new(),
                     apprehenders: [(1, 2)].into(),
                     monitoring_intervals: vec![],
+                    monitoring_clips: vec![],
                 }],
             }),
         )
@@ -3018,6 +3258,7 @@ mod tests {
                             undeclared_system: false,
                         },
                     ],
+                    monitoring_clips: vec![],
                 }],
             }),
         )
@@ -3056,6 +3297,7 @@ mod tests {
                             undeclared_system: false,
                         },
                     ],
+                    monitoring_clips: vec![],
                 }],
             }),
         )
@@ -3082,6 +3324,7 @@ mod tests {
                         identifiers: BTreeMap::new(),
                         apprehenders: [(1, 2)].into(),
                         monitoring_intervals: vec![],
+                        monitoring_clips: vec![],
                     }],
                 }),
             )
@@ -3215,6 +3458,7 @@ mod tests {
                             identifiers: [(2, 2)].into(),
                             apprehenders: [(1, 2)].into(),
                             monitoring_intervals: vec![],
+                            monitoring_clips: vec![],
                         }],
                     }),
                 )
@@ -3238,11 +3482,172 @@ mod tests {
                         identifiers: BTreeMap::new(),
                         apprehenders: [(1, 2)].into(),
                         monitoring_intervals: vec![],
+                        monitoring_clips: vec![],
                     }],
                 }),
             )
             .unwrap();
             assert_eq!(r.caller_unearned_reward, 300_000);
         }
+    }
+
+    #[test]
+    fn clip_derived_monitoring_intervals() {
+        let clip = |id: &str, source: ClipSource, start_secs: u64, end_secs: u64| SignedClip {
+            clip_id: id.into(),
+            source,
+            start_secs,
+            end_secs,
+        };
+        let rest: BTreeSet<usize> = [1usize].into_iter().collect();
+
+        // Touching 60s segments merge into one unbroken run; late camera earns 0.
+        let clips = vec![
+            clip("r2a", ClipSource::Seat(2), 1000, 1060),
+            clip("r2b", ClipSource::Seat(2), 1060, 1120),
+            clip("late", ClipSource::Seat(3), 1030, 1120),
+        ];
+        let ivs = derive_monitoring_intervals(&clips, &rest).unwrap();
+        assert_eq!(ivs.len(), 2);
+        assert_eq!(ivs[0].duration_secs, 30);
+        assert_eq!(ivs[1].duration_secs, 90);
+        assert_eq!(ivs[1].views[&2].began_secs, 1000);
+        assert_eq!(ivs[1].views[&3].began_secs, 1030);
+        let shares = monitoring_shares(&ivs).unwrap();
+        assert_eq!(shares, [(2, (1, 1))].into_iter().collect());
+
+        // Restrainer takes priority over earlier non-restrainer; on break, non-restrainer takes over,
+        // and when restrainer resumes its unbroken run starts at the resume timestamp (still restrainer wins!).
+        let prio_clips = vec![
+            clip("r1_a", ClipSource::Seat(1), 100, 200),
+            clip("r2_full", ClipSource::Seat(2), 100, 400),
+            clip("r1_b", ClipSource::Seat(1), 300, 400),
+        ];
+        let prio_ivs = derive_monitoring_intervals(&prio_clips, &rest).unwrap();
+        let prio_shares = monitoring_shares(&prio_ivs).unwrap();
+        assert_eq!(prio_shares[&1], (2, 3));
+        assert_eq!(prio_shares[&2], (1, 3));
+
+        // Non-restrainer break resets began_secs so the uninterrupted camera wins after resumption.
+        let break_clips = vec![
+            clip("a1", ClipSource::Seat(0), 0, 100),
+            clip("a2", ClipSource::Seat(0), 200, 300),
+            clip("b", ClipSource::Seat(2), 100, 300),
+        ];
+        let break_ivs = derive_monitoring_intervals(&break_clips, &BTreeSet::new()).unwrap();
+        assert_eq!(break_ivs[2].views[&0].began_secs, 200);
+        assert_eq!(break_ivs[2].views[&2].began_secs, 100);
+        let break_shares = monitoring_shares(&break_ivs).unwrap();
+        assert_eq!(break_shares[&0], (1, 3));
+        assert_eq!(break_shares[&2], (2, 3));
+
+        // Declared system halves paid wait; undeclared system does not lower responder pay.
+        let sys_clips = vec![
+            clip("r2", ClipSource::Seat(2), 1000, 2200),
+            clip("decl", ClipSource::DeclaredSystem, 1000, 1600),
+            clip("undec", ClipSource::UndeclaredSystem, 1600, 2200),
+        ];
+        let sys_ivs = derive_monitoring_intervals(&sys_clips, &rest).unwrap();
+        let sys_shares = monitoring_shares(&sys_ivs).unwrap();
+        assert_eq!(sys_shares, [(2, (1, 2))].into_iter().collect());
+
+        // Instant 0-second transfer splits evenly among simultaneous recorders.
+        let inst = derive_monitoring_intervals(
+            &[
+                clip("i0", ClipSource::Seat(0), 500, 500),
+                clip("i1", ClipSource::Seat(2), 500, 500),
+            ],
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(inst.len(), 1);
+        assert_eq!(inst[0].duration_secs, 0);
+        assert_eq!(
+            monitoring_shares(&inst).unwrap(),
+            [(0, (1, 2)), (2, (1, 2))].into_iter().collect()
+        );
+
+        // Zero-duration clip alongside a positive-duration wait must not fabricate coverage.
+        assert!(derive_monitoring_intervals(
+            &[
+                clip("z", ClipSource::Seat(0), 100, 100),
+                clip("p", ClipSource::Seat(2), 200, 300),
+            ],
+            &BTreeSet::new(),
+        )
+        .is_err());
+
+        // Gap between clips is rejected.
+        assert!(derive_monitoring_intervals(
+            &[
+                clip("g1", ClipSource::Seat(0), 100, 200),
+                clip("g2", ClipSource::Seat(0), 201, 300),
+            ],
+            &BTreeSet::new(),
+        )
+        .is_err());
+
+        // Wait exceeding 6 hours is rejected.
+        assert!(derive_monitoring_intervals(
+            &[clip("long", ClipSource::Seat(0), 0, MAX_MONITORING_WAIT_SECS + 1)],
+            &BTreeSet::new(),
+        )
+        .is_err());
+
+        // Empty clip list and inverted timestamps rejected.
+        assert!(derive_monitoring_intervals(&[], &BTreeSet::new()).is_err());
+        assert!(derive_monitoring_intervals(&[clip("bad", ClipSource::Seat(0), 10, 9)], &BTreeSet::new()).is_err());
+
+        // Resolution rejects missing clip and mismatched hand-typed intervals.
+        let mut catalog = BTreeMap::new();
+        let c1 = clip("r1", ClipSource::Seat(1), 1000, 1600);
+        catalog.insert((c1.clip_id.clone(), c1.source), c1);
+
+        let mut missing = AggressorOutcome {
+            tier: ApprehensionTier::Transfer,
+            attempt: false,
+            killed: false,
+            released: false,
+            signed: true,
+            identifiers: BTreeMap::new(),
+            apprehenders: [(1, 2)].into(),
+            monitoring_intervals: vec![],
+            monitoring_clips: vec![MonitoringClipRef {
+                clip_id: "unknown".into(),
+                source: ClipSource::Seat(1),
+            }],
+        };
+        assert!(missing.resolve_monitoring_clips(&catalog).is_err());
+
+        let mut ok_ag = AggressorOutcome {
+            tier: ApprehensionTier::Transfer,
+            attempt: false,
+            killed: false,
+            released: false,
+            signed: true,
+            identifiers: BTreeMap::new(),
+            apprehenders: [(1, 2)].into(),
+            monitoring_intervals: vec![],
+            monitoring_clips: vec![MonitoringClipRef {
+                clip_id: "r1".into(),
+                source: ClipSource::Seat(1),
+            }],
+        };
+        ok_ag.resolve_monitoring_clips(&catalog).unwrap();
+        assert_eq!(ok_ag.monitoring_intervals.len(), 1);
+        assert_eq!(ok_ag.monitoring_intervals[0].duration_secs, 600);
+        assert!(ok_ag.monitoring_intervals[0].views[&1].restrained);
+        // Re-resolving is idempotent.
+        ok_ag.resolve_monitoring_clips(&catalog).unwrap();
+
+        let mut spoof = ok_ag.clone();
+        spoof.monitoring_intervals[0].duration_secs = 601;
+        assert!(spoof.resolve_monitoring_clips(&catalog).is_err());
+
+        // strip_seats converts faulted seat clip ref to UndeclaredSystem too.
+        ok_ag.strip_seats(&[1]);
+        assert_eq!(ok_ag.monitoring_clips[0].source, ClipSource::UndeclaredSystem);
+        assert!(ok_ag.monitoring_intervals[0].undeclared_system);
+        assert!(ok_ag.monitoring_intervals[0].views.is_empty());
     }
 }

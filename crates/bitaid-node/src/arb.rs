@@ -329,6 +329,163 @@ pub fn canon_package_ballots(v: &Ballot) -> Vec<bitaid_core::packages::PackageBa
     pb
 }
 
+/// Canonical SP1 package ballots for vote equality keys: clears derived `monitoring_intervals`
+/// whenever `monitoring_clips` is non-empty so raw ballots and resolved ballots share the same key.
+pub fn canon_package_ballots_tally(v: &Ballot) -> Vec<bitaid_core::packages::PackageBallot> {
+    let mut pb = canon_package_ballots(v);
+    for app in pb.iter_mut().filter_map(|b| b.apprehension.as_mut()) {
+        for ag in &mut app.aggressors {
+            if !ag.monitoring_clips.is_empty() {
+                ag.monitoring_intervals.clear();
+            }
+        }
+        app.aggressors.sort_by_cached_key(|a| format!("{a:?}"));
+    }
+    pb
+}
+
+/// Builds the case's signed clip catalog from `Msg::Evidence` messages in `mine`.
+/// First-seen `(clip_id, source)` wins so a later uploader cannot overwrite original timestamps.
+pub fn clip_catalog(
+    mine: &[&Envelope],
+    a: &Alerted,
+    r: &Rostered,
+) -> BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip> {
+    clip_catalog_for(&a.case_hex, &r.seats, mine)
+}
+
+fn clip_catalog_for(
+    case_hex: &str,
+    seats: &[String],
+    mine: &[&Envelope],
+) -> BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip> {
+    use bitaid_core::packages::{ClipSource, SignedClip};
+    let mut delegations: HashMap<String, (usize, String)> = HashMap::new();
+    let mut device_owner: HashMap<String, usize> = HashMap::new();
+    let mut conflicted_devices: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in mine {
+        if let Msg::UnitMember {
+            case_id,
+            seat_key,
+            member_device_key,
+            ..
+        } = &e.msg
+        {
+            if *case_id != case_hex || e.sender != *seat_key {
+                continue;
+            }
+            let Some(seat_idx) = seats.iter().position(|s| s == seat_key) else {
+                continue;
+            };
+            if let Some(&prev) = device_owner.get(member_device_key) {
+                if prev != seat_idx {
+                    conflicted_devices.insert(member_device_key.clone());
+                }
+            } else {
+                device_owner.insert(member_device_key.clone(), seat_idx);
+            }
+            let mut buf = Vec::new();
+            if ciborium::into_writer(&e.msg, &mut buf).is_ok() {
+                let nh = hex::encode(tagged("Bitaid/unit-member", &buf));
+                delegations
+                    .entry(nh)
+                    .or_insert_with(|| (seat_idx, member_device_key.clone()));
+            }
+        }
+    }
+
+    let mut out: BTreeMap<(String, ClipSource), SignedClip> = BTreeMap::new();
+    for e in mine {
+        if let Msg::Evidence {
+            case_id,
+            source_declaration,
+            unit_member_note_hash,
+            clips,
+            ..
+        } = &e.msg
+        {
+            if *case_id != case_hex || clips.is_empty() {
+                continue;
+            }
+            let decl = source_declaration.as_deref();
+            let source = if decl.is_some_and(|d| d.starts_with("declared_system:")) {
+                ClipSource::DeclaredSystem
+            } else if let Some(seat_idx) = seats.iter().position(|s| s == &e.sender) {
+                if decl.is_none_or(|d| d.starts_with("responder_merkle:")) {
+                    ClipSource::Seat(seat_idx)
+                } else {
+                    ClipSource::UndeclaredSystem
+                }
+            } else if let Some(nh) = unit_member_note_hash.as_ref() {
+                match delegations.get(nh) {
+                    Some((seat_idx, dev))
+                        if dev == &e.sender && !conflicted_devices.contains(dev) =>
+                    {
+                        ClipSource::Seat(*seat_idx)
+                    }
+                    _ => ClipSource::UndeclaredSystem,
+                }
+            } else {
+                ClipSource::UndeclaredSystem
+            };
+
+            for c in clips {
+                if c.clip_id.is_empty() || c.end_secs < c.start_secs {
+                    continue;
+                }
+                let key = (c.clip_id.clone(), source);
+                out.entry(key).or_insert_with(|| SignedClip {
+                    clip_id: c.clip_id.clone(),
+                    source,
+                    start_secs: c.start_secs,
+                    end_secs: c.end_secs,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Resolves clip-referenced monitoring waits on every SP1 package ballot in `b`.
+pub fn resolve_ballot_monitoring(
+    b: &Ballot,
+    catalog: &BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip>,
+) -> Result<Ballot, String> {
+    let mut out = b.clone();
+    for pb in &mut out.package_ballots {
+        pb.resolve_monitoring_clips(catalog)?;
+    }
+    Ok(out)
+}
+
+/// Resolves clip-referenced monitoring waits on `b`, clearing `monitoring_intervals` on any
+/// clip-referenced `Transfer` outcome if resolution fails so settlement never trusts spoofed times.
+pub fn resolve_ballot_or_clear(
+    b: &Ballot,
+    catalog: &BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip>,
+) -> Ballot {
+    match resolve_ballot_monitoring(b, catalog) {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            let mut out = b.clone();
+            for app in out
+                .package_ballots
+                .iter_mut()
+                .filter_map(|pb| pb.apprehension.as_mut())
+            {
+                for ag in &mut app.aggressors {
+                    if ag.tier == bitaid_core::packages::ApprehensionTier::Transfer
+                        && !ag.monitoring_clips.is_empty()
+                    {
+                        ag.monitoring_intervals.clear();
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
 pub fn canon_disputed_items(v: &Ballot) -> Vec<bitaid_core::registry::DisputedItemFinding> {
     let mut di = v.disputed_items.clone();
     di.sort();
@@ -351,7 +508,7 @@ pub fn pay_key(v: &Ballot) -> Vec<u8> {
             canon_acts(v),
             v.outcome_achieved,
             canon_q4(v),
-            canon_package_ballots(v),
+            canon_package_ballots_tally(v),
             canon_disputed_items(v),
         ),
         &mut b,
@@ -380,7 +537,7 @@ pub fn verdict_key(v: &Ballot) -> Vec<u8> {
     c.acts = canon_acts(v);
     c.faults = canon_faults(v);
     c.q4_faults = canon_q4(v);
-    c.package_ballots = canon_package_ballots(v);
+    c.package_ballots = canon_package_ballots_tally(v);
     c.disputed_items = canon_disputed_items(v);
     let mut b = Vec::new();
     ciborium::into_writer(&c, &mut b).unwrap();
@@ -1763,6 +1920,9 @@ pub struct Replay {
     pub entry_alts: HashMap<String, Vec<(Bond, XOnlyPublicKey, Option<XOnlyPublicKey>, String, Vec<XOnlyPublicKey>)>>,
     /// chain-anchored `(block_hash, case_id)` seed for systematic fallback integer rounding (§11.11)
     pub fallback_seed: Option<(String, String)>,
+    /// Signed clip catalog built from `Msg::Evidence` records for clip-derived monitoring (§11.4.1).
+    pub clip_catalog:
+        BTreeMap<(String, bitaid_core::packages::ClipSource), bitaid_core::packages::SignedClip>,
 }
 
 impl Replay {
@@ -1775,6 +1935,13 @@ impl Replay {
         self.fallback_seed
             .as_ref()
             .map(|(h, c)| (h.as_str(), c.as_str()))
+    }
+
+    /// Resolves any clip-referenced monitoring waits on `v` using this replay's signed clip catalog.
+    /// On failure, clears `monitoring_intervals` on clip-referenced Transfer outcomes so settlement
+    /// rejects them instead of trusting untyped or mismatched intervals.
+    pub fn resolve_ballot(&self, v: &Ballot) -> Ballot {
+        resolve_ballot_or_clear(v, &self.clip_catalog)
     }
 }
 
@@ -2050,11 +2217,13 @@ impl Replay {
             loser_pays_alts: HashMap::new(),
             entry_alts: HashMap::new(),
             fallback_seed: None,
+            clip_catalog: BTreeMap::new(),
         };
         let mine: Vec<&Envelope> = hist
             .iter()
             .filter(|e| e.msg.case_id() == Some(case.as_str()))
             .collect();
+        rp.clip_catalog = clip_catalog(&mine, a, r);
         for e in &mine {
             match &e.msg {
                 Msg::Accept { claimed_eta_secs, .. } => {
@@ -2954,6 +3123,8 @@ impl Replay {
     /// a harmed responder's loss). Recomputes protected-route shares from exact integer splits.
     pub fn pot_share(&self, v: &Ballot, i: usize) -> u64 {
         use bitaid_core::endings::{EndingKind, Pot};
+        let resolved = self.resolve_ballot(v);
+        let v = &resolved;
         let crate::settle::Decision::Settled(e) = crate::settle::decide_panel_with_seed(
             self.seats_n,
             self.pots,
@@ -3843,6 +4014,8 @@ impl Replay {
     /// Resolves `EndingKind::Protected` pots to exact child shares via `exact_panel_outputs`.
     pub fn paid_under(&self, a: &Alerted, r: &Rostered, v: &Ballot) -> Vec<(u64, ScriptBuf)> {
         use bitaid_core::endings::{EndingKind, Pot};
+        let resolved = self.resolve_ballot(v);
+        let v = &resolved;
         let parties = crate::case::terms(a, r).parties;
         let crate::settle::Decision::Settled(ends) = crate::settle::decide_panel_with_seed(
             r.seats.len(),
@@ -5830,6 +6003,7 @@ mod tests {
             identifiers: BTreeMap::new(),
             apprehenders: w,
             monitoring_intervals: ivs,
+            monitoring_clips: vec![],
         };
         let vote = |aggressors| Ballot {
             acts: vec![],
@@ -5858,6 +6032,163 @@ mod tests {
             let c = vote(vec![ag(Transfer, [(1, 2)].into(), ivs), ag(Restraint, [(0, 1)].into(), vec![])]);
             assert_ne!(pay_key(&a), pay_key(&c));
         }
+    }
+
+    #[test]
+    fn clip_derived_monitoring_tally_and_anti_spoof() {
+        use bitaid_core::packages::*;
+        use bitcoin::secp256k1::{Keypair, SecretKey};
+        use std::collections::BTreeMap;
+        let secp = Secp256k1::new();
+        let kp = |b: u8| Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[b; 32]).unwrap());
+        let h = |k: &Keypair| hex::encode(k.x_only_public_key().0.serialize());
+        let caller = kp(0x11);
+        let r0 = kp(0x21);
+        let r1 = kp(0x22);
+        let r2 = kp(0x23);
+        let thug = kp(0x31);
+        let cid = "ab".repeat(32);
+        let seats = vec![h(&r0), h(&r1), h(&r2)];
+
+        let ev_bytes_r2 = wire::sign(
+            &r2,
+            10,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: None,
+                unit_member_note_hash: None,
+                clips: vec![
+                    wire::EvidenceClip {
+                        clip_id: "c2a".into(),
+                        camera: "back".into(),
+                        start_secs: 1000,
+                        end_secs: 1600,
+                    },
+                    wire::EvidenceClip {
+                        clip_id: "c2b".into(),
+                        camera: "back".into(),
+                        start_secs: 1600,
+                        end_secs: 2200,
+                    },
+                ],
+            },
+        );
+        // Spoof attempt: another uploader re-claims clip_id "c2a" with altered timestamps
+        let ev_bytes_spoof = wire::sign(
+            &thug,
+            11,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: Some("declared_system:spoof".into()),
+                unit_member_note_hash: None,
+                clips: vec![wire::EvidenceClip {
+                    clip_id: "c2a".into(),
+                    camera: "cctv".into(),
+                    start_secs: 0,
+                    end_secs: 10,
+                }],
+            },
+        );
+        // Same seat re-uploading same clip_id later cannot overwrite original timestamps
+        let ev_bytes_r2_dup = wire::sign(
+            &r2,
+            12,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: None,
+                unit_member_note_hash: None,
+                clips: vec![wire::EvidenceClip {
+                    clip_id: "c2a".into(),
+                    camera: "back".into(),
+                    start_secs: 1000,
+                    end_secs: 5000,
+                }],
+            },
+        );
+        let ev_bytes_decl = wire::sign(
+            &caller,
+            10,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: Some("declared_system:home-cctv".into()),
+                unit_member_note_hash: None,
+                clips: vec![wire::EvidenceClip {
+                    clip_id: "home1".into(),
+                    camera: "porch".into(),
+                    start_secs: 1600,
+                    end_secs: 2200,
+                }],
+            },
+        );
+        let envs = [
+            wire::verify(&ev_bytes_r2).unwrap(),
+            wire::verify(&ev_bytes_spoof).unwrap(),
+            wire::verify(&ev_bytes_r2_dup).unwrap(),
+            wire::verify(&ev_bytes_decl).unwrap(),
+        ];
+        let mine: Vec<&Envelope> = envs.iter().collect();
+        let cat = clip_catalog_for(&cid, &seats, &mine);
+        assert_eq!(cat[&("c2a".into(), ClipSource::Seat(2))].end_secs, 1600);
+        assert!(cat.contains_key(&("c2a".into(), ClipSource::DeclaredSystem)));
+
+        let make_ballot = |refs: Vec<MonitoringClipRef>| Ballot {
+            acts: vec![],
+            outcome_achieved: true,
+            misuse: false,
+            faults: vec![],
+            q4_faults: vec![],
+            package_ballots: vec![PackageBallot {
+                code: PackageCode::PersonalSecurity,
+                intervention_weights: BTreeMap::new(),
+                documentation_grades: BTreeMap::new(),
+                objectives: vec![],
+                apprehension: Some(ApprehensionBallot {
+                    aggressor: AggressorState::Proven,
+                    aggressors: vec![AggressorOutcome {
+                        tier: ApprehensionTier::Transfer,
+                        attempt: false,
+                        killed: false,
+                        released: false,
+                        signed: true,
+                        identifiers: BTreeMap::new(),
+                        apprehenders: [(1, 2)].into(),
+                        monitoring_intervals: vec![],
+                        monitoring_clips: refs,
+                    }],
+                }),
+            }],
+            disputed_items: vec![],
+        };
+        let b1 = make_ballot(vec![
+            MonitoringClipRef { clip_id: "home1".into(), source: ClipSource::DeclaredSystem },
+            MonitoringClipRef { clip_id: "c2b".into(), source: ClipSource::Seat(2) },
+            MonitoringClipRef { clip_id: "c2a".into(), source: ClipSource::Seat(2) },
+        ]);
+        let b2 = make_ballot(vec![
+            MonitoringClipRef { clip_id: "c2a".into(), source: ClipSource::Seat(2) },
+            MonitoringClipRef { clip_id: "c2b".into(), source: ClipSource::Seat(2) },
+            MonitoringClipRef { clip_id: "home1".into(), source: ClipSource::DeclaredSystem },
+        ]);
+        assert_eq!(pay_key(&b1), pay_key(&b2));
+        assert_eq!(verdict_key(&b1), verdict_key(&b2));
+
+        let resolved = resolve_ballot_monitoring(&b1, &cat).unwrap();
+        assert_eq!(pay_key(&b1), pay_key(&resolved));
+        assert_eq!(verdict_key(&b1), verdict_key(&resolved));
+        let ivs = &resolved.package_ballots[0].apprehension.as_ref().unwrap().aggressors[0].monitoring_intervals;
+        assert_eq!(monitoring_shares(ivs).unwrap(), [(2, (1, 2))].into_iter().collect());
     }
 
     #[test]
@@ -6297,6 +6628,7 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
         max_commit_by
     };
     let reveal_by = commit_by.saturating_add(a.template.reveal_blocks);
+    let catalog = clip_catalog(mine, a, r);
     let mut v = Vote { commit_by, reveal_by, ..Default::default() };
     let mut last = 0;
     for e in mine {
@@ -6308,7 +6640,8 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
                 c.1 == hex::encode(ballot.commitment(&wire::h32(salt).unwrap_or_default(), &e.sender))
             });
             if ok {
-                v.ballots.insert(e.sender.clone(), ballot.clone());
+                v.ballots
+                    .insert(e.sender.clone(), resolve_ballot_or_clear(ballot, &catalog));
                 last = last.max(e.height);
             }
         }
