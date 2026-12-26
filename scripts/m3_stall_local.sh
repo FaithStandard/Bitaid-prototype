@@ -2,8 +2,8 @@
 # The unsigned-case exit end to end on one machine (Specification §3.6, B.1): an alert is raised,
 # responders come, and the caller's side signs late or never. What happens is read from the chain.
 #   MODE=late      the caller is out of reach for 25 blocks, then signs: the case runs as always
-#   MODE=silent    nobody ever signs and no seat opens a panel: the deposit goes to drawn hosts and the
-#                  rest back to the caller's wallet
+#   MODE=silent    nobody ever signs and no seat opens a panel: each drawn archival node is paid the budget
+#                  of its storage slot, and the rest goes back to the caller's wallet
 #   MODE=leaveout  the caller only ever signs rosters without the last responder: that is not signing
 #   MODE=ordinary  the caller signs at once
 #   MODE=opened    the caller opens the right roster, every seat does its part, and the caller's side
@@ -11,6 +11,8 @@
 #   MODE=nopart    the same, but one seat does nothing: nobody is charged, and the case stays pending
 #   MODE=partial   as opened, but two archivists never receive the seats' parts, which the chain says exist.
 #                  One finds them in the archive and rules like the rest. The other cannot, and so never rules
+#   MODE=claim     nobody signs, and one seat opens a panel: the pool certifies it, the claim gets its
+#                  place in the queue, and nothing is paid out while no panel has ruled
 #   MODE=forged    the escrow names a committee the chain did not draw: no exit
 #   WITHHOLD_PREF=1  two of the four pool members withhold their preferred shares: the same payout goes
 #                  through the ordinary key and three of the five archivists
@@ -41,9 +43,9 @@ for i in $(seq 1 ${HOSTS:-7}); do
   LOSE=""; ALL=""; [ $MODE = partial ] && { [ $i = 1 ] && LOSE=seat-part; [ $i = 2 ] && ALL=seat-part; }
   BITAID_TEST_LOSE=$LOSE BITAID_TEST_LOSE_ALL=$ALL BITAID_WALLET=w $BIN/bitaid-node --role archivist --name host$i $P --host-bond --host-only --listen 127.0.0.1:$((7580 + i)) --exit-after 900 >$L/host$i.out 2>$L/host$i.log & PIDS="$PIDS $!"
 done
-R3=""; [ $MODE = nopart ] && R3="--no-part"
+R3=""; [ $MODE = nopart ] && R3="--no-part"; R1=""; [ $MODE = claim ] && R1="--claim"
 COMMON="$P --mine --archivists 1 --settle-wait 300"
-BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1 $COMMON --act I >$L/r1.out 2>$L/r1.log & RP="$!"
+BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1 $COMMON --act I $R1 >$L/r1.out 2>$L/r1.log & RP="$!"
 BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON --act D --accept-delay-ms 300 >$L/r2.out 2>$L/r2.log & RP="$RP $!"
 BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --act D --accept-delay-ms 1500 $R3 >$L/r3.out 2>$L/r3.log & RP="$RP $!"
 T=""; [ $MODE = late ] && T="--sign-late 25"; [ $MODE = silent ] && T="--go-silent"; [ $MODE = leaveout ] && T="--leave-out"; { [ $MODE = opened ] || [ $MODE = partial ]; } && T="--open-only"
@@ -64,6 +66,17 @@ if [ $MODE = nopart ]; then
     grep -hq "co-signing the stall" $L/pool*.log && echo "[FAIL] a pool member paid it out" || echo "[PASS] no pool member signed"; } | tee stall_result.txt
   kill $PIDS $RP 2>/dev/null; grep -q FAIL stall_result.txt && exit 1; exit 0
 fi
+if [ $MODE = claim ]; then
+  BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit --go-silent --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log & RP="$RP $!"
+  for i in $(seq 1 400); do grep -q "passed, .* failed" $L/r1.out 2>/dev/null && break; sleep 2; done
+  # past the end of the claim period, when an unclaimed case would have been paid out
+  sleep $((${SIGN_BLOCKS:-75} * ${BLOCK:-2} + 60)); n=$(grep -l "a panel was opened on it" $L/host*.log | wc -l)
+  { cat $L/r1.out
+    grep -q "PASS.*took the case's place" $L/r1.out && echo "[PASS] the claim is in the queue" || echo "[FAIL] the claim is not in the queue"
+    [ $n -ge ${HOSTS:-7} ] && echo "[PASS] all $n archivists leave the deposit alone" || echo "[FAIL] only $n saw the claim"
+    grep -hq "co-signing the stall" $L/pool*.log && echo "[FAIL] a pool member paid it out" || echo "[PASS] no pool member signed a payout"; } | tee stall_result.txt
+  kill $PIDS $RP 2>/dev/null; grep -q FAIL stall_result.txt && exit 1; exit 0
+fi
 BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit $T --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log
 for p in $RP; do wait $p; done
 sleep 5
@@ -74,7 +87,7 @@ kill $PIDS 2>/dev/null
     if [ $MODE = late ]; then grep -q "back in reach; signing now" $L/caller.log && grep -q "incident transaction: scoped key" $L/caller.out && echo "[PASS] signed late, and the case ran" || echo "[FAIL] not signed late"; fi
   else
     door=Preferred; [ -n "$WITHHOLD_PREF" ] && door=Fallback
-    grep -hq "unsigned case paid out on chain through the $door door (NoClaim): 2 host" $L/host*.out && echo "[PASS] paid through the $door door: deposit to 2 drawn hosts" || echo "[FAIL] not paid through the $door door to 2 drawn hosts"
+    grep -hq "unsigned case paid out on chain through the $door door (NoClaim): 2 host" $L/host*.out && echo "[PASS] paid through the $door door: two storage budgets paid" || echo "[FAIL] not paid through the $door door to two storage nodes"
     if [ $MODE = partial ]; then
       for i in 1 2; do grep -q "a part of the log is missing here" $L/host$i.log && echo "[PASS] all right: host$i sees that messages are missing" || echo "[FAIL] host$i did not notice the gap"; done
       grep -q "read from the archive" $L/host1.log && grep -q "(NoClaim\|: NoClaim" $L/host1.log && echo "[PASS] all right: host1 read them from the archive and ruled like the rest" || echo "[FAIL] host1 did not recover"

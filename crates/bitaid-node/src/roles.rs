@@ -3578,6 +3578,36 @@ fn pool_member(mut n: Node) -> i32 {
                 input,
                 door,
             } => {
+                // the certificate that a case ended unsigned (§10.7): only this member's own finding, put
+                // on record before its share leaves
+                if door == pool::UNSIGNED {
+                    let Some(found) = stalls.unsigned(case_id) else {
+                        n.log(&format!("no certificate for {}: this member's record does not find it unsigned", crate::pre(case_id, 8)));
+                        continue;
+                    };
+                    let d = match stall_live::certify(&terminal, found) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            n.log(&format!("no certificate for {}: {e}", crate::pre(case_id, 8)));
+                            continue;
+                        }
+                    };
+                    let key = (case_id.clone(), *session);
+                    let commitment = match (digests.get(&key), session_commits.get(&key)) {
+                        (Some(prev), Some(c)) if *prev == d => c.clone(),
+                        (Some(_), _) => continue,
+                        _ => {
+                            let (nonces, c) = m.commit();
+                            digests.insert(key.clone(), d);
+                            session_commits.insert(key.clone(), c.clone());
+                            sessions.insert(key, nonces);
+                            n.log(&format!("certifying that nobody signed {} for the caller", crate::pre(case_id, 8)));
+                            c
+                        }
+                    };
+                    n.send_case(case_id, std::slice::from_ref(&s), Msg::PoolCommit { case_id: case_id.clone(), session: *session, member: me, commitment }, false);
+                    continue;
+                }
                 let preferred_door = door == "preferred";
                 if !door.is_empty() && !preferred_door {
                     continue;
@@ -5342,7 +5372,7 @@ fn stall_step(
             .and_then(|t| bitaid_core::stall::door_of(&a.funding_tree(), &t.input[0].witness));
         n.check(
             &format!(
-                "case {}: unsigned case paid out on chain through the {} door ({:?}): {} host(s) share the deposit, {:?} sats in all outputs",
+                "case {}: unsigned case paid out on chain through the {} door ({:?}): {} host(s) paid a storage budget, {:?} sats in all outputs",
                 crate::pre(&c, 8),
                 door.map_or("unknown".into(), |d| format!("{d:?}")),
                 x.record.row,
@@ -7595,6 +7625,58 @@ fn market(n: &Node, oracle: &bitcoin::secp256k1::XOnlyPublicKey, height: u32) ->
 /// its posting if its fee met the market's, else the step at which the fee came down to its bid
 /// (§10.7: a case posted below the fee waits as a standing bid). None if the posting's escrow
 /// unlocks first (the case then ends by refund).
+/// A seat's claim in a case nobody signed (§3.6, §10.7): the posting with the panel's fees, which alone
+/// keeps the deposit from being paid out, and then the pool's certificate, which gives the case its one
+/// place in the queue. The panel itself is not wired yet, so the case stays pending after this.
+fn claim_unsigned(n: &mut Node, a: &Alerted, view: &PoolView, found: &crate::ledger::UnsignedClaim) {
+    let (c, me) = (a.case_hex.clone(), n.keys.x_only_public_key().0);
+    let fee = arb::seat_fee(a.template.arb_fee, 1);
+    let lock = n.rpc.height() + arb::post_lock() + 6;
+    let back = n.rpc.new_spk().unwrap_or_default();
+    let e = arb::escrow(&me, lock, bitcoin::OutPoint::null(), fee * arb::panel_size(1) as u64, back);
+    let rec = crate::ledger::post_record(&wire::h32(&c).unwrap_or_default(), 1, fee.min(u32::MAX as u64) as u32, &me, lock);
+    let posted = n.rpc.fund_with_record(&e.tree(&found.pool).script_pubkey(), e.value, &rec);
+    n.check("the seat's claim is posted, the panel's fees locked", matches!(&posted, Ok(op) if op.vout == 0), &format!("{posted:?}"));
+    let Ok(op) = posted else { return };
+    n.rpc.mine(1).ok();
+    n.rpc.confirm(&[op.txid]);
+    n.pull(Duration::from_secs(3));
+    let active = |n: &Node| {
+        let h = n.rpc.height();
+        market(n, &found.pool, h).is_active(&c)
+    };
+    n.check("without the pool's certificate the claim has no place in the queue", !active(n), "");
+    // another seat may have brought it already; if not, this one asks. Sessions of its own
+    let first = 12_000 + 100 * found.seats.iter().position(|k| *k == me).unwrap_or(31) as u32;
+    for round in 0..10 {
+        if n.rpc.ledger(|l| l.unsigned(&c, &found.pool).is_some()) {
+            break;
+        }
+        match pool::certify(n, view, found, first + 5 * round, 2) {
+            Ok(sig) => {
+                let sent = found.record(&sig).ok_or("too long".to_string()).and_then(|r| n.rpc.record(&r));
+                match sent {
+                    Ok(id) => {
+                        n.rpc.mine(1).ok();
+                        n.rpc.confirm(&[id]);
+                    }
+                    Err(e) => n.log(&format!("the certificate was not relayed: {e}")),
+                }
+            }
+            Err(e) => n.log(&format!("no certificate yet: {e}")),
+        }
+        n.pull(Duration::from_secs(5));
+    }
+    n.check("the pool certified on chain that nobody signed for the caller", n.rpc.ledger(|l| l.unsigned(&c, &found.pool).is_some()), "");
+    for _ in 0..20 {
+        if active(n) {
+            break;
+        }
+        n.pull(Duration::from_secs(3));
+    }
+    n.check("the claim took the case's place in the arbitration queue", active(n), "");
+}
+
 fn wait_for_market(
     n: &mut Node,
     oracle: &bitcoin::secp256k1::XOnlyPublicKey,
@@ -16212,7 +16294,27 @@ fn responder(mut n: Node) -> i32 {
     let roster_case_key = n.case_keys.get(&c).copied();
     let mut pending_roster: Option<(Rostered, Vec<u8>)> = None;
     let waited = Instant::now();
+    let claiming = a.stall.is_some() && flag("--claim");
+    let mut stalls = stall_live::Tracker::default();
+    if claiming {
+        stalls.open(&a);
+    }
     let (set, r, my_seat, inc) = loop {
+        // nobody signed for the caller: this seat asks for a panel (§3.6)
+        if claiming {
+            let ids = view.identities();
+            if let Some(why) = stalls.look(&a, &n.history, &n.rpc, &ids, &|f, t| n.knows_log(f, t)) {
+                n.log(&why);
+            }
+            if stalls.wants_log(&c) {
+                let tip = n.rpc.height();
+                n.fetch_case(&c, tip, true);
+            }
+            if let Some(found) = stalls.unsigned(&c).cloned() {
+                claim_unsigned(&mut n, &a, &view, &found);
+                return n.summary();
+            }
+        }
         // Handle explicit ReleaseSeat while waiting for or holding a seat (§5.2)
         if let Some(crate::commands::Command::ReleaseSeat { reason, .. }) =
             crate::commands::take(Duration::ZERO, |x| {
@@ -16250,6 +16352,7 @@ fn responder(mut n: Node) -> i32 {
         // first acceptance, or longer on slow links) and the pool has reserved nonces: the window
         // and then a reply's worth, never less
         let roster_wait = Duration::from_secs(3 * a.template.joining_window as u64) + secs(120);
+        let roster_wait = if claiming { Duration::from_secs(5) } else { roster_wait };
         let (r, roster_raw) = match pending_roster.take() {
             Some(pair) => pair,
             None => {

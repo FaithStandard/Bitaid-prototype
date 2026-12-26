@@ -1118,6 +1118,16 @@ pub fn cosign_preferred(
     cosign_door(n, &v, case, tx_hex, input, digest, first, tries, "preferred")
 }
 
+/// The door a requester names to ask for the pool's certificate that a case ended unsigned (§10.7).
+pub const UNSIGNED: &str = "unsigned";
+
+/// The pool's signature on what every member's own replay finds of a case nobody signed. The members
+/// take nothing from the request: each signs its own finding, so a requester with another gets nothing.
+pub fn certify(n: &mut Node, view: &PoolView, c: &crate::ledger::UnsignedClaim, first: u32, tries: u32) -> Result<[u8; 64], String> {
+    let d = c.digest().ok_or("the finding does not fit a certificate")?;
+    cosign_door(n, view, &c.case, "", 0, &d, first, tries, UNSIGNED).map(|x| x.0)
+}
+
 /// `cosign` with at most `tries` sessions (one, to test a refusal at a given moment).
 #[allow(clippy::too_many_arguments)]
 pub fn cosign_tries(

@@ -185,6 +185,13 @@ pub fn registered(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, by: u32
 
 /// The draw: up to `HOSTS` of them, in the order the block's hash puts them.
 pub fn draw(from: &[String], out: &HashSet<String>, case: &str, block_hash: &str) -> Vec<String> {
+    let mut v = order(from, out, case, block_hash);
+    v.truncate(HOSTS);
+    v
+}
+
+/// The whole order a block's hash puts them in, without those in `out`.
+pub fn order(from: &[String], out: &HashSet<String>, case: &str, block_hash: &str) -> Vec<String> {
     let mut v: Vec<([u8; 32], &String)> = from
         .iter()
         .filter(|w| !out.contains(*w))
@@ -192,7 +199,7 @@ pub fn draw(from: &[String], out: &HashSet<String>, case: &str, block_hash: &str
         .collect();
     v.sort();
     v.dedup();
-    v.into_iter().take(HOSTS).map(|x| x.1.clone()).collect()
+    v.into_iter().map(|x| x.1.clone()).collect()
 }
 
 /// Which drawn hosts hold the case. A party may list an upload nobody has, so what a host must prove
