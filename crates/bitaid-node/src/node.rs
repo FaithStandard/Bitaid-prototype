@@ -550,6 +550,11 @@ pub fn link_credential(name: &str, rpc: &Rpc) -> Option<Credential> {
     Some(Credential { keys: kp, stake })
 }
 
+/// (tests, regtest only) Whether this node is told to lose messages of this kind.
+fn lost(var: &str, e: &Event) -> bool {
+    crate::config::var(var).is_ok_and(|k| e.tag("t") == Some(k.as_str()) && crate::chain::on_regtest())
+}
+
 impl Node {
     pub fn new(name: &str, relays: &[String], rpc: Rpc, secret: Option<[u8; 32]>) -> Node {
         let secp = Secp256k1::new();
@@ -1044,6 +1049,10 @@ impl Node {
     }
 
     fn decode(&mut self, e: &Event) -> Option<Envelope> {
+        // BITAID_TEST_LOSE_ALL: nor from anywhere else
+        if lost("BITAID_TEST_LOSE_ALL", e) {
+            return None;
+        }
         let raw = unb64(&e.content)?;
         let bytes = if e.tag("enc") == Some("1") {
             let case = e.tag("c")?.to_string();
@@ -1433,6 +1442,13 @@ impl Node {
                 .filter(|(_, rs)| rs.iter().filter_map(|r| l.anchored(r)).min().is_some_and(|h| h >= from && h <= to))
                 .count()
         })
+    }
+
+    /// Whether this node can account for everything the chain anchors in blocks `from..=to`. Time
+    /// never turns a no into a yes: "not found here" is not "never sent", and two nodes that each gave up
+    /// on a different message would read two different cases (Astra's review of 25 December).
+    pub fn knows_log(&self, from: u32, to: u32) -> bool {
+        self.unexplained_anchors(from, to) + self.missing_listed(from, to) == 0
     }
 
     /// Cases with a message of the named kind (an appeal, say) held here until a block anchors it:
@@ -2571,6 +2587,8 @@ impl Node {
                 due(&self.lagged).and_then(|i| self.lagged.remove(i)).map(|x| (x.1, x.2))
             }
         };
+        // BITAID_TEST_LOSE: messages of this kind never come over this node's links (the archive has them)
+        let got = got.filter(|(_, e)| !lost("BITAID_TEST_LOSE", e));
         // BITAID_DEAF_AFTER: past the named kind, case messages from the links are lost
         let got = match got {
             Some((_, e)) if self.deaf.1 && e.tag("c").is_some() => None,
