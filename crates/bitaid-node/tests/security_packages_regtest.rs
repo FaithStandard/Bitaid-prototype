@@ -269,6 +269,7 @@ fn p01_capture_67_33_paid_through_protected_distribution() {
                 preferred_key: String::new(),
                 fallback_height: fb,
                 template: tmpl.clone(),
+                stall: None,
                 wallet_sig: hex::encode(reg_sig),
             },
         );
