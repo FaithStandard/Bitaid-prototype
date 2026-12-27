@@ -558,7 +558,12 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
     let dist_txid = rt.rpc.package(&dist_tx).expect("broadcast Q6 retention distribution");
     rt.mine(1);
     assert!(rt.rpc.tx_height(&dist_txid.to_string()).is_some());
-    assert!(rt.rpc.received(&p2tr_spk(&arch)) >= bond_val, "Q6 remainder reaches retention");
+    // §11.3, §12: the panel's fees go back first to whoever paid them and was right, the caller here, and the
+    // rest goes to retention
+    let panel = 3 * tmpl.arb_fee;
+    let paid_to = |s: &ScriptBuf| dist_tx.output.iter().filter(|o| o.script_pubkey == *s).map(|o| o.value.to_sat()).sum::<u64>();
+    assert_eq!(paid_to(&arb::caller_restitution_spk(&alerted).unwrap()), panel, "the caller's panel fee is recovered");
+    assert_eq!(paid_to(&p2tr_spk(&arch)), bond_val - panel, "Q6 remainder reaches retention");
 
     // Labor score reset to 0 after Q6 + NOT excluded (not permanently suspended)
     let labor_map = seat_rank::replay_exact_labor(&history_q6);
