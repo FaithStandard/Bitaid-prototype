@@ -418,6 +418,7 @@ fn setup_responder_case(
         lon: None,
         accuracy_m: None,
         offered_packages: vec![],
+        forfeits: vec![],
         twofa_sig: None,
     };
 
@@ -838,6 +839,7 @@ fn clean_ruling(rt: &RegtestNode, pool: &FrostPool, fx: &mut CaseFixture, caller
                 bond_scoped_threshold: None,
                 bond_value: bitaid_node::sats(arb::ENTRY_BOND),
                 payout_spk: pspk.to_hex_string(),
+                forfeits: vec![],
                 twofa_sig: None,
             },
         ));
@@ -970,6 +972,7 @@ fn register_pool(rt: &RegtestNode, pool: &FrostPool, fx: &mut CaseFixture) {
             bond_scoped_threshold: None,
             bond_value: bitaid_node::sats(arb::ENTRY_BOND),
             payout_spk: p2tr_spk(k).to_hex_string(),
+            forfeits: vec![],
             twofa_sig: None,
         }));
     }

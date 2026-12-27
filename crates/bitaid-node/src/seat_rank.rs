@@ -1089,6 +1089,7 @@ mod tests {
             lon: None,
             accuracy_m: None,
             offered_packages: vec![],
+            forfeits: vec![],
             twofa_sig: None,
         };
         let mk_release = |cid: &str, h: u32| Msg::Release {

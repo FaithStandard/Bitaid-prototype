@@ -299,6 +299,8 @@ pub struct AcceptInfo {
     pub offered_packages: Vec<bitaid_core::packages::PackageCode>,
     pub claimed_eta_secs: u32,
     pub accept_hash: String,
+    /// the bond's forfeitures it carries, in an alert with the unsigned-case exit (§3.6)
+    pub forfeits: Vec<String>,
     pub twofa_sig: Option<String>,
     pub twofa_digest: Option<[u8; 32]>,
 }
@@ -320,6 +322,7 @@ impl AcceptInfo {
             bond_scoped_threshold,
             claimed_eta_secs,
             offered_packages,
+            forfeits,
             twofa_sig,
             ..
         } = m
@@ -338,6 +341,7 @@ impl AcceptInfo {
             offered_packages: offered_packages.clone(),
             claimed_eta_secs: *claimed_eta_secs,
             accept_hash: event_id.to_string(),
+            forfeits: forfeits.clone(),
             twofa_sig: twofa_sig.clone(),
             twofa_digest: crate::twofa::action_digest(m),
         })
@@ -2196,6 +2200,7 @@ mod tests {
             offered_packages: pkgs,
             claimed_eta_secs: 120,
             accept_hash: xo_hex(c),
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
         };
@@ -2363,6 +2368,7 @@ mod tests {
             offered_packages: pkgs,
             claimed_eta_secs: 120,
             accept_hash: ah.into(),
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
         };
@@ -2596,6 +2602,7 @@ mod tests {
             bond_fallback: bf,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
             offered_packages: vec![],
@@ -2951,6 +2958,7 @@ mod tests {
             bond_fallback: bf,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
             offered_packages: vec![],

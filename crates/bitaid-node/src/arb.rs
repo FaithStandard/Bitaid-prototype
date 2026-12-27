@@ -726,6 +726,78 @@ pub fn seizure_tree(
     ))
 }
 
+/// Who holds a case's seizure output with the pool: in an alert with the unsigned-case exit the committee
+/// its escrow names, and the archivists of the caller's roster in any other.
+pub fn seizure_holders(a: &Alerted, r: &Rostered) -> Vec<String> {
+    a.stall.as_ref().map_or_else(|| r.archivists.clone(), |s| s.committee.clone())
+}
+
+/// The seizure output of a case. In an alert with the unsigned-case exit (§3.6) the alert alone fixes it, so
+/// a responder can sign its forfeitures with its accept, and one set of rules serves the case whether or not
+/// the caller ever signs. No party but the caller is known by then: the caller's wallet key stands where the
+/// parties do in the leaves that open after a year, with the pool, and after fifteen months.
+pub fn case_seizure(a: &Alerted, r: Option<&Rostered>) -> Option<(ScriptTree, KeyPolicy)> {
+    let oracle = wire::xonly(&a.oracle_key)?;
+    if let Some(s) = &a.stall {
+        let w = wire::xonly(&a.wallet_key)?;
+        return seizure_tree(&s.committee, &oracle, &w, &[w]);
+    }
+    let r = r?;
+    seizure_tree(&r.archivists, &oracle, &crate::case::parties_key(a, r), &crate::case::party_keys(a, r))
+}
+
+/// The bond an accept names, worth `value`.
+pub fn accept_bond(i: &crate::case::AcceptInfo, value: u64) -> Option<Bond> {
+    Some(Bond::with_policy(
+        i.bond.parse().ok()?,
+        value,
+        wire::bond_policy_from_fields(&i.bond_scoped, &i.bond_scoped_keys, i.bond_scoped_threshold)?,
+        wire::xonly(&i.bond_cold)?,
+        i.bond_fallback,
+        ScriptBuf::from_hex(&i.payout_spk).ok()?,
+    ))
+}
+
+/// What a responder signs with its accept in an alert with the unsigned-case exit: the four forfeitures any
+/// attendee signs, to the output the alert fixes.
+pub fn accept_forfeit_digests(a: &Alerted, bond: &Bond) -> Option<Vec<[u8; 32]>> {
+    let (t, _) = case_seizure(a, None)?;
+    Some(attendee_forfeit_digests_for_case(a, bond, &wire::xonly(&a.oracle_key)?, loser_fee(a), &t.script_pubkey()))
+}
+
+/// The bond an accept puts at stake, if the accept carries every forfeiture of it, validly signed, and the
+/// bond is the output the accept describes. Without that it gives no seat (§3.6). `out` reads an output,
+/// spent or not; None from it means the same answer may change once the chain is read.
+pub fn accept_stake(a: &Alerted, i: &crate::case::AcceptInfo, out: impl Fn(&OutPoint) -> Option<(u64, ScriptBuf)>) -> Option<Bond> {
+    let (value, spk) = out(&i.bond.parse().ok()?)?;
+    let b = accept_bond(i, value)?;
+    let ds = accept_forfeit_digests(a, &b)?;
+    let whole = spk == b.tree(&wire::xonly(&a.oracle_key)?).script_pubkey()
+        && i.forfeits.len() == ds.len()
+        && ds.iter().zip(&i.forfeits).all(|(d, g)| b.verify_forfeit_sig(d, g));
+    whole.then_some(b)
+}
+
+/// The accept seat `i` of a roster was given for, wherever the log carries it: by itself or in a pool
+/// member's list. It is the one with the roster's key and destination that puts its bond at stake.
+fn staked_accept(hist: &[&Envelope], a: &Alerted, r: &Rostered, i: usize, rpc: &Rpc) -> Option<(Bond, Vec<String>)> {
+    let (who, key, spk) = (r.seats.get(i)?, crate::node::point_hex(r.musig_keys.get(i)?), r.payout_spks.get(i)?.to_hex_string());
+    let mut infos: Vec<crate::case::AcceptInfo> = vec![];
+    for e in hist {
+        match &e.msg {
+            Msg::Accept { .. } if e.sender == *who => infos.extend(crate::case::AcceptInfo::from_msg(&e.msg)),
+            Msg::IntakeList { accepts, raw, .. } if raw.len() == accepts.len() => infos.extend(
+                accepts.iter().zip(raw).filter(|x| x.0 .0 == *who).filter_map(|x| crate::case::open_signed_accept(a, who, &wire::unb64(x.1)?)),
+            ),
+            _ => {}
+        }
+    }
+    infos
+        .into_iter()
+        .filter(|x| x.musig_key == key && x.payout_spk == spk)
+        .find_map(|x| Some((accept_stake(a, &x, |op| rpc.output(op))?, x.forfeits)))
+}
+
 /// Blocks after an entry bond's seizure confirms before its owner's cold key alone may take it back
 /// out of the holding output: longer than a staged review can take, so a bond seized for a review that
 /// then confirms is moved long before, while one seized without a confirmed review goes back (B.1).
@@ -1827,10 +1899,12 @@ pub struct Replay {
     pub storage: Vec<(String, u64)>,
     /// the independent hosts drawn for a case under review, who share what its seizure leaves over
     pub hosts: crate::hosts::Drawn,
-    /// the case's parties' aggregate key: the seizure output's fallback
-    pub parties_key: XOnlyPublicKey,
-    /// the parties' keys one by one (the seizure output's pool leaf)
-    pub party_keys: Vec<XOnlyPublicKey>,
+    /// the case's seizure output, and who holds it with the pool
+    pub seizure: Option<(ScriptTree, KeyPolicy)>,
+    pub holders: Vec<String>,
+    /// a case nobody signed for the caller (§3.6): no attending vote was ever opened, and its deposit pays
+    /// back the panel fees of the claims that were upheld
+    pub unsigned: bool,
     /// the parties: caller and seats, with the seats' payout scripts
     pub parties: Vec<(String, Option<ScriptBuf>)>,
     pub tiers: BTreeMap<u32, Tier>,
@@ -2155,23 +2229,24 @@ impl Replay {
         Self::core_with_book(hist, a, r, rpc, rc, book)
     }
 
-    fn core_with_book(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc,
-        rc: Option<&crate::relock::RelockChain>, book: noshow::Book) -> Option<Replay> {
+    /// The case before anything of its log is read.
+    pub(crate) fn blank(a: &Alerted, r: &Rostered, book: noshow::Book) -> Option<Replay> {
         let oracle = wire::xonly(&a.oracle_key)?;
         let case = a.case_hex.clone();
         let mut parties = vec![(a.caller.clone(), None)];
         for (i, s) in r.seats.iter().enumerate() {
             parties.push((s.clone(), r.payout_spks.get(i).cloned()));
         }
-        let mut rp = Replay {
+        Some(Replay {
             case: case.clone(),
             base_fee: a.template.arb_fee,
             oracle,
             archivists: r.archivists.clone(),
             storage: vec![],
             hosts: Default::default(),
-            parties_key: crate::case::parties_key(a, r),
-            party_keys: crate::case::party_keys(a, r),
+            seizure: case_seizure(a, Some(r)),
+            holders: seizure_holders(a, r),
+            unsigned: is_unsigned(r),
             parties,
             tiers: BTreeMap::new(),
             reviews: BTreeMap::new(),
@@ -2194,11 +2269,11 @@ impl Replay {
             case_parties: Default::default(),
             book,
             other_claims: Default::default(),
-            bill_height: rpc.height(),
+            bill_height: 0,
             noshow_bills: vec![],
             noshow_deposits: vec![],
             bills_taken: HashMap::new(),
-            registry_spks: registry(hist).into_iter().map(|(w, b)| (w, b.payout)).collect(),
+            registry_spks: HashMap::new(),
             loser_pays: HashMap::new(),
             caller_spk: caller_restitution_spk(a),
             seat_accepts: HashMap::new(),
@@ -2214,9 +2289,20 @@ impl Replay {
             loser_pays_alts: HashMap::new(),
             entry_alts: HashMap::new(),
             fallback_seed: None,
-            barred: if is_unsigned(r) { crate::stall_live::barred(hist, a, r, rpc)? } else { vec![] },
+            barred: vec![],
             clip_catalog: Default::default(),
-        };
+        })
+    }
+
+    fn core_with_book(hist: &[Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc,
+        rc: Option<&crate::relock::RelockChain>, book: noshow::Book) -> Option<Replay> {
+        let mut rp = Self::blank(a, r, book)?;
+        let (oracle, case) = (rp.oracle, rp.case.clone());
+        rp.bill_height = rpc.height();
+        rp.registry_spks = registry(hist).into_iter().map(|(w, b)| (w, b.payout)).collect();
+        if rp.unsigned {
+            rp.barred = crate::stall_live::barred(hist, a, r, rpc)?;
+        }
         let mine: Vec<&Envelope> = hist
             .iter()
             .filter(|e| e.msg.case_id() == Some(case.as_str()))
@@ -2252,31 +2338,37 @@ impl Replay {
                 crate::settle::decide(r.seats.len(), a.template.pots, &a.template, &bv),
                 crate::settle::Decision::Settled(_)
             );
-        if let Some(spk) = rp.seizure_spk() {
+        // each attendee's forfeitures: with the exit its accept carries them (§3.6), and otherwise it signs
+        // them for the roster. Only a complete set counts, every signature valid: the bond and the case fix
+        // the digests, so any complete set is as good as any other
+        let mut stakes: Vec<(String, Bond, Vec<String>)> = vec![];
+        if a.stall.is_some() {
+            stakes.extend((0..r.seats.len()).filter_map(|i| staked_accept(&mine, a, r, i, rpc).map(|(b, g)| (r.seats[i].clone(), b, g))));
+        } else if let Some(spk) = rp.seizure_spk() {
             for e in &mine {
-                if let Msg::Forfeits { tier: 0, sigs, .. } = &e.msg {
-                    if rp.loser_pays.contains_key(&e.sender) {
-                        continue;
-                    }
-                    let Some(b) = accepted_bond(&mine, &e.sender, rpc) else { continue };
-                    // only a complete set counts, every signature valid: the digests are fixed by the
-                    // bond and the case, so any complete set is as good as any other.
-                    let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
-                    if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg)) {
-                        if let Some(relock) = rc {
-                            let cands = relock.active_forfeit_candidates(&b, oracle, sigs, &case, 0, rpc);
-                            for (cb, co, _) in &cands {
-                                rp.bond_oracles.insert(cb.op, *co);
-                            }
-                            let (pb, _, psigs) = cands[0].clone();
-                            rp.loser_pays.insert(e.sender.clone(), (pb, psigs));
-                            rp.loser_pays_alts.insert(e.sender.clone(), cands);
-                        } else {
-                            rp.loser_pays.insert(e.sender.clone(), (b, sigs.clone()));
-                        }
-                    }
+                let Msg::Forfeits { tier: 0, sigs, .. } = &e.msg else { continue };
+                if stakes.iter().any(|x| x.0 == e.sender) {
+                    continue;
+                }
+                let Some(b) = accepted_bond(&mine, &e.sender, rpc) else { continue };
+                let ds = attendee_forfeit_digests_for_case(a, &b, &oracle, loser_fee(a), &spk);
+                if sigs.len() == ds.len() && ds.iter().zip(sigs).all(|(d, sg)| b.verify_forfeit_sig(d, sg)) {
+                    stakes.push((e.sender.clone(), b, sigs.clone()));
                 }
             }
+        }
+        for (w, b, sigs) in stakes {
+            let Some(relock) = rc else {
+                rp.loser_pays.insert(w, (b, sigs));
+                continue;
+            };
+            let cands = relock.active_forfeit_candidates(&b, oracle, &sigs, &case, 0, rpc);
+            for (cb, co, _) in &cands {
+                rp.bond_oracles.insert(cb.op, *co);
+            }
+            let (pb, _, psigs) = cands[0].clone();
+            rp.loser_pays.insert(w.clone(), (pb, psigs));
+            rp.loser_pays_alts.insert(w, cands);
         }
         // tier by tier, since who may open a tier depends on the tier below it
         let max = mine
@@ -2612,7 +2704,7 @@ impl Replay {
     }
 
     pub fn seizure_spk(&self) -> Option<ScriptBuf> {
-        seizure_tree(&self.archivists, &self.oracle, &self.parties_key, &self.party_keys).map(|t| t.0.script_pubkey())
+        self.seizure.as_ref().map(|t| t.0.script_pubkey())
     }
 
     /// The review draw of a closed case (§10.3): the block whose hash seeds it, and whether it selected
@@ -3078,7 +3170,8 @@ impl Replay {
                 continue;
             }
             let lost = match self.ballots.get(w) {
-                None => true,
+                // silence loses a vote that was held; nobody signed for the caller, so none was
+                None => !self.unsigned,
                 Some(mine) => {
                     let m = answers(mine);
                     (verdict_key(mine) != fk && disputed.iter().any(|&i| m[i] != ruling[i]))
@@ -3223,6 +3316,9 @@ impl Replay {
         let mut outs: Vec<(u64, ScriptBuf)> = vec![];
         let vind = self.vindicated();
         let mut left = total;
+        // what the deposit of a case nobody signed already gives back of a tier's fee is not owed twice
+        let deposit = if self.unsigned { crate::stall_live::fees_from_deposit(self) } else { vec![] };
+        let back = |k: u32| deposit.iter().find(|x| x.0 == k).map_or(0, |x| x.2);
         // a party's payout script, or that of a dissenter who bought a re-roll (from its offer below)
         let payout_of = |who: &str| {
             self.parties
@@ -3273,9 +3369,11 @@ impl Replay {
             if let Some(t1) = self.tiers.get(&1) {
                 if t1.fee_paid && !losers.contains(&t1.escalator.as_str()) {
                     if let Some(p) = payout_of(&t1.escalator) {
-                        let x = lp.min(seat_fee(self.base_fee, 1) * t1.seats.len() as u64);
-                        outs.push((x, p));
-                        left -= x;
+                        let x = lp.min((seat_fee(self.base_fee, 1) * t1.seats.len() as u64).saturating_sub(back(1)));
+                        if x > 0 {
+                            outs.push((x, p));
+                            left -= x;
+                        }
                     }
                 }
             }
@@ -3325,8 +3423,11 @@ impl Replay {
             let Some(p) = payout_of(&t.escalator) else {
                 continue;
             };
-            let paid = seat_fee(self.base_fee, *k) * t.seats.len() as u64;
+            let paid = (seat_fee(self.base_fee, *k) * t.seats.len() as u64).saturating_sub(back(*k));
             let x = paid.min(left);
+            if x == 0 {
+                continue;
+            }
             outs.push((x, p));
             left -= x;
         }
@@ -3370,6 +3471,17 @@ impl Replay {
                         outs.push((each, p));
                     }
                 }
+                // nobody signed for the caller: A's committee signs for this output and holds the footage, so
+                // it gains nothing by a finding. The nodes drawn for the slots that keep the case take an
+                // equal share each, as of the deposit, and the share of an empty slot stays where it is (§3.6)
+                true if self.unsigned => {
+                    let secp = Secp256k1::verification_only();
+                    let each = left / crate::stall_live::SLOTS as u64;
+                    let nodes = self.barred.iter().take(crate::stall_live::SLOTS).filter_map(|w| wire::xonly(w));
+                    outs.extend(nodes.map(|k| (each, ScriptBuf::new_p2tr(&secp, k, None))));
+                    let given: u64 = outs.iter().map(|o| o.0).sum();
+                    outs.push((total.saturating_sub(given), spk.clone()));
+                }
                 true => {
                     let mut ks: Vec<XOnlyPublicKey> = self
                         .archivists
@@ -3393,7 +3505,7 @@ impl Replay {
     /// A distribution of the seizure output: `outs` merged one per recipient, spending the outputs of
     /// `pens` in their order.
     fn dist_tx(&self, pens: &[Penalty], outs: Vec<(u64, ScriptBuf)>, spk: &ScriptBuf) -> (Transaction, Vec<TxOut>) {
-        dist_tx_from(&seized(pens), outs, spk)
+        dist_tx_from(&seized(pens, spk), outs, spk)
     }
 
     /// Who may not sit on the next review stage: every seat of the case's tiers (replaced ones too)
@@ -4075,7 +4187,7 @@ impl Replay {
         let (_, fv) = self.final_ruling()?;
         // a flagged review's budget pays its reviewers, and what they did not need goes back to the
         // flagger: its own money never makes good what others owe (§10.3)
-        let mut ins = seized(pens);
+        let mut ins = seized(pens, &spk);
         let mut left: u64 = pens.iter().map(|p| p.amount).sum();
         let mut outs: Vec<(u64, ScriptBuf)> = self.budget_outs(false);
         if let Some(b) = &self.budget {
@@ -4274,7 +4386,10 @@ impl Replay {
                     if cand_b.op == p.bond.op {
                         continue;
                     }
-                    let (tx, d) = if p.step == p.bond.value && self.caller_spk.is_some() {
+                    let no_show = self.caller_spk.as_ref().is_some_and(|c| {
+                        no_show_forfeit_tx(&p.bond, &self.bond_oracle(&p.bond.op), self.loser_fee, c, &spk).1 == p.digest
+                    });
+                    let (tx, d) = if no_show {
                         no_show_forfeit_tx(
                             cand_b,
                             cand_oracle,
@@ -4373,7 +4488,7 @@ impl Replay {
         prev: &[TxOut],
         i: usize,
     ) -> Option<[u8; 32]> {
-        let (t, _) = seizure_tree(&self.archivists, &self.oracle, &self.parties_key, &self.party_keys)?;
+        let (t, _) = self.seizure.as_ref()?;
         Some(txbuild::scriptspend_digest(
             tx,
             i,
@@ -4390,7 +4505,7 @@ impl Replay {
         osig: &[u8; 64],
         arch: &HashMap<XOnlyPublicKey, Vec<u8>>,
     ) -> Option<()> {
-        let (t, pol) = seizure_tree(&self.archivists, &self.oracle, &self.parties_key, &self.party_keys)?;
+        let (t, pol) = self.seizure.as_ref()?;
         let mut items: Vec<Vec<u8>> = vec![osig.to_vec()];
         if pol.devices.len() == 1 {
             items.push(arch.get(&pol.devices[0])?.clone());
@@ -5202,8 +5317,11 @@ pub fn stake_barred(events: &HashMap<String, Vec<(u32, bool)>>, at: u32) -> std:
 }
 
 
-fn seized(pens: &[Penalty]) -> Vec<(OutPoint, u64)> {
-    pens.iter().map(|p| (OutPoint { txid: p.tx.compute_txid(), vout: 0 }, p.amount)).collect()
+/// The seizure outputs the penalties made. Not always a forfeiture's first output: that of a responder who
+/// never came pays the caller's share before it.
+fn seized(pens: &[Penalty], spk: &ScriptBuf) -> Vec<(OutPoint, u64)> {
+    let vout = |p: &Penalty| p.tx.output.iter().position(|o| o.script_pubkey == *spk).unwrap_or(0) as u32;
+    pens.iter().map(|p| (OutPoint { txid: p.tx.compute_txid(), vout: vout(p) }, p.amount)).collect()
 }
 
 /// `sats` in equal parts, the odd satoshis one each in the order given (anchored key order).

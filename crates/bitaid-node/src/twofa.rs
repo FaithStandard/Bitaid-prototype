@@ -1067,6 +1067,7 @@ pub fn action_digest(msg: &Msg) -> Option<[u8; 32]> {
             lon,
             accuracy_m,
             offered_packages,
+            forfeits,
             ..
         } => (
             case_id,
@@ -1087,6 +1088,7 @@ pub fn action_digest(msg: &Msg) -> Option<[u8; 32]> {
                 lon: *lon,
                 accuracy_m: *accuracy_m,
                 offered_packages: offered_packages.clone(),
+                forfeits: forfeits.clone(),
                 twofa_sig: None,
             },
         ),
@@ -1313,6 +1315,7 @@ pub fn attach_sig(msg: Msg, sig_str: String) -> Msg {
             lon,
             accuracy_m,
             offered_packages,
+            forfeits,
             ..
         } => Msg::Accept {
             case_id,
@@ -1330,6 +1333,7 @@ pub fn attach_sig(msg: Msg, sig_str: String) -> Msg {
             lon,
             accuracy_m,
             offered_packages,
+            forfeits,
             twofa_sig: Some(sig_str),
         },
         Msg::SeatOffer {
@@ -2150,6 +2154,7 @@ mod tests {
             lon: Some(-89.2),
             accuracy_m: Some(10.0),
             offered_packages: vec![],
+            forfeits: vec![],
             twofa_sig: None,
         };
         assert!(verify_envelope(&hist, &sign_env(&id, 10, acc_unsigned.clone()), 10).is_err());
@@ -2244,6 +2249,7 @@ mod tests {
             lon: Some(-89.2),
             accuracy_m: Some(5.0),
             offered_packages: vec![],
+            forfeits: vec![],
             twofa_sig: None,
         };
         let d_acc = action_digest(&acc).unwrap();
@@ -2362,6 +2368,7 @@ mod tests {
             lon: Some(-89.2),
             accuracy_m: Some(8.0),
             offered_packages: vec![],
+            forfeits: vec![],
             twofa_sig: None,
         };
         let d_acc = action_digest(&acc).unwrap();

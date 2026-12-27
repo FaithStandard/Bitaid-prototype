@@ -64,7 +64,7 @@ pub const KIND_TIER: u8 = 6;
 /// The pool's certificate for a case nobody signed.
 pub const KIND_UNSIGNED: u8 = 9;
 /// The rules a certificate was made under: another version's certificate is not this one's.
-pub const UNSIGNED_RULES: u8 = 2;
+pub const UNSIGNED_RULES: u8 = 3;
 /// The most seats a certificate can name.
 pub const UNSIGNED_SEATS: usize = 32;
 

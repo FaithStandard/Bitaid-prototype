@@ -569,6 +569,11 @@ pub enum Msg {
         /// SP1 service packages this responder offers to cover for this case (empty for legacy alerts).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         offered_packages: Vec<bitaid_core::packages::PackageCode>,
+        /// In an alert with the unsigned-case exit (§3.6): the forfeitures of this bond, signed with the
+        /// accept to an output the alert alone fixes, so they bind whether or not the caller ever signs.
+        /// The same four, in the same order, that other alerts sign with the roster (`Forfeits`, tier 0).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        forfeits: Vec<String>,
         /// Opt-in 2FA signature/assertion (`bip340`, `fido2-es256`, `fido2-eddsa`, or `btc-message`) over `Bitaid/2fa` digest (`case_id || "accept" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         twofa_sig: Option<String>,
@@ -1578,7 +1583,8 @@ impl Msg {
                 if alert_raw.is_empty() || alert_raw.len() > 32_768 {
                     return Err("forfeit cosign alert_raw out of bounds".into());
                 }
-                if roster_raw.is_empty() || roster_raw.len() > 65_536 {
+                // (empty only before a roster exists, with the unsigned-case exit: the Home Node decides)
+                if roster_raw.len() > 65_536 {
                     return Err("forfeit cosign roster_raw out of bounds".into());
                 }
                 Ok(())

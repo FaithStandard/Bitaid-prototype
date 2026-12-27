@@ -223,6 +223,8 @@ pub struct Node {
     /// Phone-side light client when `BITAID_CHAIN=core` (replaces background RPC reads).
     pub light: Option<std::sync::Arc<crate::light_client::CoreLight>>,
     pub case_keys: HashMap<String, [u8; 32]>,
+    /// keys offered for a case whose key this node does not have yet
+    offered_keys: HashMap<String, Vec<[u8; 32]>>,
     /// a responder whose footage is not saved yet, in a case that may end unsigned (§3.6): the pool's
     /// members, whose lists say who is seated
     pub footage_due: Option<Vec<String>>,
@@ -673,6 +675,7 @@ impl Node {
             rpc: std::sync::Arc::new(rpc),
             light: None,
             case_keys: HashMap::new(),
+            offered_keys: HashMap::new(),
             footage_due: None,
             backlog: VecDeque::new(),
             places: HashMap::new(),
@@ -1060,8 +1063,10 @@ impl Node {
         let raw = unb64(&e.content)?;
         let bytes = if e.tag("enc") == Some("1") {
             let case = e.tag("c")?.to_string();
-            match self.case_keys.get(&case) {
-                Some(k) => wire::decrypt(k, case.as_bytes(), &raw)?,
+            match self.case_keys.get(&case).copied() {
+                Some(k) => wire::decrypt(&k, case.as_bytes(), &raw)?,
+                // (a key someone offered is this case's key once it opens a message of it)
+                None if self.offered_key(&case, &raw) => wire::decrypt(self.case_keys.get(&case)?, case.as_bytes(), &raw)?,
                 None => {
                     // a case this node holds no key for (yet): kept, within a bound, in case the key arrives
                     if !self.locked.iter().any(|x| x.id == e.id) {
@@ -1553,6 +1558,26 @@ impl Node {
                 }
                 None => return,
             }
+        }
+    }
+
+    /// Takes the one of the offered keys that opens `raw`, a message of the case, as the case's key.
+    fn offered_key(&mut self, case: &str, raw: &[u8]) -> bool {
+        let right = self.offered_keys.get(case).and_then(|l| l.iter().find(|k| wire::decrypt(k, case.as_bytes(), raw).is_some())).copied();
+        right.is_some_and(|k| self.case_keys.insert(case.into(), k).is_none())
+    }
+
+    /// A case key that someone other than this node's own caller vouches for. A wrong one would lose the
+    /// case's messages, so it counts only once it opens one of them, whichever of several offers that is.
+    pub fn offer_case_key(&mut self, case: &str, key: [u8; 32]) {
+        let l = self.offered_keys.entry(case.into()).or_default();
+        if self.case_keys.contains_key(case) || l.len() >= 16 || l.contains(&key) {
+            return;
+        }
+        l.push(key);
+        let seen: Vec<Vec<u8>> = self.locked.iter().filter(|e| e.tag("c") == Some(case)).filter_map(|e| unb64(&e.content)).collect();
+        if seen.iter().any(|raw| wire::decrypt(&key, case.as_bytes(), raw).is_some()) {
+            self.add_case_key(case, key);
         }
     }
 
