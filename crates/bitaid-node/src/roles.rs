@@ -5981,7 +5981,9 @@ fn wait_roster_acks(n: &mut Node, view: &pool::PoolView, a: &Alerted, r: &Roster
     let mut acks = std::collections::HashSet::new();
     let mut superseded: Option<(Rostered, Vec<u8>)> = None;
     let t = view.t;
-    let got = n.collect(
+    let got = collect_saving(
+        n,
+        a,
         secs(crate::slow(60)),
         |env, ev| match &env.msg {
             Msg::RosterAck { case_id, set_version, reissue, bound }
@@ -6272,7 +6274,9 @@ fn sign_set(
     );
     let p2 = parties.clone();
     let sign_ck = n.case_keys.get(&c).copied();
-    let got = n.collect(
+    let got = collect_saving(
+        n,
+        a,
         secs(120),
         |env, ev| match &env.msg {
             Msg::SigNonces {
@@ -6357,7 +6361,9 @@ fn sign_set(
         true,
     );
     let p2 = parties.clone();
-    let got = n.collect(
+    let got = collect_saving(
+        n,
+        a,
         secs(120),
         |env, ev| match &env.msg {
             Msg::SigPartials {
@@ -7819,6 +7825,45 @@ fn upload_unsigned(n: &mut Node, a: &Alerted, seats: &[String]) {
     let k = own_upload_key(n, &a.case_hex);
     upload_evidence(n, a, &to, num("--footage-kib", 512usize) * 1024, Some(k));
     pass_upload_keys(n, &a.case_hex, seats, seats);
+}
+
+/// Saves this seat's footage once the signing deadline is half gone, if it is still to be saved.
+fn save_footage(n: &mut Node, a: &Alerted) {
+    let (Some(ids), Some(t)) = (n.footage_due.clone(), &a.template.stall) else { return };
+    let Ok((i, seats)) = stall_live::canonical(a, &n.history, &n.rpc, &ids, &|f, t| n.knows_log(f, t)) else { return };
+    let seats: Vec<String> = seats.into_iter().map(|s| s.who).collect();
+    if n.tip() < i.h0 + t.sign_blocks / 2 || !seats.contains(&n.me()) {
+        return;
+    }
+    n.footage_due = None;
+    upload_unsigned(n, a, &seats);
+    let (h, by) = (n.rpc.height(), i.h0 + t.sign_blocks);
+    n.check("footage saved with A's committee before the signing deadline", h <= by, &format!("block {h} of {by}"));
+}
+
+/// As `Node::collect`, for a responder waiting on the caller's side. The caller may have gone silent after
+/// it opened a roster, and the footage must not wait for it; other messages stay in the mailbox.
+fn collect_saving<T>(
+    n: &mut Node,
+    a: &Alerted,
+    timeout: Duration,
+    mut f: impl FnMut(&wire::Envelope, &crate::nostr::Event) -> Option<T>,
+    mut enough: impl FnMut(&[T]) -> bool,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    let end = Instant::now() + timeout;
+    while !enough(&out) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Some(t) = n.wait(left.min(Duration::from_secs(2)), &mut f) {
+            out.push(t);
+        } else {
+            save_footage(n, a);
+        }
+    }
+    out
 }
 
 /// A seat's claim in a case nobody signed (§3.6, §10.7), once its posting is confirmed: the posting alone
@@ -16553,22 +16598,13 @@ fn responder(mut n: Node) -> i32 {
     let mut served: std::collections::HashSet<String> = Default::default();
     let mut stalls = stall_live::Tracker::default();
     let mut claim_due = a.stall.is_some() && flag("--claim");
-    let mut footage_due = a.stall.is_some();
+    n.footage_due = a.stall.is_some().then(|| view.identities());
     if claim_due {
         stalls.open(&a);
     }
     let (set, r, my_seat, inc) = loop {
-        if footage_due {
-            let ids = view.identities();
-            if let (Ok((i, seats)), Some(t)) = (stall_live::canonical(&a, &n.history, &n.rpc, &ids, &|f, t| n.knows_log(f, t)), &a.template.stall) {
-                let seats: Vec<String> = seats.into_iter().map(|s| s.who).collect();
-                if n.tip() >= i.h0 + t.sign_blocks / 2 && seats.contains(&n.me()) {
-                    footage_due = false;
-                    upload_unsigned(&mut n, &a, &seats);
-                    let by = i.h0 + t.sign_blocks;
-                    n.check("footage saved with A's committee before the signing deadline", n.rpc.height() <= by, &format!("block {} of {by}", n.rpc.height()));
-                }
-            }
+        if n.footage_due.is_some() {
+            save_footage(&mut n, &a);
         } else if a.stall.is_some() {
             serve_panels(&mut n, &a, &mut served);
         }
@@ -16977,7 +17013,7 @@ fn responder(mut n: Node) -> i32 {
             Aborted(String),
         }
         let inc_ck = n.case_keys.get(&c).copied();
-        let got_inc = n.wait(secs(1800), |env, ev| {
+        let got_inc = collect_saving(&mut n, &a, secs(1800), |env, ev| {
             if env.sender != cid {
                 return None;
             }
@@ -16998,7 +17034,8 @@ fn responder(mut n: Node) -> i32 {
                 }
                 _ => None,
             }
-        });
+        }, |v| !v.is_empty())
+        .pop();
         let inc_txid = match got_inc {
             Some(IncOrReplace::Replace((new_r, new_raw))) => {
                 n.log(&format!(

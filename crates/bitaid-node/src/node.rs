@@ -223,6 +223,9 @@ pub struct Node {
     /// Phone-side light client when `BITAID_CHAIN=core` (replaces background RPC reads).
     pub light: Option<std::sync::Arc<crate::light_client::CoreLight>>,
     pub case_keys: HashMap<String, [u8; 32]>,
+    /// a responder whose footage is not saved yet, in a case that may end unsigned (§3.6): the pool's
+    /// members, whose lists say who is seated
+    pub footage_due: Option<Vec<String>>,
     /// verified messages not yet asked for
     backlog: VecDeque<(Envelope, Event)>,
     /// The exact location of each case, sealed to this node, as it arrived: noted the moment it is
@@ -670,6 +673,7 @@ impl Node {
             rpc: std::sync::Arc::new(rpc),
             light: None,
             case_keys: HashMap::new(),
+            footage_due: None,
             backlog: VecDeque::new(),
             places: HashMap::new(),
             place_expect: HashMap::new(),
