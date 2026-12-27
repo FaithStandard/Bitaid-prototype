@@ -343,6 +343,7 @@ fn setup_2of2_case(
         lon: None,
         accuracy_m: None,
         offered_packages: vec![],
+        forfeits: vec![],
         twofa_sig: None,
     };
     let accept_info = AcceptInfo {
@@ -357,6 +358,7 @@ fn setup_2of2_case(
         offered_packages: vec![],
         claimed_eta_secs: 0,
         accept_hash: String::new(),
+        forfeits: vec![],
         twofa_sig: None,
         twofa_digest: None,
     };

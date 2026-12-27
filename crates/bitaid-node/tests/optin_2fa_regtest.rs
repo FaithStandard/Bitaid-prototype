@@ -303,6 +303,7 @@ fn setup_case_with_accepts(
         lon: Some(-89.2182),
         accuracy_m: Some(10.0),
         offered_packages: vec![],
+        forfeits: vec![],
         twofa_sig: None,
     };
     let acc1 = match r1_twofa {
@@ -325,6 +326,7 @@ fn setup_case_with_accepts(
         lon: Some(-89.2182),
         accuracy_m: Some(10.0),
         offered_packages: vec![],
+        forfeits: vec![],
         twofa_sig: None,
     };
 
@@ -515,6 +517,7 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
             lon: *lon,
             accuracy_m: *accuracy_m,
             offered_packages: offered_packages.clone(),
+            forfeits: vec![],
             twofa_sig: None,
         },
         _ => unreachable!(),
@@ -648,6 +651,7 @@ fn t01_enrolled_responder_accept_requires_valid_2fa_sig() {
             lon: Some(-89.2182),
             accuracy_m: Some(10.0),
             offered_packages: vec![],
+            forfeits: vec![],
             twofa_sig: None,
         },
     };

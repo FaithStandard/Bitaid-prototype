@@ -446,6 +446,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
                 lon: None,
                 accuracy_m: None,
                 offered_packages: vec![],
+                forfeits: vec![],
                 twofa_sig: None,
             },
         )
@@ -908,6 +909,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
             claimed_eta_secs: 0,
             accept_hash: String::new(),
             twofa_digest: None,
+            forfeits: vec![],
             twofa_sig: None,
         }),
         (h32(&r1), AcceptInfo {
@@ -923,6 +925,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
             claimed_eta_secs: 0,
             accept_hash: String::new(),
             twofa_digest: None,
+            forfeits: vec![],
             twofa_sig: None,
         }),
     ].into_iter().collect();
@@ -1158,8 +1161,9 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         archivists: vec![h32(&arch)],
         storage: vec![(h32(&arch), STORAGE)],
         hosts: hosts::Drawn { settled: true, ..Default::default() },
-        parties_key: case::parties_key(&alerted, &rostered),
-        party_keys: case::party_keys(&alerted, &rostered),
+        seizure: arb::case_seizure(&alerted, Some(&rostered)),
+        holders: arb::seizure_holders(&alerted, &rostered),
+        unsigned: false,
         parties: vec![
             (h32(&caller), None),
             (h32(&r0), Some(p2tr_spk(&r0))),
