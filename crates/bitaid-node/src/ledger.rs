@@ -64,7 +64,7 @@ pub const KIND_TIER: u8 = 6;
 /// The pool's certificate for a case nobody signed.
 pub const KIND_UNSIGNED: u8 = 9;
 /// The rules a certificate was made under: another version's certificate is not this one's.
-pub const UNSIGNED_RULES: u8 = 3;
+pub const UNSIGNED_RULES: u8 = 4;
 /// The most seats a certificate can name.
 pub const UNSIGNED_SEATS: usize = 32;
 
@@ -76,6 +76,8 @@ pub struct UnsignedClaim {
     pub funding: OutPoint,
     /// the pool's co-signing key, under which A is locked
     pub pool: XOnlyPublicKey,
+    /// the caller, who may claim too: only in the seats' own time, when it can no longer sign instead
+    pub caller: XOnlyPublicKey,
     /// what else A's script is made of, so that a reader of the chain alone can tell that A is a real
     /// escrow of this pool: the caller's wallet and scoped keys, the pool's preferred key, the block of
     /// the wallet fallback, and the committee
@@ -87,7 +89,7 @@ pub struct UnsignedClaim {
     /// the final signing deadline, and its block
     pub deadline: u32,
     pub deadline_hash: String,
-    /// the last block in which a seat may claim
+    /// the last block in which a seat, or the caller, may claim
     pub claim_by: u32,
     /// the pool's members among the first 128 archival nodes in the draw's order, one bit each: the draw
     /// passes over them, and a reader who does not know the pool's members derives the same candidates
@@ -112,7 +114,7 @@ impl UnsignedClaim {
         v.extend(h32(&self.case)?);
         v.extend(self.funding.txid.to_byte_array());
         v.extend(self.funding.vout.to_le_bytes());
-        for k in [&self.pool, &self.wallet, &self.scoped, &self.preferred] {
+        for k in [&self.pool, &self.caller, &self.wallet, &self.scoped, &self.preferred] {
             v.extend(k.serialize());
         }
         v.extend(self.fallback_height.to_le_bytes());
@@ -152,7 +154,7 @@ impl UnsignedClaim {
     pub fn read(p: &[u8]) -> Option<Self> {
         use bitcoin::hashes::Hash;
         use bitcoin::secp256k1::{schnorr, Message, Secp256k1};
-        const HEAD: usize = 6 + 32 + 36 + 4 * 32 + 4 + 5 * 32 + 4 + 32 + 4 + 16 + 32 + 1;
+        const HEAD: usize = 6 + 32 + 36 + 5 * 32 + 4 + 5 * 32 + 4 + 32 + 4 + 16 + 32 + 1;
         if p.len() < HEAD || !p.starts_with(MAGIC) || p[4] != KIND_UNSIGNED || p[5] != UNSIGNED_RULES {
             return None;
         }
@@ -170,6 +172,7 @@ impl UnsignedClaim {
             case: hex::encode(take(32)),
             funding: OutPoint { txid: Txid::from_byte_array(take(32).try_into().ok()?), vout: le32(take(4)) },
             pool: key(take(32))?,
+            caller: key(take(32))?,
             wallet: key(take(32))?,
             scoped: key(take(32))?,
             preferred: key(take(32))?,

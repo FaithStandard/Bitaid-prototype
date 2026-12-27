@@ -263,6 +263,10 @@ pub struct Seat {
 /// Whether this node can account for everything anchored in blocks `from..=to`.
 pub type Known<'a> = &'a dyn Fn(u32, u32) -> bool;
 
+/// How long a claim of the caller's alone, without a verdict, keeps an unsigned case open after the claim
+/// period, in signing periods: two weeks (§3.6, provisional).
+pub const CALLER_CLAIM_PERIODS: u32 = 2;
+
 /// Storage slots an unsigned case's record is kept in (§3.6): slot i keeps the log and shard i of each
 /// upload, and any ten rebuild it.
 pub const SLOTS: usize = 20;
@@ -759,6 +763,7 @@ impl CaseRecord {
                 case: a.case_hex.clone(),
                 funding: a.funding,
                 pool: oracle,
+                caller: k(&a.caller)?,
                 wallet: k(&a.wallet_key)?,
                 scoped: k(&a.scoped_key)?,
                 preferred: k(&a.preferred_key)?,
@@ -778,9 +783,23 @@ impl CaseRecord {
             if !known(from, buried.min(deadline + blocks)) {
                 return gap(self);
             }
-            let claimed = crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, &whos, deadline, deadline + blocks);
-            if !claimed && buried <= deadline + blocks {
-                return Err(format!("nobody signed for the caller by block {deadline}; a seat may open a panel until block {}", deadline + blocks));
+            let claim_by = deadline + blocks;
+            let by = |who: &[&str]| crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, who, deadline, claim_by);
+            let (by_seat, by_caller) = (by(&whos), by(&[a.caller.as_str()]));
+            if !by_seat && buried <= claim_by {
+                return Err(format!("nobody signed for the caller by block {deadline}; a seat or the caller may open a panel until block {claim_by}"));
+            }
+            // a claim of the caller's alone holds the case for a set time. If it could hold it for good, a caller
+            // would open a panel, let it come to nothing, and take the deposit back at its wallet's fallback
+            let hold = claim_by + CALLER_CLAIM_PERIODS * blocks;
+            let claimed = by_seat || by_caller && first_verdict(a, hist, rpc)?.is_some_and(|h| h <= hold);
+            if by_caller && !claimed {
+                if buried <= hold {
+                    return Err(format!("only the caller claims; without a verdict by block {hold} it is as if nobody did"));
+                }
+                if !known(from, hold) {
+                    return gap(self);
+                }
             }
             hosts.truncate(SLOTS);
             let slots: Vec<Slot> = hosts
@@ -827,6 +846,19 @@ impl CaseRecord {
         };
         Ok(Some(Ruling { record, tx: txbuild::payout(a.funding, &outs) }))
     }
+}
+
+/// The block that anchored the first verdict of an unsigned case, if any did. An error is a reason to wait:
+/// what the chain shows is not read here yet.
+fn first_verdict(a: &Alerted, hist: &[Envelope], rpc: &Rpc) -> Result<Option<u32>, String> {
+    let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
+    if rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).is_none()) {
+        return Ok(None);
+    }
+    let r = crate::arb::unsigned_roster(hist, a, rpc).ok_or("the certificate's seats")?;
+    let rp = crate::arb::Replay::build(hist, a, &r, rpc).ok_or("the panel's record")?;
+    let at = |t: &crate::arb::Tier| t.verdict().and(t.commit_txid.as_ref()).and_then(|x| rpc.tx_height(x));
+    Ok(rp.tiers.values().filter_map(at).min())
 }
 
 /// The panel's standing ruling in a claimed case, and the last block in which it can still be appealed. An
@@ -1223,6 +1255,7 @@ mod tests {
             case: "ab".repeat(32),
             funding: format!("{}:1", hex::encode([op; 32])).parse().unwrap(),
             pool: x(9),
+            caller: x(20),
             wallet: x(21),
             scoped: x(22),
             preferred: x(23),
@@ -1480,6 +1513,16 @@ mod tests {
         let mut signed = replayed(&a, true, &[(21, rp.final_ruling().unwrap().1)]);
         signed.ballots = [21, 22, 23].iter().map(|n| (hx(*n), rp.final_ruling().unwrap().1)).collect();
         assert!(paid(&signed).contains(&(60_000, 21)));
+        // the caller opened the panel, in its time, and was right: the culprit's bond repays it, and the
+        // deposit, which the caller has lost, never does. If the ruling finds nobody at fault nothing does
+        let mut v = verdict(&[Intervention, Documentation, Documentation], true);
+        assert!(replayed(&a, false, &[(1, v.clone())]).penalties().is_empty());
+        v.faults = vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: Option::None }];
+        let rp = replayed(&a, false, &[(1, v)]);
+        assert!(fees_from_deposit(&rp).is_empty());
+        let mine = crate::arb::caller_restitution_spk(&a).unwrap();
+        let tx = rp.distribution(&rp.penalties()).unwrap().0;
+        assert_eq!(tx.output.iter().filter(|o| o.script_pubkey == mine).map(|o| o.value.to_sat()).sum::<u64>(), 60_000);
         // a deposit too small for two tiers leaves the rest of the appeal to what was seized
         let wrong = verdict(&[Documentation, Documentation, None], true);
         let right = verdict(&[Intervention, Documentation, None], true);

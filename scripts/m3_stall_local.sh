@@ -17,6 +17,10 @@
 #                  signed away with its accept, is taken although the caller never signed anything
 #     ACT1=N       the claimant's own footage shows that it never came: it loses its bond like anyone else
 #     BAD_FORFEITS=r3  the third responder leaves one forfeiture out of its accept: it gets no seat
+#     ACCUSE=1     one responder came, wronged the caller, and claims nothing. The caller's side opens the panel
+#                  once the week to sign is over, and only its own footage shows the fault (with FAULT=0:misconduct)
+#   MODE=sham      nobody claims but the caller, which opens a panel and lets it come to nothing: the case ends
+#                  as if nobody had claimed, and the deposit is lost all the same
 #   MODE=dispute   the caller signs at once, and one of two responders lies about what it did: an ordinary
 #                  dispute, where the liar pays by what it signed with its accept, and A's committee and not
 #                  the roster's archivist signs the distribution. With BITAID_TEST_BAD_CASE_KEY=1 the caller
@@ -35,6 +39,8 @@ export BITAID_TEST_SIGN_BLOCKS=${SIGN_BLOCKS:-75}
 # with a panel, time for arbitrators to offer: the same for every node, or they read different deadlines
 [ -n "$FAULT" ] && export BITAID_TEST_FAULT=$FAULT
 [ -n "$BAD_FORFEITS" ] && export BITAID_TEST_BAD_FORFEITS=$BAD_FORFEITS
+[ -n "$ACCUSE" ] && export BITAID_TEST_FAULT_ON_CALLERS=1
+[ $MODE = sham ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-10}
 [ $MODE = claim ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-40}
 [ $MODE = dispute ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-10}
 export BITAID_LINK_DIR=$PWD/$L/home; mkdir -p "$BITAID_LINK_DIR"
@@ -56,7 +62,7 @@ for i in $(seq 1 ${HOSTS:-7}); do
   LOSE=""; ALL=""; [ $MODE = partial ] && { [ $i = 1 ] && LOSE=seat-part; [ $i = 2 ] && ALL=seat-part; }
   BITAID_TEST_LOSE=$LOSE BITAID_TEST_LOSE_ALL=$ALL BITAID_WALLET=w $BIN/bitaid-node --role archivist --name host$i $P --host-bond --host-only --listen 127.0.0.1:$((7580 + i)) --exit-after 900 >$L/host$i.out 2>$L/host$i.log & PIDS="$PIDS $!"
 done
-if [ $MODE = claim ] || [ $MODE = dispute ]; then
+if [ $MODE = claim ] || [ $MODE = dispute ] || [ $MODE = sham ]; then
   # APPEAL=1: a first panel of three that misreads every recorder, and an honest one above it
   for i in $({ [ -n "$APPEAL" ] || [ $MODE = dispute ]; } && echo 1 2 3 4 5 6 7 8 9 10 || echo 1 2 3 4 5); do
     x=""; [ -n "$APPEAL" ] && { [ $i -le 3 ] && x="--corrupt --tiers 1" || x="--tiers 2"; }
@@ -65,13 +71,13 @@ if [ $MODE = claim ] || [ $MODE = dispute ]; then
 fi
 A1=""; A3="--act D"
 [ $MODE = dispute ] && { ACT1=D; A1="--claim I --others D --escalate --appeal --offer-window 8"; A3="--act I --claim I --others D --appeal --offer-window 8"; }
-R3=""; [ $MODE = nopart ] && R3="--no-part"; R1=""; [ $MODE = claim ] && R1="--claim"
+R3=""; [ $MODE = nopart ] && R3="--no-part"; R1=""; [ $MODE = claim ] && [ -z "$ACCUSE" ] && R1="--claim"
 COMMON="$P --mine --archivists 1 --settle-wait 300"
-[ $MODE = claim ] && COMMON="$COMMON --unsigned-wait 800"
+{ [ $MODE = claim ] || [ $MODE = sham ]; } && COMMON="$COMMON --unsigned-wait 800"
 BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1 $COMMON --act ${ACT1:-I} $A1 $R1 >$L/r1.out 2>$L/r1.log & RP="$!"
-[ $MODE = dispute ] || { BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON --act D --accept-delay-ms 300 >$L/r2.out 2>$L/r2.log & RP="$RP $!"; }
-BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON $A3 --accept-delay-ms 1500 $R3 >$L/r3.out 2>$L/r3.log & RP="$RP $!"
-T=""; [ $MODE = late ] && T="--sign-late 25"; [ $MODE = silent ] && T="--go-silent"; [ $MODE = dispute ] && T="--commit-blocks 30 --dispute-blocks 6"; [ $MODE = claim ] && T="--go-silent --commit-blocks 12 --dispute-blocks 6"; [ $MODE = leaveout ] && T="--leave-out"; { [ $MODE = opened ] || [ $MODE = partial ]; } && T="--open-only"
+[ $MODE = dispute ] || [ -n "$ACCUSE" ] || { BITAID_WALLET=r2 $BIN/bitaid-node --role responder --name r2 $COMMON --act D --accept-delay-ms 300 >$L/r2.out 2>$L/r2.log & RP="$RP $!"; }
+[ -n "$ACCUSE" ] || { BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON $A3 --accept-delay-ms 1500 $R3 >$L/r3.out 2>$L/r3.log & RP="$RP $!"; }
+T=""; [ $MODE = late ] && T="--sign-late 25"; [ $MODE = silent ] && T="--go-silent"; [ $MODE = dispute ] && T="--commit-blocks 30 --dispute-blocks 6"; [ $MODE = claim ] && T="--go-silent --commit-blocks 12 --dispute-blocks 6"; [ -n "$ACCUSE" ] && T="$T --accuse"; [ $MODE = sham ] && T="--go-silent --accuse --withhold-draw --commit-blocks 12 --dispute-blocks 6"; [ $MODE = leaveout ] && T="--leave-out"; { [ $MODE = opened ] || [ $MODE = partial ]; } && T="--open-only"
 [ $MODE = forged ] && T="--go-silent --own-committee"
 if [ $MODE = forged ]; then
   BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --stall-exit $T --window ${WINDOW:-20} --alert-delay 4 >$L/caller.out 2>$L/caller.log & RP="$RP $!"
@@ -121,13 +127,15 @@ kill $PIDS 2>/dev/null
     [ -n "$FAULT" ] && want="690000 270000 2000 2000 36000"
     [ "$ACT1" = N ] && want="150000 150000 5000 5000 690000"
     for x in $L/host*.out; do grep -h "through the $door door (Panel)" $x; done | head -1 > $L/panel.txt
+    # ACCUSE: the only seat earns nothing, so its pay goes back; the deposit is lost to the two storage budgets
+    [ -n "$ACCUSE" ] && want="5000 5000 990000"
     # (seats are in the order of the ranking, so the one at fault may be the claimant: it earns nothing then
     # either, and what the rest is paid is left to the ruling)
-    if [ -n "$FAULT" ] && grep -q "arrived at my payout address (seat Some(${FAULT%%:*}))" $L/r1.log; then want=""; fi
+    if [ -n "$FAULT" ] && [ -z "$ACCUSE" ] && grep -q "arrived at my payout address (seat Some(${FAULT%%:*}))" $L/r1.log; then want=""; fi
     got=$(sed -n 's/.*budget, \[\(.*\)\] sats.*/\1/p' $L/panel.txt | tr -d ,)
     [ -z "$want" ] && [ -n "$got" ] && want=$got
     [ "$(echo $got | tr ' ' '\n' | sort -n | tr '\n' ' ')" = "$(echo $want | tr ' ' '\n' | sort -n | tr '\n' ' ')" ] && echo "[PASS] paid by the panel's ruling through the $door door: $got" || echo "[FAIL] paid \"$got\", expected \"$want\""
-    grep -q "PASS.*a panel ruled on the claim" $L/r1.out && echo "[PASS] a panel ruled on the claim" || echo "[FAIL] no panel ruled"
+    grep -q "PASS.*a panel ruled on the c" $L/r1.out $L/caller.out && echo "[PASS] a panel ruled on the claim" || echo "[FAIL] no panel ruled"
     if [ -n "$SEIZED" ]; then
       grep -h "seizure output of a case nobody signed distributed" $L/host*.out $L/archivist.out | head -1 | grep . || echo "[FAIL] what the panel found was never collected"
       grep -h "sats of its bond taken" $L/host*.out $L/archivist.out | sort -u
@@ -141,12 +149,15 @@ kill $PIDS 2>/dev/null
   else
     door=Preferred; [ -n "$WITHHOLD_PREF" ] && door=Fallback
     grep -hq "unsigned case paid out on chain through the $door door (NoClaim): 2 host" $L/host*.out && echo "[PASS] paid through the $door door: two storage budgets paid" || echo "[FAIL] not paid through the $door door to two storage nodes"
+    if [ $MODE = sham ]; then
+      grep -hq "only the caller claims; without a verdict" $L/host*.log && echo "[PASS] the caller's panel held the case only for its time" || echo "[FAIL] no archive saw the caller's claim"
+    fi
     if [ $MODE = partial ]; then
       for i in 1 2; do grep -q "a part of the log is missing here" $L/host$i.log && echo "[PASS] all right: host$i sees that messages are missing" || echo "[FAIL] host$i did not notice the gap"; done
       grep -q "read from the archive" $L/host1.log && grep -q "(NoClaim\|: NoClaim" $L/host1.log && echo "[PASS] all right: host1 read them from the archive and ruled like the rest" || echo "[FAIL] host1 did not recover"
       grep -q "nobody signed for the caller\|did not do their part" $L/host2.log && echo "[FAIL] host2 ruled on a partial log" || echo "[PASS] all right: host2 never ruled"
     fi
   fi; } > $L/expect.out
-[ -f $L/r2.out ] || : > $L/r2.out
+for x in r2 r3; do [ -f $L/$x.out ] || : > $L/$x.out; done
 cat $L/caller.out $L/r1.out $L/r2.out $L/r3.out $L/host*.out $(ls $L/arb*.out 2>/dev/null) $L/expect.out | tee stall_result.txt
 grep -q "FAIL" stall_result.txt && exit 1 || exit 0

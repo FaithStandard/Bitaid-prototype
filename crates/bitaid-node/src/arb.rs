@@ -3325,6 +3325,8 @@ impl Replay {
                 .iter()
                 .find(|p| p.0 == who)
                 .and_then(|p| p.1.clone())
+                // (the caller, wherever its own money comes back)
+                .or_else(|| self.caller_spk.clone().filter(|_| self.parties.first().is_some_and(|p| p.0 == who)))
                 .or_else(|| {
                     self.tiers.iter().find_map(|(k, t)| {
                         (t.challenger && t.escalator == who)
@@ -6519,7 +6521,7 @@ pub fn posting_counts(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, ora
 /// The place on the chain (height, position) from which a posting counts. With an incident before it: its
 /// own. In a case nobody signed (§3.6) the pool's certificate stands in for the incident, and it may come
 /// after the claim: the posting counts once both are there and its escrow still backs it. The poster must be
-/// one of the seats the certificate names, and must have claimed within the claim period. A posting made
+/// one of the seats the certificate names, or the caller, and must have claimed within the claim period. A posting made
 /// later counts only for a seat that had claimed in time and whose escrow has run out since.
 pub fn posting_place(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, oracle: &XOnlyPublicKey) -> Option<(u32, usize)> {
     if !posting_valid(p, oracle) {
@@ -6532,7 +6534,7 @@ pub fn posting_place(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, orac
         return inc.is_some_and(|i| (i.height, i.pos) < own).then_some(own);
     };
     let c = &u.claim;
-    if !c.seats.iter().any(|x| x.0 == p.poster) {
+    if c.caller != p.poster && !c.seats.iter().any(|x| x.0 == p.poster) {
         return None;
     }
     let timely = |q: &crate::ledger::Posting| q.at.height > c.deadline && q.at.height <= c.claim_by;
@@ -6861,7 +6863,7 @@ pub fn tier1_posted(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, parties: &[&
     })
 }
 
-/// Whether one of an unsigned case's `seats` opened a panel after block `after` and by block `by` (§3.6).
+/// Whether one of `seats` (an unsigned case's, or its caller) opened a panel after block `after` and by block `by` (§3.6).
 /// Such a case has no incident on the chain for the posting to follow.
 pub fn claimed_unsigned(rpc: &Rpc, oracle: &XOnlyPublicKey, case: &str, seats: &[&str], after: u32, by: u32) -> bool {
     rpc.ledger(|l| l.postings.iter().any(|p| claims_unsigned(p, oracle, case, seats, after, by)))
@@ -6942,6 +6944,7 @@ mod record_tests {
                 case: case.clone(),
                 funding: op(40),
                 pool: *oracle,
+                caller: key(20),
                 wallet: key(21),
                 scoped: key(22),
                 preferred: key(23),
@@ -6971,6 +6974,9 @@ mod record_tests {
         assert_eq!(place(&[at(d + 1)], vec![], 0), None);
         // the claim period, both ends included
         assert_eq!([d, d + 1, by, by + 1].map(|h| one(at(h), plain(d + 9)).is_some()), [false, true, true, false]);
+        // the caller, in the same period and not a block sooner: before it, it can still sign instead
+        let callers = |h: u32| one(at(h), cert(d + 9, &|u| { u.claim.seats.truncate(1); u.claim.caller = key(1) }));
+        assert_eq!([d - 1, d, d + 1, by, by + 1].map(|h| callers(h).is_some()), [false, false, true, true, false]);
         // not yet looked up, not borne out by the chain, another pool, no such seat, before its own deadline
         for f in [
             &(|u: &mut Unsigned| u.real = None) as &dyn Fn(&mut Unsigned),

@@ -7991,7 +7991,7 @@ fn pass_case_key(n: &mut Node, a: &Alerted, readers: &[String]) {
 
 /// Gives the footage keys to every arbitrator seated since the last time, whoever opened the tier.
 fn serve_panels(n: &mut Node, a: &Alerted, served: &mut std::collections::HashSet<String>) {
-    let Some(r) = arb::unsigned_roster(&n.history, a, &n.rpc).filter(|r| r.seats.contains(&n.me())) else { return };
+    let Some(r) = arb::unsigned_roster(&n.history, a, &n.rpc).filter(|r| r.seats.contains(&n.me()) || n.me() == a.caller) else { return };
     let Some(rp) = arb::Replay::build(&n.history, a, &r, &n.rpc) else { return };
     let new: std::collections::BTreeSet<String> = rp.tiers.values().flat_map(|t| t.seats.iter().cloned()).filter(|s| !served.contains(s)).collect();
     if new.is_empty() {
@@ -8023,7 +8023,10 @@ fn upload_unsigned(n: &mut Node, a: &Alerted, seats: &[String]) {
     }
     let k = own_upload_key(n, &a.case_hex);
     upload_evidence(n, a, &to, num("--footage-kib", 512usize) * 1024, Some(k));
-    pass_upload_keys(n, &a.case_hex, seats, seats);
+    // the caller's own goes to the panel alone: it may be about one of the seats
+    if n.me() != a.caller {
+        pass_upload_keys(n, &a.case_hex, seats, seats);
+    }
 }
 
 /// Saves this seat's footage once the signing deadline is half gone, if it is still to be saved.
@@ -8031,7 +8034,8 @@ fn save_footage(n: &mut Node, a: &Alerted) {
     let (Some(ids), Some(t)) = (n.footage_due.clone(), &a.template.stall) else { return };
     let Ok((i, seats)) = stall_live::canonical(a, &n.history, &n.rpc, &ids, &|f, t| n.knows_log(f, t)) else { return };
     let seats: Vec<String> = seats.into_iter().map(|s| s.who).collect();
-    if n.tip() < i.h0 + t.sign_blocks / 2 || !seats.contains(&n.me()) {
+    // (the caller's side saves its own too: the only witness of what a lone responder did may be the caller)
+    if n.tip() < i.h0 + t.sign_blocks / 2 || !(seats.contains(&n.me()) || n.me() == a.caller) {
         return;
     }
     n.footage_due = None;
@@ -12398,15 +12402,17 @@ fn arbitrator(mut n: Node) -> i32 {
                 if arb::is_unsigned(&r) {
                     let mut list: Vec<EvidenceItem> = vec![];
                     let t_k = Instant::now();
+                    let caller = alerts.get(&case_id).map(|a| a.caller.clone()).unwrap_or_default();
+                    let filmed: Vec<String> = r.seats.iter().cloned().chain([caller]).collect();
                     loop {
                         for e in &n.history {
                             if let Msg::Evidence { case_id: c, blobs, archivists, .. } = &e.msg {
-                                if *c == case_id && r.seats.contains(&e.sender) && !list.iter().any(|x| x.0 == e.sender && x.1 == *blobs) {
+                                if *c == case_id && filmed.contains(&e.sender) && !list.iter().any(|x| x.0 == e.sender && x.1 == *blobs) {
                                     list.push((e.sender.clone(), blobs.clone(), archivists.clone()));
                                 }
                             }
                         }
-                        let k = upload_keys(&n, &case_id, &r.seats);
+                        let k = upload_keys(&n, &case_id, &filmed);
                         let all = !list.is_empty() && list.iter().all(|x| k.get(&x.0).is_some_and(|l| l.len() > usize::from(crate::config::var("BITAID_TEST_BAD_KEYS").is_ok())));
                         own_keys = Some(k);
                         if all || t_k.elapsed() > secs(10) {
@@ -12513,7 +12519,11 @@ fn arbitrator(mut n: Node) -> i32 {
                     outcome_achieved: !(corrupt && crate::config::var("BITAID_TEST_OUTCOME_LIE").is_ok()),
                     misuse: false,
                     // (tests) what the footage shows of a responder's conduct: BITAID_TEST_FAULT
-                    faults: test_faults(),
+                    // BITAID_TEST_FAULT_ON_CALLERS: and only the caller's own footage shows it
+                    faults: match alerts.get(&case_id) {
+                        Some(a) if crate::config::var("BITAID_TEST_FAULT_ON_CALLERS").is_ok() && !shows.contains_key(&a.caller) => vec![],
+                        _ => test_faults(),
+                    },
                     q4_faults: test_q4_faults(),
                     package_ballots: test_package_ballots(),
                     disputed_items: vec![],
@@ -12942,6 +12952,37 @@ fn received_soon(n: &mut Node, spk: &bitcoin::ScriptBuf) -> u64 {
         n.pull(Duration::from_secs(3));
     }
     0
+}
+
+/// A caller's side that is back after the signing deadline and says a responder wronged it (§3.6): it saves
+/// its own footage before the deadline, and opens the panel only after it. By then the deposit is lost and
+/// signing is no longer an alternative, so there is nothing to win by opening one for its own sake.
+fn claim_as_caller(n: &mut Node, a: &Alerted, view: &PoolView) {
+    let mut stalls = stall_live::Tracker::default();
+    stalls.open(a);
+    n.footage_due = Some(view.identities());
+    let c = a.case_hex.clone();
+    let end = Instant::now() + secs(num("--unsigned-wait", 3 * 7 * 86_400u64));
+    while Instant::now() < end && n.rpc.confirmed_spent(&a.funding) != Ok(true) {
+        save_footage(n, a);
+        if let Some(why) = stalls.look(a, &n.history, &n.rpc, &view.identities(), &|f, t| n.knows_log(f, t)) {
+            n.log(&why);
+        }
+        if stalls.wants_log(&c) {
+            let tip = n.rpc.height();
+            n.fetch_case(&c, tip, true);
+        }
+        if let Some(found) = stalls.unsigned(&c).cloned() {
+            CLAIM.with(|x| *x.borrow_mut() = Some(found));
+            let v = escalate_tier(n, a, view, 1, "the caller accuses a responder, in a case nobody signed");
+            // (--withhold-draw, a test: it opened the panel for show and lets it come to nothing)
+            if !flag("--withhold-draw") {
+                n.check("a panel ruled on the caller's claim", v.is_some(), &v.as_ref().map(verdict_classes).unwrap_or_default());
+            }
+            return;
+        }
+        n.pull(Duration::from_secs(2));
+    }
 }
 
 /// Watches what a stalled case's escrow comes to, from the chain alone.
@@ -14115,6 +14156,9 @@ fn caller(mut n: Node) -> i32 {
     // no more, and only looks at the chain to see what became of its escrow
     if flag("--go-silent") {
         n.log("(test) going silent before any roster");
+        if flag("--accuse") {
+            claim_as_caller(&mut n, &a, &view);
+        }
         return watch_stall(&mut n, &a);
     }
     // --sign-late N (a test): jammed for N blocks; the responders act meanwhile, and it signs once back
