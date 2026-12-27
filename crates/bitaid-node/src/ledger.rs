@@ -64,7 +64,7 @@ pub const KIND_TIER: u8 = 6;
 /// The pool's certificate for a case nobody signed.
 pub const KIND_UNSIGNED: u8 = 9;
 /// The rules a certificate was made under: another version's certificate is not this one's.
-pub const UNSIGNED_RULES: u8 = 1;
+pub const UNSIGNED_RULES: u8 = 2;
 /// The most seats a certificate can name.
 pub const UNSIGNED_SEATS: usize = 32;
 
@@ -76,11 +76,22 @@ pub struct UnsignedClaim {
     pub funding: OutPoint,
     /// the pool's co-signing key, under which A is locked
     pub pool: XOnlyPublicKey,
+    /// what else A's script is made of, so that a reader of the chain alone can tell that A is a real
+    /// escrow of this pool: the caller's wallet and scoped keys, the pool's preferred key, the block of
+    /// the wallet fallback, and the committee
+    pub wallet: XOnlyPublicKey,
+    pub scoped: XOnlyPublicKey,
+    pub preferred: XOnlyPublicKey,
+    pub fallback_height: u32,
+    pub committee: [XOnlyPublicKey; 5],
     /// the final signing deadline, and its block
     pub deadline: u32,
     pub deadline_hash: String,
     /// the last block in which a seat may claim
     pub claim_by: u32,
+    /// the pool's members among the first 128 archival nodes in the draw's order, one bit each: the draw
+    /// passes over them, and a reader who does not know the pool's members derives the same candidates
+    pub passed: [u8; 16],
     /// commits to the whole replay: lists, ranking, and each seat's accept and payout destination
     pub record: [u8; 32],
     /// the derived seats in order: each one's key and the hash of its signed accept, which fixes the key
@@ -101,10 +112,15 @@ impl UnsignedClaim {
         v.extend(h32(&self.case)?);
         v.extend(self.funding.txid.to_byte_array());
         v.extend(self.funding.vout.to_le_bytes());
-        v.extend(self.pool.serialize());
+        for k in [&self.pool, &self.wallet, &self.scoped, &self.preferred] {
+            v.extend(k.serialize());
+        }
+        v.extend(self.fallback_height.to_le_bytes());
+        self.committee.iter().for_each(|k| v.extend(k.serialize()));
         v.extend(self.deadline.to_le_bytes());
         v.extend(h32(&self.deadline_hash)?);
         v.extend(self.claim_by.to_le_bytes());
+        v.extend(self.passed);
         v.extend(self.record);
         v.push(self.seats.len() as u8);
         for (k, accept) in &self.seats {
@@ -119,6 +135,13 @@ impl UnsignedClaim {
         Some(bitaid_core::hashes::tagged("Bitaid/unsigned-case/v1", &self.body()?))
     }
 
+    /// The script A must have on the chain.
+    pub fn escrow_script(&self) -> Option<bitcoin::ScriptBuf> {
+        let committee: Vec<String> = self.committee.iter().map(|k| k.to_string()).collect();
+        let [w, s, o, p] = [&self.wallet, &self.scoped, &self.pool, &self.preferred].map(|k| k.to_string());
+        Some(crate::stall_live::a_tree(&w, &s, &o, &p, self.fallback_height, &committee)?.script_pubkey())
+    }
+
     pub fn record(&self, sig: &[u8; 64]) -> Option<Vec<u8>> {
         let mut v = self.body()?;
         v.extend_from_slice(sig);
@@ -129,7 +152,7 @@ impl UnsignedClaim {
     pub fn read(p: &[u8]) -> Option<Self> {
         use bitcoin::hashes::Hash;
         use bitcoin::secp256k1::{schnorr, Message, Secp256k1};
-        const HEAD: usize = 6 + 32 + 36 + 32 + 4 + 32 + 4 + 32 + 1;
+        const HEAD: usize = 6 + 32 + 36 + 4 * 32 + 4 + 5 * 32 + 4 + 32 + 4 + 16 + 32 + 1;
         if p.len() < HEAD || !p.starts_with(MAGIC) || p[4] != KIND_UNSIGNED || p[5] != UNSIGNED_RULES {
             return None;
         }
@@ -137,17 +160,29 @@ impl UnsignedClaim {
         if n == 0 || n > UNSIGNED_SEATS || p.len() != HEAD + 64 * n + 64 {
             return None;
         }
+        let mut at = 6;
+        let mut take = |n: usize| {
+            at += n;
+            &p[at - n..at]
+        };
+        let key = |b: &[u8]| XOnlyPublicKey::from_slice(b).ok();
         let c = Self {
-            case: hex::encode(&p[6..38]),
-            funding: OutPoint { txid: Txid::from_byte_array(p[38..70].try_into().ok()?), vout: le32(&p[70..74]) },
-            pool: XOnlyPublicKey::from_slice(&p[74..106]).ok()?,
-            deadline: le32(&p[106..110]),
-            deadline_hash: hex::encode(&p[110..142]),
-            claim_by: le32(&p[142..146]),
-            record: p[146..178].try_into().ok()?,
+            case: hex::encode(take(32)),
+            funding: OutPoint { txid: Txid::from_byte_array(take(32).try_into().ok()?), vout: le32(take(4)) },
+            pool: key(take(32))?,
+            wallet: key(take(32))?,
+            scoped: key(take(32))?,
+            preferred: key(take(32))?,
+            fallback_height: le32(take(4)),
+            committee: take(160).chunks(32).map(key).collect::<Option<Vec<_>>>()?.try_into().ok()?,
+            deadline: le32(take(4)),
+            deadline_hash: hex::encode(take(32)),
+            claim_by: le32(take(4)),
+            passed: take(16).try_into().ok()?,
+            record: take(32).try_into().ok()?,
             seats: p[HEAD..HEAD + 64 * n]
                 .chunks(64)
-                .map(|x| Some((XOnlyPublicKey::from_slice(&x[..32]).ok()?, x[32..].try_into().ok()?)))
+                .map(|x| Some((key(&x[..32])?, x[32..].try_into().ok()?)))
                 .collect::<Option<_>>()?,
         };
         let sig = schnorr::Signature::from_slice(&p[HEAD + 64 * n..]).ok()?;
@@ -163,8 +198,8 @@ pub struct Unsigned {
     pub txid: Txid,
     pub height: u32,
     pub pos: usize,
-    /// whether the chain bears out what it names: A, funded before the deadline, and the deadline's
-    /// block. None until the reader has looked it up, and until then it counts for nothing
+    /// whether the chain bears out what it names: A, with the very script of such an escrow, funded by the
+    /// deadline and not spent by this record's block, and the deadline's block. None until the reader has looked it up, and until then it counts for nothing
     pub real: Option<bool>,
 }
 

@@ -46,8 +46,10 @@ for i in $(seq 1 ${HOSTS:-7}); do
   BITAID_TEST_LOSE=$LOSE BITAID_TEST_LOSE_ALL=$ALL BITAID_WALLET=w $BIN/bitaid-node --role archivist --name host$i $P --host-bond --host-only --listen 127.0.0.1:$((7580 + i)) --exit-after 900 >$L/host$i.out 2>$L/host$i.log & PIDS="$PIDS $!"
 done
 if [ $MODE = claim ]; then
-  for i in 1 2 3 4 5; do
-    BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name arb$i $P --offer-window 8 --exit-after 900 >$L/arb$i.out 2>$L/arb$i.log & PIDS="$PIDS $!"
+  # APPEAL=1: a first panel of three that misreads every recorder, and an honest one above it
+  for i in $([ -n "$APPEAL" ] && echo 1 2 3 4 5 6 7 8 9 10 || echo 1 2 3 4 5); do
+    x=""; [ -n "$APPEAL" ] && { [ $i -le 3 ] && x="--corrupt --tiers 1" || x="--tiers 2"; }
+    BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name arb$i $P $x --offer-window 8 --exit-after 900 >$L/arb$i.out 2>$L/arb$i.log & PIDS="$PIDS $!"
   done
 fi
 R3=""; [ $MODE = nopart ] && R3="--no-part"; R1=""; [ $MODE = claim ] && R1="--claim"
@@ -90,6 +92,8 @@ kill $PIDS 2>/dev/null
     # ACT1=N: the claimant's own footage shows it never came. It is paid nothing and its fees stay lost; the
     # two that documented share the bounty, the reward goes back because nobody intervened (as in a signed
     # case), and the deposit's budgets are 5,000 each
+    # APPEAL=1: r1 is paid as the one that intervened, and the fees of both tiers take the whole deposit
+    [ -n "$APPEAL" ] && want="730000 135000 135000"
     [ "$ACT1" = N ] && want="150000 150000 5000 5000 690000"
     for x in $L/host*.out; do grep -h "through the $door door (Panel)" $x; done | head -1 > $L/panel.txt
     got=$(sed -n 's/.*budget, \[\(.*\)\] sats.*/\1/p' $L/panel.txt | tr -d ,)

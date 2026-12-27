@@ -2214,7 +2214,7 @@ impl Replay {
             loser_pays_alts: HashMap::new(),
             entry_alts: HashMap::new(),
             fallback_seed: None,
-            barred: if is_unsigned(r) { crate::stall_live::barred(hist, a, r, rpc) } else { vec![] },
+            barred: if is_unsigned(r) { crate::stall_live::barred(hist, a, r, rpc)? } else { vec![] },
             clip_catalog: Default::default(),
         };
         let mine: Vec<&Envelope> = hist
@@ -6824,6 +6824,12 @@ mod record_tests {
                 case: case.clone(),
                 funding: op(40),
                 pool: *oracle,
+                wallet: key(21),
+                scoped: key(22),
+                preferred: key(23),
+                fallback_height: 9_000,
+                committee: [31, 32, 33, 34, 35].map(key),
+                passed: [0; 16],
                 deadline: d,
                 deadline_hash: "00".repeat(32),
                 claim_by: by,

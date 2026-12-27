@@ -489,6 +489,22 @@ impl Rpc {
         Ok(v.is_null() && self.tx_confirmed(&op.txid)?)
     }
 
+    /// Whether a transaction in blocks `from..=to` spends `op`. Reads those blocks whole.
+    fn spent_between(&self, op: &OutPoint, from: u32, to: u32) -> Result<bool, String> {
+        let id = op.txid.to_string();
+        for h in from..=to {
+            let bh = self.block_hash_at(h).ok_or("a block hash")?;
+            let b = self.call("getblock", json!([bh, 2]))?;
+            let spends = |t: &serde_json::Value| {
+                t["vin"].as_array().is_some_and(|v| v.iter().any(|i| i["txid"] == id.as_str() && i["vout"].as_u64() == Some(op.vout as u64)))
+            };
+            if b["tx"].as_array().ok_or("a block")?.iter().any(spends) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Watch-only UTXO scan for an externally funded Taproot bond address (zero wallet keys needed).
     /// Returns the first unspent output paying at least `min_sats`.
     pub fn find_utxo_by_address(&self, addr: &str, min_sats: u64) -> Result<Option<(OutPoint, u64)>, String> {
@@ -700,9 +716,17 @@ impl Rpc {
         for u in ask {
             let c = &u.claim;
             let Some(hash) = self.block_hash_at(c.deadline) else { continue };
-            let Some((value, _)) = self.output(&c.funding) else { continue };
+            let Some((value, spk)) = self.output(&c.funding) else { continue };
             let Some(at) = self.tx_height(&c.funding.txid.to_string()) else { continue };
-            let real = hash == c.deadline_hash && value > 0 && at <= c.deadline;
+            let mut real = hash == c.deadline_hash && value > 0 && at <= c.deadline && c.escrow_script() == Some(spk);
+            if real {
+                // (spent since: the blocks up to the certificate tell whether it was before it, so that a
+                // node that reads the chain later answers as one that read it then)
+                match self.confirmed_spent(&c.funding).and_then(|x| if x { self.spent_between(&c.funding, at, u.height) } else { Ok(false) }) {
+                    Ok(gone) => real = !gone,
+                    Err(_) => continue,
+                }
+            }
             if let Some(x) = self.ledger.lock().unwrap().unsigned.iter_mut().find(|x| x.txid == u.txid && x.height == u.height) {
                 x.real = Some(real);
             }
