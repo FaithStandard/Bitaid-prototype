@@ -158,6 +158,11 @@ pub fn offer_digest(host: &str, bond: &str) -> [u8; 32] {
 /// The hosts registered by block `by` and still bonded at `at`: the first anchored offer of each, and
 /// one host per bond.
 pub fn registered(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, by: u32, at: u32) -> Vec<String> {
+    bonded(hist, rpc, oracle, by, at).into_iter().map(|x| x.0).collect()
+}
+
+/// The same, each with the value of its bond as the chain shows it.
+pub fn bonded(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, by: u32, at: u32) -> Vec<(String, u64)> {
     let mut v: Vec<(u32, String, OutPoint, crate::arb::Bond)> = hist
         .iter()
         .filter(|e| e.height <= by)
@@ -179,7 +184,7 @@ pub fn registered(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, by: u32
             [by, at].iter().all(|h| crate::arb::chain_bonded(rpc, oracle, b, *h, crate::sats(HOST_BOND)))
         })
         .filter(|(_, w, op, _)| !who.contains(w) && !ops.contains(op) && who.insert(w.clone()) && ops.insert(*op))
-        .map(|x| x.1)
+        .map(|x| (x.1, x.3.value))
         .collect()
 }
 

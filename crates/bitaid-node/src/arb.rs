@@ -1978,7 +1978,7 @@ pub struct Replay {
     /// chain-anchored `(block_hash, case_id)` seed for systematic fallback integer rounding (§11.11)
     pub fallback_seed: Option<(String, String)>,
     /// archival nodes that may not sit on this case's panels (§3.6)
-    pub barred: Vec<String>,
+    pub barred: Vec<(String, u64)>,
     /// Signed clip catalog built from `Msg::Evidence` records for clip-derived monitoring (§11.4.1).
     pub clip_catalog:
         std::collections::BTreeSet<bitaid_core::packages::SignedClip>,
@@ -2971,7 +2971,7 @@ impl Replay {
     /// archival nodes drawn to keep its record: what they are paid is what a rejected claim leaves (§3.6).
     pub fn nonstakers(&self) -> Vec<String> {
         let mut v: Vec<String> = self.tiers.values().flat_map(|t| t.nonstakers.iter().cloned()).collect();
-        v.extend(self.barred.iter().cloned());
+        v.extend(self.barred.iter().map(|x| x.0.clone()));
         v.sort();
         v.dedup();
         v
@@ -3462,21 +3462,16 @@ impl Replay {
                     }
                 }
                 // nobody signed for the caller: A's committee signs for this output and holds the footage, so
-                // it gains nothing by a finding. The nodes drawn for the slots that keep the case take it
-                // in equal shares, as many of them as get one that relays, in the order drawn. Nothing goes
-                // back into this output while there is a node to take it (§3.6)
+                // it gains nothing by a finding. The nodes drawn to keep the case take it, each up to its own
+                // bond. What no bond can answer for stays here, for the copies of nodes that come later (§3.6)
                 true if self.unsigned => {
                     let secp = Secp256k1::verification_only();
-                    let nodes: Vec<(String, ScriptBuf)> = self
-                        .barred
-                        .iter()
-                        .take(crate::stall_live::SLOTS)
-                        .filter_map(|w| Some((w.clone(), ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None))))
-                        .collect();
-                    let n = (left / bitaid_core::payouts::DUST).clamp(1, crate::stall_live::SLOTS as u64) as usize;
-                    match nodes.is_empty() {
-                        true => outs.push((left, spk.clone())),
-                        false => outs.extend(split_even(left, &nodes[..n.min(nodes.len())])),
+                    let nodes: Vec<(ScriptBuf, u64)> =
+                        self.barred.iter().filter_map(|(w, bond)| Some((ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None), *bond))).collect();
+                    let (shares, rest) = crate::stall_live::keepers_shares(left, &nodes.iter().map(|x| x.1).collect::<Vec<_>>());
+                    outs.extend(shares.into_iter().zip(nodes).map(|(x, n)| (x, n.0)));
+                    if rest > 0 {
+                        outs.push((rest, spk.clone()));
                     }
                 }
                 true => {

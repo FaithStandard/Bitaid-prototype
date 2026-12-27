@@ -307,6 +307,31 @@ fn deposit_outs(deposit: u64, fees: &[(u64, ScriptBuf)], slots: &[Slot], wallet:
     (paid, outs)
 }
 
+/// How what is left of seized bonds is shared among the nodes that keep an unsigned case (§3.6, §12). `bonds`
+/// are those of the nodes in the order drawn. The first twenty take equal shares, none more than its own
+/// bond: what a node is paid for must never be worth more than what it has at stake. What that leaves over
+/// pays for more copies, by the next nodes in the order, as much each as one of the first. Returns each
+/// node's part, and what no bond is left to answer for.
+pub fn keepers_shares(left: u64, bonds: &[u64]) -> (Vec<u64>, u64) {
+    let n = ((left / payouts::DUST).clamp(1, SLOTS as u64) as usize).min(bonds.len());
+    if n == 0 {
+        return (vec![], left);
+    }
+    let mut rest = left;
+    let mut out = vec![];
+    for (i, bond) in bonds.iter().enumerate() {
+        let share = left / n as u64 + u64::from((i as u64) < left % n as u64);
+        let x = share.min(*bond).min(rest);
+        // (a further copy too small to be paid by itself is not bought)
+        if i >= n && x < payouts::DUST {
+            break;
+        }
+        rest -= x;
+        out.push(x);
+    }
+    (out, rest)
+}
+
 /// What a panel's final ruling pays in a case the caller's side never signed (§3.6). Bounty and reward go
 /// by the very rules of a signed case, with two differences: an outcome not achieved pays no good-faith
 /// share, and the deposit never goes to a responder, a misuse ruling included, so that none gains by
@@ -763,10 +788,10 @@ impl CaseRecord {
             // yet: the first node drawn for a slot is taken to have proven it)
             let order = storage_order(hist, rpc, a, &whos, deadline).ok_or("the draw of the archival nodes")?;
             let mut passed = [0u8; 32];
-            for (i, _) in order.iter().enumerate().take(COVERED).filter(|x| pool.contains(x.1)) {
+            for (i, _) in order.iter().enumerate().take(COVERED).filter(|x| pool.contains(&x.1 .0)) {
                 passed[i / 8] |= 1 << (i % 8);
             }
-            hosts = candidates(order, &passed);
+            let mut keepers = candidates(order, &passed);
             // from here on the case is unsigned for good, whatever becomes of its money
             let k = |s: &str| wire::xonly(s).ok_or("a key of the escrow");
             let committee = a.stall.iter().flat_map(|s| &s.committee).map(|x| k(x)).collect::<Result<Vec<_>, _>>()?;
@@ -812,11 +837,12 @@ impl CaseRecord {
                     return gap(self);
                 }
             }
-            hosts.truncate(SLOTS);
-            let slots: Vec<Slot> = hosts
+            keepers.truncate(SLOTS);
+            let slots: Vec<Slot> = keepers
                 .iter()
-                .map(|w| Some((ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None), crate::sats(crate::hosts::HOST_BOND))))
+                .map(|(w, bond)| Some((ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None), *bond)))
                 .collect();
+            hosts = keepers.into_iter().map(|x| x.0).collect();
             if claimed {
                 let (r, rp, tier, v, end) = ruled_by_panel(a, hist, rpc)?;
                 if buried <= end {
@@ -1003,27 +1029,31 @@ fn reimbursed(tiers: &[Paid], earns: &[bool]) -> Vec<(u32, usize)> {
 }
 
 /// The archival nodes eligible at the deadline, in the order the block after it puts them, without the
-/// parties and A's committee. The pool's members are still in it. None until all of it can be read.
-fn storage_order(hist: &[Envelope], rpc: &Rpc, a: &Alerted, seats: &[&str], deadline: u32) -> Option<Vec<String>> {
+/// parties and A's committee, each with its bond. The pool's members are still in it. None until all of it
+/// can be read.
+fn storage_order(hist: &[Envelope], rpc: &Rpc, a: &Alerted, seats: &[&str], deadline: u32) -> Option<Vec<(String, u64)>> {
     let oracle = wire::xonly(&a.oracle_key)?;
     let hash = rpc.block_hash(deadline + 1)?;
     let mut out: HashSet<String> = seats.iter().map(|p| p.to_string()).collect();
     out.insert(a.caller.clone());
     out.extend(a.stall.as_ref()?.committee.iter().cloned());
-    Some(crate::hosts::order(&crate::hosts::registered(hist, rpc, &oracle, deadline, deadline), &out, &a.case_hex, &hash))
+    let bonds: HashMap<String, u64> = crate::hosts::bonded(hist, rpc, &oracle, deadline, deadline).into_iter().collect();
+    let from: Vec<String> = bonds.keys().cloned().collect();
+    Some(crate::hosts::order(&from, &out, &a.case_hex, &hash).into_iter().map(|w| (w.clone(), bonds[&w])).collect())
 }
 
 /// The candidates of the slots: the first twenty in the order are the first of each, the next twenty the
 /// second, the pool's members passed over. Only those the certificate speaks of: of one further down nobody
 /// could tell whether the pool's members are among them.
-fn candidates(order: Vec<String>, passed: &[u8; 32]) -> Vec<String> {
+fn candidates<T>(order: Vec<T>, passed: &[u8; 32]) -> Vec<T> {
     let skip = |i: usize| passed[i / 8] >> (i % 8) & 1 == 1;
     order.into_iter().take(COVERED).enumerate().filter(|(i, _)| !skip(*i)).map(|x| x.1).take(2 * SLOTS).collect()
 }
 
-/// The archival nodes that may not sit on a panel of an unsigned case: the candidates of its slots. None
-/// while they cannot be read: then there is no panel to replay yet, rather than one that bars nobody.
-pub fn barred(hist: &[Envelope], a: &Alerted, r: &case::Rostered, rpc: &Rpc) -> Option<Vec<String>> {
+/// The archival nodes that may not sit on a panel of an unsigned case: the candidates of its slots, each with
+/// its bond. None while they cannot be read: then there is no panel to replay yet, rather than one that bars
+/// nobody.
+pub fn barred(hist: &[Envelope], a: &Alerted, r: &case::Rostered, rpc: &Rpc) -> Option<Vec<(String, u64)>> {
     let oracle = wire::xonly(&a.oracle_key)?;
     let (d, passed) = rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).map(|u| (u.claim.deadline, u.claim.passed)))?;
     let seats: Vec<&str> = r.seats.iter().map(|s| s.as_str()).collect();
@@ -1513,6 +1543,34 @@ mod tests {
     }
 
     #[test]
+    fn no_node_is_paid_more_than_it_has_at_stake() {
+        let b = 500_000u64;
+        let sum = |x: &(Vec<u64>, u64)| x.0.iter().sum::<u64>() + x.1;
+        // twenty nodes or more, and money for all: equal shares, and none for the next in the order
+        let x = keepers_shares(2_000_010, &[b; 30]);
+        assert_eq!((x.0.len(), x.0[0], x.0[9], x.0[10], x.1), (20, 100_001, 100_001, 100_000, 0));
+        // more than their bonds: the next nodes keep more copies, up to their own bonds
+        let x = keepers_shares(12_000_000, &[b; 40]);
+        assert_eq!((x.0.len(), x.0.iter().all(|s| *s == b), x.1), (24, true, 0));
+        // a node that staked more can answer for more, and splitting a stake gains nothing
+        let x = keepers_shares(1_940_000, &[4 * b, b]);
+        assert_eq!(x, (vec![970_000, b], 470_000));
+        assert_eq!(keepers_shares(1_940_000, &[b; 2]), (vec![b, b], 940_000));
+        assert_eq!(keepers_shares(1_940_000, &[b; 4]).0.iter().sum::<u64>(), 1_940_000);
+        // too little for twenty shares that relay
+        assert_eq!(keepers_shares(3 * payouts::DUST + 10, &[b; 30]).0.len(), 3);
+        assert_eq!(keepers_shares(5, &[b; 30]), (vec![5], 0));
+        assert_eq!(keepers_shares(900, &[]), (vec![], 900));
+        for left in [1, 545, 10_919, 999_999, 30_000_000] {
+            for n in [1, 7, 20, 21, 40] {
+                let x = keepers_shares(left, &vec![b; n]);
+                assert_eq!(sum(&x), left);
+                assert!(x.0.iter().all(|s| *s <= b));
+            }
+        }
+    }
+
+    #[test]
     fn a_bond_already_spent_keeps_no_other_from_being_taken() {
         use wire::{Class::*, Severity};
         let a = alert();
@@ -1649,9 +1707,9 @@ mod tests {
             let v = verdict(&[Intervention, None, Documentation], true);
             let mut rp = replayed(&a, signed, &[(21, v.clone())]);
             rp.ballots = if signed { [21, 22, 23].iter().map(|n| (hx(*n), v.clone())).collect() } else { Default::default() };
-            // two nodes keep the case and share it all, and there is none for those that sign, who hold the
-            // footage. Nothing stays in the output, which the caller could wait for
-            rp.barred = vec![hx(41), hx(42)];
+            // two nodes keep the case and take equal shares, neither more than its own bond, and there is none
+            // for those that sign, who hold the footage. What no bond answers for waits in the output
+            rp.barred = vec![(hx(41), 2 * BOND), (hx(42), 500_000)];
             assert_eq!(paid(&rp).iter().map(|o| o.0).sum::<u64>(), BOND - 60_000);
             let to = |k: &str| ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(k).unwrap(), Option::None);
             let tx = rp.distribution(&rp.penalties()).unwrap().0;
@@ -1659,10 +1717,10 @@ mod tests {
             let (node, kept) = ((BOND - 60_000) / 2, rp.seizure_spk().unwrap());
             let committee: u64 = a.stall.as_ref().unwrap().committee.iter().map(|k| got(to(k))).sum();
             assert_eq!(committee, 0);
-            assert_eq!((got(to(&hx(41))), got(to(&hx(42))), got(kept)), if signed { (0, 0, 0) } else { (node, node, 0) });
+            assert_eq!((got(to(&hx(41))), got(to(&hx(42))), got(kept)), if signed { (0, 0, 0) } else { (node, 500_000, node - 500_000) });
             if !signed {
                 // what is left is less than twenty shares that relay: the first nodes drawn get one each
-                rp.barred = (41..61).map(hx).collect();
+                rp.barred = (41..61).map(|n| (hx(n), 500_000)).collect();
                 let mut p = rp.penalties();
                 p.truncate(1);
                 p[0].amount = 60_000 + 3 * payouts::DUST + 10;
