@@ -803,7 +803,7 @@ impl CaseRecord {
             // a claim of the caller's alone holds the case for a set time. If it could hold it for good, a caller
             // would open a panel, let it come to nothing, and take the deposit back at its wallet's fallback
             let hold = claim_by + CALLER_CLAIM_PERIODS * blocks;
-            let claimed = by_seat || by_caller && verdict_by(a, hist, rpc, hold)?;
+            let claimed = by_seat || by_caller && verdict_by(a, hist, rpc, hold, buried)?;
             if by_caller && !claimed {
                 if buried <= hold {
                     return Err(format!("only the caller claims; without a verdict by block {hold} it is as if nobody did"));
@@ -861,13 +861,13 @@ impl CaseRecord {
 
 /// Whether a panel of an unsigned case had reached a verdict by block `hold`, as the chain stood then:
 /// nothing that came later counts, a fuller commitment or a late fee included, so the answer is the same
-/// whenever it is asked. An error is a reason to wait: what the chain shows is not read here yet.
-fn verdict_by(a: &Alerted, hist: &[Envelope], rpc: &Rpc, hold: u32) -> Result<bool, String> {
+/// whenever it is asked. An error is a reason to wait: what the chain shows by the last buried block, or by
+/// `hold`, is not read here yet.
+fn verdict_by(a: &Alerted, hist: &[Envelope], rpc: &Rpc, hold: u32, buried: u32) -> Result<bool, String> {
     let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
-    let read = hold.min(rpc.height());
     let (cert, unread) = rpc.ledger(|l| {
         let unread = l.unsigned.iter().any(|u| u.claim.case == a.case_hex && u.claim.pool == oracle && u.real.is_none());
-        (l.unsigned(&a.case_hex, &oracle).is_some(), unread || l.tip().is_none_or(|t| t < read))
+        (l.unsigned(&a.case_hex, &oracle).is_some(), unread || l.tip().is_none_or(|t| t < hold.min(buried)))
     });
     if unread {
         return Err("a certificate of the case is not checked here yet".into());

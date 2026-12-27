@@ -26,7 +26,7 @@
 #   MODE=dispute   the caller signs at once, and one of two responders lies about what it did: an ordinary
 #                  dispute, where the liar pays by what it signed with its accept, and A's committee and not
 #                  the roster's archivist signs the distribution. With BITAID_TEST_BAD_CASE_KEY=1 the caller
-#                  gave that committee a key that opens nothing: a responder hands it the right one
+#                  gave that committee and the pool keys that open nothing: the responders hand them the right one
 #   MODE=forged    the escrow names a committee the chain did not draw: no exit
 #   WITHHOLD_PREF=1  two of the four pool members withhold their preferred shares: the same payout goes
 #                  through the ordinary key and three of the five archivists

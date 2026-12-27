@@ -14536,8 +14536,8 @@ fn caller(mut n: Node) -> i32 {
         let committee = a.stall.as_ref().map(|s| s.committee.clone()).unwrap_or_default();
         let ids = view.identities();
         for (i, id) in ids.iter().chain(&committee).chain(r.archivists.iter()).enumerate() {
-            // (tests) BITAID_TEST_BAD_CASE_KEY: the caller gives the committee a key that opens nothing
-            let wrong = (ids.len()..ids.len() + committee.len()).contains(&i) && crate::config::var("BITAID_TEST_BAD_CASE_KEY").is_ok();
+            // (tests) BITAID_TEST_BAD_CASE_KEY: the caller gives the pool and the committee keys that open nothing
+            let wrong = i < ids.len() + committee.len() && crate::config::var("BITAID_TEST_BAD_CASE_KEY").is_ok();
             let k = if wrong { rand::random() } else { case_key };
             sealed.push(hex::encode(wire::seal(&n.keys, &wire::xonly(id).unwrap(), c.as_bytes(), &k)));
         }
