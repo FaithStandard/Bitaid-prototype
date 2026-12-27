@@ -222,6 +222,8 @@ pub struct Rostered {
     pub dropped_faults: Vec<wire::SigningFaultProof>,
     pub witness_lists: Vec<String>,
     pub answered_omissions: Vec<String>,
+    /// the hash of the accept each seat was given for, in an alert with the unsigned-case exit
+    pub accepts: Vec<String>,
 }
 
 impl Rostered {
@@ -245,6 +247,7 @@ impl Rostered {
             dropped_faults,
             witness_lists,
             answered_omissions,
+            accepts,
             ..
         } = m
         else {
@@ -281,6 +284,7 @@ impl Rostered {
             dropped_faults: dropped_faults.clone(),
             witness_lists: witness_lists.clone(),
             answered_omissions: answered_omissions.clone(),
+            accepts: accepts.clone(),
         })
     }
 }
@@ -2233,6 +2237,7 @@ mod tests {
                 dropped_faults: vec![],
                 witness_lists: vec![],
                 answered_omissions: vec![],
+                accepts: vec![],
             };
             r.incident_txid = incident_tx(&alerted, &r).compute_txid();
             r
@@ -2417,6 +2422,7 @@ mod tests {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
 
         // 1. Valid SP1 roster picking [r0, r1] over [r0, r1, r2] passes
@@ -2652,6 +2658,7 @@ mod tests {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
 
         // 1. Canonical ordinary roster picks [r0, r1] over [r0, r1, r2]
@@ -3034,6 +3041,7 @@ mod tests {
                 dropped_faults: vec![],
                 witness_lists: vec![],
                 answered_omissions: vec![],
+                accepts: vec![],
             };
             r.incident_txid = incident_tx(&alerted, &r).compute_txid();
             r
@@ -3488,6 +3496,7 @@ mod tests {
                     dropped_faults: vec![],
                     witness_lists: vec![],
                     answered_omissions: r.answered_omissions.clone(),
+                    accepts: vec![],
                 }))
             };
             let spks: Vec<String> = r.payout_spks.iter().map(|x| x.to_hex_string()).collect();

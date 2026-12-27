@@ -1020,6 +1020,7 @@ mod tests {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         let ballot_case1 = Ballot {
             acts: vec![
@@ -1189,6 +1190,7 @@ mod tests {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         // Case 1: 1 Intervener + 2 Documenters at 70% -> 7/10 and 3/20 (0.15, never 10%-rounded),
         // with genuine failed intervention attempt (outcome_achieved: false, Q4=True).
@@ -1355,6 +1357,7 @@ mod tests {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         let h = vec![
             env(10, "c", mk_alert("win1")),

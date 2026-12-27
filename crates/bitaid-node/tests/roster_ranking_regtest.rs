@@ -323,6 +323,7 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         Rostered::from_msg(&msg).unwrap()
     };

@@ -328,6 +328,7 @@ fn p01_capture_67_33_paid_through_protected_distribution() {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
         let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -824,6 +825,7 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -861,6 +863,7 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
             archivists: vec![],
             source_declaration: None,
             unit_member_note_hash: None,
+            receipts: vec![],
             clips: vec![
                 EvidenceClip {
                     clip_id: "clip_r2_1".into(),
@@ -888,6 +891,7 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
             archivists: vec![],
             source_declaration: None,
             unit_member_note_hash: None,
+            receipts: vec![],
             clips: vec![EvidenceClip {
                 clip_id: "clip_r0_late".into(),
                 camera: "back".into(),
@@ -907,6 +911,7 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
             archivists: vec![],
             source_declaration: Some("declared_system:home-cctv".into()),
             unit_member_note_hash: None,
+            receipts: vec![],
             clips: vec![EvidenceClip {
                 clip_id: "clip_home".into(),
                 camera: "porch".into(),

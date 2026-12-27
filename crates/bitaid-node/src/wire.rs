@@ -710,6 +710,10 @@ pub enum Msg {
         /// envelopes answered by this re-issue. Required non-empty for `reissue >= 1`, empty for `reissue == 0`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answered_omissions: Vec<Hex32>,
+        /// the accept each seat was given for, by the hash of its signed bytes, in an alert with the
+        /// unsigned-case exit: a seat may have signed others with the same key (§3.6)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accepts: Vec<Hex32>,
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:
@@ -895,6 +899,9 @@ pub enum Msg {
         /// Signed clip intervals (Unix epoch seconds) for clip-derived monitoring (§11.4.1).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         clips: Vec<EvidenceClip>,
+        /// What archives signed for these blobs, each with its key (`blossom::receipt_digest`; §3.6).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receipts: Vec<(Hex32, String)>,
     },
     /// Attendee, blind ballot commitment, then the reveal.
     BallotCommit {

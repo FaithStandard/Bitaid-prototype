@@ -423,6 +423,7 @@ fn m3_two_package_medical_and_transport_single_source() {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
         let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -1231,6 +1232,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);

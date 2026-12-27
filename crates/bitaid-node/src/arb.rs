@@ -734,13 +734,14 @@ pub fn seizure_holders(a: &Alerted, r: &Rostered) -> Vec<String> {
 
 /// The seizure output of a case. In an alert with the unsigned-case exit (§3.6) the alert alone fixes it, so
 /// a responder can sign its forfeitures with its accept, and one set of rules serves the case whether or not
-/// the caller ever signs. No party but the caller is known by then: the caller's wallet key stands where the
-/// parties do in the leaves that open after a year, with the pool, and after fifteen months.
+/// the caller ever signs. No party but the caller is known by then, and it must not gain by waiting, so the
+/// leaves that open after a year and after fifteen months ask three quarters of the pool (its preferred
+/// key) where another case's ask its parties.
 pub fn case_seizure(a: &Alerted, r: Option<&Rostered>) -> Option<(ScriptTree, KeyPolicy)> {
     let oracle = wire::xonly(&a.oracle_key)?;
     if let Some(s) = &a.stall {
-        let w = wire::xonly(&a.wallet_key)?;
-        return seizure_tree(&s.committee, &oracle, &w, &[w]);
+        let most = wire::xonly(&a.preferred_key)?;
+        return seizure_tree(&s.committee, &oracle, &most, &[most]);
     }
     let r = r?;
     seizure_tree(&r.archivists, &oracle, &crate::case::parties_key(a, r), &crate::case::party_keys(a, r))
@@ -778,24 +779,11 @@ pub fn accept_stake(a: &Alerted, i: &crate::case::AcceptInfo, out: impl Fn(&OutP
     whole.then_some(b)
 }
 
-/// The accept seat `i` of a roster was given for, wherever the log carries it: by itself or in a pool
-/// member's list. It is the one with the roster's key and destination that puts its bond at stake.
+/// The bond seat `i` put at stake, with its forfeitures: those of the very accept its roster names. Another
+/// that the same responder signed, with the same key and destination, is not what it was seated for.
 fn staked_accept(hist: &[&Envelope], a: &Alerted, r: &Rostered, i: usize, rpc: &Rpc) -> Option<(Bond, Vec<String>)> {
-    let (who, key, spk) = (r.seats.get(i)?, crate::node::point_hex(r.musig_keys.get(i)?), r.payout_spks.get(i)?.to_hex_string());
-    let mut infos: Vec<crate::case::AcceptInfo> = vec![];
-    for e in hist {
-        match &e.msg {
-            Msg::Accept { .. } if e.sender == *who => infos.extend(crate::case::AcceptInfo::from_msg(&e.msg)),
-            Msg::IntakeList { accepts, raw, .. } if raw.len() == accepts.len() => infos.extend(
-                accepts.iter().zip(raw).filter(|x| x.0 .0 == *who).filter_map(|x| crate::case::open_signed_accept(a, who, &wire::unb64(x.1)?)),
-            ),
-            _ => {}
-        }
-    }
-    infos
-        .into_iter()
-        .filter(|x| x.musig_key == key && x.payout_spk == spk)
-        .find_map(|x| Some((accept_stake(a, &x, |op| rpc.output(op))?, x.forfeits)))
+    let x = crate::stall_live::listed_accept(hist.iter().copied(), a, r.seats.get(i)?, r.accepts.get(i)?)?;
+    Some((accept_stake(a, &x, |op| rpc.output(op))?, x.forfeits))
 }
 
 /// Blocks after an entry bond's seizure confirms before its owner's cold key alone may take it back
@@ -3474,15 +3462,22 @@ impl Replay {
                     }
                 }
                 // nobody signed for the caller: A's committee signs for this output and holds the footage, so
-                // it gains nothing by a finding. The nodes drawn for the slots that keep the case take an
-                // equal share each, as of the deposit, and the share of an empty slot stays where it is (§3.6)
+                // it gains nothing by a finding. The nodes drawn for the slots that keep the case take it
+                // in equal shares, as many of them as get one that relays, in the order drawn. Nothing goes
+                // back into this output while there is a node to take it (§3.6)
                 true if self.unsigned => {
                     let secp = Secp256k1::verification_only();
-                    let each = left / crate::stall_live::SLOTS as u64;
-                    let nodes = self.barred.iter().take(crate::stall_live::SLOTS).filter_map(|w| wire::xonly(w));
-                    outs.extend(nodes.map(|k| (each, ScriptBuf::new_p2tr(&secp, k, None))));
-                    let given: u64 = outs.iter().map(|o| o.0).sum();
-                    outs.push((total.saturating_sub(given), spk.clone()));
+                    let nodes: Vec<(String, ScriptBuf)> = self
+                        .barred
+                        .iter()
+                        .take(crate::stall_live::SLOTS)
+                        .filter_map(|w| Some((w.clone(), ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None))))
+                        .collect();
+                    let n = (left / bitaid_core::payouts::DUST).clamp(1, crate::stall_live::SLOTS as u64) as usize;
+                    match nodes.is_empty() {
+                        true => outs.push((left, spk.clone())),
+                        false => outs.extend(split_even(left, &nodes[..n.min(nodes.len())])),
+                    }
                 }
                 true => {
                     let mut ks: Vec<XOnlyPublicKey> = self
@@ -5377,7 +5372,12 @@ fn dist_tx_from(
     // output may be too small to relay. Shares below the dust limit, and what integer division
     // leaves over, go to the largest share (review finding: either made the distribution
     // unrelayable, and the seizure stranded)
+    // (if every share is that small, the first recipient takes all: it must not go to the miners)
     let total: u64 = ins.iter().map(|p| p.1).sum();
+    if merged.iter().all(|m| m.0 < bitaid_core::payouts::DUST) {
+        merged.truncate(1);
+        merged.iter_mut().for_each(|m| m.0 = total);
+    }
     let mut spare = total.saturating_sub(merged.iter().map(|m| m.0).sum::<u64>());
     merged.retain(|m| {
         if m.0 < bitaid_core::payouts::DUST {
@@ -5415,6 +5415,28 @@ fn dist_tx_from(
         .map(|p| txbuild::txout(p.1, spk.clone()))
         .collect();
     (tx, prev)
+}
+
+/// The penalties that can still be taken. A bond that a block spent by anything but its own forfeiture has
+/// nothing left to give, and must not keep the others from being taken or the case from being closed. Err if
+/// the backend could not be asked.
+pub fn takeable(pens: Vec<Penalty>, rpc: &Rpc) -> Result<Vec<Penalty>, String> {
+    keep_live(pens, |op| rpc.confirmed_spent(op), |tx| rpc.tx_confirmed(tx))
+}
+
+pub(crate) fn keep_live(
+    pens: Vec<Penalty>,
+    spent: impl Fn(&OutPoint) -> Result<bool, String>,
+    confirmed: impl Fn(&bitcoin::Txid) -> Result<bool, String>,
+) -> Result<Vec<Penalty>, String> {
+    let mut out = vec![];
+    for p in pens {
+        let from = p.tx.input.first().map_or(p.bond.op, |i| i.previous_output);
+        if !spent(&from)? || confirmed(&p.tx.compute_txid())? {
+            out.push(p);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether an entry bond can no longer pay a review: a block spent it by something other than its
@@ -5683,6 +5705,7 @@ pub fn unsigned_roster(hist: &[Envelope], a: &Alerted, rpc: &Rpc) -> Option<Rost
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     for (k, accept) in &claim.seats {
         let who = hex::encode(k.serialize());
@@ -5690,6 +5713,7 @@ pub fn unsigned_roster(hist: &[Envelope], a: &Alerted, rpc: &Rpc) -> Option<Rost
         r.musig_keys.push(info.musig_key.parse().ok()?);
         r.payout_spks.push(ScriptBuf::from_hex(&info.payout_spk).ok()?);
         r.seats.push(who);
+        r.accepts.push(hex::encode(accept));
     }
     Some(r)
 }
@@ -6229,6 +6253,7 @@ mod tests {
                 archivists: vec![],
                 source_declaration: None,
                 unit_member_note_hash: None,
+                receipts: vec![],
                 clips: vec![
                     wire::EvidenceClip {
                         clip_id: "c2a".into(),
@@ -6256,6 +6281,7 @@ mod tests {
                 archivists: vec![],
                 source_declaration: Some("declared_system:spoof".into()),
                 unit_member_note_hash: None,
+                receipts: vec![],
                 clips: vec![wire::EvidenceClip {
                     clip_id: "c2a".into(),
                     camera: "cctv".into(),
@@ -6275,6 +6301,7 @@ mod tests {
                 archivists: vec![],
                 source_declaration: None,
                 unit_member_note_hash: None,
+                receipts: vec![],
                 clips: vec![wire::EvidenceClip {
                     clip_id: "c2a".into(),
                     camera: "back".into(),
@@ -6293,6 +6320,7 @@ mod tests {
                 archivists: vec![],
                 source_declaration: Some("declared_system:home-cctv".into()),
                 unit_member_note_hash: None,
+                receipts: vec![],
                 clips: vec![wire::EvidenceClip {
                     clip_id: "home1".into(),
                     camera: "porch".into(),
@@ -6522,7 +6550,8 @@ pub fn posting_counts(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, ora
 /// own. In a case nobody signed (§3.6) the pool's certificate stands in for the incident, and it may come
 /// after the claim: the posting counts once both are there and its escrow still backs it. The poster must be
 /// one of the seats the certificate names, or the caller, and must have claimed within the claim period. A posting made
-/// later counts only for a seat that had claimed in time and whose escrow has run out since.
+/// later counts only for one that had claimed in time and whose escrow has run out since, the caller only
+/// as long as its claim holds the case, and nobody once the case is paid out.
 pub fn posting_place(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, oracle: &XOnlyPublicKey) -> Option<(u32, usize)> {
     if !posting_valid(p, oracle) {
         return None;
@@ -6542,6 +6571,11 @@ pub fn posting_place(l: &crate::ledger::Ledger, p: &crate::ledger::Posting, orac
         q.case == p.case && q.poster == p.poster && timely(q) && posting_valid(q, oracle) && q.lock <= p.at.height
     };
     if !timely(p) && !l.postings.iter().any(renews) {
+        return None;
+    }
+    // the caller's claim holds the case only so long, and nothing is opened over an escrow already paid out
+    let hold = c.claim_by.saturating_add(crate::stall_live::CALLER_CLAIM_PERIODS.saturating_mul(c.claim_by - c.deadline));
+    if c.caller == p.poster && p.at.height > hold || u.settled.is_some_and(|s| p.at.height > s) {
         return None;
     }
     let at = own.max((u.height, u.pos));
@@ -6950,14 +6984,14 @@ mod record_tests {
                 preferred: key(23),
                 fallback_height: 9_000,
                 committee: [31, 32, 33, 34, 35].map(key),
-                passed: [0; 16],
+                passed: [0; 32],
                 deadline: d,
                 deadline_hash: "00".repeat(32),
                 claim_by: by,
                 record: [1; 32],
                 seats: vec![(key(5), [5; 32]), (key(1), [1; 32])],
             };
-            let mut u = Unsigned { claim, txid: op(h as u8).txid, height: h, pos: 0, real: Some(true) };
+            let mut u = Unsigned { claim, txid: op(h as u8).txid, height: h, pos: 0, real: Some(true), settled: None };
             change(&mut u);
             u
         };
@@ -7000,6 +7034,23 @@ mod record_tests {
         assert_eq!(place(&[old.clone(), again.clone()], vec![plain(late - 5)], 1), Some(late));
         assert_eq!(place(&[again.clone()], vec![plain(late - 5)], 0), None);
         assert_eq!(place(&[at(d + 1), at(by + 1)], vec![plain(d + 9)], 1), None, "its first fee still stands");
+        // the caller's own renewals only as long as its claim holds the case, and nobody's once it is paid out
+        // (its first fee runs out right as the claim period ends)
+        let first = at(d + 1);
+        let end = first.lock;
+        let hold = end + crate::stall_live::CALLER_CLAIM_PERIODS * (end - d);
+        let renewed = |h: u32, settled: Option<u32>, caller: bool| {
+            let u = cert(d + 9, &|u| {
+                (u.settled, u.claim.claim_by) = (settled, end);
+                if caller {
+                    u.claim.seats.truncate(1);
+                    u.claim.caller = key(1);
+                }
+            });
+            place(&[first.clone(), at(h)], vec![u], 1).is_some()
+        };
+        assert_eq!([(hold, true), (hold + 1, true), (hold + 1, false)].map(|(h, c)| renewed(h, None, c)), [true, false, true]);
+        assert_eq!([hold, hold - 1].map(|s| renewed(hold, Some(s), false)), [true, false]);
         // spent before the certificate came
         let mut gone = at(d + 1);
         gone.at.spent = Some(d + 5);

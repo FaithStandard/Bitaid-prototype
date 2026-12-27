@@ -380,6 +380,7 @@ fn setup_closed_responder_case(
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -405,6 +406,7 @@ fn setup_closed_responder_case(
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
 
     // Spend funding into incident tx on regtest!

@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-const BOND_FLOOR: u64 = 1_000_000; // 0.01 BTC, §2
+pub(crate) const BOND_FLOOR: u64 = 1_000_000; // 0.01 BTC, §2
 /// a responder's default bond: covers the default template's exposure (twice reward and bounty)
 const RESPONDER_BOND: u64 = 2_000_000;
 
@@ -684,7 +684,7 @@ fn chain_seen(rpc: &Rpc) -> impl Fn(&OutPoint) -> Option<(u64, bitcoin::ScriptBu
 /// Blocks until an output's fallback leaf lets its owner's key alone spend it: a year (52,560) on a
 /// real chain; a day (144) on a faucet-funded test chain (BITAID_SAT_SCALE above 1), so a test run's
 /// bonds, units and funding outputs can be taken back (`--role reclaim`); BITAID_FALLBACK_BLOCKS sets it.
-fn fallback_blocks() -> u32 {
+pub(crate) fn fallback_blocks() -> u32 {
     crate::config::var("BITAID_FALLBACK_BLOCKS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2938,6 +2938,11 @@ fn pool_member(mut n: Node) -> i32 {
                     );
                 }
             }
+            Msg::UploadKey { case_id, .. } => {
+                if let Some((a, r)) = alerts.get(case_id).zip(rosters.get(case_id)) {
+                    take_case_key(&mut n, a, r, &env);
+                }
+            }
             Msg::SigNonces {
                 case_id,
                 set_version,
@@ -3582,7 +3587,12 @@ fn pool_member(mut n: Node) -> i32 {
                     if let Some(key) =
                         wire::unseal(&n.keys, &wire::xonly(&s).unwrap(), case_id.as_bytes(), &k)
                     {
-                        n.add_case_key(case_id, key);
+                        // (with the exit the seats give the key too, and a wrong one here costs nothing)
+                        if let Some(k) = <[u8; 32]>::try_from(key.as_slice()).ok().filter(|_| a.stall.is_some()) {
+                            n.offer_case_key(case_id, &a.caller, k);
+                        } else {
+                            n.add_case_key(case_id, key);
+                        }
                     }
                 }
                 commits.remove(case_id);
@@ -5416,7 +5426,7 @@ fn penalty_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered, first_
     }
     first_seen.insert(format!("penlook:{c}"), Instant::now());
     let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else { return false };
-    let pens = rp.penalties();
+    let Ok(pens) = arb::takeable(rp.penalties(), &n.rpc) else { return false };
     let Some((mut dist, prev)) = rp.distribution(&pens) else { return true };
     let id = dist.compute_txid();
     if n.rpc.confirmations(&id) > 0 {
@@ -5583,7 +5593,11 @@ fn archivist(mut n: Node) -> i32 {
     n.log_dir = Some(dir.clone());
     let archive_dir = dir.clone();
     n.follow_tiers = true;
-    let srv = blossom::spawn(&listen, dir, blossom::Policy::default()).expect("listen");
+    let policy = blossom::Policy::default();
+    policy.sign_with(n.keys);
+    let srv = blossom::spawn(&listen, dir, policy).expect("listen");
+    // whom this archive, as one of a committee, has given the footage keys of a case nobody signed
+    let mut served: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     // uploaders are admitted as their alert and roster arrive, even while the main loop is busy
     // convening a review (a case's parties upload within seconds of its roster)
     {
@@ -5707,6 +5721,10 @@ fn archivist(mut n: Node) -> i32 {
                             seats.iter().for_each(|s| srv.policy.allow(&c, &s.who));
                             admitted.insert(c.clone());
                         }
+                    }
+                    if stalls.unsigned(&c).is_some() && first_seen.get(&format!("serve:{c}")).is_none_or(|t| t.elapsed() > secs(5)) {
+                        serve_panels(&mut n, a, served.entry(c.clone()).or_default());
+                        first_seen.insert(format!("serve:{c}"), Instant::now());
                     }
                 }
                 for c in stalls.ruled() {
@@ -5860,7 +5878,10 @@ fn archivist(mut n: Node) -> i32 {
                                 &k,
                             )
                         }) {
-                            n.add_case_key(case_id, k);
+                            match <[u8; 32]>::try_from(k.as_slice()) {
+                                Ok(k) if alerts.get(case_id).is_some_and(|a| a.stall.is_some()) => n.offer_case_key(case_id, &env.sender, k),
+                                _ => n.add_case_key(case_id, k),
+                            }
                         }
                     }
                     // the committee that will sign the case's seizure reads its ballots to replay it
@@ -5869,7 +5890,7 @@ fn archivist(mut n: Node) -> i32 {
                         let pos = (sealed_keys.len() + i).checked_sub(archivists.len() + len);
                         let k = pos.and_then(|p| hex::decode(sealed_keys.get(p)?).ok()).and_then(|k| wire::unseal(&n.keys, &wire::xonly(&env.sender)?, case_id.as_bytes(), &k));
                         if let Some(k) = k.and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok()) {
-                            n.offer_case_key(case_id, k);
+                            n.offer_case_key(case_id, &env.sender, k);
                         }
                     }
                     if let Some(r) = alerts.get(case_id).and_then(|a| arb::pinned_roster(&n.history, a, &n.rpc)) {
@@ -5895,13 +5916,9 @@ fn archivist(mut n: Node) -> i32 {
             }
             // the case's key from one of its parties, for the committee (the caller may have given none, or a
             // wrong one, and it is not only the caller's to give)
-            Msg::UploadKey { case_id, uploader, to } => {
-                let Some(a) = alerts.get(case_id).filter(|a| a.caller == *uploader) else { continue };
-                let party = env.sender == a.caller || rosters.get(case_id).is_some_and(|r| r.seats.contains(&env.sender));
-                let mine = to.iter().find(|x| x.0 == me && party).and_then(|x| hex::decode(&x.1).ok());
-                let key = mine.and_then(|k| wire::unseal(&n.keys, &wire::xonly(&env.sender)?, upload_key_tag(case_id, uploader).as_bytes(), &k));
-                if let Some(k) = key.and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok()) {
-                    n.offer_case_key(case_id, k);
+            Msg::UploadKey { case_id, .. } => {
+                if let Some((a, r)) = alerts.get(case_id).zip(rosters.get(case_id)) {
+                    take_case_key(&mut n, a, r, &env);
                 }
             }
             // §12: sign the seizure output's distribution only as this archivist's own replay computes it,
@@ -5996,7 +6013,7 @@ fn archivist(mut n: Node) -> i32 {
                     );
                     continue;
                 }
-                let mut pens = rp.penalties();
+                let Ok(mut pens) = arb::takeable(rp.penalties(), &n.rpc) else { continue };
                 let mut called = rp.distribution(&pens);
                 // after a confirmed review, the distribution of what it seized (§12)
                 if called.as_ref().map(|d| d.0.compute_txid()) != Some(t.compute_txid()) {
@@ -7452,7 +7469,7 @@ fn upload_evidence(
     bytes: usize,
     // the uploader's own key, in a case nobody signed for the caller; otherwise the case's
     own: Option<[u8; 32]>,
-) {
+) -> usize {
     let c = a.case_hex.clone();
     let key = tagged("Bitaid/evidence-key", own.as_ref().unwrap_or_else(|| &n.case_keys[&c]));
     // simulated footage: a header stating what this recorder actually did (what a camera would show,
@@ -7467,7 +7484,9 @@ fn upload_evidence(
     let blobs = blossom::seal_footage(&key, &c, &footage, 256 * 1024);
     let t0 = Instant::now();
     // Upload off the message thread so Tor Blossom transfers never stall incoming case messages.
-    let arch_urls: Vec<String> = archivists.iter().map(|(_, _, u)| u.clone()).collect();
+    let arch_urls: Vec<(String, String)> = archivists.iter().map(|(w, _, u)| (w.clone(), u.clone())).collect();
+    let receipted = own.is_some();
+    let hashes: Vec<String> = blobs.iter().map(|b| hex::encode(bitaid_core::hashes::sha256(b))).collect();
     let blobs_up = blobs.clone();
     let keys_up = n.keys;
     let case_up = c.clone();
@@ -7477,7 +7496,8 @@ fn upload_evidence(
     std::thread::spawn(move || {
         let mut ok = 0usize;
         let mut urls = vec![];
-        for url in arch_urls {
+        let mut signed: Vec<(String, String)> = vec![];
+        for (who, url) in arch_urls {
             let mut all = true;
             for b in &blobs_up {
                 // retried: a first connection to an onion service can time out while its circuit builds,
@@ -7500,6 +7520,14 @@ fn upload_evidence(
                 }
                 if r.is_err() {
                     all = false;
+                    break;
+                }
+            }
+            if all && receipted {
+                // (what an archive signs for is what later tells footage it lost from footage never sent)
+                match blossom::ask_receipt(&url, &keys_up, &case_up, &hashes) {
+                    Ok(g) => signed.push((who, g)),
+                    Err(e) => crate::say!("[{node_name}] {url} gave no receipt: {e}"),
                 }
             }
             if all {
@@ -7507,15 +7535,15 @@ fn upload_evidence(
                 urls.push(url);
             }
         }
-        let _ = tx_up.send((ok, urls));
+        let _ = tx_up.send((ok, urls, signed));
     });
-    let (ok, urls) = loop {
+    let (ok, urls, signed) = loop {
         match rx_up.try_recv() {
             Ok(res) => break res,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 n.pull(Duration::from_millis(250));
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => break (0, vec![]),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break (0, vec![], vec![]),
         }
     };
     let list: Vec<(String, u64)> = blobs
@@ -7536,6 +7564,11 @@ fn upload_evidence(
         ok == archivists.len() && ok > 0,
         &format!("{:.2} s", t0.elapsed().as_secs_f64()),
     );
+    let committee = a.stall.as_ref().map(|s| s.committee.clone()).unwrap_or_default();
+    let safe = blossom::receipts(&c, &n.me(), &list.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), &signed, &committee);
+    if ok == 0 && own.is_some() {
+        return 0;
+    }
     n.send_case(
         &c,
         &[],
@@ -7547,10 +7580,12 @@ fn upload_evidence(
             source_declaration: None,
             unit_member_note_hash: None,
             clips: vec![],
+            receipts: signed,
         },
         // (only ciphertext is named: without a case key it goes in the open)
         own.is_none(),
     );
+    safe
 }
 
 /// Commit, wait for every seat's commitment (or resolution + commit_blocks), reveal.
@@ -7925,11 +7960,11 @@ fn own_upload_key(n: &Node, case: &str) -> [u8; 32] {
     tagged("Bitaid/upload-key/v1", &[&n.keys.secret_bytes()[..], case.as_bytes()].concat())
 }
 
-/// The keys of each seat's footage that reached this node, from that seat or from another that passed them
-/// on: one from each sender, all of them tried, since only the right one opens the footage.
-fn upload_keys(n: &Node, case: &str, seats: &[String]) -> BTreeMap<String, Vec<[u8; 32]>> {
+/// The keys of each seat's footage that reached this node, from that seat or from whoever of `from` passed
+/// them on: one from each sender, all of them tried, since only the right one opens the footage.
+fn upload_keys(n: &Node, case: &str, seats: &[String], from: &[String]) -> BTreeMap<String, Vec<[u8; 32]>> {
     let mut v: BTreeMap<(String, String), [u8; 32]> = BTreeMap::new();
-    for e in n.history.iter().filter(|e| seats.contains(&e.sender)) {
+    for e in n.history.iter().filter(|e| from.contains(&e.sender)) {
         let Msg::UploadKey { case_id, uploader, to } = &e.msg else { continue };
         if case_id != case || !seats.contains(uploader) {
             continue;
@@ -7956,10 +7991,18 @@ fn upload_key_tag(case: &str, uploader: &str) -> String {
     format!("Bitaid/upload-key/{case}/{uploader}")
 }
 
-/// Passes every footage key this seat holds, its own first, to `readers`.
-fn pass_upload_keys(n: &mut Node, case: &str, seats: &[String], readers: &[String]) {
-    let mut keys = vec![(n.me(), own_upload_key(n, case))];
-    keys.extend(upload_keys(n, case, seats).into_iter().filter(|x| x.0 != n.me()).flat_map(|(w, l)| l.into_iter().map(move |k| (w.clone(), k))));
+/// Passes every footage key this node holds, its own first if it filmed (it is one of `from`), to `readers`.
+fn pass_upload_keys(n: &mut Node, case: &str, seats: &[String], from: &[String], readers: &[String]) {
+    // (tests) BITAID_TEST_KEEP_KEYS: no party gives a panel any, as if every phone were gone
+    let panel = readers.iter().all(|w| !seats.contains(w));
+    if panel && from.contains(&n.me()) && crate::config::var("BITAID_TEST_KEEP_KEYS").is_ok() {
+        return;
+    }
+    let mut keys = vec![];
+    if from.contains(&n.me()) {
+        keys.push((n.me(), own_upload_key(n, case)));
+    }
+    keys.extend(upload_keys(n, case, seats, seats).into_iter().filter(|x| x.0 != n.me()).flat_map(|(w, l)| l.into_iter().map(move |k| (w.clone(), k))));
     for (uploader, k) in keys {
         // (tests) a seat that keeps its keys from the panel, or gives it wrong ones of the others
         let k = match crate::config::var("BITAID_TEST_BAD_KEYS").ok() {
@@ -7989,23 +8032,40 @@ fn pass_case_key(n: &mut Node, a: &Alerted, readers: &[String]) {
     n.send_case(&a.case_hex, &[], Msg::UploadKey { case_id: a.case_hex.clone(), uploader: a.caller.clone(), to }, false);
 }
 
-/// Gives the footage keys to every arbitrator seated since the last time, whoever opened the tier.
+/// A party's word on the key of a signed case, for the pool and A's committee.
+fn take_case_key(n: &mut Node, a: &Alerted, r: &Rostered, env: &wire::Envelope) {
+    let Msg::UploadKey { uploader, to, .. } = &env.msg else { return };
+    if *uploader != a.caller || !(env.sender == a.caller || r.seats.contains(&env.sender)) {
+        return;
+    }
+    let sealed = to.iter().find(|x| x.0 == n.me()).and_then(|x| hex::decode(&x.1).ok());
+    let key = sealed.and_then(|k| wire::unseal(&n.keys, &wire::xonly(&env.sender)?, upload_key_tag(&a.case_hex, uploader).as_bytes(), &k));
+    if let Some(k) = key.and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok()) {
+        n.offer_case_key(&a.case_hex, &env.sender, k);
+    }
+}
+
+/// Gives the footage keys to every arbitrator seated since the last time, whoever opened the tier. The
+/// seats do it, the caller for its own footage, and A's committee for a seat whose phone is gone.
 fn serve_panels(n: &mut Node, a: &Alerted, served: &mut std::collections::HashSet<String>) {
-    let Some(r) = arb::unsigned_roster(&n.history, a, &n.rpc).filter(|r| r.seats.contains(&n.me()) || n.me() == a.caller) else { return };
+    let Some(r) = arb::unsigned_roster(&n.history, a, &n.rpc).filter(|r| r.seats.contains(&n.me()) || n.me() == a.caller || committee_of(a).contains(&n.me())) else { return };
     let Some(rp) = arb::Replay::build(&n.history, a, &r, &n.rpc) else { return };
     let new: std::collections::BTreeSet<String> = rp.tiers.values().flat_map(|t| t.seats.iter().cloned()).filter(|s| !served.contains(s)).collect();
     if new.is_empty() {
         return;
     }
     let new: Vec<String> = new.into_iter().collect();
-    pass_upload_keys(n, &a.case_hex, &r.seats, &new);
+    let filmed: Vec<String> = r.seats.iter().cloned().chain([a.caller.clone()]).collect();
+    pass_upload_keys(n, &a.case_hex, &r.seats, &filmed, &new);
     served.extend(new);
 }
 
 /// This seat's footage while nobody has signed for the caller, to the archives of A's committee, under a
 /// key of its own that goes to the other seats (simulated footage only, as everywhere in these runs).
-fn upload_unsigned(n: &mut Node, a: &Alerted, seats: &[String]) {
-    let committee = a.stall.as_ref().map(|s| s.committee.clone()).unwrap_or_default();
+///
+/// How many archives of the committee signed for all of it; None if there is nothing to upload from here.
+fn upload_unsigned(n: &mut Node, a: &Alerted, seats: &[String]) -> Option<usize> {
+    let committee = committee_of(a);
     let mut seen = std::collections::HashSet::new();
     let to = n.collect(
         Duration::from_secs(10),
@@ -8017,31 +8077,53 @@ fn upload_unsigned(n: &mut Node, a: &Alerted, seats: &[String]) {
         },
         |v| v.len() >= committee.len(),
     );
-    if crate::production() || to.is_empty() {
-        n.log(&format!("no footage uploaded ({} archive(s) of the committee known)", to.len()));
-        return;
+    if crate::production() {
+        n.log("no footage uploaded: this build has none of its own to upload");
+        return None;
     }
-    let k = own_upload_key(n, &a.case_hex);
-    upload_evidence(n, a, &to, num("--footage-kib", 512usize) * 1024, Some(k));
+    // (tests) BITAID_TEST_JUNK_FOOTAGE: what this node uploads opens with no key
+    let junk = crate::config::var("BITAID_TEST_JUNK_FOOTAGE").is_ok_and(|x| x == n.name);
+    let k = if junk { rand::random() } else { own_upload_key(n, &a.case_hex) };
+    let safe = if to.is_empty() { 0 } else { upload_evidence(n, a, &to, num("--footage-kib", 512usize) * 1024, Some(k)) };
     // the caller's own goes to the panel alone: it may be about one of the seats
     if n.me() != a.caller {
-        pass_upload_keys(n, &a.case_hex, seats, seats);
+        let to: Vec<String> = seats.iter().cloned().chain(committee).collect();
+        pass_upload_keys(n, &a.case_hex, seats, seats, &to);
     }
+    Some(safe)
 }
 
-/// Saves this seat's footage once the signing deadline is half gone, if it is still to be saved.
+fn committee_of(a: &Alerted) -> Vec<String> {
+    a.stall.as_ref().map(|s| s.committee.clone()).unwrap_or_default()
+}
+
+/// Saves this seat's footage once the signing deadline is half gone, and tries again until a majority of
+/// A's committee has signed for it or the deadline has passed.
 fn save_footage(n: &mut Node, a: &Alerted) {
     let (Some(ids), Some(t)) = (n.footage_due.clone(), &a.template.stall) else { return };
+    if n.footage_retry.is_some_and(|x| Instant::now() < x) {
+        return;
+    }
     let Ok((i, seats)) = stall_live::canonical(a, &n.history, &n.rpc, &ids, &|f, t| n.knows_log(f, t)) else { return };
     let seats: Vec<String> = seats.into_iter().map(|s| s.who).collect();
     // (the caller's side saves its own too: the only witness of what a lone responder did may be the caller)
     if n.tip() < i.h0 + t.sign_blocks / 2 || !(seats.contains(&n.me()) || n.me() == a.caller) {
         return;
     }
+    let by = i.h0 + t.sign_blocks;
+    let need = bitaid_core::stall::THRESHOLD;
+    let safe = upload_unsigned(n, a, &seats);
+    let h = n.rpc.height();
+    if safe.is_some_and(|x| x < need) && h < by {
+        n.log(&format!("footage held by {} of the committee's archives, {need} needed; trying again", safe.unwrap_or(0)));
+        n.footage_retry = Some(Instant::now() + secs(crate::slow(30)));
+        return;
+    }
     n.footage_due = None;
-    upload_unsigned(n, a, &seats);
-    let (h, by) = (n.rpc.height(), i.h0 + t.sign_blocks);
-    n.check("footage saved with A's committee before the signing deadline", h <= by, &format!("block {h} of {by}"));
+    if let Some(x) = safe {
+        let ok = x >= need && h <= by;
+        n.check("footage saved with A's committee before the signing deadline", ok, &format!("{x} archives signed for it; block {h} of {by}"));
+    }
 }
 
 /// As `Node::collect`, for a responder waiting on the caller's side. The caller may have gone silent after
@@ -8686,7 +8768,8 @@ fn escalate_tier(
         false,
     );
     if let Some(r) = arb::unsigned_roster(&n.history, a, &n.rpc) {
-        pass_upload_keys(n, &c, &r.seats, &seats);
+        let filmed: Vec<String> = r.seats.iter().cloned().chain([a.caller.clone()]).collect();
+        pass_upload_keys(n, &c, &r.seats, &filmed, &seats);
     }
     n.check(&format!("tier {tier}: {size} of {} offering arbitrators drawn from block {h}, case disclosed only to them", ids.len()), true, &format!("{:.1} s after escalating", t0.elapsed().as_secs_f64()));
     // each seat pre-signs its bond's forfeitures before it is paid (§10.4, §12)
@@ -9401,7 +9484,8 @@ fn arb_due(n: &Node, a: &Alerted, r: &Rostered) -> Vec<(bitcoin::Txid, usize, [u
     let Some(rp) = arb::Replay::build(&n.history, a, r, &n.rpc) else {
         return vec![];
     };
-    let pens = rp.penalties();
+    // (a chain that cannot be asked calls for nothing yet: the list is made again at the next block)
+    let Ok(pens) = arb::takeable(rp.penalties(), &n.rpc) else { return vec![] };
     let mut out: Vec<(bitcoin::Txid, usize, [u8; 32], String)> = pens
         .iter()
         .map(|p| {
@@ -12404,6 +12488,7 @@ fn arbitrator(mut n: Node) -> i32 {
                     let t_k = Instant::now();
                     let caller = alerts.get(&case_id).map(|a| a.caller.clone()).unwrap_or_default();
                     let filmed: Vec<String> = r.seats.iter().cloned().chain([caller]).collect();
+                    let from: Vec<String> = filmed.iter().cloned().chain(alerts.get(&case_id).map(committee_of).unwrap_or_default()).collect();
                     loop {
                         for e in &n.history {
                             if let Msg::Evidence { case_id: c, blobs, archivists, .. } = &e.msg {
@@ -12412,7 +12497,7 @@ fn arbitrator(mut n: Node) -> i32 {
                                 }
                             }
                         }
-                        let k = upload_keys(&n, &case_id, &filmed);
+                        let k = upload_keys(&n, &case_id, &filmed, &from);
                         let all = !list.is_empty() && list.iter().all(|x| k.get(&x.0).is_some_and(|l| l.len() > usize::from(crate::config::var("BITAID_TEST_BAD_KEYS").is_ok())));
                         own_keys = Some(k);
                         if all || t_k.elapsed() > secs(10) {
@@ -12430,31 +12515,27 @@ fn arbitrator(mut n: Node) -> i32 {
                     ks.iter().map(|k| tagged("Bitaid/evidence-key", k)).collect()
                 };
                 let mut shows: HashMap<String, String> = HashMap::new();
+                // whose footage no archive has any more, though a majority of A's committee signed for it
+                let mut lost: std::collections::HashSet<String> = Default::default();
                 let mut kib = 0;
                 for (who, blobs, arch) in evidence.get(&case_id).cloned().unwrap_or_default() {
-                    let Some(url) = arch.first() else { continue };
+                    if arch.is_empty() {
+                        continue;
+                    }
                     let t_f = Instant::now();
+                    // every archive named is asked, and all of them again, before footage counts as missing
                     let got: Option<Vec<Vec<u8>>> = blobs
                         .iter()
                         .map(|(h, _)| {
-                            // two retries: an archive that times out is asked again before the
-                            // footage counts as missing
-                            blossom::fetch(url, h)
-                                .or_else(|e| {
-                                    n.log(&format!(
-                                        "fetch of {} from {url} failed ({e}); retrying",
-                                        crate::pre(&h, 8)
-                                    ));
-                                    blossom::fetch(url, h)
-                                })
-                                .or_else(|_| blossom::fetch(url, h))
-                                .map_err(|e| {
-                                    n.log(&format!(
-                                        "fetch of {} from {url} failed again: {e}",
-                                        crate::pre(&h, 8)
-                                    ))
-                                })
-                                .ok()
+                            let mut tried = 0;
+                            arch.iter().chain(&arch).chain(arch.first()).find_map(|url| {
+                                let x = blossom::fetch(url, h);
+                                tried += 1;
+                                if let Err(e) = &x {
+                                    n.log(&format!("fetch of {} from {url} failed ({e}), try {tried}", crate::pre(&h, 8)));
+                                }
+                                x.ok()
+                            })
                         })
                         .collect();
                     if t_f.elapsed() > secs(10) {
@@ -12463,6 +12544,19 @@ fn arbitrator(mut n: Node) -> i32 {
                             crate::pre(&who, 8),
                             t_f.elapsed().as_secs_f64()
                         ));
+                    }
+                    if got.is_none() && own_keys.is_some() {
+                        let hashes: Vec<String> = blobs.iter().map(|b| b.0.clone()).collect();
+                        let committee = alerts.get(&case_id).map(committee_of).unwrap_or_default();
+                        let signed = n.history.iter().any(|e| match &e.msg {
+                            Msg::Evidence { case_id: c, blobs: b, receipts, .. } if *c == case_id && e.sender == who && *b == blobs => {
+                                blossom::receipts(&case_id, &who, &hashes, receipts, &committee) >= bitaid_core::stall::THRESHOLD
+                            }
+                            _ => false,
+                        });
+                        if signed {
+                            lost.insert(who.clone());
+                        }
                     }
                     let Some(plain) = got.and_then(|b| keys_of(&who).iter().find_map(|ek| blossom::open_footage(ek, &case_id, &b)))
                     else {
@@ -12493,10 +12587,10 @@ fn arbitrator(mut n: Node) -> i32 {
                     .map(|(i, sid)| {
                         let shown = shows.get(sid).cloned().unwrap_or_default();
                         let mut c = class_of(&shown);
-                        // it uploaded, and nothing of it could be read here: no pay, and no finding that it
-                        // never came, which would cost it its bond (§3.6)
-                        let sent = evidence.get(&case_id).is_some_and(|l| l.iter().any(|x| x.0 == *sid));
-                        if own_keys.is_some() && sent && !shows.contains_key(sid) {
+                        // the archives signed for its footage and lost it: no pay, and no finding that it never
+                        // came, which would cost it its bond. Footage that is there and that no key opens
+                        // shows nothing, like none at all (§3.6)
+                        if lost.contains(sid) && !shows.contains_key(sid) {
                             c = Class::Present;
                         }
                         if corrupt || slip {
@@ -14422,6 +14516,7 @@ fn caller(mut n: Node) -> i32 {
             dropped_faults: fault_proofs.clone(),
             witness_lists: witness_lists.clone(),
             answered_omissions: answered_omissions.clone(),
+            accepts: canon.iter().flatten().map(|s| s.accept.clone()).collect(),
         };
         r.incident_txid = case::incident_tx(&a, &r).compute_txid();
         let mut sealed: Vec<String> = r
@@ -14467,6 +14562,7 @@ fn caller(mut n: Node) -> i32 {
             dropped_faults: fault_proofs.clone(),
             witness_lists,
             answered_omissions: answered_omissions.clone(),
+            accepts: canon.iter().flatten().map(|s| s.accept.clone()).collect(),
         };
         r.sealed_keys = sealed;
         roster_signed = wire::sign(&n.keys, n.rpc.height(), msg.clone());
@@ -15411,6 +15507,7 @@ fn caller(mut n: Node) -> i32 {
                         source_declaration: Some(decl),
                         unit_member_note_hash: None,
                         clips: sum.clips,
+                        receipts: vec![],
                     },
                     true,
                 );
@@ -16878,7 +16975,8 @@ fn responder(mut n: Node) -> i32 {
     let (set, r, my_seat, inc) = loop {
         if n.footage_due.is_some() {
             save_footage(&mut n, &a);
-        } else if a.stall.is_some() {
+        }
+        if a.stall.is_some() {
             serve_panels(&mut n, &a, &mut served);
         }
         if claim_due {
@@ -17352,6 +17450,12 @@ fn responder(mut n: Node) -> i32 {
     };
 
     // ------------------------------------------------ incident confirmed, then evidence and ballot
+    // with the exit, a signed case cannot be kept from the pool, or from the committee that takes what is
+    // forfeited in it, by a caller that gives them a key that opens nothing: every seat gives its own too
+    if let Some(s) = &a.stall {
+        let to: Vec<String> = view.identities().into_iter().chain(s.committee.iter().cloned()).collect();
+        pass_case_key(&mut n, &a, &to);
+    }
     let live = match &light {
         Some(cl) => {
             use crate::light_client::ChainSource;
@@ -17873,7 +17977,7 @@ fn collect_seizure(n: &mut Node, a: &Alerted, r: &Rostered, view: &PoolView) {
     if rp.tiers[&ft].escalator != n.me() {
         return;
     }
-    let pens = rp.penalties();
+    let Ok(pens) = arb::takeable(rp.penalties(), &n.rpc) else { return };
     if pens.is_empty() {
         n.log("no incoherent votes against the final ruling; nothing to forfeit");
         return;
