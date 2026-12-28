@@ -259,6 +259,14 @@ impl Rpc {
         v["height"].as_u64().map(|h| h as u32)
     }
 
+    /// Block header timestamp (Unix seconds) at `height` on the active chain.
+    pub fn block_time_at(&self, height: u32) -> Option<u64> {
+        let bh = self.block_hash_at(height)?;
+        self.call("getblockheader", json!([bh, true]))
+            .ok()?["time"]
+            .as_u64()
+    }
+
     /// Raw consensus-encoded transaction bytes, its confirming block hash, and its height.
     /// Works even on nodes without `txindex=1` by falling back to `Rpc`'s scanned block index
     /// and passing `blockhash` to `getrawtransaction`.

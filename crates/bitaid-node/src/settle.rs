@@ -1482,8 +1482,8 @@ mod tests {
                     identifiers: BTreeMap::new(),
                     apprehenders: [(1, 2)].into(),
                     monitoring_intervals: vec![
-                        MonitoringInterval { duration_secs: 600, views: [(2, view(0))].into(), declared_system: false, undeclared_system: false },
-                        MonitoringInterval { duration_secs: 600, views: second, declared_system: false, undeclared_system: false },
+                        MonitoringInterval { duration_secs: 600, views: [(2, view(0))].into(), declared_system: false, undeclared_system: false, rollover_pause: false },
+                        MonitoringInterval { duration_secs: 600, views: second, declared_system: false, undeclared_system: false, rollover_pause: false },
                     ],
                     monitoring_clips: vec![],
                 }],

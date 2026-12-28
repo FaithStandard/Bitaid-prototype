@@ -77,6 +77,8 @@ object NativeBridge {
         caseId: String,
         path: String,
         camera: String,
+        streamId: String,
+        autoRollover: Boolean,
         sha256: String,
         startSecs: Long,
         endSecs: Long,

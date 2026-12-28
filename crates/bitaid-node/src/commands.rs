@@ -41,6 +41,8 @@ pub enum Command {
         case: String,
         path: String,
         camera: String,
+        stream_id: String,
+        auto_rollover: bool,
         sha256: String,
         start_secs: u64,
         end_secs: u64,

@@ -449,6 +449,10 @@ pub struct MovedForfeit {
     pub sigs: Vec<String>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Signed clip timestamp record carried in `Msg::Evidence` so nodes derive Package 01 monitoring
 /// intervals directly from signed clip times instead of hand-typed arbitrator seconds (§11.4.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,6 +460,13 @@ pub struct EvidenceClip {
     pub clip_id: Hex32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub camera: String,
+    /// Per-recording session identifier. Only clips sharing sender, camera, and stream_id may
+    /// bridge an automatic file rollover (§11.4.1).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stream_id: String,
+    /// True when this file started automatically after the previous segment on the same stream.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_rollover: bool,
     pub start_secs: u64,
     pub end_secs: u64,
 }
@@ -1657,6 +1668,9 @@ impl Msg {
             // before it was told)
             Msg::Seated { tier, .. } => *tier >= 1 && *tier < 100,
             Msg::Reseated { tier, from, .. } => *tier >= 1 && *tier < 100 && from.is_empty(),
+            // evidence carrying signed clip timestamps is anchored so blocks bound clip end times
+            // and decide which seat listed a duplicate clip first (§11.4.1)
+            Msg::Evidence { clips, .. } => !clips.is_empty(),
             _ => false,
         }
     }
@@ -1906,7 +1920,7 @@ pub fn verify(bytes: &[u8]) -> Result<Envelope, String> {
 
 /// Whether a message of this name may be timed (see `Msg::timed`), told from its tag before it is read.
 pub fn timed_name(t: &str) -> bool {
-    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "intake-list", "intake-release", "caller-opened", "seat-part", "caller-signed", "on-scene", "resolve", "withdrawal-request", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire"].contains(&t)
+    ["seat-offer", "verdict-commit", "review-answer", "flag", "storage-quote", "host-offer", "host-alive", "stall-draw", "intake-list", "intake-release", "caller-opened", "seat-part", "caller-signed", "on-scene", "resolve", "withdrawal-request", "host-proof", "escalate", "ballot-commit", "ballot-reveal", "forfeits", "seated", "reseated", "relock-request", "twofa-enrol", "twofa-remove", "insurer-stall-auth", "insurer-stall-auth-retire", "evidence"].contains(&t)
 }
 
 pub fn b64(b: &[u8]) -> String {

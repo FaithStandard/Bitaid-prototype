@@ -12,8 +12,11 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.MediaCodec
 import android.media.MediaMetadataRetriever
+import android.media.MediaRecorder
 import android.util.Size
+import android.view.Surface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +29,7 @@ import androidx.camera.core.ConcurrentCamera
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -87,12 +91,23 @@ class RecordingService : LifecycleService() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var backCapture: VideoCapture<Recorder>? = null
     private var frontCapture: VideoCapture<Recorder>? = null
+    private var backPreview: Preview? = null
+    private var backRecorder: MediaRecorder? = null
+    private var backInputSurface: Surface? = null
+    private var activeBackFile: File? = null
+    private var activeBackStartMs: Long = 0L
+    private var activeBackAutoRollover: Boolean = false
+    private var queuedBackFile: File? = null
+    private var queuedBackAutoRollover: Boolean = false
+    private var nextSegmentQueued: Boolean = false
+    private var useSeamlessBack: Boolean = false
     private var imageCapture: ImageCapture? = null
     private var backRecording: Recording? = null
     private var frontRecording: Recording? = null
 
     private var sessionDir: File? = null
     private var folderName: String = ""
+    private var sessionStreamId: String = ""
     private var modeLabel: String = ""
     private var hasMicPerm: Boolean = false
     private var segmentIndex: Int = 0
@@ -173,6 +188,7 @@ class RecordingService : LifecycleService() {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val safeHint = caseHint.replace(Regex("[^a-zA-Z0-9_-]"), "").take(16)
         folderName = if (safeHint.isNotEmpty()) "${safeHint}_$ts" else "case_$ts"
+        sessionStreamId = folderName
         val dir = File(root, folderName).apply { mkdirs() }
         sessionDir = dir
         segmentIndex = 0
@@ -408,7 +424,7 @@ class RecordingService : LifecycleService() {
         }
 
         if (!dualBound) {
-            if (!rebindBackVideo(provider)) {
+            if (!tryBindSeamlessBack(provider) && !rebindBackVideo(provider)) {
                 val msg = "Not recording — failed to open back camera"
                 logRec(msg)
                 stopSession(error = msg)
@@ -420,6 +436,8 @@ class RecordingService : LifecycleService() {
         modeLabel = when {
             dualBound && hasMicPerm -> "2 cameras"
             dualBound -> "2 cameras (no audio)"
+            useSeamlessBack && hasMicPerm -> "back camera (seamless)"
+            useSeamlessBack -> "back camera (seamless, no audio)"
             hasMicPerm -> "back camera"
             else -> "back camera (no audio)"
         }
@@ -435,11 +453,236 @@ class RecordingService : LifecycleService() {
                 ),
             )
         }
-        startNextSegment()
+        if (!useSeamlessBack) {
+            startNextSegment(autoRollover = false)
+        }
         scheduleAutoStills()
     }
 
-    private fun startNextSegment() {
+    /**
+     * Zero-pause back-camera rollover via `MediaCodec.createPersistentInputSurface()` +
+     * `MediaRecorder.setNextOutputFile(File)` (API 26+). Falls back cleanly to CameraX
+     * `VideoCapture<Recorder>` if the device HAL rejects the surface or seamless transition.
+     */
+    @SuppressLint("MissingPermission")
+    private fun tryBindSeamlessBack(provider: ProcessCameraProvider): Boolean {
+        val dir = sessionDir ?: return false
+        for (withStill in listOf(true, false)) {
+            try {
+                val preview = Preview.Builder()
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(640, 480),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+                                ),
+                            )
+                            .build(),
+                    )
+                    .build()
+                val ic = if (withStill) makeStillImageCapture() else null
+                useSeamlessBack = true
+                val boundCamera = if (ic != null) {
+                    provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, ic)
+                } else {
+                    provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
+                }
+                val rawRot = boundCamera.cameraInfo.sensorRotationDegrees
+                val rotation = if (rawRot in setOf(0, 90, 180, 270)) rawRot else 0
+                preview.setSurfaceProvider(ContextCompat.getMainExecutor(this)) { request ->
+                    if (stopping.get() || !useSeamlessBack) {
+                        request.willNotProvideSurface()
+                        return@setSurfaceProvider
+                    }
+                    var surface: Surface? = null
+                    var recorder: MediaRecorder? = null
+                    try {
+                        val size = request.resolution
+                        segmentIndex += 1
+                        val firstFile = File(dir, "back_%04d.mp4".format(Locale.US, segmentIndex))
+                        val startedMs = System.currentTimeMillis()
+                        val inputSurface = MediaCodec.createPersistentInputSurface()
+                        surface = inputSurface
+                        val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            MediaRecorder(this)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            MediaRecorder()
+                        }
+                        recorder = mr
+                        mr.apply {
+                            if (hasMicPerm) setAudioSource(MediaRecorder.AudioSource.MIC)
+                            setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                            setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                            if (hasMicPerm) setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                            setVideoEncodingBitRate(TARGET_BITRATE_BPS)
+                            setVideoFrameRate(30)
+                            setVideoSize(size.width, size.height)
+                            setOrientationHint(rotation)
+                            setMaxDuration(SEGMENT_DURATION_MS.toInt())
+                            setInputSurface(inputSurface)
+                            setOutputFile(firstFile)
+                            setOnInfoListener { _, what, _ -> handleSeamlessInfo(what) }
+                            setOnErrorListener { _, what, extra ->
+                                logRec("seamless MediaRecorder error what=$what extra=$extra; falling back")
+                                fallbackFromSeamless("MediaRecorder error $what/$extra")
+                            }
+                            prepare()
+                            start()
+                        }
+                        backInputSurface = inputSurface
+                        backRecorder = mr
+                        activeBackFile = firstFile
+                        activeBackStartMs = startedMs
+                        activeBackAutoRollover = false
+                        queuedBackFile = null
+                        queuedBackAutoRollover = false
+                        nextSegmentQueued = false
+                        request.provideSurface(inputSurface, ContextCompat.getMainExecutor(this)) { }
+                        queueNextSeamlessFile()
+                    } catch (e: Exception) {
+                        logRec("seamless MediaRecorder start failed (${e.message}); falling back")
+                        runCatching { recorder?.release() }
+                        runCatching { surface?.release() }
+                        runCatching { request.willNotProvideSurface() }
+                        fallbackFromSeamless("start failed: ${e.message}")
+                    }
+                }
+                backPreview = preview
+                backCapture = null
+                frontCapture = null
+                imageCapture = ic
+                return true
+            } catch (e: Exception) {
+                useSeamlessBack = false
+                if (withStill) {
+                    logRec("seamless bind with ImageCapture failed (${e.message}); retrying video-only")
+                } else {
+                    logRec("seamless MediaRecorder bind failed (${e.message}); falling back to VideoCapture")
+                }
+                provider.unbindAll()
+            }
+        }
+        return false
+    }
+
+    private fun queueNextSeamlessFile() {
+        val dir = sessionDir ?: return
+        val recorder = backRecorder ?: return
+        if (stopping.get() || nextSegmentQueued) return
+        if (freeSpaceMb(dir) < MIN_FREE_MB) {
+            val msg = "Stopped — low storage (<$MIN_FREE_MB MB)"
+            logRec(msg)
+            stopSession(error = msg)
+            return
+        }
+        segmentIndex += 1
+        val nextFile = File(dir, "back_%04d.mp4".format(Locale.US, segmentIndex))
+        try {
+            recorder.setNextOutputFile(nextFile)
+            queuedBackFile = nextFile
+            queuedBackAutoRollover = true
+            nextSegmentQueued = true
+        } catch (e: Exception) {
+            logRec("setNextOutputFile failed (${e.message}); falling back at segment boundary")
+            queuedBackFile = null
+            queuedBackAutoRollover = false
+            nextSegmentQueued = false
+        }
+    }
+
+    private fun handleSeamlessInfo(what: Int) {
+        if (stopping.get()) return
+        when (what) {
+            MediaRecorder.MEDIA_RECORDER_INFO_NEXT_OUTPUT_FILE_STARTED -> {
+                val nowMs = System.currentTimeMillis()
+                val finished = activeBackFile
+                val finishedStart = activeBackStartMs
+                val finishedAuto = activeBackAutoRollover
+                activeBackFile = queuedBackFile
+                activeBackStartMs = nowMs
+                activeBackAutoRollover = queuedBackAutoRollover
+                queuedBackFile = null
+                queuedBackAutoRollover = false
+                nextSegmentQueued = false
+                if (finished != null) {
+                    finalizeSegmentFile(
+                        outFile = finished,
+                        cameraTag = "back",
+                        startedMs = finishedStart,
+                        finMs = nowMs,
+                        containerDurationSecs = null,
+                        autoRollover = finishedAuto,
+                        seamless = true,
+                    )
+                }
+                queueNextSeamlessFile()
+            }
+            MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_APPROACHING -> {
+                if (!nextSegmentQueued) {
+                    queueNextSeamlessFile()
+                }
+            }
+            MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED -> {
+                logRec("seamless rollover did not start next file; falling back to VideoCapture")
+                fallbackFromSeamless("max duration reached without next file")
+            }
+        }
+    }
+
+    private fun stopSeamlessRecorder(finalizeCurrent: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        val recorder = backRecorder
+        backRecorder = null
+        val surface = backInputSurface
+        backInputSurface = null
+        val finished = activeBackFile
+        val finishedStart = activeBackStartMs
+        val finishedAuto = activeBackAutoRollover
+        activeBackFile = null
+        queuedBackFile = null
+        queuedBackAutoRollover = false
+        nextSegmentQueued = false
+        backPreview = null
+        if (recorder != null) {
+            runCatching { recorder.stop() }
+            runCatching { recorder.release() }
+        }
+        if (surface != null) {
+            runCatching { surface.release() }
+        }
+        if (finalizeCurrent && finished != null) {
+            finalizeSegmentFile(
+                outFile = finished,
+                cameraTag = "back",
+                startedMs = finishedStart,
+                finMs = nowMs,
+                containerDurationSecs = null,
+                autoRollover = finishedAuto,
+                seamless = true,
+            )
+        }
+    }
+
+    private fun fallbackFromSeamless(reason: String) {
+        if (!useSeamlessBack || stopping.get()) return
+        useSeamlessBack = false
+        stopSeamlessRecorder(finalizeCurrent = true)
+        val provider = cameraProvider ?: return
+        if (!rebindBackVideo(provider)) {
+            val msg = "Stopped — failed to fall back after $reason"
+            logRec(msg)
+            stopSession(error = msg)
+            return
+        }
+        modeLabel = if (hasMicPerm) "back camera" else "back camera (no audio)"
+        BitaidState.update { it.copy(recording = it.recording.copy(modeLabel = modeLabel)) }
+        startNextSegment(autoRollover = false)
+    }
+
+    private fun startNextSegment(autoRollover: Boolean) {
         if (stopping.get()) return
         val dir = sessionDir ?: return
         if (freeSpaceMb(dir) < MIN_FREE_MB) {
@@ -457,11 +700,25 @@ class RecordingService : LifecycleService() {
 
         if (backVc != null) {
             val outFile = File(dir, "back_%04d.mp4".format(Locale.US, segNum))
-            backRecording = startOneCapture(backVc, outFile, "back", withAudio = hasMicPerm, startedMs = startedMs)
+            backRecording = startOneCapture(
+                backVc,
+                outFile,
+                "back",
+                withAudio = hasMicPerm,
+                startedMs = startedMs,
+                autoRollover = autoRollover,
+            )
         }
         if (frontVc != null) {
             val outFile = File(dir, "front_%04d.mp4".format(Locale.US, segNum))
-            frontRecording = startOneCapture(frontVc, outFile, "front", withAudio = false, startedMs = startedMs)
+            frontRecording = startOneCapture(
+                frontVc,
+                outFile,
+                "front",
+                withAudio = false,
+                startedMs = startedMs,
+                autoRollover = autoRollover,
+            )
         }
 
         scheduleRotation()
@@ -474,6 +731,7 @@ class RecordingService : LifecycleService() {
         cameraTag: String,
         withAudio: Boolean,
         startedMs: Long,
+        autoRollover: Boolean,
     ): Recording? {
         return try {
             val pending = vc.output
@@ -486,42 +744,17 @@ class RecordingService : LifecycleService() {
                     if (event.hasError()) {
                         logRec("segment ${outFile.name} finalize error=${event.error}")
                     }
-                    if (outFile.exists() && outFile.length() > 0L) {
-                        val dir = sessionDir
-                        runCatching { hashExecutor.execute {
-                            val digest = sha256Hex(outFile)
-                            if (dir != null) {
-                                appendManifestEntry(
-                                    dir = dir,
-                                    fileName = outFile.name,
-                                    camera = cameraTag,
-                                    startedMs = startedMs,
-                                    finalizedMs = finMs,
-                                    bytes = outFile.length(),
-                                    sha256 = digest,
-                                )
-                            }
-                            completedSegments += 1
-                            BitaidState.update { cur ->
-                                cur.copy(
-                                    recording = cur.recording.copy(segmentsCompleted = completedSegments),
-                                )
-                            }
-                            val activeCase = BitaidState.snapshot.callerActiveCase
-                            if (!activeCase.isNullOrBlank()) {
-                                val startSecs = (startedMs / 1000L).coerceAtLeast(0L)
-                                val endSecs = (finMs / 1000L).coerceAtLeast(startSecs)
-                                NativeBridge.queueEvidenceSegment(
-                                    activeCase,
-                                    outFile.absolutePath,
-                                    cameraTag,
-                                    digest,
-                                    startSecs,
-                                    endSecs,
-                                )
-                            }
-                        } }.onFailure { logRec("could not hash ${outFile.name}: ${it.message}") }
-                    }
+                    val recNanos = event.recordingStats.recordedDurationNanos
+                    val containerSecs = if (recNanos > 0L) (recNanos + 500_000_000L) / 1_000_000_000L else null
+                    finalizeSegmentFile(
+                        outFile = outFile,
+                        cameraTag = cameraTag,
+                        startedMs = startedMs,
+                        finMs = finMs,
+                        containerDurationSecs = containerSecs,
+                        autoRollover = autoRollover,
+                        seamless = false,
+                    )
                 }
             }
             openRecordings.incrementAndGet()
@@ -530,6 +763,79 @@ class RecordingService : LifecycleService() {
             logRec("startOneCapture($cameraTag) failed: ${e.message}")
             null
         }
+    }
+
+    private fun mp4DurationSecs(file: File): Long? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(file.absolutePath)
+            val ms = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                ?: return null
+            if (ms <= 0L) null else (ms + 500L) / 1000L
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    private fun finalizeSegmentFile(
+        outFile: File,
+        cameraTag: String,
+        startedMs: Long,
+        finMs: Long,
+        containerDurationSecs: Long?,
+        autoRollover: Boolean,
+        seamless: Boolean,
+    ) {
+        if (!outFile.exists() || outFile.length() <= 0L) return
+        val dir = sessionDir
+        val streamId = sessionStreamId
+        runCatching {
+            hashExecutor.execute {
+                val digest = sha256Hex(outFile)
+                val durSecs = containerDurationSecs ?: mp4DurationSecs(outFile)
+                val startSecs = (startedMs / 1000L).coerceAtLeast(0L)
+                val endSecs = if (durSecs != null && durSecs >= 0L) {
+                    startSecs + durSecs
+                } else {
+                    (finMs / 1000L).coerceAtLeast(startSecs)
+                }
+                if (dir != null) {
+                    appendManifestEntry(
+                        dir = dir,
+                        fileName = outFile.name,
+                        camera = cameraTag,
+                        streamId = streamId,
+                        autoRollover = autoRollover,
+                        seamless = seamless,
+                        startedMs = startedMs,
+                        finalizedMs = finMs,
+                        bytes = outFile.length(),
+                        sha256 = digest,
+                    )
+                }
+                completedSegments += 1
+                BitaidState.update { cur ->
+                    cur.copy(
+                        recording = cur.recording.copy(segmentsCompleted = completedSegments),
+                    )
+                }
+                val activeCase = BitaidState.snapshot.callerActiveCase
+                if (!activeCase.isNullOrBlank()) {
+                    NativeBridge.queueEvidenceSegment(
+                        activeCase,
+                        outFile.absolutePath,
+                        cameraTag,
+                        streamId,
+                        autoRollover,
+                        digest,
+                        startSecs,
+                        endSecs,
+                    )
+                }
+            }
+        }.onFailure { logRec("could not hash ${outFile.name}: ${it.message}") }
     }
 
     /** Runs [action] once no stopped segment is still finalizing (polled every 50 ms, at least 250 ms,
@@ -576,10 +882,10 @@ class RecordingService : LifecycleService() {
                             }
                             val gapMs = SystemClock.elapsedRealtime() - gapStart
                             logRec("rotation front still gap=${gapMs} ms (ok=$ok)")
-                            startNextSegment()
+                            startNextSegment(autoRollover = true)
                         }
                     } else {
-                        startNextSegment()
+                        startNextSegment(autoRollover = true)
                     }
             }
         }
@@ -619,8 +925,13 @@ class RecordingService : LifecycleService() {
             val provider = cameraProvider ?: return
             lastStillMs = nowMs
             val gapStart = SystemClock.elapsedRealtime()
-            backRecording?.stop()
-            backRecording = null
+            if (useSeamlessBack) {
+                useSeamlessBack = false
+                stopSeamlessRecorder(finalizeCurrent = true)
+            } else {
+                backRecording?.stop()
+                backRecording = null
+            }
             mainHandler.postDelayed(
                 {
                     if (stopping.get()) return@postDelayed
@@ -634,7 +945,7 @@ class RecordingService : LifecycleService() {
                         }
                         val gapMs = SystemClock.elapsedRealtime() - gapStart
                         logRec("manual front still gap=${gapMs} ms (ok=$ok)")
-                        startNextSegment()
+                        startNextSegment(autoRollover = false)
                     }
                 },
                 200L,
@@ -785,6 +1096,10 @@ class RecordingService : LifecycleService() {
         rotateRunnable = null
         stillRunnable?.let { mainHandler.removeCallbacks(it) }
         stillRunnable = null
+        if (useSeamlessBack) {
+            useSeamlessBack = false
+            stopSeamlessRecorder(finalizeCurrent = true)
+        }
         runCatching { backRecording?.stop() }
         backRecording = null
         runCatching { frontRecording?.stop() }
@@ -825,6 +1140,8 @@ class RecordingService : LifecycleService() {
             stopping.set(true)
             rotateRunnable?.let { mainHandler.removeCallbacks(it) }
             stillRunnable?.let { mainHandler.removeCallbacks(it) }
+            useSeamlessBack = false
+            stopSeamlessRecorder(finalizeCurrent = false)
             runCatching { backRecording?.stop() }
             runCatching { frontRecording?.stop() }
             runCatching { cameraProvider?.unbindAll() }
@@ -851,6 +1168,9 @@ class RecordingService : LifecycleService() {
         dir: File,
         fileName: String,
         camera: String,
+        streamId: String,
+        autoRollover: Boolean,
+        seamless: Boolean,
         startedMs: Long,
         finalizedMs: Long,
         bytes: Long,
@@ -869,6 +1189,9 @@ class RecordingService : LifecycleService() {
                 JSONObject()
                     .put("file", fileName)
                     .put("camera", camera)
+                    .put("stream_id", streamId)
+                    .put("auto_rollover", autoRollover)
+                    .put("seamless", seamless)
                     .put("started_at_ms", startedMs)
                     .put("finalized_at_ms", finalizedMs)
                     .put("bytes", bytes)
