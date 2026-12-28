@@ -1149,6 +1149,7 @@ pub fn certify(log: &TerminalLog, c: &UnsignedClaim) -> Result<[u8; 32], String>
 
 #[cfg(test)]
 mod tests {
+    include!("replay_checks.rs");
     use super::*;
     use bitcoin::hashes::Hash;
 
