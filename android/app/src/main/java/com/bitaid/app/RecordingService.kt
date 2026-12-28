@@ -561,6 +561,8 @@ class RecordingService : LifecycleService() {
                         fallbackFromSeamless("start failed: ${e.message}")
                     }
                 }
+                // (also for a phone that never asks for the surface)
+                watchSeamless()
                 backPreview = preview
                 backCapture = null
                 frontCapture = null
@@ -579,8 +581,8 @@ class RecordingService : LifecycleService() {
         return false
     }
 
-    /** Every [SEAMLESS_CHECK_MS]: the current file must have grown, and be no older than
-     *  [SEAMLESS_MAX_AGE_MS]. A phone that writes nothing, or a scene so still that its file never fills up,
+    /** After [SEAMLESS_FIRST_CHECK_MS], then every [SEAMLESS_CHECK_MS]: the current file must have grown, and
+     *  be no older than [SEAMLESS_MAX_AGE_MS]. A phone that writes nothing, or a scene so still that its file never fills up,
      *  goes on with the ordinary recorder: a short pause costs less than footage lost with the phone. */
     private fun watchSeamless() {
         seamlessWatch?.let { mainHandler.removeCallbacks(it) }
@@ -592,9 +594,9 @@ class RecordingService : LifecycleService() {
                 val f = activeBackFile
                 val size = f?.length() ?: 0L
                 when {
-                    f == lastFile && size <= lastSize -> fallbackFromSeamless("nothing written in $SEAMLESS_CHECK_MS ms")
+                    f == lastFile && size <= lastSize -> fallbackFromSeamless("nothing written since the last check")
                     System.currentTimeMillis() - activeBackStartMs > SEAMLESS_MAX_AGE_MS ->
-                        fallbackFromSeamless("the file is over ${SEAMLESS_MAX_AGE_MS / 1000} s old", autoRollover = true)
+                        fallbackFromSeamless("the file is over ${SEAMLESS_MAX_AGE_MS / 1000} s old")
                     else -> {
                         lastFile = f
                         lastSize = size
@@ -604,7 +606,7 @@ class RecordingService : LifecycleService() {
             }
         }
         seamlessWatch = r
-        mainHandler.postDelayed(r, SEAMLESS_CHECK_MS)
+        mainHandler.postDelayed(r, SEAMLESS_FIRST_CHECK_MS)
     }
 
     private fun queueNextSeamlessFile() {
@@ -666,12 +668,13 @@ class RecordingService : LifecycleService() {
             }
             MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED -> {
                 logRec("seamless rollover did not start next file; falling back to VideoCapture")
-                fallbackFromSeamless("file full and no next one", autoRollover = true)
+                fallbackFromSeamless("file full and no next one")
             }
         }
     }
 
-    private fun stopSeamlessRecorder(finalizeCurrent: Boolean) {
+    /** Returns whether it leaves footage behind, so that what follows continues a recording. */
+    private fun stopSeamlessRecorder(finalizeCurrent: Boolean): Boolean {
         seamlessWatch?.let { mainHandler.removeCallbacks(it) }
         seamlessWatch = null
         val nowMs = System.currentTimeMillis()
@@ -682,6 +685,7 @@ class RecordingService : LifecycleService() {
         val finished = activeBackFile
         val finishedStart = activeBackStartMs
         val finishedAuto = activeBackAutoRollover
+        val queued = queuedBackFile
         activeBackFile = null
         queuedBackFile = null
         queuedBackAutoRollover = false
@@ -694,25 +698,42 @@ class RecordingService : LifecycleService() {
         if (surface != null) {
             runCatching { surface.release() }
         }
+        // The next file exists from the moment it is queued. It is empty, unless Android had just changed to it
+        // and its notice was still on the way: then it holds the last moments.
+        val tailMs = queued?.takeIf { it.length() > 0L }?.let { mp4DurationMs(it) }
+        if (queued != null && queued.length() == 0L) runCatching { queued.delete() }
         if (finalizeCurrent && finished != null) {
             finalizeSegmentFile(
                 outFile = finished,
                 cameraTag = "back",
                 startedMs = finishedStart,
-                finMs = nowMs,
+                finMs = nowMs - (tailMs ?: 0L),
                 containerDurationMs = null,
                 autoRollover = finishedAuto,
                 seamless = true,
             )
+            if (queued != null && tailMs != null) {
+                finalizeSegmentFile(
+                    outFile = queued,
+                    cameraTag = "back",
+                    startedMs = nowMs - tailMs,
+                    finMs = nowMs,
+                    containerDurationMs = tailMs,
+                    autoRollover = true,
+                    seamless = true,
+                )
+            }
         }
+        return finished != null && finished.length() > 0L
     }
 
-    /** [autoRollover]: the app itself changes files here, so the recording goes on after a short pause. */
-    private fun fallbackFromSeamless(reason: String, autoRollover: Boolean = false) {
+    /** The app itself changes recorders here: with footage already on file, the recording goes on after a short
+     *  pause, and says so. */
+    private fun fallbackFromSeamless(reason: String) {
         if (!useSeamlessBack || stopping.get()) return
         logRec("seamless recording ends: $reason")
         useSeamlessBack = false
-        stopSeamlessRecorder(finalizeCurrent = true)
+        val goesOn = stopSeamlessRecorder(finalizeCurrent = true)
         val provider = cameraProvider ?: return
         if (!rebindBackVideo(provider)) {
             val msg = "Stopped — failed to fall back after $reason"
@@ -722,7 +743,7 @@ class RecordingService : LifecycleService() {
         }
         modeLabel = if (hasMicPerm) "back camera" else "back camera (no audio)"
         BitaidState.update { it.copy(recording = it.recording.copy(modeLabel = modeLabel)) }
-        startNextSegment(autoRollover)
+        startNextSegment(autoRollover = goesOn)
     }
 
     private fun startNextSegment(autoRollover: Boolean) {
@@ -838,10 +859,21 @@ class RecordingService : LifecycleService() {
             hashExecutor.execute {
                 val digest = sha256Hex(outFile)
                 val durMs = containerDurationMs ?: mp4DurationMs(outFile)
-                // a seamless file starts where the last one ended: the notice that Android changed files comes a
-                // little later, and would leave a second between them that nobody seems to have filmed
-                val fromMs = if (seamless && autoRollover && abs(startedMs - seamlessEndMs) <= 3_000L) seamlessEndMs else startedMs
-                val toMs = if (durMs != null) fromMs + durMs else finMs.coerceAtLeast(fromMs)
+                // A seamless recording goes by the clock at each change of file, where one ends and the next
+                // starts: no second is lost between them, and small differences with the video's own length
+                // never add up. Its first file counts back from its end, since the camera takes a while to open.
+                // If the video is much shorter or longer than that, the clock does not describe it: its own
+                // length does, and the next file starts by the clock again.
+                val fromMs = when {
+                    seamless && autoRollover && abs(startedMs - seamlessEndMs) <= SEAMLESS_SKEW_MS -> seamlessEndMs
+                    seamless && !autoRollover && durMs != null -> (finMs - durMs).coerceAtLeast(startedMs)
+                    else -> startedMs
+                }
+                val toMs = when {
+                    durMs == null -> finMs.coerceAtLeast(fromMs)
+                    seamless && abs(finMs - fromMs - durMs) <= SEAMLESS_SKEW_MS -> finMs
+                    else -> fromMs + durMs
+                }
                 if (seamless) seamlessEndMs = toMs
                 val startSecs = (fromMs / 1000L).coerceAtLeast(0L)
                 val endSecs = (toMs / 1000L).coerceAtLeast(startSecs)
@@ -1376,10 +1408,13 @@ class RecordingService : LifecycleService() {
         // 360p/lowest at ~300 kbps (~2.2 MB / 9 chunks per 60 s segment) so Tor upload keeps up.
         private const val TARGET_BITRATE_BPS = 300_000
         private const val SEAMLESS_AUDIO_BPS = 48_000
-        // about 45 s at the full rate; a still scene takes longer to fill it, up to SEAMLESS_MAX_AGE_MS
-        private const val SEAMLESS_FILE_BYTES = (TARGET_BITRATE_BPS + SEAMLESS_AUDIO_BPS) / 8L * 45L
-        private const val SEAMLESS_CHECK_MS = 5_000L
-        private const val SEAMLESS_MAX_AGE_MS = 90_000L
+        // about 23 s at the full rate; a still scene, at a quarter of it, takes about 90 s to fill it
+        private const val SEAMLESS_FILE_BYTES = 1_000_000L
+        private const val SEAMLESS_FIRST_CHECK_MS = 5_000L
+        private const val SEAMLESS_CHECK_MS = 10_000L
+        private const val SEAMLESS_MAX_AGE_MS = 120_000L
+        // below CLIP_DURATION_TOLERANCE_SECS, the difference with the video that the rules allow
+        private const val SEAMLESS_SKEW_MS = 3_000L
         private const val MIN_FREE_MB = 500L
         private const val FINALIZE_WAIT_MS = 5_000L
         private const val QUICK_STILL_TIMEOUT_MS = 2_500L

@@ -345,9 +345,10 @@ pub fn canon_package_ballots_tally(v: &Ballot) -> Vec<bitaid_core::packages::Pac
 }
 
 /// Builds the case's signed clip catalog from `Msg::Evidence` messages in `mine`.
-/// Applies stream identity (`sender:camera[:stream_id]`) and max clip duration. Everything signed is in it,
-/// the same file listed twice too, so the order in which a node received them decides nothing. Of two
-/// listings of one file the first anchored counts whose sender really gave the file, and only an arbitrator
+/// Applies stream identity (`sender:camera[:stream_id]`) and max clip duration. A sender's first anchored
+/// listing of a file is the one that counts: it cannot give it other times later, or make a pause of its own
+/// an automatic change of file. Every sender's is in it, so the order in which a node received them decides
+/// nothing. Of two senders' listings of one file the first anchored counts whose sender really gave the file, and only an arbitrator
 /// who opens it can tell: its ballot names one of them (`clip_listings`), never both. (The chain alone cannot
 /// choose. A clip is named by its hash, which the other seats read as soon as it is sent, so one that listed
 /// it first, with no file behind it, would take the clip from whoever filmed it.)
@@ -424,7 +425,7 @@ pub fn clip_catalog_checked(
         }
     }
 
-    let mut out = std::collections::BTreeSet::new();
+    let mut out: std::collections::BTreeMap<(&str, &str), (u32, SignedClip)> = Default::default();
     for e in mine {
         if let Msg::Evidence {
             case_id,
@@ -486,26 +487,31 @@ pub fn clip_catalog_checked(
                 } else {
                     String::new()
                 };
-                out.insert(SignedClip {
+                let clip = SignedClip {
                     clip_id: c.clip_id.clone(),
                     source,
                     stream,
                     auto_rollover: c.auto_rollover,
                     start_secs: c.start_secs,
                     end_secs: c.end_secs,
-                });
+                };
+                // (two in one block: the lower one, whatever the order of arrival)
+                let first = out.entry((&e.sender, &c.clip_id)).or_insert_with(|| (e.height, clip.clone()));
+                if (e.height, &clip) < (first.0, &first.1) {
+                    *first = (e.height, clip);
+                }
             }
         }
     }
-    out
+    out.into_values().map(|x| x.1).collect()
 }
 
-/// Who listed the clip `clip_id`, and the block that anchors each listing, the first one first: the order in
+/// Who listed the clip `clip_id` of the case, and the block that anchors each listing, the first one first: the order in
 /// which an arbitrator looks for the listing whose sender gave the file.
-pub fn clip_listings(mine: &[&Envelope], clip_id: &str) -> Vec<(u32, String)> {
+pub fn clip_listings(case_hex: &str, mine: &[&Envelope], clip_id: &str) -> Vec<(u32, String)> {
     let mut v: Vec<(u32, String)> = mine
         .iter()
-        .filter(|e| matches!(&e.msg, Msg::Evidence { clips, .. } if clips.iter().any(|c| c.clip_id == clip_id)))
+        .filter(|e| matches!(&e.msg, Msg::Evidence { case_id, clips, .. } if case_id == case_hex && clips.iter().any(|c| c.clip_id == clip_id)))
         .map(|e| (e.height, e.sender.clone()))
         .collect();
     v.sort();
@@ -6428,7 +6434,7 @@ mod tests {
         let cat = clip_catalog_for(&cid, &seats, &mine);
         let back: Vec<&Envelope> = envs.iter().rev().collect();
         assert_eq!(cat, clip_catalog_for(&cid, &seats, &back), "whatever order they came in");
-        assert_eq!(cat.len(), 5, "every listing is in it");
+        assert_eq!(cat.len(), 4, "every sender's first listing of a file is in it: not c2a again, with a longer time");
 
         let make_ballot = |refs: Vec<SignedClip>| Ballot {
             acts: vec![],
@@ -6543,7 +6549,8 @@ mod tests {
         // both listings stay, or seat 1, who read the hash off the wire and listed it first, would take the
         // clip from seat 0, who filmed it. The arbitrators open them in this order, and a ballot names one
         assert_eq!(cat_a.len(), 2);
-        assert_eq!(clip_listings(&[&r0_late, &r1_early], "shared"), vec![(100, h(&r1)), (101, h(&r0))]);
+        assert_eq!(clip_listings(&cid, &[&r0_late, &r1_early], "shared"), vec![(100, h(&r1)), (101, h(&r0))]);
+        assert!(clip_listings("another case", &[&r0_late, &r1_early], "shared").is_empty());
         let wait = |clips: Vec<bitaid_core::packages::SignedClip>| bitaid_core::packages::AggressorOutcome {
             tier: bitaid_core::packages::ApprehensionTier::Transfer,
             attempt: true, killed: false, released: false, signed: true,
@@ -6552,6 +6559,15 @@ mod tests {
             monitoring_intervals: vec![],
             monitoring_clips: clips,
         };
+        // the same sender's second listing of the file changes nothing: neither its times nor a pause of its
+        // own that it would now call automatic
+        let mut again = r0_late.clone();
+        again.height = 105;
+        if let Msg::Evidence { clips, .. } = &mut again.msg {
+            (clips[0].start_secs, clips[0].auto_rollover) = (900, true);
+        }
+        assert_eq!(clip_catalog_for(&cid, &seats, &[&again, &r0_late, &r1_early]), cat_a);
+        assert_eq!(clip_catalog_for(&cid, &seats, &[&r0_late, &r1_early, &again]), cat_a);
         for c in &cat_a {
             let mut w = wait(vec![c.clone()]);
             w.resolve_monitoring_clips(&cat_a).unwrap();
