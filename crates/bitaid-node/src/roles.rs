@@ -11958,6 +11958,12 @@ fn arbitrator(mut n: Node) -> i32 {
                 Ok(None) => {
                     flag_at.insert(c.clone(), Instant::now() + secs(5));
                 }
+                // --flag-again: ask again while another flag's review runs, which may end with a unanimous
+                // preliminary clearance and leave room for this one
+                Err(e) if flag("--flag-again") && (e.contains("came first") || e.contains("closes at block")) => {
+                    n.log(&format!("case {} not flagged yet: {e}", crate::pre(&c, 8)));
+                    flag_at.insert(c.clone(), Instant::now() + secs(10));
+                }
                 Err(e) => {
                     flag_at.remove(&c);
                     n.log(&format!("case {} not flagged: {e}", crate::pre(&c, 8)));
