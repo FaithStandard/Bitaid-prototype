@@ -83,6 +83,8 @@ fi
 A1=""; A3="--act D"
 [ $MODE = dispute ] && { ACT1=D; A1="--claim I --others D --escalate --appeal --offer-window 8"; A3="--act I --claim I --others D --appeal --offer-window 8"; }
 R3=""; [ $MODE = nopart ] && R3="--no-part"; R1=""; [ $MODE = claim ] && [ -z "$ACCUSE" ] && R1="--claim"
+# (its claimant accepts the ruling: an appeal needs more arbitrators than there are here)
+[ -n "$LOST" ] && R1="$R1 --no-appeal"
 COMMON="$P --mine --archivists 1 --settle-wait 300"
 { [ $MODE = claim ] || [ $MODE = sham ]; } && COMMON="$COMMON --unsigned-wait 800"
 BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1 $COMMON --act ${ACT1:-I} $A1 $R1 >$L/r1.out 2>$L/r1.log & RP="$!"
@@ -132,6 +134,8 @@ kill $PIDS 2>/dev/null
     # case), and the deposit's budgets are 5,000 each
     # APPEAL=1: r1 is paid as the one that intervened, and the fees of both tiers take the whole deposit
     [ -n "$APPEAL" ] && want="730000 135000 135000"
+    # LOST=1: nobody shows anything, so the caller gets it all back but the deposit's two budgets
+    [ -n "$LOST" ] && want="990000 5000 5000"
     # BAD_FORFEITS=r3: two seats, so the one that documented has the whole 30
     [ -n "$BAD_FORFEITS" ] && want="690000 270000 2000 2000 36000"
     # FAULT: the seat at fault earns nothing, and its share goes to the other that documented
