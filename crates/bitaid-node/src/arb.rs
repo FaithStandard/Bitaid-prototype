@@ -5430,18 +5430,17 @@ fn dist_tx_from(
 pub fn takeable(rp: &Replay, rpc: &Rpc) -> Result<Vec<Penalty>, String> {
     // (no forfeiture can be in a block before the first arbitrator had its seat)
     let since = rp.tiers.values().flat_map(|t| t.seat_height.values()).min().copied();
-    keep_live(rp.penalties(), |op| rpc.confirmed_spent(op), |tx| rpc.tx_confirmed_since(tx, since))
+    keep_live(rp.penalties(), |op, tx| rpc.spent_otherwise(op, tx, since))
 }
 
 pub(crate) fn keep_live(
     pens: Vec<Penalty>,
-    spent: impl Fn(&OutPoint) -> Result<bool, String>,
-    confirmed: impl Fn(&bitcoin::Txid) -> Result<bool, String>,
+    gone: impl Fn(&OutPoint, &bitcoin::Txid) -> Result<bool, String>,
 ) -> Result<Vec<Penalty>, String> {
     let mut out = vec![];
     for p in pens {
         let from = p.tx.input.first().map_or(p.bond.op, |i| i.previous_output);
-        if !spent(&from)? || confirmed(&p.tx.compute_txid())? {
+        if !gone(&from, &p.tx.compute_txid())? {
             out.push(p);
         }
     }
@@ -5452,16 +5451,14 @@ pub(crate) fn keep_live(
 /// seizure `tx`, or spent its holding output by something other than this review's move `mv`. An
 /// unconfirmed spend decides nothing. Err if the backend could not be asked: the seizure stays due.
 fn entry_gone(bond: &OutPoint, tx: &Transaction, mv: &Transaction, rpc: &Rpc) -> Result<bool, String> {
-    if !rpc.confirmed_spent(bond)? {
-        return Ok(false);
-    }
-    if !rpc.tx_confirmed(&tx.compute_txid())? {
+    if rpc.spent_otherwise(bond, &tx.compute_txid(), None)? {
         return Ok(true);
     }
-    let Some(holding) = mv.input.first().map(|i| i.previous_output) else {
-        return Ok(false);
-    };
-    Ok(rpc.confirmed_spent(&holding)? && !rpc.tx_confirmed(&mv.compute_txid())?)
+    // (the holding output exists only once the seizure is in a block)
+    match mv.input.first().map(|i| i.previous_output) {
+        Some(holding) if rpc.confirmed_spent(bond)? => rpc.spent_otherwise(&holding, &mv.compute_txid(), None),
+        _ => Ok(false),
+    }
 }
 
 #[cfg(test)]

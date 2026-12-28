@@ -1202,7 +1202,7 @@ impl RelockChain {
                 }
             }
             // Require old_op confirmed on chain (and match its scriptPubKey to old_desc).
-            let Some(conf_h) = rpc.tx_height(&old_op.txid.to_string()) else {
+            let Some(conf_h) = rpc.output_height(&old_op) else {
                 chain
                     .rejected_requests
                     .entry(old_op)

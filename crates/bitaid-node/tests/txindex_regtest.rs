@@ -6,6 +6,7 @@ use bitaid_core::stall::PREFERRED_LEAF;
 use bitaid_core::txbuild;
 use bitaid_node::chain::Rpc;
 use bitaid_node::ledger::UnsignedClaim;
+use bitaid_node::stall_live::fee_height;
 use bitcoin::secp256k1::{Keypair, Message, Secp256k1, XOnlyPublicKey};
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid, Witness};
 use serde_json::{json, Value};
@@ -156,8 +157,8 @@ fn a_node_without_a_transaction_index_never_answers_differently() {
         (live, v)
     });
     assert_eq!(live.1[0], [Some(false), Some(true), Some(true)]);
-    // the bare node cannot see where the money of the spent escrow came from: no answer, not a wrong one
-    assert_eq!(live.1[1], [None, Some(true), Some(true)]);
+    // the bare node knows the spent escrow, older than its reading, by the transaction that spent it
+    assert_eq!(live.1[1], live.1[0]);
     let live = live.0;
 
     let second = pay_out(escrows[1]);
@@ -177,14 +178,47 @@ fn a_node_without_a_transaction_index_never_answers_differently() {
         assert_eq!(r.confirmed_spent(&escrows[2]), Ok(false));
         assert_eq!(r.ledger(|l| l.unsigned.iter().find(|u| u.claim.funding == escrows[1]).map(|u| (u.real, u.settled.is_some()))), Some((Some(true), true)));
     }
-    assert_eq!(l0.confirmed_spent(&escrows[1]), Ok(true));
-    assert!(l1.confirmed_spent(&escrows[1]).is_err(), "spent, or never funded: it cannot tell");
+    for r in [l0, l1] {
+        // an old output, spent or not, is the same to both: its value, its script and its block
+        for op in &escrows {
+            assert_eq!(r.output(op), Some((100_000, spk.clone())));
+            assert_eq!(r.output_height(op), l0.tx_height(&op.txid.to_string()));
+        }
+        // a bond spent by its own forfeiture can still be distributed, one spent by another cannot be taken
+        let other = pay_out(escrows[2]).compute_txid();
+        assert_eq!(r.confirmed_spent(&escrows[1]), Ok(true));
+        assert_eq!(r.spent_otherwise(&escrows[1], &id, since), Ok(false));
+        assert_eq!(r.spent_otherwise(&escrows[1], &other, None), Ok(true));
+        assert_eq!(r.spent_otherwise(&escrows[2], &other, since), Ok(false), "not spent at all");
+        // a fee is what a block since the certificate has; whatever else a message names is not one
+        let cert = r.ledger(|l| l.unsigned[0].height);
+        let paid = fee_height(r, &id.to_string(), cert).unwrap();
+        assert!(paid.is_some_and(|h| h > cert));
+        for bogus in ["00".repeat(32), "ab".repeat(32), other.to_string(), "no txid".into()] {
+            assert_eq!(fee_height(r, &bogus, cert), Ok(None), "{bogus}");
+        }
+    }
+    // spent before the first block the bare node reads: that it cannot tell
+    let coin = full.call("getblock", json!([full.block_hash_at(deadline).unwrap(), 2])).unwrap()["tx"].as_array().unwrap().iter().find_map(|t| {
+        let i = t["vin"][0].clone();
+        Some(OutPoint::new(i["txid"].as_str()?.parse().ok()?, i["vout"].as_u64()? as u32))
+    });
+    let op = coin.expect("the last escrow was paid from the wallet");
+    assert_eq!(l0.confirmed_spent(&op), Ok(true));
+    assert!(l1.confirmed_spent(&op).is_err());
 
-    // nodes that read the chain only now: the same certificates, or no answer
+    // nodes that read the chain only now: the same certificates
     let (url_a, url_b) = (a.2.clone(), b.2.clone());
     let late = in_time("reading late", move || [read(&Rpc::new(&url_a, "w")), read(&Rpc::new(&url_b, "w"))]);
     assert_eq!(late[0], [Some(false), Some(true), Some(true)]);
-    assert_eq!(late[1], [None, None, Some(true)]);
+    assert_eq!(late[1], late[0]);
+
+    // a block taken back takes its spends back
+    let tip = full.block_hash_at(full.try_height().unwrap()).unwrap();
+    full.call("invalidateblock", json!([tip])).unwrap();
+    full.call("generateblock", json!([addr, []])).unwrap();
+    l0.sync_force();
+    assert_eq!((l0.confirmed_spent(&escrows[1]), l0.spent_otherwise(&escrows[1], &id, since)), (Ok(false), Ok(false)));
 
     // a chain that does not answer is not a chain without blocks
     let dead = Rpc::new(&a.2.replace("u:p@", "u:wrong@"), "w");

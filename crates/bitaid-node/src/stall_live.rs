@@ -147,7 +147,7 @@ pub fn committee_for(
     if index != output_index || key != oracle.to_string() {
         return Err("the first draw request for this coin is another one".into());
     }
-    if rpc.tx_height(&identity.txid.to_string()).is_none_or(|x| x > h) {
+    if rpc.output_height(identity).is_none_or(|x| x > h) {
         return Err("the coin was not confirmed when its draw was requested".into());
     }
     if snapshot_height + crate::draw_depth() > h || snapshot_height + stall::ACTIVITY_WINDOW < h {
@@ -907,26 +907,17 @@ fn verdict_by(a: &Alerted, hist: &[Envelope], rpc: &Rpc, hold: u32, buried: u32)
     let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
     let (cert, unread) = rpc.ledger(|l| {
         let unread = l.unsigned.iter().any(|u| u.claim.case == a.case_hex && u.claim.pool == oracle && u.real.is_none());
-        (l.unsigned(&a.case_hex, &oracle).is_some(), unread || l.tip().is_none_or(|t| t < hold.min(buried)))
+        (l.unsigned(&a.case_hex, &oracle).map(|u| u.height), unread || l.tip().is_none_or(|t| t < hold.min(buried)))
     });
     if unread {
         return Err("a certificate of the case is not checked here yet".into());
     }
-    if !cert {
-        return Ok((false, false));
-    }
+    let Some(cert) = cert else { return Ok((false, false)) };
     let r = crate::arb::unsigned_roster(hist, a, rpc).ok_or("the certificate's seats")?;
     // (a commitment is where the blocks read here show it. A fee whose transaction cannot be read is no
     // unpaid fee: that is asked again)
     let tiers: HashMap<String, u32> = rpc.ledger(|l| l.tiers.iter().filter(|t| t.case == a.case_hex).map(|t| (t.txid.to_string(), t.height)).collect());
-    let fee = |t: &str| -> Result<Option<u32>, String> {
-        let Ok(id) = t.parse::<bitcoin::Txid>() else { return Ok(None) };
-        match rpc.tx_height(t) {
-            Some(h) => rpc.output(&OutPoint::new(id, 0)).map(|_| Some(h)).ok_or_else(|| "a panel's fee cannot be read".into()),
-            None if rpc.tx_confirmed(&id)? => Err("a panel's fee cannot be read".into()),
-            None => Ok(None),
-        }
-    };
+    let fee = |t: &str| fee_height(rpc, t, cert);
     let tier = |t: &str| match (tiers.get(t), t.parse::<bitcoin::Txid>()) {
         (Some(h), Ok(id)) => rpc.output(&OutPoint::new(id, 0)).map(|_| Some(*h)).ok_or_else(|| "a tier's commitment cannot be read".to_string()),
         _ => Ok(None),
@@ -934,6 +925,19 @@ fn verdict_by(a: &Alerted, hist: &[Envelope], rpc: &Rpc, hold: u32, buried: u32)
     let then = as_of(hist, &a.case_hex, hold, &tier, &fee)?;
     let rp = crate::arb::Replay::build(&then, a, &r, rpc).ok_or("the panel's record")?;
     Ok((rp.tiers.values().any(|t| t.committed && t.verdict().is_some()), unread_tiers(rpc, &a.case_hex, &rp, hold)))
+}
+
+/// The block of a panel's fee, if one has it. Anyone may name any transaction as a fee, and the panel of an
+/// unsigned case is paid only after its certificate, in block `cert`: what no block from there on has is not
+/// paid, on every kind of chain node. An error is a transaction that is there and cannot be read.
+pub fn fee_height(rpc: &Rpc, txid: &str, cert: u32) -> Result<Option<u32>, String> {
+    let Ok(id) = txid.parse::<bitcoin::Txid>() else { return Ok(None) };
+    let unread = || "a panel's fee cannot be read".to_string();
+    match rpc.tx_height(txid) {
+        Some(h) => rpc.output(&OutPoint::new(id, 0)).map(|_| Some(h)).ok_or_else(unread),
+        None if rpc.tx_confirmed_since(&id, Some(cert))? => Err(unread()),
+        None => Ok(None),
+    }
 }
 
 /// Where the chain has a transaction, if it has it: an error if it cannot be told.
@@ -1617,14 +1621,14 @@ mod tests {
         let all = rp.penalties();
         assert_eq!(all.len(), 2);
         let (first, taken) = (all[0].bond.op, all[1].tx.compute_txid());
-        let left = |by: Option<bitcoin::Txid>| crate::arb::keep_live(rp.penalties(), |op| Ok(*op == first || by.is_some()), |t| Ok(Some(*t) == by)).unwrap();
+        let left = |by: Option<bitcoin::Txid>| crate::arb::keep_live(rp.penalties(), |op, t| Ok((*op == first || by.is_some()) && Some(*t) != by)).unwrap();
         // the first bond is gone: the second is taken and distributed by itself
         assert_eq!(left(Option::None).iter().map(|p| p.bond.op).collect::<Vec<_>>(), [all[1].bond.op]);
         assert_eq!(rp.distribution(&left(Option::None)).unwrap().0.input.len(), 1);
         // spent by its own forfeiture is not gone
         assert_eq!(left(Some(taken)).iter().map(|p| p.bond.op).collect::<Vec<_>>(), [all[1].bond.op]);
         // a chain that cannot be asked is no answer
-        assert!(crate::arb::keep_live(all, |_| Err("down".into()), |_| Ok(false)).is_err());
+        assert!(crate::arb::keep_live(all, |_, _| Err("down".into())).is_err());
     }
 
     fn roster(a: &Alerted, n: &[u8], signed: bool) -> case::Rostered {
