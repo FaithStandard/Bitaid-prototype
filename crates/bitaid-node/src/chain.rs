@@ -259,12 +259,17 @@ impl Rpc {
         v["height"].as_u64().map(|h| h as u32)
     }
 
-    /// Block header timestamp (Unix seconds) at `height` on the active chain.
+    /// Block header timestamp (Unix seconds) at `height` on the active chain. Memoised by the block's hash:
+    /// a replay asks for the block of every clip of its case, each time it runs.
     pub fn block_time_at(&self, height: u32) -> Option<u64> {
-        let bh = self.block_hash_at(height)?;
-        self.call("getblockheader", json!([bh, true]))
-            .ok()?["time"]
-            .as_u64()
+        let bh = self.block_hash(height)?;
+        let k = format!("time:{bh}");
+        if let Some(t) = self.memo.lock().unwrap().get(&k) {
+            return t.as_u64();
+        }
+        let t = self.call("getblockheader", json!([bh, true])).ok()?["time"].as_u64()?;
+        self.memo.lock().unwrap().insert(k, json!(t));
+        Some(t)
     }
 
     /// Raw consensus-encoded transaction bytes, its confirming block hash, and its height.

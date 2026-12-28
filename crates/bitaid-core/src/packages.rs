@@ -1562,8 +1562,9 @@ impl AggressorOutcome {
             if !catalog.contains(c) {
                 return Err(format!("monitoring clip {} ({:?}) is not in the signed evidence with these times", c.clip_id, c.source));
             }
-            if resolved[..k].iter().any(|x| (&x.clip_id, x.source) == (&c.clip_id, c.source)) {
-                return Err(format!("monitoring clip {} named with two different times", c.clip_id));
+            // one file counts once, whoever lists it
+            if resolved[..k].iter().any(|x| x.clip_id == c.clip_id) {
+                return Err(format!("monitoring clip {} named twice, as two listings of one file", c.clip_id));
             }
         }
         let restrainers: BTreeSet<usize> = self
