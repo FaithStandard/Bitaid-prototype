@@ -95,6 +95,14 @@ pub fn receipt_digest(case: &str, uploader: &str, hashes: &[String]) -> [u8; 32]
     tagged("Bitaid/archive-receipt/v1", format!("{case}/{uploader}/{}", hashes.join("/")).as_bytes())
 }
 
+/// The largest blob a receipt covers: a sealed chunk. What takes for ever to fetch must not pass for lost.
+pub const RECEIPT_BLOB: u64 = EVIDENCE_CHUNK as u64 + 1024;
+
+/// The file that says that this archive took a blob from this uploader for this case. Its name is no blob's.
+fn taken(case: &str, uploader: &str, hash: &str) -> String {
+    format!("from-{}", hex::encode(sha256(format!("{case}/{uploader}/{hash}").as_bytes())))
+}
+
 /// How many different archives of `from` signed a valid receipt.
 pub fn receipts(case: &str, uploader: &str, hashes: &[String], given: &[(String, String)], from: &[String]) -> usize {
     let d = Message::from_digest(receipt_digest(case, uploader, hashes));
@@ -106,22 +114,27 @@ pub fn receipts(case: &str, uploader: &str, hashes: &[String], given: &[(String,
     who.len()
 }
 
-/// A receipt for the blobs named in `body`, one hash a line, if every one of them is here.
+/// A receipt for the blobs named in `body`, one hash a line, if every one of them is here and came from the
+/// party that asks: another party's upload is no footage of its own.
 fn receipt(dir: &std::path::Path, policy: &Policy, auth: Option<String>, body: &[u8]) -> Result<String, String> {
-    let who = check_auth(auth.clone(), &hex::encode(sha256(body)), policy)?;
+    let (case, who) = check_auth(auth, &hex::encode(sha256(body)), policy)?;
     let keys = policy.1.lock().unwrap().ok_or("this archive gives no receipts")?;
-    let case = auth.as_deref().and_then(|a| unb64(a.strip_prefix("Nostr ")?.trim())).and_then(|b| serde_json::from_slice::<Event>(&b).ok());
-    let case = case.as_ref().and_then(|e| e.tag("c")).ok_or("no case named")?;
     let hashes: Vec<String> = std::str::from_utf8(body).map_err(|_| "not a list")?.lines().map(String::from).collect();
     let hex64 = |h: &String| h.len() == 64 && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    if hashes.is_empty() || !hashes.iter().all(|h| hex64(h) && dir.join(h).is_file()) {
-        return Err("not all of it is here".into());
+    let held = |h: &String| hex64(h) && dir.join(taken(&case, &who, h)).is_file() && dir.join(h).metadata().is_ok_and(|m| m.len() <= RECEIPT_BLOB);
+    if hashes.is_empty() || !hashes.iter().all(held) {
+        return Err("not all of it is here, from you and in chunks".into());
     }
-    let g = Secp256k1::new().sign_schnorr(&Message::from_digest(receipt_digest(case, &who, &hashes)), &keys);
+    let g = Secp256k1::new().sign_schnorr(&Message::from_digest(receipt_digest(&case, &who, &hashes)), &keys);
+    // (tests) BITAID_TEST_LOSE_FOOTAGE: the archive signs for it and then loses it
+    if crate::config::var("BITAID_TEST_LOSE_FOOTAGE").is_ok() {
+        hashes.iter().for_each(|h| std::fs::remove_file(dir.join(h)).unwrap_or(()));
+    }
     Ok(hex::encode(g.serialize()))
 }
 
-fn check_auth(auth: Option<String>, hash: &str, policy: &Policy) -> Result<String, String> {
+/// The case and the uploader of a valid authorization for `hash`.
+fn check_auth(auth: Option<String>, hash: &str, policy: &Policy) -> Result<(String, String), String> {
     let a = auth.ok_or("missing authorization")?;
     let ev = a
         .strip_prefix("Nostr ")
@@ -148,7 +161,7 @@ fn check_auth(auth: Option<String>, hash: &str, policy: &Policy) -> Result<Strin
     if !policy.permits(case, &ev.pubkey) {
         return Err("uploader is not a party to a live case".into());
     }
-    Ok(ev.pubkey)
+    Ok((case.to_string(), ev.pubkey.clone()))
 }
 
 /// Serves blobs from `dir` on `addr` in a background thread.
@@ -189,8 +202,9 @@ fn serve(
                     let _ = req.as_reader().read_to_end(&mut body);
                     let hash = hex::encode(sha256(&body));
                     match check_auth(header(&req, "authorization"), &hash, p2) {
-                        Ok(_) => {
+                        Ok((case, who)) => {
                             let _ = std::fs::write(dir.join(&hash), &body);
+                            let _ = std::fs::write(dir.join(taken(&case, &who, &hash)), b"");
                             *s2.lock().unwrap() += 1;
                             let d = json!({"sha256": hash, "size": body.len(), "type": "application/octet-stream", "uploaded": now()});
                             tiny_http::Response::from_string(d.to_string()).with_status_code(200)

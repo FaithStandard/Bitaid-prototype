@@ -1370,6 +1370,8 @@ pub struct Tier {
     pub committers: Vec<String>,
     /// the transaction carrying the tier commitment
     pub commit_txid: Option<String>,
+    /// every commitment of this tier on the chain whose reveals this node holds and that match it
+    pub verified: Vec<String>,
     /// Forfeits messages, verified once momentum is known: (sender, stake, value, sigs)
     pub raw_forfeits: Vec<(String, String, u64, Vec<String>)>,
     /// opened by a dissenting arbitrator of the tier below, who bought the re-roll itself (§10.4)
@@ -3466,10 +3468,19 @@ impl Replay {
                 // bond. What no bond can answer for stays here, for the copies of nodes that come later (§3.6)
                 true if self.unsigned => {
                     let secp = Secp256k1::verification_only();
-                    let nodes: Vec<(ScriptBuf, u64)> =
-                        self.barred.iter().filter_map(|(w, bond)| Some((ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None), *bond))).collect();
+                    let bonds: Vec<u64> = self.barred.iter().map(|x| x.1).collect();
+                    // (the deposit paid the first of them already, against the same bonds)
+                    let fees: u64 = crate::stall_live::fees_from_deposit(self).iter().map(|x| x.2).sum();
+                    let mut had = crate::stall_live::slot_budgets(self.pots[0] - fees, &bonds[..bonds.len().min(crate::stall_live::SLOTS)]);
+                    had.resize(bonds.len(), 0);
+                    let nodes: Vec<(ScriptBuf, u64)> = self
+                        .barred
+                        .iter()
+                        .zip(had)
+                        .filter_map(|((w, bond), had)| Some((ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None), bond - had)))
+                        .collect();
                     let (shares, rest) = crate::stall_live::keepers_shares(left, &nodes.iter().map(|x| x.1).collect::<Vec<_>>());
-                    outs.extend(shares.into_iter().zip(nodes).map(|(x, n)| (x, n.0)));
+                    outs.extend(shares.into_iter().zip(nodes).filter(|(x, _)| *x > 0).map(|(x, n)| (x, n.0)));
                     if rest > 0 {
                         outs.push((rest, spk.clone()));
                     }
@@ -5094,6 +5105,7 @@ fn read_tier(
                 continue;
             }
             if rpc.has_op_return(txid, &crate::ledger::tier_record(case, k, &tier_commitment_with(case, k, &t.seats, &counted, committed))) {
+                t.verified.push(txid.clone());
                 // one not yet in a block counts as later than any that is
                 cands.push((rpc.tx_height(txid).unwrap_or(u32::MAX), txid.clone(), counted));
             }
@@ -5415,8 +5427,10 @@ fn dist_tx_from(
 /// The penalties that can still be taken. A bond that a block spent by anything but its own forfeiture has
 /// nothing left to give, and must not keep the others from being taken or the case from being closed. Err if
 /// the backend could not be asked.
-pub fn takeable(pens: Vec<Penalty>, rpc: &Rpc) -> Result<Vec<Penalty>, String> {
-    keep_live(pens, |op| rpc.confirmed_spent(op), |tx| rpc.tx_confirmed(tx))
+pub fn takeable(rp: &Replay, rpc: &Rpc) -> Result<Vec<Penalty>, String> {
+    // (no forfeiture can be in a block before the first arbitrator had its seat)
+    let since = rp.tiers.values().flat_map(|t| t.seat_height.values()).min().copied();
+    keep_live(rp.penalties(), |op| rpc.confirmed_spent(op), |tx| rpc.tx_confirmed_since(tx, since))
 }
 
 pub(crate) fn keep_live(

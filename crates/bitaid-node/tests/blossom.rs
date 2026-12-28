@@ -22,6 +22,14 @@ fn a_receipt_is_for_blobs_that_are_there() {
     assert!(blossom::ask_receipt(&srv.url, &party, &case, &hashes).is_err(), "one of them was never uploaded");
     blossom::upload(&srv.url, &party, &case, b"two").unwrap();
     assert!(blossom::ask_receipt(&srv.url, &other, &case, &hashes).is_err(), "no party to the case");
+    policy.allow(&case, &id(&other));
+    assert!(blossom::ask_receipt(&srv.url, &other, &case, &hashes).is_err(), "a party, but it uploaded none of it");
+    let case2 = hex::encode([9u8; 32]);
+    policy.allow(&case2, &id(&party));
+    assert!(blossom::ask_receipt(&srv.url, &party, &case2, &hashes).is_err(), "uploaded for another case");
+    let big = vec![1u8; blossom::RECEIPT_BLOB as usize + 1];
+    blossom::upload(&srv.url, &party, &case, &big).unwrap();
+    assert!(blossom::ask_receipt(&srv.url, &party, &case, &[hex::encode(sha256(&big))]).is_err(), "too big to be told from lost");
     assert!(blossom::ask_receipt(&srv.url, &party, &case, &["../x".into()]).is_err());
     let g = blossom::ask_receipt(&srv.url, &party, &case, &hashes).unwrap();
     let from = vec![id(&archive), id(&other)];

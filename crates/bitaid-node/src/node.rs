@@ -63,6 +63,7 @@ impl Net {
 /// Everything else shares the remaining room, oldest out first.
 pub const MAX_BACKLOG: usize = 20_000;
 pub const MAX_LOCKED: usize = 5_000;
+pub const MAX_ADDRESSES: usize = 20_000;
 pub const MAX_HISTORY: usize = 100_000;
 pub const PER_SENDER_SEALED: usize = 256;
 pub const PER_SENDER_OPEN: usize = 64;
@@ -235,6 +236,8 @@ pub struct Node {
     /// a responder whose footage is not saved yet, in a case that may end unsigned (§3.6): the pool's
     /// members, whose lists say who is seated
     pub footage_due: Option<Vec<String>>,
+    /// where each service that announced itself says it is found: identity → (key, address), its latest word
+    pub addresses: HashMap<String, (String, String)>,
     /// and when it may try again, after a try that did not save it
     pub footage_retry: Option<Instant>,
     /// verified messages not yet asked for
@@ -686,6 +689,7 @@ impl Node {
             case_keys: HashMap::new(),
             offered_keys: HashMap::new(),
             footage_due: None,
+            addresses: HashMap::new(),
             footage_retry: None,
             backlog: VecDeque::new(),
             places: HashMap::new(),
@@ -1134,6 +1138,12 @@ impl Node {
                 }
             }
             return None;
+        }
+        if let Msg::Announce { key, url, .. } = &env.msg {
+            // (no case's message, so the history does not keep it)
+            if url.starts_with("http") && url.len() <= 256 && key.len() <= 128 && (self.addresses.len() < MAX_ADDRESSES || self.addresses.contains_key(&env.sender)) {
+                self.addresses.insert(env.sender.clone(), (key.clone(), url.clone()));
+            }
         }
         match &env.msg {
             Msg::Announce { role, url, .. } if role == "archivist" && url.starts_with("http") => {

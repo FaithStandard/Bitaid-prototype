@@ -17,6 +17,9 @@
 #                  signed away with its accept, is taken although the caller never signed anything
 #     ACT1=N       the claimant's own footage shows that it never came: it loses its bond like anyone else
 #     JUNK=1       the claimant's footage opens with no key: that is no footage, and it loses its bond as above
+#     HIDE=1       the same, and it names an address where nobody answers, so that the archives that hold the
+#                  noise and signed for it seem to have lost it: they are asked all the same
+#     LOST=1       the archives sign for everyone's footage and lose it: nobody earns, and nobody loses a bond
 #     NOKEYS=1     no party gives the panel a footage key, as if every phone were gone: A's committee does
 #     BAD_FORFEITS=r3  the third responder leaves one forfeiture out of its accept: it gets no seat
 #     ACCUSE=1     one responder came, wronged the caller, and claims nothing. The caller's side opens the panel
@@ -43,7 +46,10 @@ export BITAID_TEST_SIGN_BLOCKS=${SIGN_BLOCKS:-75}
 [ -n "$BAD_FORFEITS" ] && export BITAID_TEST_BAD_FORFEITS=$BAD_FORFEITS
 [ -n "$ACCUSE" ] && export BITAID_TEST_FAULT_ON_CALLERS=1
 # (it never came, and uploads noise so as to pass for one whose footage was lost)
+[ -n "$HIDE" ] && JUNK=1
 [ -n "$JUNK" ] && { export BITAID_TEST_JUNK_FOOTAGE=r1; ACT1=N; }
+[ -n "$HIDE" ] && export BITAID_TEST_HIDE_FOOTAGE=r1
+[ -n "$LOST" ] && export BITAID_TEST_LOSE_FOOTAGE=1
 [ -n "$NOKEYS" ] && export BITAID_TEST_KEEP_KEYS=1
 [ $MODE = sham ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-10}
 [ $MODE = claim ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-40}
@@ -150,6 +156,7 @@ kill $PIDS 2>/dev/null
       grep -hq "sats of its bond taken" $L/host*.out $L/archivist.out && echo "[FAIL] a bond was taken from someone nobody found at fault" || echo "[PASS] nobody at fault, no bond taken"
     fi
     [ -n "$JUNK" ] && { grep -hq "could not be opened: it counts as missing" $L/arb*.log && echo "[PASS] footage that no key opens saved nobody's bond" || echo "[FAIL] no arbitrator met the noise"; }
+    [ -n "$LOST" ] && { grep -hq "seizure output of a case nobody signed" $L/host*.out && echo "[FAIL] lost footage cost somebody a bond" || echo "[PASS] footage that the archives signed for and lost cost nobody a bond"; }
     [ -n "$NOKEYS" ] && { grep -hq "footage from 3 recorders" $L/arb*.log && echo "[PASS] A's committee gave the panel every seat's key" || echo "[FAIL] the panel could not read the footage"; }
     [ -n "$BAD_FORFEITS" ] && { grep -hq "it does not put its bond at stake" $L/pool*.log && echo "[PASS] the accept without its forfeitures was not listed" || echo "[FAIL] the pool listed it"; }
     grep -hq "(NoClaim)" $L/host*.out && echo "[FAIL] it was paid out as unclaimed" || echo "[PASS] never treated as unclaimed"
