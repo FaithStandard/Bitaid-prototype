@@ -814,7 +814,7 @@ impl Node {
         let timed = msg.timed();
         if let Msg::TierCommitted { txid, case_id, tier, .. } = &msg {
             self.committed.insert(txid.clone());
-            self.tiers_read.insert((case_id.to_string(), *tier));
+            self.tiers_read.insert((case_id.to_string(), crate::ledger::recorded_tier(*tier)));
         }
         let h = self.height();
         let bytes = wire::sign(&self.keys, h, msg);
@@ -1153,7 +1153,7 @@ impl Node {
             }
             Msg::TierCommitted { txid, case_id, tier, .. } => {
                 self.committed.insert(txid.clone());
-                self.tiers_read.insert((case_id.to_string(), *tier));
+                self.tiers_read.insert((case_id.to_string(), crate::ledger::recorded_tier(*tier)));
             }
             _ => {}
         }

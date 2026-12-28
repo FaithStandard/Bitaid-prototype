@@ -261,15 +261,21 @@ pub struct FlagRec {
     pub pos: usize,
 }
 
-/// A tier commitment's record: 4 + 1 + 32 + 1 + 32 = 70 bytes. (Tiers above 255 do not exist: panels
-/// double with each, and review stages are numbered from 100.)
+/// A tier commitment's record: 4 + 1 + 32 + 1 + 32 = 70 bytes. (Panels double with
+/// each tier, so none comes near 255. Reviews number theirs from 100 and can pass it: those are written
+/// as 255, and the commitment says which one it is.)
 pub fn tier_record(case: &str, tier: u32, commitment: &[u8; 32]) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.push(KIND_TIER);
     v.extend_from_slice(&<[u8; 32]>::try_from(hex::decode(case).unwrap_or_default()).unwrap_or_default());
-    v.push(tier.min(255) as u8);
+    v.push(recorded_tier(tier) as u8);
     v.extend_from_slice(commitment);
     v
+}
+
+/// A tier's number as its record gives it.
+pub fn recorded_tier(tier: u32) -> u32 {
+    tier.min(255)
 }
 
 /// A tier commitment, as recorded.

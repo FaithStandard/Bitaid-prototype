@@ -9921,8 +9921,8 @@ fn convene_review(
             // the round's panel to work on: a supplementary panel it needs, or its latest panel
             // (its own or a supplementary one still running), or its own panel to seat
             let due_supp = rp.supplement_due(a, &n.rpc).filter(|(sk, _)| arb::review_round(*sk) == st).map(|x| x.0);
-            let last = (0..).take_while(|j| rp.reviews.contains_key(&arb::review_tier(st, *j))).last();
-            let k = due_supp.or(last.map(|j| arb::review_tier(st, j))).unwrap_or(arb::REVIEW_BASE + st);
+            let last = (0..).take_while(|j| rp.reviews.contains_key(&rp.review_tier(st, *j))).last();
+            let k = due_supp.or(last.map(|j| rp.review_tier(st, j))).unwrap_or(rp.review_tier(st, 0));
             // a panel this relayer is already moving: one more step, never a wait
             if relays.contains_key(&(c.clone(), k)) {
                 first_seen.insert(format!("conv:{c}:{k}"), Instant::now());
@@ -10070,22 +10070,27 @@ fn convene_review(
             false
         }
         arb::ReviewState::Cleared(st) => {
-            n.check(
-                &format!(
-                    "case {}: {}",
-                    crate::pre(&c, 8),
-                    // the recorded reason, from replay: a unanimous preliminary clearance, or a stage
-                    // that did not pass its gate
-                    match rp.review_outcome.as_ref() {
-                        Some(o) if o.prelim_clear => "the 3-seat preliminary review cleared the verdict unanimously".to_string(),
-                        _ => format!("the staged review cleared the verdict at stage {st}"),
-                    }
-                ),
-                true,
-                "",
-            );
-            // a flagged review's budget pays its reviewers now; looked at again until that is on chain
-            rp.budget.is_none() || settle_deposits(n, view, a, r, first_seen)
+            let early = rp.review_outcome.as_ref().is_some_and(|o| o.prelim_clear);
+            if first_seen.insert(format!("cleared:{c}:{}", rp.past.len()), Instant::now()).is_none() {
+                n.check(
+                    &format!(
+                        "case {}: {}",
+                        crate::pre(&c, 8),
+                        // the recorded reason, from replay: a unanimous preliminary clearance, or a stage
+                        // that did not pass its gate
+                        if early {
+                            "the 3-seat preliminary review cleared the verdict unanimously".to_string()
+                        } else {
+                            format!("the staged review cleared the verdict at stage {st}")
+                        }
+                    ),
+                    true,
+                    "",
+                );
+            }
+            // a flagged review's budget pays its reviewers now; looked at again until that is on chain, and
+            // after a unanimous preliminary clearance for good, since another flag can open a new review
+            rp.budget.is_none() || settle_deposits(n, view, a, r, first_seen) && !early
         }
         arb::ReviewState::Confirmed(v) => {
             if first_seen.insert(format!("overturned:{c}"), Instant::now()).is_none() {
@@ -10115,9 +10120,13 @@ fn review_stage_label(tier: u32) -> String {
         0 => "preliminary panel".to_string(),
         r => format!("round {r}"),
     };
-    match arb::review_supplement(tier) {
+    let base = match arb::review_supplement(tier) {
         0 => base,
         j => format!("{base}, supplementary panel {j}"),
+    };
+    match arb::review_attempt(tier) {
+        0 => base,
+        n => format!("{base} of review {}", n + 1),
     }
 }
 
@@ -10190,19 +10199,18 @@ fn fund_flag(n: &mut Node, a: &Alerted, r: &Rostered) -> Result<Option<(String, 
     if rp.review_draw(a, &n.rpc).is_none() {
         return Ok(None);
     }
-    let tag = format!("bitaid-flag:{c}");
     // one already on its way keeps its own size and block: only a payment the chain can no longer
     // take is quoted again
-    let known = payments_book("review_budgets", &me).contains_key(&tag);
-    let (sats, quoted) = match rp.quote_flag(a, r, &n.history, &n.rpc, &me) {
+    let tag = |nth: usize| if nth == 0 { format!("bitaid-flag:{c}") } else { format!("bitaid-flag:{c}:{nth}") };
+    let (sats, quoted, nth) = match rp.quote_flag(a, &n.history, &n.rpc, &me) {
         Ok(q) => q,
-        Err(e) if known => return Err(format!("{e}; the budget already sent comes back whole if it was not first")),
+        Err(e) if payments_book("review_budgets", &me).contains_key(&tag(rp.past.len())) => return Err(format!("{e}; the budget already sent comes back whole if it was not first")),
         Err(e) => return Err(e),
     };
     let spk = rp.seizure_spk().ok_or("no seizure script")?;
     let case: [u8; 32] = wire::h32(&c).ok_or("malformed case")?;
     let record = crate::ledger::flag_record(&case, &n.keys.x_only_public_key().0, quoted);
-    match pay_once(n, "review_budgets", &tag, serde_json::json!(c), &[(spk, sats)], Some(&record)) {
+    match pay_once(n, "review_budgets", &tag(nth), serde_json::json!(c), &[(spk, sats)], Some(&record)) {
         Ok((txid, _)) => {
             n.rpc.mine(1).ok();
             Ok(Some((txid, sats, (sats / (arb::FLAGGED_SEAT_FEES * rp.base_fee.max(1))) as usize)))

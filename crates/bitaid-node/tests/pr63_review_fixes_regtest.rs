@@ -1207,6 +1207,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         entry_gone: BTreeMap::new(),
         review_pool: 20,
         review_sched: None,
+        past: vec![],
         review_resume_h: None,
         review_short: false,
         case_parties: Default::default(),

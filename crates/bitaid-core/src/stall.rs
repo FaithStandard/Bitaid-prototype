@@ -872,8 +872,16 @@ impl TerminalLog {
     }
     /// Record `t` for this funding version, or confirm it was already recorded.
     pub fn authorize(&self, funding_a: &OutPoint, version: u32, t: Terminal) -> Result<(), String> {
+        self.authorize_unless(funding_a, version, t, version, |_| None)
+    }
+    /// The same, unless what is recorded under `other` rules it out (`conflict` says why). Both are read and
+    /// written under one lock: two processes of one node can never each miss what the other just recorded.
+    pub fn authorize_unless(&self, funding_a: &OutPoint, version: u32, t: Terminal, other: u32, conflict: impl Fn(&Terminal) -> Option<&'static str>) -> Result<(), String> {
         let _guard = self.lock()?;
         let mut map = self.read()?;
+        if let Some(why) = map.get(&Self::key(funding_a, other)).and_then(conflict) {
+            return Err(why.into());
+        }
         let k = Self::key(funding_a, version);
         match map.get(&k) {
             Some(prev) if *prev == t => return Ok(()),

@@ -208,13 +208,15 @@ impl Book {
         let paid_in: Vec<crate::ledger::BillRec> = rpc.ledger(|l| l.bills.iter()
             .filter(|b| b.case == rp.case && Some(&b.spk) == spk.as_ref()).cloned().collect());
         let (mut bills, mut deposits) = (vec![], vec![]);
-        for r in 0..4 {
+        let all = rp.past.iter().map(|p| &p.reviews).chain(std::iter::once(&rp.reviews));
+        for ((nth, reviews), r) in all.enumerate().flat_map(|x| (0..4).map(move |r| (x, r))) {
+            let running = nth == rp.past.len();
             // A replacement that also misses keeps its predecessors in the same lane.
             let mut pending: Vec<Vec<usize>> = vec![];
             let mut confirmed = 0;
             for j in 0.. {
-                let k = review_tier(r, j);
-                let Some(t) = rp.reviews.get(&k) else { break };
+                let k = review_tier(r, j) + nth as u32 * REVIEW_ATTEMPT;
+                let Some(t) = reviews.get(&k) else { break };
                 let close = t.commit_txid.as_ref().and_then(|id| rpc.tx_height(id))
                     .map(|h| h.saturating_add(a.template.dispute_blocks))
                     .filter(|h| *h <= tip);
@@ -236,7 +238,7 @@ impl Book {
                             let s = &mut self.slots[i];
                             let mut bill = NoShowBill { debtor: s.who.clone(), payee: w.clone(),
                                 tier: k, amount, due: confirmed.saturating_add(NO_SHOW_DUE_BLOCKS), paid: false };
-                            let back = rp.reviews.values().find_map(|t| t.offers.get(&bill.debtor)).map(|b| b.payout.clone());
+                            let back = reviews.values().find_map(|t| t.offers.get(&bill.debtor)).map(|b| b.payout.clone());
                             let record = bill.record(&rp.case);
                             for d in paid_in.iter().filter(|d| Some(&d.record) == record.as_ref()) {
                                 let Some(back) = back.clone() else { continue };
@@ -258,7 +260,7 @@ impl Book {
                     }
                 }
                 if close.is_none() { break; }
-                if needed != Some(r) && !rp.reviews.contains_key(&review_tier(r, j+1)) {
+                if !(running && needed == Some(r)) && !reviews.contains_key(&(k + 10)) {
                     for i in pending.drain(..).flatten() { self.slots[i].release = Some(confirmed); }
                 }
             }

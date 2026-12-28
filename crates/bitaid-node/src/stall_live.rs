@@ -280,27 +280,47 @@ pub type Slot = Option<(ScriptBuf, u64)>;
 /// Where an unsigned case's deposit goes (§3.6): first the panel fees of the seats whose claim was upheld,
 /// in order and as far as it reaches, then one equal budget for each slot, spare sats to the lowest. A
 /// slot pays its own node and no other: what an empty one, or a node's cap, leaves over goes back to the
-/// wallet. If a budget would be too small to relay, only the lowest slots are funded. Returns how many
-/// slots are paid.
-fn deposit_outs(deposit: u64, fees: &[(u64, ScriptBuf)], slots: &[Slot], wallet: &ScriptBuf) -> (usize, Vec<(u64, ScriptBuf)>) {
+/// wallet. If a budget would be too small to relay, only the lowest slots are funded. Returns what the
+/// parties get, and what each paid node gets.
+#[allow(clippy::type_complexity)]
+fn deposit_outs(deposit: u64, fees: &[(u64, ScriptBuf)], slots: &[Slot], wallet: &ScriptBuf) -> (Vec<(u64, ScriptBuf)>, Vec<(u64, ScriptBuf)>) {
     let mut left = deposit;
-    let mut outs = vec![];
+    let (mut outs, mut nodes) = (vec![], vec![]);
     for (fee, to) in fees {
         let x = left.min(*fee);
         left -= x;
         outs.push((x, to.clone()));
     }
     let caps: Vec<u64> = slots.iter().map(|s| s.as_ref().map_or(0, |x| x.1)).collect();
-    let (mut paid, mut back) = (0, left);
+    let mut back = left;
     for (x, slot) in slot_budgets(left, &caps).into_iter().zip(slots) {
         if let Some((to, _)) = slot.as_ref().filter(|_| x > 0) {
             back -= x;
-            paid += 1;
-            outs.push((x, to.clone()));
+            nodes.push((x, to.clone()));
         }
     }
     outs.push((back, wallet.clone()));
-    (paid, outs)
+    (outs, nodes)
+}
+
+/// The outputs of one payout: the parties' and the storage nodes'. A part too small to relay joins the
+/// largest of the parties', never a node's, whose bond is the most it may be paid. If all the parties get
+/// together is too small, the last node paid makes up the difference, or gives its part up if what it keeps
+/// would not relay either. Returns how many nodes are paid.
+fn join_outs(parties: Vec<(u64, ScriptBuf)>, mut nodes: Vec<(u64, ScriptBuf)>) -> (usize, Vec<(u64, ScriptBuf)>) {
+    let mut outs = payouts::merge_outputs(parties);
+    if let ([small], Some(last)) = (&mut outs[..], nodes.last_mut()) {
+        let need = payouts::DUST.saturating_sub(small.0);
+        let give = if last.0 >= payouts::DUST + need { need } else { last.0 };
+        if need > 0 {
+            small.0 += give;
+            last.0 -= give;
+        }
+    }
+    nodes.retain(|x| x.0 > 0);
+    let n = nodes.len();
+    outs.extend(nodes);
+    (n, outs)
 }
 
 /// What the deposit pays each slot, given the bond behind it (0 for an empty one).
@@ -373,8 +393,8 @@ pub fn panel_outs(
         protected: ScriptBuf::new(),
     };
     let x = crate::settle::exact_panel_outputs(seats.len(), [0, reward, bounty], template, &parties, verdict).ok_or("the ruling gives no payout")?;
-    let (n, d) = deposit_outs(deposit, fees, slots, wallet);
-    let outs = payouts::merge_outputs(x.reward.into_iter().chain(x.bounty).chain(d).collect());
+    let (d, nodes) = deposit_outs(deposit, fees, slots, wallet);
+    let (n, outs) = join_outs(x.reward.into_iter().chain(x.bounty).chain(d).collect(), nodes);
     let sum: u64 = outs.iter().map(|o| o.0).sum();
     (sum == pots.iter().sum::<u64>()).then_some((n, outs)).ok_or_else(|| "the payout does not add up to the escrow".into())
 }
@@ -871,9 +891,10 @@ impl CaseRecord {
                 ruling = Some((tier, hex::encode(sha256(&crate::arb::verdict_key(&v)))));
                 Row::Panel
             } else {
-                let (n, d) = deposit_outs(deposit, &[], &slots, &wallet);
+                let (d, nodes) = deposit_outs(deposit, &[], &slots, &wallet);
+                let (n, o) = join_outs(d.into_iter().chain([(reward + bounty, wallet)]).collect(), nodes);
                 hosts.truncate(n);
-                outs = payouts::merge_outputs(d.into_iter().chain([(reward + bounty, wallet)]).collect());
+                outs = o;
                 Row::NoClaim
             }
         };
@@ -1126,10 +1147,12 @@ pub fn terminal_of(r: &Ruling) -> Terminal {
 /// Records, before any signature leaves, the one transaction this node will ever sign for A. Another
 /// one, of either kind, is refused, after a restart too.
 pub fn authorize(log: &TerminalLog, a: &Alerted, t: Terminal) -> Result<(), String> {
-    if matches!(t, Terminal::Incident { .. }) && log.get(&a.funding, FOUND_UNSIGNED)?.is_some() {
-        return Err("this node has certified that the case ended unsigned".into());
-    }
-    log.authorize(&a.funding, 0, t)
+    authorize_for(log, &a.funding, t)
+}
+
+fn authorize_for(log: &TerminalLog, escrow: &OutPoint, t: Terminal) -> Result<(), String> {
+    let incident = matches!(t, Terminal::Incident { .. });
+    log.authorize_unless(escrow, 0, t, FOUND_UNSIGNED, |_| incident.then_some("this node has certified that the case ended unsigned"))
 }
 
 /// Where the terminal log keeps, apart from any transaction, that this node found a case unsigned.
@@ -1139,11 +1162,8 @@ const FOUND_UNSIGNED: u32 = u32::MAX;
 /// anything else of this escrow, nor after it signed an incident for it, nor signs one afterwards.
 pub fn certify(log: &TerminalLog, c: &UnsignedClaim) -> Result<[u8; 32], String> {
     let d = c.digest().ok_or("the finding does not fit a certificate")?;
-    if matches!(log.get(&c.funding, 0)?, Some(Terminal::Incident { .. })) {
-        return Err("this node has signed the incident of this escrow".into());
-    }
     let t = Terminal::Stall { plan: hex::encode(d), unsigned_txid: String::new(), insurer_children: Default::default() };
-    log.authorize(&c.funding, FOUND_UNSIGNED, t)?;
+    log.authorize_unless(&c.funding, FOUND_UNSIGNED, t, 0, |t| matches!(t, Terminal::Incident { .. }).then_some("this node has signed the incident of this escrow"))?;
     Ok(d)
 }
 
@@ -1299,7 +1319,9 @@ mod tests {
     #[test]
     fn an_empty_slot_never_enlarges_another() {
         let pay = |deposit: u64, slots: &[Slot]| {
-            let (n, o) = deposit_outs(deposit, &[], slots, &spk(9));
+            let (mut o, nodes) = deposit_outs(deposit, &[], slots, &spk(9));
+            let n = nodes.len();
+            o.extend(nodes);
             assert_eq!(o.iter().map(|x| x.0).sum::<u64>(), deposit);
             let to = |b: u8| o.iter().filter(|x| x.1 == spk(b)).map(|x| x.0).sum::<u64>();
             (n, to(9), to(31), to(50))
@@ -1318,6 +1340,45 @@ mod tests {
         assert_eq!(pay(payouts::DUST - 1, &filled(20)), (0, payouts::DUST - 1, 0, 0));
         // no node is paid more than the bond that backs its slot
         assert_eq!(pay(80_000, &[Some((spk(31), 1_000))]), (1, 79_000, 1_000, 0));
+    }
+
+    /// Neon's note, from Astra's proofs: a refund too small to relay joined the largest output, which could be a
+    /// storage node's and lift it above its bond.
+    #[test]
+    fn a_part_too_small_to_relay_never_lifts_a_node_above_its_bond() {
+        const D: u64 = payouts::DUST;
+        let nodes = |bonds: &[u64]| bonds.iter().enumerate().map(|(i, b)| Some((spk(31 + i as u8), *b))).collect::<Vec<Slot>>();
+        let pay = |deposit: u64, rest: &[(u64, u8)], bonds: &[u64]| {
+            let slots = nodes(bonds);
+            let (d, paid) = deposit_outs(deposit, &[], &slots, &spk(9));
+            let (n, outs) = join_outs(rest.iter().map(|(x, to)| (*x, spk(*to))).chain(d).collect(), paid);
+            assert_eq!(outs.iter().map(|x| x.0).sum::<u64>(), deposit + rest.iter().map(|x| x.0).sum::<u64>());
+            assert!(outs.iter().all(|x| x.0 >= D), "every output relays: {outs:?}");
+            for (to, bond) in slots.iter().flatten() {
+                assert!(outs.iter().filter(|x| x.1 == *to).map(|x| x.0).sum::<u64>() <= *bond);
+            }
+            (n, outs.iter().map(|x| x.0).collect::<Vec<_>>())
+        };
+        // twenty budgets of 5,000, one capped 100 short: the caller's 100 is made up to what relays
+        let mut bonds = [5_000; SLOTS];
+        bonds[0] = 4_900;
+        let (n, outs) = pay(100_000, &[], &bonds);
+        assert_eq!((n, outs[0], outs[1], outs[20]), (20, D, 4_900, 5_000 - (D - 100)));
+        // with a responder to pay, it joins that output however small, and no node's changes
+        let (n, outs) = pay(100_000, &[(2_000, 1)], &bonds);
+        assert_eq!((n, outs[0], outs[1], outs[20]), (20, 2_100, 4_900, 5_000));
+        // a last node left with too little to relay gives up its part
+        let mut bonds = [600; SLOTS];
+        bonds[0] = 590;
+        let (n, outs) = pay(600 * 20, &[], &bonds);
+        assert_eq!((n, outs[0], outs.len()), (19, 610, 20));
+        // whatever the amounts are
+        for deposit in (0..60_000).step_by(37).filter(|d| *d >= D) {
+            for cap in [D, 600, 1_091, 1_500, 2_999] {
+                pay(deposit, &[], &[cap; SLOTS]);
+                pay(deposit, &[(D, 1), (3, 2)], &[cap; SLOTS]);
+            }
+        }
     }
 
     #[test]
@@ -1425,6 +1486,18 @@ mod tests {
         assert!(certify(&l, &c(1, 2)).is_err(), "another finding on the same escrow");
         l.authorize(&c(2, 1).funding, 0, Terminal::Incident { txid: "i".into() }).unwrap();
         assert!(certify(&TerminalLog::open(&path).unwrap(), &c(2, 1)).is_err(), "it signed the incident before");
+        // two processes of one node, one asked for the incident and one for the certificate at the same moment:
+        // exactly one of them signs
+        for n in 10..60 {
+            let (found, gate) = (c(n, 1), std::sync::Barrier::new(2));
+            let open = || TerminalLog::open(&path).unwrap();
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| { let l = open(); gate.wait(); authorize_for(&l, &found.funding, Terminal::Incident { txid: "i".into() }).is_ok() });
+                let b = s.spawn(|| { let l = open(); gate.wait(); certify(&l, &found).is_ok() });
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert!(a != b, "escrow {n}: incident {a}, certificate {b}");
+        }
     }
 
     fn kp(n: u8) -> (musig2::secp::Scalar, XOnlyPublicKey) {
