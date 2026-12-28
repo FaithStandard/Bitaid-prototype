@@ -423,6 +423,7 @@ fn m3_two_package_medical_and_transport_single_source() {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
         let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -1158,6 +1159,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
                 offered_packages: vec![PackageCode::FireAndHazards],
                 claimed_eta_secs: 100,
                 accept_hash: "h0".into(),
+                forfeits: vec![],
                 twofa_sig: None,
                 twofa_digest: None,
             },
@@ -1176,6 +1178,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
                 offered_packages: vec![PackageCode::AnimalRescue],
                 claimed_eta_secs: 100,
                 accept_hash: "h1".into(),
+                forfeits: vec![],
                 twofa_sig: None,
                 twofa_digest: None,
             },
@@ -1194,6 +1197,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
                 offered_packages: vec![PackageCode::FireAndHazards],
                 claimed_eta_secs: 100,
                 accept_hash: "h2".into(),
+                forfeits: vec![],
                 twofa_sig: None,
                 twofa_digest: None,
             },
@@ -1228,6 +1232,7 @@ fn m3_sp1_multi_source_and_enforced_ranking() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);

@@ -7,8 +7,8 @@
 //! encrypted before upload, so the archivist holds ciphertext it cannot read.
 use crate::nostr::{kind, now, Event};
 use crate::wire::{b64, unb64};
-use bitaid_core::hashes::sha256;
-use bitcoin::secp256k1::Keypair;
+use bitaid_core::hashes::{sha256, tagged};
+use bitcoin::secp256k1::{schnorr, Keypair, Message, Secp256k1};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -49,9 +49,13 @@ pub fn slice_root(blob: &[u8]) -> [u8; 32] {
 /// Which uploaders may store evidence for which case. The archivist fills it from the alerts and
 /// rosters it sees on the relays.
 #[derive(Clone, Default)]
-pub struct Policy(Arc<Mutex<HashMap<String, HashSet<String>>>>);
+pub struct Policy(Arc<Mutex<HashMap<String, HashSet<String>>>>, Arc<Mutex<Option<Keypair>>>);
 
 impl Policy {
+    /// The archive answers a party that asks with a receipt under this key.
+    pub fn sign_with(&self, keys: Keypair) {
+        *self.1.lock().unwrap() = Some(keys);
+    }
     pub fn allow(&self, case_id: &str, uploader: &str) {
         self.0
             .lock()
@@ -84,7 +88,53 @@ fn header(req: &tiny_http::Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-fn check_auth(auth: Option<String>, hash: &str, policy: &Policy) -> Result<String, String> {
+/// What an archive signs in a receipt: it holds these blobs, uploaded by `uploader` for the case. Footage
+/// that nobody can fetch any more excuses its uploader only with receipts of a majority of the committee,
+/// so naming blobs that were never uploaded is worth nothing (§3.6).
+pub fn receipt_digest(case: &str, uploader: &str, hashes: &[String]) -> [u8; 32] {
+    tagged("Bitaid/archive-receipt/v1", format!("{case}/{uploader}/{}", hashes.join("/")).as_bytes())
+}
+
+/// The largest blob a receipt covers: a sealed chunk. What takes for ever to fetch must not pass for lost.
+pub const RECEIPT_BLOB: u64 = EVIDENCE_CHUNK as u64 + 1024;
+
+/// The file that says that this archive took a blob from this uploader for this case. Its name is no blob's.
+fn taken(case: &str, uploader: &str, hash: &str) -> String {
+    format!("from-{}", hex::encode(sha256(format!("{case}/{uploader}/{hash}").as_bytes())))
+}
+
+/// How many different archives of `from` signed a valid receipt.
+pub fn receipts(case: &str, uploader: &str, hashes: &[String], given: &[(String, String)], from: &[String]) -> usize {
+    let d = Message::from_digest(receipt_digest(case, uploader, hashes));
+    let good = |k: &str, g: &str| {
+        let (k, g) = (crate::wire::xonly(k)?, schnorr::Signature::from_slice(&hex::decode(g).ok()?).ok()?);
+        Secp256k1::verification_only().verify_schnorr(&g, &d, &k).ok()
+    };
+    let who: HashSet<&String> = given.iter().filter(|(k, g)| from.contains(k) && good(k, g).is_some()).map(|x| &x.0).collect();
+    who.len()
+}
+
+/// A receipt for the blobs named in `body`, one hash a line, if every one of them is here and came from the
+/// party that asks: another party's upload is no footage of its own.
+fn receipt(dir: &std::path::Path, policy: &Policy, auth: Option<String>, body: &[u8]) -> Result<String, String> {
+    let (case, who) = check_auth(auth, &hex::encode(sha256(body)), policy)?;
+    let keys = policy.1.lock().unwrap().ok_or("this archive gives no receipts")?;
+    let hashes: Vec<String> = std::str::from_utf8(body).map_err(|_| "not a list")?.lines().map(String::from).collect();
+    let hex64 = |h: &String| h.len() == 64 && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    let held = |h: &String| hex64(h) && dir.join(taken(&case, &who, h)).is_file() && dir.join(h).metadata().is_ok_and(|m| m.len() <= RECEIPT_BLOB);
+    if hashes.is_empty() || !hashes.iter().all(held) {
+        return Err("not all of it is here, from you and in chunks".into());
+    }
+    let g = Secp256k1::new().sign_schnorr(&Message::from_digest(receipt_digest(&case, &who, &hashes)), &keys);
+    // (tests) BITAID_TEST_LOSE_FOOTAGE: the archive signs for it and then loses it
+    if crate::config::var("BITAID_TEST_LOSE_FOOTAGE").is_ok() {
+        hashes.iter().for_each(|h| std::fs::remove_file(dir.join(h)).unwrap_or(()));
+    }
+    Ok(hex::encode(g.serialize()))
+}
+
+/// The case and the uploader of a valid authorization for `hash`.
+fn check_auth(auth: Option<String>, hash: &str, policy: &Policy) -> Result<(String, String), String> {
     let a = auth.ok_or("missing authorization")?;
     let ev = a
         .strip_prefix("Nostr ")
@@ -111,7 +161,7 @@ fn check_auth(auth: Option<String>, hash: &str, policy: &Policy) -> Result<Strin
     if !policy.permits(case, &ev.pubkey) {
         return Err("uploader is not a party to a live case".into());
     }
-    Ok(ev.pubkey)
+    Ok((case.to_string(), ev.pubkey.clone()))
 }
 
 /// Serves blobs from `dir` on `addr` in a background thread.
@@ -152,8 +202,9 @@ fn serve(
                     let _ = req.as_reader().read_to_end(&mut body);
                     let hash = hex::encode(sha256(&body));
                     match check_auth(header(&req, "authorization"), &hash, p2) {
-                        Ok(_) => {
+                        Ok((case, who)) => {
                             let _ = std::fs::write(dir.join(&hash), &body);
+                            let _ = std::fs::write(dir.join(taken(&case, &who, &hash)), b"");
                             *s2.lock().unwrap() += 1;
                             let d = json!({"sha256": hash, "size": body.len(), "type": "application/octet-stream", "uploaded": now()});
                             tiny_http::Response::from_string(d.to_string()).with_status_code(200)
@@ -162,6 +213,14 @@ fn serve(
                             *r2.lock().unwrap() += 1;
                             tiny_http::Response::from_string(e).with_status_code(401)
                         }
+                    }
+                }
+                tiny_http::Method::Put if path == "receipt" => {
+                    let mut body = Vec::new();
+                    let _ = req.as_reader().take(1 << 20).read_to_end(&mut body);
+                    match receipt(dir, p2, header(&req, "authorization"), &body) {
+                        Ok(g) => tiny_http::Response::from_string(json!({ "receipt": g }).to_string()).with_status_code(200),
+                        Err(e) => tiny_http::Response::from_string(e).with_status_code(401),
                     }
                 }
                 // a case's log (§8): the signed messages of the case, as this archivist read them
@@ -266,6 +325,19 @@ pub fn upload(server: &str, keys: &Keypair, case_id: &str, blob: &[u8]) -> Resul
         )),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Asks an archive for its receipt for blobs uploaded there.
+pub fn ask_receipt(server: &str, keys: &Keypair, case_id: &str, hashes: &[String]) -> Result<String, String> {
+    let server = &crate::local_url(server);
+    let body = hashes.join("\n");
+    let r = crate::http_for(server)
+        .put(&format!("{server}/receipt"))
+        .set("Authorization", &auth_header(keys, case_id, &hex::encode(sha256(body.as_bytes()))))
+        .send_bytes(body.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&r.into_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    v["receipt"].as_str().map(String::from).ok_or_else(|| "no receipt".into())
 }
 
 /// Fetches a blob and checks it against its hash.

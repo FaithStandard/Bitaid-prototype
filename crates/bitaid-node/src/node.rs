@@ -63,6 +63,7 @@ impl Net {
 /// Everything else shares the remaining room, oldest out first.
 pub const MAX_BACKLOG: usize = 20_000;
 pub const MAX_LOCKED: usize = 5_000;
+pub const MAX_ADDRESSES: usize = 20_000;
 pub const MAX_HISTORY: usize = 100_000;
 pub const PER_SENDER_SEALED: usize = 256;
 pub const PER_SENDER_OPEN: usize = 64;
@@ -131,6 +132,12 @@ fn open_bound(office: bool, since: u32, now: u32) -> usize {
 
 /// Drops, in one pass, the oldest tenth of the entries `keep` does not protect (amortised: a flood
 /// past the bound costs one sweep per tenth of it, not a shift per message).
+/// Opens a case's message with whichever key does: this node's own first, then each one a party offered.
+fn open_with(own: Option<[u8; 32]>, offered: Option<&HashMap<String, [u8; 32]>>, case: &str, raw: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
+    let keys = own.into_iter().chain(offered.into_iter().flat_map(|m| m.values().copied()));
+    keys.into_iter().find_map(|k| Some((k, wire::decrypt(&k, case.as_bytes(), raw)?)))
+}
+
 fn trim<T>(v: &mut VecDeque<T>, cap: usize, kept: impl Fn(&T) -> bool) {
     if v.len() <= cap {
         return;
@@ -223,6 +230,16 @@ pub struct Node {
     /// Phone-side light client when `BITAID_CHAIN=core` (replaces background RPC reads).
     pub light: Option<std::sync::Arc<crate::light_client::CoreLight>>,
     pub case_keys: HashMap<String, [u8; 32]>,
+    /// the key each party of a case says is the case's, for a node that no party answers for: all are
+    /// tried, so a wrong one opens nothing and displaces nothing
+    offered_keys: HashMap<String, HashMap<String, [u8; 32]>>,
+    /// a responder whose footage is not saved yet, in a case that may end unsigned (§3.6): the pool's
+    /// members, whose lists say who is seated
+    pub footage_due: Option<Vec<String>>,
+    /// where each service that announced itself says it is found: identity → (key, address), its latest word
+    pub addresses: HashMap<String, (String, String)>,
+    /// and when it may try again, after a try that did not save it
+    pub footage_retry: Option<Instant>,
     /// verified messages not yet asked for
     backlog: VecDeque<(Envelope, Event)>,
     /// The exact location of each case, sealed to this node, as it arrived: noted the moment it is
@@ -670,6 +687,10 @@ impl Node {
             rpc: std::sync::Arc::new(rpc),
             light: None,
             case_keys: HashMap::new(),
+            offered_keys: HashMap::new(),
+            footage_due: None,
+            addresses: HashMap::new(),
+            footage_retry: None,
             backlog: VecDeque::new(),
             places: HashMap::new(),
             place_expect: HashMap::new(),
@@ -1056,10 +1077,16 @@ impl Node {
         let raw = unb64(&e.content)?;
         let bytes = if e.tag("enc") == Some("1") {
             let case = e.tag("c")?.to_string();
-            match self.case_keys.get(&case) {
-                Some(k) => wire::decrypt(k, case.as_bytes(), &raw)?,
+            let (own, offered) = (self.case_keys.get(&case).copied(), self.offered_keys.get(&case));
+            match open_with(own, offered, &case, &raw) {
+                Some((k, b)) => {
+                    // (a key someone offered serves as the case's once it opens a message of it)
+                    self.case_keys.entry(case).or_insert(k);
+                    b
+                }
+                None if own.is_some() && offered.is_none() => return None,
                 None => {
-                    // a case this node holds no key for (yet): kept, within a bound, in case the key arrives
+                    // no key here opens it (yet): kept, within a bound, in case the right one arrives
                     if !self.locked.iter().any(|x| x.id == e.id) {
                         self.locked.push_back(e.clone());
                     }
@@ -1111,6 +1138,12 @@ impl Node {
                 }
             }
             return None;
+        }
+        if let Msg::Announce { key, url, .. } = &env.msg {
+            // (no case's message, so the history does not keep it)
+            if url.starts_with("http") && url.len() <= 256 && key.len() <= 128 && (self.addresses.len() < MAX_ADDRESSES || self.addresses.contains_key(&env.sender)) {
+                self.addresses.insert(env.sender.clone(), (key.clone(), url.clone()));
+            }
         }
         match &env.msg {
             Msg::Announce { role, url, .. } if role == "archivist" && url.starts_with("http") => {
@@ -1552,12 +1585,27 @@ impl Node {
         }
     }
 
+    /// The key that `party` says is the case's. One from each party, and every one is tried on every
+    /// message: whoever gives a wrong key, the caller included, keeps nothing from this node as long as
+    /// one party gives the right one.
+    pub fn offer_case_key(&mut self, case: &str, party: &str, key: [u8; 32]) {
+        let l = self.offered_keys.entry(case.into()).or_default();
+        if l.len() >= 16 && !l.contains_key(party) || l.insert(party.into(), key) == Some(key) {
+            return;
+        }
+        self.read_locked();
+    }
+
     pub fn add_case_key(&mut self, case: &str, key: impl AsRef<[u8]>) {
         let Ok(key) = <[u8; 32]>::try_from(key.as_ref()) else {
             self.log(&format!("case {}: unsealed key has the wrong length; ignored", crate::pre(case, 8)));
             return;
         };
         self.case_keys.insert(case.into(), key);
+        self.read_locked();
+    }
+
+    fn read_locked(&mut self) {
         let locked = std::mem::take(&mut self.locked);
         for e in locked {
             if let Some(env) = self.decode(&e) {
@@ -2926,6 +2974,21 @@ mod tests {
         assert_eq!((weight(500), weight(100_000)), (1, 13), "a long message counts for several");
         assert!(office_msg(&Msg::ReviewSeats { case_id: "c".into(), tier: 100, seats: vec![] }));
         assert!(open_bound(true, 100, 1_000) > open_bound(true, 100, 999), "an outage never uses it up");
+    }
+
+    #[test]
+    fn a_wrong_key_displaces_no_right_one() {
+        let (bad, good) = ([1u8; 32], [2u8; 32]);
+        let msg = |k: &[u8; 32], m: &[u8]| wire::encrypt(k, b"case", m);
+        // the caller and one seat give a wrong key, and plant a message that it opens; another seat gives the
+        // right one, before or after
+        let offered: HashMap<String, [u8; 32]> = [("caller", bad), ("s1", bad), ("s2", good)].map(|(w, k)| (w.into(), k)).into();
+        for own in [None, Some(bad), Some(good)] {
+            assert_eq!(open_with(own, Some(&offered), "case", &msg(&good, b"ballot")).unwrap(), (good, b"ballot".to_vec()));
+            assert_eq!(open_with(own, Some(&offered), "case", &msg(&bad, b"planted")).unwrap().0, bad);
+        }
+        assert!(open_with(Some(bad), None, "case", &msg(&good, b"ballot")).is_none());
+        assert!(open_with(None, Some(&offered), "other", &msg(&good, b"ballot")).is_none());
     }
 
     #[test]

@@ -29,6 +29,10 @@ pub struct Rpc {
     /// transactions of the blocks since the run began, for a node without a transaction index (a
     /// pruned node cannot keep one): next height to read, and txid → (outputs, height, block hash)
     index: Mutex<(u32, std::collections::HashMap<String, (Value, u32, String)>)>,
+    /// what those blocks spent, each output with the transaction that did. Locked only under `index`
+    spent: Mutex<std::collections::HashMap<OutPoint, Txid>>,
+    /// the first block this node reads itself
+    start: std::sync::atomic::AtomicU32,
     tip: Mutex<(u32, Option<std::time::Instant>)>,
     /// Bitaid's records as the blocks read so far give them (see `ledger`)
     ledger: Mutex<crate::ledger::Ledger>,
@@ -39,6 +43,12 @@ pub struct Rpc {
     sent: Mutex<Vec<Txid>>,
     /// total JSON-RPC calls issued (for light-client measurement in Step 6)
     calls: AtomicU64,
+}
+
+/// Whether the chain node says that a transaction is neither in its mempool nor in any block. One that keeps
+/// no transaction index speaks only of its mempool.
+fn absent(e: &str) -> bool {
+    e.contains("No such mempool or blockchain transaction")
 }
 
 impl Rpc {
@@ -58,6 +68,8 @@ impl Rpc {
             memo: Mutex::new(std::collections::HashMap::new()),
             reservations: Mutex::new(Default::default()),
             index: Mutex::new((0, std::collections::HashMap::new())),
+            spent: Mutex::new(std::collections::HashMap::new()),
+            start: std::sync::atomic::AtomicU32::new(u32::MAX),
             tip: Mutex::new((0, None)),
             ledger: Mutex::new(Default::default()),
             synced: Mutex::new(None),
@@ -175,11 +187,22 @@ impl Rpc {
 
     /// An output as its transaction created it, spent or not (for replaying cases already settled).
     pub fn output(&self, op: &OutPoint) -> Option<(u64, ScriptBuf)> {
-        let v = self.tx_json(&op.txid.to_string())?;
+        let Some(v) = self.tx_json(&op.txid.to_string()) else { return self.old_output(op).map(|x| (x.0, x.1)) };
         let o = v["vout"].as_array()?.get(op.vout as usize)?.clone();
         let value = (o["value"].as_f64()? * 1e8).round() as u64;
         let spk = ScriptBuf::from_hex(o["scriptPubKey"]["hex"].as_str()?).ok()?;
         Some((value, spk))
+    }
+
+    /// The height of the block that created the output at `op`.
+    pub fn output_height(&self, op: &OutPoint) -> Option<u32> {
+        self.tx_height(&op.txid.to_string()).or_else(|| self.old_output(op).map(|x| x.2))
+    }
+
+    /// An output from before the first block this node reads, when its Bitcoin Core keeps no transaction
+    /// index: known as long as it is unspent, or spent in a block that was read here.
+    fn old_output(&self, op: &OutPoint) -> Option<(u64, ScriptBuf, u32)> {
+        self.funded(op, &self.call("gettxout", json!([op.txid.to_string(), op.vout, false])).ok()?)
     }
 
     /// The height of the block that confirmed `txid` (memoised), if confirmed.
@@ -196,10 +219,13 @@ impl Rpc {
     }
 
     pub fn height(&self) -> u32 {
-        self.call("getblockcount", json!([]))
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32
+        self.try_height().unwrap_or(0)
+    }
+
+    /// The chain's height, or None if the backend could not be asked: never read as block 0 by whoever
+    /// draws a conclusion from it.
+    pub fn try_height(&self) -> Option<u32> {
+        self.call("getblockcount", json!([])).ok()?.as_u64().map(|h| h as u32)
     }
 
     /// The active-chain block hash at `height`.
@@ -473,20 +499,62 @@ impl Rpc {
         Some((TxOut { value, script_pubkey: spk }, c))
     }
 
-    /// Whether `txid` is in a block: Err if the backend could not be asked, never read as "no".
+    /// Whether `txid` is in a block: Err if the backend could not be asked or cannot know, never read as
+    /// "no". Only a node that keeps a transaction index can say that a transaction is in no block at all.
     pub fn tx_confirmed(&self, txid: &Txid) -> Result<bool, String> {
-        match self.call("getrawtransaction", json!([txid.to_string(), true])) {
-            Ok(v) => Ok(v["confirmations"].as_u64().unwrap_or(0) > 0),
-            Err(e) if e.contains("No such") => Ok(false),
-            Err(e) => Err(e),
+        self.tx_confirmed_since(txid, None)
+    }
+
+    /// The same for a transaction that cannot be in a block before `since`: then a node that keeps no
+    /// transaction index can say "no" too, if it has read every block from there on.
+    pub fn tx_confirmed_since(&self, txid: &Txid, since: Option<u32>) -> Result<bool, String> {
+        let e = match self.call("getrawtransaction", json!([txid.to_string(), true])) {
+            Ok(v) => return Ok(v["confirmations"].as_u64().unwrap_or(0) > 0),
+            Err(e) => e,
+        };
+        if absent(&e) {
+            return Ok(false);
         }
+        if !e.contains("No such") {
+            return Err(e);
+        }
+        if self.indexed(&txid.to_string()).is_some() {
+            return Ok(true);
+        }
+        let tip = self.try_height().ok_or("the chain cannot be asked")?;
+        let read = since.is_some_and(|s| s >= self.start.load(Ordering::Relaxed)) && self.ledger.lock().unwrap().tip().is_some_and(|t| t >= tip);
+        if read { Ok(false) } else { Err(format!("{txid}: this chain node keeps no transaction index and cannot tell (set txindex=1)")) }
     }
 
     /// Whether a block spent the output at `op`. Err if the backend could not be asked; an output no
     /// block has created is not spent.
     pub fn confirmed_spent(&self, op: &OutPoint) -> Result<bool, String> {
         let v = self.call("gettxout", json!([op.txid.to_string(), op.vout, false]))?;
-        Ok(v.is_null() && self.tx_confirmed(&op.txid)?)
+        if !v.is_null() {
+            return Ok(false);
+        }
+        if self.spender(op).is_some() {
+            return Ok(true);
+        }
+        // (asking for its transaction reads the blocks that came since, and one of them may be the spender's)
+        self.tx_confirmed(&op.txid).or_else(|e| self.spender(op).map(|_| true).ok_or(e))
+    }
+
+    /// The transaction that spent `op`, if a block read here has it.
+    fn spender(&self, op: &OutPoint) -> Option<Txid> {
+        let _ix = self.index.lock().unwrap();
+        self.spent.lock().unwrap().get(op).copied()
+    }
+
+    /// Whether a block spent `op` by another transaction than `tx`, which cannot be in one before `since`.
+    pub fn spent_otherwise(&self, op: &OutPoint, tx: &Txid, since: Option<u32>) -> Result<bool, String> {
+        if !self.confirmed_spent(op)? {
+            return Ok(false);
+        }
+        match self.spender(op) {
+            Some(by) => Ok(by != *tx),
+            None => Ok(!self.tx_confirmed_since(tx, since)?),
+        }
     }
 
     /// Watch-only UTXO scan for an externally funded Taproot bond address (zero wallet keys needed).
@@ -622,7 +690,8 @@ impl Rpc {
             }
             *at = Some(std::time::Instant::now());
         }
-        let tip = self.height();
+        // (a chain that cannot be asked is not a chain without blocks)
+        let Some(tip) = self.try_height() else { return };
         {
             let mut ix = self.index.lock().unwrap();
             if ix.0 == 0 {
@@ -630,6 +699,7 @@ impl Rpc {
                 ix.0 = env("BITAID_INDEX_FROM")
                     .unwrap_or_else(|| tip.saturating_sub(env("BITAID_INDEX_BACK").unwrap_or(36)))
                     .max(1);
+                self.start.store(ix.0, Ordering::Relaxed);
             }
         }
         // the last blocks read, newest first, against the chain as it stands (asked afresh: a hash
@@ -659,6 +729,7 @@ impl Rpc {
             let mut ix = self.index.lock().unwrap();
             self.ledger.lock().unwrap().truncate(h);
             ix.1.retain(|_, v| v.1 < h);
+            self.spent.lock().unwrap().retain(|_, by| ix.1.contains_key(&by.to_string()));
             ix.0 = h;
             self.memo.lock().unwrap().retain(|k, _| !k.starts_with("bh:") && !k.starts_with("tx:"));
         }
@@ -689,6 +760,10 @@ impl Rpc {
             for t in &txs {
                 if let Some(id) = t["txid"].as_str() {
                     ix.1.insert(id.to_string(), (t["vout"].clone(), h, bh.clone()));
+                    let Ok(by) = id.parse::<Txid>() else { continue };
+                    let ins = t["vin"].as_array().into_iter().flatten();
+                    let ops = ins.filter_map(|i| Some(OutPoint::new(i["txid"].as_str()?.parse().ok()?, i["vout"].as_u64()? as u32)));
+                    self.spent.lock().unwrap().extend(ops.map(|op| (op, by)));
                 }
             }
             self.ledger.lock().unwrap().absorb(h, &bh, &txs);
@@ -700,13 +775,48 @@ impl Rpc {
         for u in ask {
             let c = &u.claim;
             let Some(hash) = self.block_hash_at(c.deadline) else { continue };
-            let Some((value, _)) = self.output(&c.funding) else { continue };
-            let Some(at) = self.tx_height(&c.funding.txid.to_string()) else { continue };
-            let real = hash == c.deadline_hash && value > 0 && at <= c.deadline;
+            let Ok(utxo) = self.call("gettxout", json!([c.funding.txid.to_string(), c.funding.vout, false])) else { continue };
+            let Some((value, spk, at)) = self.funded(&c.funding, &utxo) else { continue };
+            let mut real = hash == c.deadline_hash && value > 0 && at <= c.deadline && c.escrow_script() == Some(spk);
+            if real {
+                // spent: after the record, if the blocks read since show it, and otherwise before it. Every
+                // reader answers the same, whenever it reads the chain. (A block not read yet may be the
+                // one that spent it: then it is asked again)
+                if utxo.is_null() && u.settled.is_none() {
+                    let Some(now) = self.try_height() else { continue };
+                    if self.ledger.lock().unwrap().tip().is_none_or(|t| t < now) {
+                        continue;
+                    }
+                    real = false;
+                }
+            }
             if let Some(x) = self.ledger.lock().unwrap().unsigned.iter_mut().find(|x| x.txid == u.txid && x.height == u.height) {
                 x.real = Some(real);
             }
         }
+    }
+
+    /// An output a block created, with the height of that block: from what the node says of it while it is
+    /// unspent, `utxo`, which every node can tell, or from its transaction, or else from the one that spent
+    /// it in a block read here. It never starts another refresh, since a refresh asks it.
+    fn funded(&self, op: &OutPoint, utxo: &Value) -> Option<(u64, ScriptBuf, u32)> {
+        let out = |o: &Value| Some(((o["value"].as_f64()? * 1e8).round() as u64, ScriptBuf::from_hex(o["scriptPubKey"]["hex"].as_str()?).ok()?));
+        let header = |h: &Value| self.call("getblockheader", json!([h.as_str()?])).ok()?["height"].as_u64();
+        if !utxo.is_null() {
+            let (value, spk) = out(utxo)?;
+            return Some((value, spk, (header(&utxo["bestblock"])? + 1).checked_sub(utxo["confirmations"].as_u64()?)? as u32));
+        }
+        let id = op.txid.to_string();
+        if let Some(tx) = self.from_index(&id).or_else(|| self.call("getrawtransaction", json!([id, true])).ok()) {
+            let (value, spk) = out(tx["vout"].get(op.vout as usize)?)?;
+            return Some((value, spk, header(&tx["blockhash"])? as u32));
+        }
+        let by = self.spender(op)?.to_string();
+        let block = self.from_index(&by)?["blockhash"].clone();
+        let tx = self.call("getrawtransaction", json!([by, 2, block])).ok()?;
+        let i = tx["vin"].as_array()?.iter().find(|i| i["txid"] == json!(id) && i["vout"] == json!(op.vout))?;
+        let (value, spk) = out(&i["prevout"])?;
+        Some((value, spk, i["prevout"]["height"].as_u64()? as u32))
     }
 
     /// Reads the ledger as the chain now stands.

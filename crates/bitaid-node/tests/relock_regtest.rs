@@ -350,6 +350,7 @@ fn setup_closed_responder_case(
         lon: None,
         accuracy_m: None,
         offered_packages: vec![],
+        forfeits: vec![],
         twofa_sig: None,
     };
 
@@ -379,6 +380,7 @@ fn setup_closed_responder_case(
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_msg_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -404,6 +406,7 @@ fn setup_closed_responder_case(
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
 
     // Spend funding into incident tx on regtest!
@@ -1033,6 +1036,7 @@ fn t05_responder_relocks_inside_hold_and_gets_seated_again_without_second_bond()
             offered_packages: vec![],
             claimed_eta_secs: 0,
             accept_hash: String::new(),
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
         },
@@ -1095,6 +1099,7 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             lon: None,
             accuracy_m: None,
             offered_packages: vec![],
+            forfeits: vec![],
             twofa_sig: None,
         },
     ));
@@ -1124,6 +1129,7 @@ fn t06_same_block_accept_and_relock_race_and_post_relock_freeze_enforced() {
             offered_packages: vec![],
             claimed_eta_secs: 0,
             accept_hash: String::new(),
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
         },

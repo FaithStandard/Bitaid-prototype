@@ -317,6 +317,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -342,6 +343,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let roster_env = env_at(&caller, h0, roster_msg);
 
@@ -446,6 +448,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
                 lon: None,
                 accuracy_m: None,
                 offered_packages: vec![],
+                forfeits: vec![],
                 twofa_sig: None,
             },
         )
@@ -557,7 +560,12 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
     let dist_txid = rt.rpc.package(&dist_tx).expect("broadcast Q6 retention distribution");
     rt.mine(1);
     assert!(rt.rpc.tx_height(&dist_txid.to_string()).is_some());
-    assert!(rt.rpc.received(&p2tr_spk(&arch)) >= bond_val, "Q6 remainder reaches retention");
+    // §11.3, §12: the panel's fees go back first to whoever paid them and was right, the caller here, and the
+    // rest goes to retention
+    let panel = 3 * tmpl.arb_fee;
+    let paid_to = |s: &ScriptBuf| dist_tx.output.iter().filter(|o| o.script_pubkey == *s).map(|o| o.value.to_sat()).sum::<u64>();
+    assert_eq!(paid_to(&arb::caller_restitution_spk(&alerted).unwrap()), panel, "the caller's panel fee is recovered");
+    assert_eq!(paid_to(&p2tr_spk(&arch)), bond_val - panel, "Q6 remainder reaches retention");
 
     // Labor score reset to 0 after Q6 + NOT excluded (not permanently suspended)
     let labor_map = seat_rank::replay_exact_labor(&history_q6);
@@ -598,6 +606,7 @@ fn p01_pr68_q4_unpaid_to_caller_standing_ladder_and_q6_gross_negligence() {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         }));
         let b_i = Ballot {
             acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],
@@ -704,6 +713,7 @@ fn p02_cooperative_close_pays_exact_shares_all_three_pots_one_tx() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut alert_coop = Alerted {
         case_hex: hex::encode([0x22; 32]),
@@ -891,6 +901,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rs_rostered = Rostered::from_msg(&rs_prelim).expect("Rostered parses per-slice nonces");
     rs_rostered.incident_txid = case::incident_tx(&rs_alerted, &rs_rostered).compute_txid();
@@ -908,6 +919,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
             claimed_eta_secs: 0,
             accept_hash: String::new(),
             twofa_digest: None,
+            forfeits: vec![],
             twofa_sig: None,
         }),
         (h32(&r1), AcceptInfo {
@@ -923,6 +935,7 @@ fn p03_sliced_pots_fanout_and_slice_payouts_confirm_on_regtest() {
             claimed_eta_secs: 0,
             accept_hash: String::new(),
             twofa_digest: None,
+            forfeits: vec![],
             twofa_sig: None,
         }),
     ].into_iter().collect();
@@ -1039,6 +1052,7 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -1158,8 +1172,9 @@ fn p04_two_key_staged_review_fault_vs_pay_overturn_and_no_sampled_premium() {
         archivists: vec![h32(&arch)],
         storage: vec![(h32(&arch), STORAGE)],
         hosts: hosts::Drawn { settled: true, ..Default::default() },
-        parties_key: case::parties_key(&alerted, &rostered),
-        party_keys: case::party_keys(&alerted, &rostered),
+        seizure: arb::case_seizure(&alerted, Some(&rostered)),
+        holders: arb::seizure_holders(&alerted, &rostered),
+        unsigned: false,
         parties: vec![
             (h32(&caller), None),
             (h32(&r0), Some(p2tr_spk(&r0))),

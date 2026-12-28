@@ -147,7 +147,7 @@ pub fn committee_for(
     if index != output_index || key != oracle.to_string() {
         return Err("the first draw request for this coin is another one".into());
     }
-    if rpc.tx_height(&identity.txid.to_string()).is_none_or(|x| x > h) {
+    if rpc.output_height(identity).is_none_or(|x| x > h) {
         return Err("the coin was not confirmed when its draw was requested".into());
     }
     if snapshot_height + crate::draw_depth() > h || snapshot_height + stall::ACTIVITY_WINDOW < h {
@@ -263,9 +263,16 @@ pub struct Seat {
 /// Whether this node can account for everything anchored in blocks `from..=to`.
 pub type Known<'a> = &'a dyn Fn(u32, u32) -> bool;
 
+/// How long a claim of the caller's alone, without a verdict, keeps an unsigned case open after the claim
+/// period, in signing periods: two weeks (§3.6, provisional).
+pub const CALLER_CLAIM_PERIODS: u32 = 2;
+
 /// Storage slots an unsigned case's record is kept in (§3.6): slot i keeps the log and shard i of each
 /// upload, and any ten rebuild it.
 pub const SLOTS: usize = 20;
+
+/// How far down the draw's order a certificate tells which nodes are the pool's own members.
+pub const COVERED: usize = 256;
 
 /// The archival node a slot pays: where, and at most how much, which is the bond behind the slot.
 pub type Slot = Option<(ScriptBuf, u64)>;
@@ -283,21 +290,57 @@ fn deposit_outs(deposit: u64, fees: &[(u64, ScriptBuf)], slots: &[Slot], wallet:
         left -= x;
         outs.push((x, to.clone()));
     }
-    let n = (SLOTS as u64).min(left / payouts::DUST);
+    let caps: Vec<u64> = slots.iter().map(|s| s.as_ref().map_or(0, |x| x.1)).collect();
     let (mut paid, mut back) = (0, left);
-    for i in 0..n {
-        let budget = left / n + u64::from(i < left % n);
-        let Some((to, cap)) = slots.get(i as usize).cloned().flatten() else { continue };
-        let x = budget.min(cap);
-        // (a node whose bond could not back an output that relays is not paid)
-        if x >= payouts::DUST {
+    for (x, slot) in slot_budgets(left, &caps).into_iter().zip(slots) {
+        if let Some((to, _)) = slot.as_ref().filter(|_| x > 0) {
             back -= x;
             paid += 1;
-            outs.push((x, to));
+            outs.push((x, to.clone()));
         }
     }
     outs.push((back, wallet.clone()));
     (paid, outs)
+}
+
+/// What the deposit pays each slot, given the bond behind it (0 for an empty one).
+pub fn slot_budgets(left: u64, bonds: &[u64]) -> Vec<u64> {
+    let n = (SLOTS as u64).min(left / payouts::DUST);
+    // (a node whose bond could not back an output that relays is not paid)
+    let pay = |(i, bond): (usize, &u64)| {
+        let i = i as u64;
+        let x = if i < n { (left / n + u64::from(i < left % n)).min(*bond) } else { 0 };
+        if x >= payouts::DUST { x } else { 0 }
+    };
+    bonds.iter().enumerate().map(pay).collect()
+}
+
+/// How what is left of seized bonds is shared among the nodes that keep an unsigned case (§3.6, §12). `bonds`
+/// are those of the nodes in the order drawn, less what the case's deposit paid each. The first twenty take
+/// equal shares, none more than its own bond: what a node is paid for must never be worth more than what it has at stake. What that leaves over
+/// pays for more copies, by the next nodes in the order, as much each as one of the first. Returns each
+/// node's part, and what no bond is left to answer for.
+pub fn keepers_shares(left: u64, bonds: &[u64]) -> (Vec<u64>, u64) {
+    let n = ((left / payouts::DUST).clamp(1, SLOTS as u64) as usize).min(bonds.len());
+    if n == 0 {
+        return (vec![], left);
+    }
+    let mut rest = left;
+    let mut out = vec![];
+    for (i, bond) in bonds.iter().enumerate() {
+        if i >= n && rest < payouts::DUST {
+            break;
+        }
+        let share = left / n as u64 + u64::from((i as u64) < left % n as u64);
+        let mut x = share.min(*bond).min(rest);
+        // (a part too small to be paid by itself is not, unless it is all there is)
+        if x < payouts::DUST && left >= payouts::DUST {
+            x = 0;
+        }
+        rest -= x;
+        out.push(x);
+    }
+    (out, rest)
 }
 
 /// What a panel's final ruling pays in a case the caller's side never signed (§3.6). Bounty and reward go
@@ -449,8 +492,8 @@ pub fn intake(hist: &[Envelope], case: &str, pool: &[String]) -> Option<Intake> 
 
 /// The signed accept of this hash, from any list that carries it: what a node needs of the intake is in
 /// the log, so a restart loses nothing.
-pub fn listed_accept(hist: &[Envelope], a: &Alerted, who: &str, hash: &str) -> Option<case::AcceptInfo> {
-    hist.iter()
+pub fn listed_accept<'a>(hist: impl IntoIterator<Item = &'a Envelope>, a: &Alerted, who: &str, hash: &str) -> Option<case::AcceptInfo> {
+    hist.into_iter()
         .filter_map(|e| match &e.msg {
             Msg::IntakeList { case_id, accepts, raw } if *case_id == a.case_hex && raw.len() == accepts.len() => {
                 raw.get(accepts.iter().position(|x| x.0 == who && x.1 == hash)?)
@@ -460,6 +503,12 @@ pub fn listed_accept(hist: &[Envelope], a: &Alerted, who: &str, hash: &str) -> O
         .filter_map(|b| wire::unb64(b))
         .find(|b| case::signed_accept_hash(b) == hash)
         .and_then(|b| case::open_signed_accept(a, who, &b))
+}
+
+/// Whether an accept's bond is as large as the case asks, and cannot go back to its owner while the case may
+/// still need it. Whoever listed it, each reader asks this again.
+fn backed(a: &Alerted, i: &case::AcceptInfo, sats: u64, listed: u32) -> bool {
+    sats >= case::exposure_bond(a, crate::sats(crate::roles::BOND_FLOOR)) && i.bond_fallback >= listed.saturating_add(crate::roles::fallback_blocks() / 2)
 }
 
 type Ranking = Vec<(String, u32, bool, u32, u64)>;
@@ -477,6 +526,10 @@ fn derive(a: &Alerted, hist: &[Envelope], rpc: &Rpc, i: &Intake) -> Result<(Vec<
         let info = listed_accept(hist, a, w, hash).ok_or("no list here carries an accept the pool counted")?;
         let bond: OutPoint = info.bond.parse().map_err(|_| "a bond")?;
         let bond_sats = rpc.output(&bond).ok_or("a bond's transaction is not read yet")?.0;
+        // an accept that does not put a sufficient bond at stake gives no seat, whoever listed it
+        if !backed(a, &info, bond_sats, i.first) || crate::arb::accept_stake(a, &info, |op| rpc.output(op)).is_none() {
+            continue;
+        }
         let (labor_score, clean_no_show) = standings.get(w).map_or((0, true), |(l, st)| (*l, st.is_clean_at(i.h0)));
         ranking.push((w.clone(), labor_score, clean_no_show, info.claimed_eta_secs, bond_sats));
         bonds.insert(w.clone(), info.bond.clone());
@@ -513,11 +566,13 @@ pub fn canonical(a: &Alerted, hist: &[Envelope], rpc: &Rpc, pool: &[String], kno
     Ok((i, seats))
 }
 
-/// Whether a roster seats exactly `seats`, in order, each with the key and destination it signed for.
+/// Whether a roster seats exactly `seats`, in order, each for the accept the pool counted and with the key
+/// and destination of it.
 fn seats_match(r: &case::Rostered, seats: &[Seat]) -> bool {
     r.seats.len() == seats.len()
         && r.payout_spks.len() == seats.len()
         && r.musig_keys.len() == seats.len()
+        && r.accepts.iter().eq(seats.iter().map(|s| &s.accept))
         && r.seats.iter().zip(&r.payout_spks).zip(&r.musig_keys).zip(seats).all(|(((w, spk), k), s)| {
             *w == s.who && spk.to_hex_string() == s.spk && crate::node::point_hex(k) == s.musig
         })
@@ -739,11 +794,29 @@ impl CaseRecord {
             }
             let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
             let whos: Vec<&str> = seats.iter().map(|s| s.who.as_str()).collect();
+            // the deposit pays archival nodes that the block after the deadline draws, none of them a
+            // party, a member of the pool or one of those who sign this. (The proofs of §3.6 are not built
+            // yet: the first node drawn for a slot is taken to have proven it)
+            let order = storage_order(hist, rpc, a, &whos, deadline).ok_or("the draw of the archival nodes")?;
+            let mut passed = [0u8; 32];
+            for (i, _) in order.iter().enumerate().take(COVERED).filter(|x| pool.contains(&x.1 .0)) {
+                passed[i / 8] |= 1 << (i % 8);
+            }
+            let mut keepers = candidates(order, &passed);
             // from here on the case is unsigned for good, whatever becomes of its money
+            let k = |s: &str| wire::xonly(s).ok_or("a key of the escrow");
+            let committee = a.stall.iter().flat_map(|s| &s.committee).map(|x| k(x)).collect::<Result<Vec<_>, _>>()?;
             self.unsigned = Some(UnsignedClaim {
                 case: a.case_hex.clone(),
                 funding: a.funding,
                 pool: oracle,
+                caller: k(&a.caller)?,
+                wallet: k(&a.wallet_key)?,
+                scoped: k(&a.scoped_key)?,
+                preferred: k(&a.preferred_key)?,
+                fallback_height: a.fallback_height,
+                committee: committee.try_into().map_err(|_| "a committee of five")?,
+                passed,
                 deadline,
                 deadline_hash: rpc.block_hash(deadline).ok_or("a block hash")?,
                 claim_by: deadline + blocks,
@@ -757,43 +830,51 @@ impl CaseRecord {
             if !known(from, buried.min(deadline + blocks)) {
                 return gap(self);
             }
-            let claimed = crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, &whos, deadline, deadline + blocks);
-            if !claimed && buried <= deadline + blocks {
-                return Err(format!("nobody signed for the caller by block {deadline}; a seat may open a panel until block {}", deadline + blocks));
+            let claim_by = deadline + blocks;
+            let by = |who: &[&str]| crate::arb::claimed_unsigned(rpc, &oracle, &a.case_hex, who, deadline, claim_by);
+            let (by_seat, by_caller) = (by(&whos), by(&[a.caller.as_str()]));
+            if !by_seat && buried <= claim_by {
+                return Err(format!("nobody signed for the caller by block {deadline}; a seat or the caller may open a panel until block {claim_by}"));
             }
-            // the deposit pays archival nodes that the block after the deadline draws, none of them a
-            // party, a member of the pool or one of those who sign this. (The proofs of §3.6 are not built
-            // yet: the first node drawn for a slot is taken to have proven it)
-            let hash = rpc.block_hash(deadline + 1).ok_or("a block hash")?;
-            let mut out: HashSet<String> = whos.iter().map(|p| p.to_string()).collect();
-            out.insert(a.caller.clone());
-            out.extend(pool.iter().cloned());
-            out.extend(a.stall.iter().flat_map(|s| s.committee.iter().cloned()));
-            hosts = crate::hosts::order(&crate::hosts::registered(hist, rpc, &oracle, deadline, deadline), &out, &a.case_hex, &hash);
-            hosts.truncate(SLOTS);
-            let slots: Vec<Slot> = hosts
+            // a claim of the caller's alone holds the case for a set time. If it could hold it for good, a caller
+            // would open a panel, let it come to nothing, and take the deposit back at its wallet's fallback
+            let hold = claim_by + CALLER_CLAIM_PERIODS * blocks;
+            let (verdict, unread) = if by_caller && !by_seat { verdict_by(a, hist, rpc, hold, buried)? } else { (false, false) };
+            let claimed = by_seat || verdict;
+            if by_caller && !claimed {
+                if buried <= hold {
+                    return Err(format!("only the caller claims; without a verdict by block {hold} it is as if nobody did"));
+                }
+                if !known(from, hold) || buried <= hold + blocks && unread {
+                    return gap(self);
+                }
+            }
+            keepers.truncate(SLOTS);
+            let slots: Vec<Slot> = keepers
                 .iter()
-                .map(|w| Some((ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None), crate::sats(crate::hosts::HOST_BOND))))
+                .map(|(w, bond)| Some((ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None), *bond)))
                 .collect();
+            hosts = keepers.into_iter().map(|x| x.0).collect();
             if claimed {
                 let (r, rp, tier, v, end) = ruled_by_panel(a, hist, rpc)?;
                 if buried <= end {
                     return Err(format!("tier {tier} ruled; its ruling can be appealed until block {end}"));
                 }
-                if !known(from, end) {
+                // (what is missing here may be all that another node's ruling rests on)
+                if !known(from, end) || buried <= end + blocks.div_ceil(7) && unread_tiers(rpc, &a.case_hex, &rp, end) {
                     return gap(self);
                 }
-                let fees = upheld_fees(a, &r, &rp, &v, &wallet)?;
+                let fees: Vec<(u64, ScriptBuf)> = fees_from_deposit(&rp).into_iter().map(|(_, seat, x)| (x, r.payout_spks[seat].clone())).collect();
                 let (n, o) = panel_outs(a.template.pots, &a.template, &r.payout_spks, &wallet, &v, &fees, &slots)?;
                 hosts.truncate(n);
                 outs = o;
                 ruling = Some((tier, hex::encode(sha256(&crate::arb::verdict_key(&v)))));
                 Row::Panel
             } else {
-            let (n, d) = deposit_outs(deposit, &[], &slots, &wallet);
-            hosts.truncate(n);
-            outs = payouts::merge_outputs(d.into_iter().chain([(reward + bounty, wallet)]).collect());
-            Row::NoClaim
+                let (n, d) = deposit_outs(deposit, &[], &slots, &wallet);
+                hosts.truncate(n);
+                outs = payouts::merge_outputs(d.into_iter().chain([(reward + bounty, wallet)]).collect());
+                Row::NoClaim
             }
         };
         if outs.iter().map(|o| o.0).sum::<u64>() != a.funding_value {
@@ -817,6 +898,82 @@ impl CaseRecord {
     }
 }
 
+/// Whether a panel of an unsigned case had reached a verdict by block `hold`, as the chain stood then:
+/// nothing that came later counts, a fuller commitment or a late fee included, so the answer is the same
+/// whenever it is asked. And whether the chain shows a tier commitment that this node could not check, for
+/// lack of the reveals it counts or of anything else: then "no" may be only its own. An error is a reason to
+/// wait: what the chain shows by the last buried block, or by `hold`, is not read here yet.
+fn verdict_by(a: &Alerted, hist: &[Envelope], rpc: &Rpc, hold: u32, buried: u32) -> Result<(bool, bool), String> {
+    let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
+    let (cert, unread) = rpc.ledger(|l| {
+        let unread = l.unsigned.iter().any(|u| u.claim.case == a.case_hex && u.claim.pool == oracle && u.real.is_none());
+        (l.unsigned(&a.case_hex, &oracle).map(|u| u.height), unread || l.tip().is_none_or(|t| t < hold.min(buried)))
+    });
+    if unread {
+        return Err("a certificate of the case is not checked here yet".into());
+    }
+    let Some(cert) = cert else { return Ok((false, false)) };
+    let r = crate::arb::unsigned_roster(hist, a, rpc).ok_or("the certificate's seats")?;
+    // (a commitment is where the blocks read here show it. A fee whose transaction cannot be read is no
+    // unpaid fee: that is asked again)
+    let tiers: HashMap<String, u32> = rpc.ledger(|l| l.tiers.iter().filter(|t| t.case == a.case_hex).map(|t| (t.txid.to_string(), t.height)).collect());
+    let fee = |t: &str| fee_height(rpc, t, cert);
+    let tier = |t: &str| match (tiers.get(t), t.parse::<bitcoin::Txid>()) {
+        (Some(h), Ok(id)) => rpc.output(&OutPoint::new(id, 0)).map(|_| Some(*h)).ok_or_else(|| "a tier's commitment cannot be read".to_string()),
+        _ => Ok(None),
+    };
+    let then = as_of(hist, &a.case_hex, hold, &tier, &fee)?;
+    let rp = crate::arb::Replay::build(&then, a, &r, rpc).ok_or("the panel's record")?;
+    Ok((rp.tiers.values().any(|t| t.committed && t.verdict().is_some()), unread_tiers(rpc, &a.case_hex, &rp, hold)))
+}
+
+/// The block of a panel's fee, if one has it. Anyone may name any transaction as a fee, and the panel of an
+/// unsigned case is paid only after its certificate, in block `cert`: what no block from there on has is not
+/// paid, on every kind of chain node. An error is a transaction that is there and cannot be read.
+pub fn fee_height(rpc: &Rpc, txid: &str, cert: u32) -> Result<Option<u32>, String> {
+    let Ok(id) = txid.parse::<bitcoin::Txid>() else { return Ok(None) };
+    let unread = || "a panel's fee cannot be read".to_string();
+    match rpc.tx_height(txid) {
+        Some(h) => rpc.output(&OutPoint::new(id, 0)).map(|_| Some(h)).ok_or_else(unread),
+        None if rpc.tx_confirmed_since(&id, Some(cert))? => Err(unread()),
+        None => Ok(None),
+    }
+}
+
+/// Where the chain has a transaction, if it has it: an error if it cannot be told.
+type Found<'a> = &'a dyn Fn(&str) -> Result<Option<u32>, String>;
+
+/// The log as block `hold` left it, for one case: no message a later block anchored, and no fee or tier
+/// commitment whose transaction a later block confirmed, or none yet.
+fn as_of(hist: &[Envelope], case: &str, hold: u32, tier: Found, fee: Found) -> Result<Vec<Envelope>, String> {
+    let mut out = vec![];
+    for e in hist {
+        let in_time = e.msg.case_id() != Some(case)
+            || match &e.msg {
+                Msg::TierCommitted { txid, .. } => tier(txid)?.is_some_and(|h| h <= hold),
+                Msg::FeePaid { txid, .. } => fee(txid)?.is_some_and(|h| h <= hold),
+                m => !m.timed() || e.height <= hold,
+            };
+        if in_time {
+            out.push(e.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the chain shows, by block `by`, a commitment of one of the case's panels that this node's replay
+/// did not check. Holding the message that names it is not enough: a reveal it counts may be missing, and
+/// another node may have it. Anyone can write one that no panel made, so it is waited for, but not for good.
+fn unread_tiers(rpc: &Rpc, case: &str, rp: &crate::arb::Replay, by: u32) -> bool {
+    let shown: Vec<(u32, String, u32)> = rpc.ledger(|l| l.tiers.iter().filter(|t| t.case == case).map(|t| (t.tier, t.txid.to_string(), t.height)).collect());
+    let checked: HashSet<&String> = rp.tiers.values().flat_map(|t| &t.verified).collect();
+    unchecked(&shown, &checked, by)
+}
+
+fn unchecked(shown: &[(u32, String, u32)], checked: &HashSet<&String>, by: u32) -> bool {
+    shown.iter().any(|(tier, txid, h)| !crate::arb::is_review(*tier) && *h <= by && !checked.contains(txid))
+}
+
 /// The panel's standing ruling in a claimed case, and the last block in which it can still be appealed. An
 /// error is a reason to wait: no certificate yet, a tier still open, or no panel that reached a verdict.
 fn ruled_by_panel(a: &Alerted, hist: &[Envelope], rpc: &Rpc) -> Result<(case::Rostered, crate::arb::Replay, u32, wire::Ballot, u32), String> {
@@ -833,44 +990,96 @@ fn ruled_by_panel(a: &Alerted, hist: &[Envelope], rpc: &Rpc) -> Result<(case::Ro
     Ok((r, rp, tier, v, end))
 }
 
-/// The panel fees the deposit gives back (§3.6), in the order of the tiers: what a seat paid for a tier
-/// whose claim was upheld. That is, the standing ruling pays that seat something, and the tier it paid for
-/// is the first or changed the ruling below it.
-fn upheld_fees(a: &Alerted, r: &case::Rostered, rp: &crate::arb::Replay, v: &wire::Ballot, wallet: &ScriptBuf) -> Result<Vec<(u64, ScriptBuf)>, String> {
-    let pots = a.template.pots;
-    // (the deposit left out: only what the ruling itself pays a seat upholds its claim)
-    let (_, paid) = panel_outs([0, pots[1], pots[2]], &a.template, &r.payout_spks, wallet, v, &[], &[])?;
-    let key = |b: &wire::Ballot| crate::arb::verdict_key(b);
-    Ok(rp
+/// The panel fees the deposit gives back (§3.6), lowest tier first and as far as it reaches: the tier, the
+/// seat that paid for it, and how much.
+pub fn fees_from_deposit(rp: &crate::arb::Replay) -> Vec<(u32, usize, u64)> {
+    let Some((_, v)) = rp.final_ruling() else { return vec![] };
+    let seats = rp.parties.len() - 1;
+    let Ok(earns) = earners(rp.pots, &rp.template, seats, &v) else { return vec![] };
+    let tiers: Vec<Paid> = rp
         .tiers
         .iter()
-        .filter(|(k, t)| {
-            let changed = **k == 1 || rp.tiers.get(&(**k - 1)).and_then(|p| p.verdict()).is_none_or(|p| key(&p) != key(v));
-            t.fee_paid && changed && t.verdict().is_some_and(|x| key(&x) == key(v))
+        .map(|(k, t)| Paid {
+            tier: *k,
+            by: rp.parties[1..].iter().position(|p| p.0 == t.escalator).filter(|_| t.fee_paid),
+            verdict: t.verdict().map(|x| sha256(&crate::arb::verdict_key(&x))),
         })
-        .filter_map(|(k, t)| {
-            let spk = &r.payout_spks[r.seats.iter().position(|s| *s == t.escalator)?];
-            paid.iter().any(|o| o.1 == *spk && o.0 > 0).then(|| {
-                (crate::arb::panel_size(*k) as u64 * crate::arb::seat_fee(a.template.arb_fee, *k), spk.clone())
-            })
+        .collect();
+    let mut left = rp.pots[0];
+    let fee = |k: u32| crate::arb::panel_size(k) as u64 * crate::arb::seat_fee(rp.base_fee, k);
+    reimbursed(&tiers, &earns)
+        .into_iter()
+        .map(|(k, seat)| {
+            let x = fee(k).min(left);
+            left -= x;
+            (k, seat, x)
         })
-        .collect())
+        .collect()
 }
 
-/// The archival nodes that may not sit on a panel of an unsigned case: whoever the draw may name for its
-/// slots, both candidates and a margin for the pool members the draw passes over, whom a reader of the
-/// panel's record alone does not know.
-pub fn barred(hist: &[Envelope], a: &Alerted, r: &case::Rostered, rpc: &Rpc) -> Vec<String> {
-    let find = || {
-        let oracle = wire::xonly(&a.oracle_key)?;
-        let d = rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).map(|u| u.claim.deadline))?;
-        let hash = rpc.block_hash(d + 1)?;
-        let out: HashSet<String> = r.seats.iter().chain([&a.caller]).chain(&r.archivists).cloned().collect();
-        let mut v = crate::hosts::order(&crate::hosts::registered(hist, rpc, &oracle, d, d), &out, &a.case_hex, &hash);
-        v.truncate(2 * SLOTS + 32);
-        Some(v)
-    };
-    find().unwrap_or_default()
+/// Which seats a ruling gives a part of the bounty or the reward, each by itself: two seats may be paid
+/// at one address, and one of them may have earned nothing.
+fn earners(pots: [u64; 3], template: &wire::Template, seats: usize, v: &wire::Ballot) -> Result<Vec<bool>, String> {
+    let own = |i: usize| ScriptBuf::from_bytes([vec![0x51, 0x20], sha256(&(i as u64).to_le_bytes()).to_vec()].concat());
+    let spks: Vec<ScriptBuf> = (0..seats).map(own).collect();
+    let (_, outs) = panel_outs([0, pots[1], pots[2]], template, &spks, &own(seats), v, &[], &[])?;
+    Ok(spks.iter().map(|s| outs.iter().any(|o| o.1 == *s && o.0 > 0)).collect())
+}
+
+/// A tier as its reimbursement sees it: the seat that paid for it, if a seat did and its panel was paid,
+/// and what it ruled, if it reached a verdict.
+struct Paid {
+    tier: u32,
+    by: Option<usize>,
+    verdict: Option<[u8; 32]>,
+}
+
+/// Tier 1 comes back to a seat that the final ruling pays, whatever tier 1 itself had ruled. An appeal
+/// comes back if it changed the ruling that stood, or gave the first one, and that change is what stands
+/// at the end. An appeal that confirmed, was reversed or reached no verdict does not.
+fn reimbursed(tiers: &[Paid], earns: &[bool]) -> Vec<(u32, usize)> {
+    let last = tiers.iter().rev().find_map(|t| t.verdict);
+    let mut standing = None;
+    let mut back = vec![];
+    for t in tiers {
+        let changed = t.verdict.is_some() && t.verdict != standing;
+        standing = t.verdict.or(standing);
+        let upheld = |seat: usize| if t.tier == 1 { earns[seat] } else { changed && t.verdict == last };
+        back.extend(t.by.filter(|s| upheld(*s)).map(|s| (t.tier, s)));
+    }
+    back
+}
+
+/// The archival nodes eligible at the deadline, in the order the block after it puts them, without the
+/// parties and A's committee, each with its bond. The pool's members are still in it. None until all of it
+/// can be read.
+fn storage_order(hist: &[Envelope], rpc: &Rpc, a: &Alerted, seats: &[&str], deadline: u32) -> Option<Vec<(String, u64)>> {
+    let oracle = wire::xonly(&a.oracle_key)?;
+    let hash = rpc.block_hash(deadline + 1)?;
+    let mut out: HashSet<String> = seats.iter().map(|p| p.to_string()).collect();
+    out.insert(a.caller.clone());
+    out.extend(a.stall.as_ref()?.committee.iter().cloned());
+    let bonds: HashMap<String, u64> = crate::hosts::bonded(hist, rpc, &oracle, deadline, deadline).into_iter().collect();
+    let from: Vec<String> = bonds.keys().cloned().collect();
+    Some(crate::hosts::order(&from, &out, &a.case_hex, &hash).into_iter().map(|w| (w.clone(), bonds[&w])).collect())
+}
+
+/// The candidates of the slots: the first twenty in the order are the first of each, the next twenty the
+/// second, the pool's members passed over. Only those the certificate speaks of: of one further down nobody
+/// could tell whether the pool's members are among them.
+fn candidates<T>(order: Vec<T>, passed: &[u8; 32]) -> Vec<T> {
+    let skip = |i: usize| passed[i / 8] >> (i % 8) & 1 == 1;
+    order.into_iter().take(COVERED).enumerate().filter(|(i, _)| !skip(*i)).map(|x| x.1).take(2 * SLOTS).collect()
+}
+
+/// The archival nodes that may not sit on a panel of an unsigned case: the candidates of its slots, each with
+/// its bond. None while they cannot be read: then there is no panel to replay yet, rather than one that bars
+/// nobody.
+pub fn barred(hist: &[Envelope], a: &Alerted, r: &case::Rostered, rpc: &Rpc) -> Option<Vec<(String, u64)>> {
+    let oracle = wire::xonly(&a.oracle_key)?;
+    let (d, passed) = rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).map(|u| (u.claim.deadline, u.claim.passed)))?;
+    let seats: Vec<&str> = r.seats.iter().map(|s| s.as_str()).collect();
+    Some(candidates(storage_order(hist, rpc, a, &seats, d)?, &passed))
 }
 
 /// What a door's signatures sign.
@@ -941,6 +1150,7 @@ pub fn certify(log: &TerminalLog, c: &UnsignedClaim) -> Result<[u8; 32], String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::hashes::Hash;
 
     fn env(who: &str, h: u32, msg: Msg) -> Envelope {
         Envelope { v: 1, height: h, sender: who.into(), msg }
@@ -1111,15 +1321,65 @@ mod tests {
     }
 
     #[test]
+    fn fees_come_back_to_those_the_final_ruling_upholds() {
+        let t = |tier: u32, by: usize, verdict: u8| Paid { tier, by: Some(by), verdict: (verdict != 0).then_some([verdict; 32]) };
+        // seat 0 is denied by tier 1, appeals and wins: both fees come back
+        assert_eq!(reimbursed(&[t(1, 0, 1), t(2, 0, 2)], &[true, false]), [(1, 0), (2, 0)]);
+        // tier 1 changed from one split to another, both paying its claimant: tier 1 comes back all the same
+        assert_eq!(reimbursed(&[t(1, 0, 1), t(2, 1, 2)], &[true, true]), [(1, 0), (2, 1)]);
+        // confirmed on appeal: the appellant's fee is lost
+        assert_eq!(reimbursed(&[t(1, 0, 1), t(2, 1, 1)], &[true, true]), [(1, 0)]);
+        // a change that a later appeal undid does not come back; the one that undid it does
+        assert_eq!(reimbursed(&[t(1, 0, 1), t(2, 1, 2), t(3, 0, 1)], &[true, true]), [(1, 0), (3, 0)]);
+        // a later appeal without a verdict changes nothing for the others
+        assert_eq!(reimbursed(&[t(1, 0, 1), t(2, 0, 2), t(3, 1, 0)], &[true, true]), [(1, 0), (2, 0)]);
+        // no verdict in tier 1: the first ruling counts as a change
+        assert_eq!(reimbursed(&[t(1, 0, 0), t(2, 0, 1)], &[true]), [(1, 0), (2, 0)]);
+        // whoever earns nothing gets no tier 1 back; a tier nobody of the seats paid for goes to nobody
+        assert_eq!(reimbursed(&[t(1, 0, 1)], &[false]), []);
+        assert_eq!(reimbursed(&[t(1, 0, 1), Paid { tier: 2, by: None, verdict: Some([2; 32]) }], &[true]), [(1, 0)]);
+    }
+
+    #[test]
+    fn a_seat_earns_by_itself_even_at_a_shared_address() {
+        use wire::Class::*;
+        let (t, pots) = (template(), [100_000, 600_000, 300_000]);
+        assert_eq!(earners(pots, &t, 3, &verdict(&[Intervention, None, Documentation], true)).unwrap(), [true, false, true]);
+        assert_eq!(earners(pots, &t, 3, &verdict(&[None, None, None], false)).unwrap(), [false; 3]);
+    }
+
+    #[test]
+    fn the_draw_passes_over_the_pool_and_nobody_else() {
+        let order: Vec<String> = (0..60).map(|i| format!("n{i}")).collect();
+        let mut passed = [0u8; 32];
+        for i in [0usize, 9, 41] {
+            passed[i / 8] |= 1 << (i % 8);
+        }
+        let c = candidates(order.clone(), &passed);
+        assert_eq!((c.len(), c[0].as_str(), c[8].as_str(), c[39].as_str()), (40, "n1", "n10", "n42"));
+        assert!(!c.contains(&"n0".to_string()) && !c.contains(&"n41".to_string()));
+        assert_eq!(candidates(order[..5].to_vec(), &[0; 32]), order[..5]);
+    }
+
+    #[test]
     fn a_certificate_says_one_thing_and_rules_out_the_incident() {
         use bitcoin::secp256k1::{Keypair, SecretKey};
         let s = Secp256k1::new();
         let k = |b: u8| Keypair::from_secret_key(&s, &SecretKey::from_slice(&[b; 32]).unwrap());
-        let x = |b: u8| k(b).x_only_public_key().0;
+        fn x(b: u8) -> XOnlyPublicKey {
+            Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[b; 32]).unwrap()).x_only_public_key().0
+        }
         let c = |op: u8, r: u8| UnsignedClaim {
             case: "ab".repeat(32),
             funding: format!("{}:1", hex::encode([op; 32])).parse().unwrap(),
             pool: x(9),
+            caller: x(20),
+            wallet: x(21),
+            scoped: x(22),
+            preferred: x(23),
+            fallback_height: 9_000,
+            committee: [31, 32, 33, 34, 35].map(x),
+            passed: [3; 32],
             deadline: 2_000,
             deadline_hash: "cd".repeat(32),
             claim_by: 3_008,
@@ -1129,10 +1389,33 @@ mod tests {
         let sign = |c: &UnsignedClaim, b: u8| c.record(&s.sign_schnorr_no_aux_rand(&Message::from_digest(c.digest().unwrap()), &k(b)).serialize()).unwrap();
         let rec = sign(&c(1, 1), 9);
         assert_eq!(UnsignedClaim::read(&rec), Some(c(1, 1)));
+        // the escrow's script follows from it, and another key, committee or fallback gives another
+        let script = c(1, 1).escrow_script().unwrap();
+        for f in [
+            (|c: &mut UnsignedClaim| c.wallet = x(20)) as fn(&mut UnsignedClaim),
+            |c| c.pool = x(8),
+            |c| c.preferred = x(24),
+            |c| c.committee[4] = x(36),
+            |c| c.fallback_height += 1,
+        ] {
+            let mut o = c(1, 1);
+            f(&mut o);
+            assert!(o.escrow_script().is_some_and(|s| s != script));
+        }
         // no byte of it can change, nor its length, and nobody else can sign it
         assert!((0..rec.len()).all(|i| { let mut r = rec.clone(); r[i] ^= 1; UnsignedClaim::read(&r).is_none() }));
         assert!((0..rec.len()).all(|n| UnsignedClaim::read(&rec[..n]).is_none()));
         assert!(UnsignedClaim::read(&sign(&c(1, 1), 8)).is_none());
+        // nor does the pool's signature make a finding of one that contradicts itself
+        for f in [
+            (|c: &mut UnsignedClaim| c.claim_by = c.deadline) as fn(&mut UnsignedClaim),
+            |c| c.claim_by = 1,
+            |c| c.seats[2].0 = c.seats[0].0,
+        ] {
+            let mut o = c(1, 1);
+            f(&mut o);
+            assert!(UnsignedClaim::read(&sign(&o, 9)).is_none());
+        }
 
         let path = std::env::temp_dir().join(format!("bitaid-certify-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -1142,6 +1425,393 @@ mod tests {
         assert!(certify(&l, &c(1, 2)).is_err(), "another finding on the same escrow");
         l.authorize(&c(2, 1).funding, 0, Terminal::Incident { txid: "i".into() }).unwrap();
         assert!(certify(&TerminalLog::open(&path).unwrap(), &c(2, 1)).is_err(), "it signed the incident before");
+    }
+
+    fn kp(n: u8) -> (musig2::secp::Scalar, XOnlyPublicKey) {
+        let k = musig2::secp::Scalar::from_slice(&[n; 32]).unwrap();
+        let p = k * musig2::secp::G;
+        (k, XOnlyPublicKey::from_slice(&p.serialize_xonly()).unwrap())
+    }
+    fn hx(n: u8) -> String {
+        hex::encode(kp(n).1.serialize())
+    }
+    const BOND: u64 = 2_000_000;
+
+    /// An alert with the exit for pots of 100,000 / 600,000 / 300,000 sats.
+    fn alert() -> Alerted {
+        let mut t = template();
+        t.pots = [100_000, 600_000, 300_000];
+        let master = bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Regtest, &[7; 32]).unwrap();
+        t.refund_xpub = bitcoin::bip32::Xpub::from_priv(&Secp256k1::new(), &master).to_string();
+        Alerted {
+            case_hex: "ab".repeat(32),
+            case_id: [0xab; 32],
+            caller: hx(1),
+            cell: String::new(),
+            place: String::new(),
+            template: t,
+            funding: OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), 0),
+            funding_value: 1_000_000,
+            wallet_key: hx(2),
+            scoped_key: hx(3),
+            oracle_key: hx(4),
+            attest_key: hx(5),
+            preferred_key: hx(6),
+            fallback_height: 50_000,
+            stall: Some(StallReg { identity: String::new(), output_index: 0, committee: (11..16).map(hx).collect() }),
+        }
+    }
+    /// Responder `n`'s bond, and its accept with the forfeitures signed.
+    fn staked(a: &Alerted, n: u8) -> (crate::arb::Bond, case::AcceptInfo) {
+        let mut i = case::AcceptInfo {
+            musig_key: crate::node::point_hex(&(kp(n).0 * musig2::secp::G)),
+            payout_spk: spk(n).to_hex_string(),
+            bond: OutPoint::new(bitcoin::Txid::from_byte_array([n; 32]), 0).to_string(),
+            bond_scoped: hx(n),
+            bond_cold: hx(n + 100),
+            bond_fallback: 60_000,
+            bond_scoped_keys: vec![],
+            bond_scoped_threshold: None,
+            offered_packages: vec![],
+            claimed_eta_secs: 60,
+            accept_hash: String::new(),
+            forfeits: vec![],
+            twofa_sig: None,
+            twofa_digest: None,
+        };
+        let b = crate::arb::accept_bond(&i, BOND).unwrap();
+        i.forfeits = crate::arb::accept_forfeit_digests(a, &b).unwrap().iter().map(|d| hex::encode(bitaid_core::oracle::sign_bip340(&kp(n).0, d))).collect();
+        (b, i)
+    }
+
+    #[test]
+    fn an_accept_gives_a_seat_only_with_its_whole_bond_at_stake() {
+        let a = alert();
+        let (b, i) = staked(&a, 21);
+        let real = b.tree(&kp(4).1).script_pubkey();
+        let seen = |_: &OutPoint| Some((BOND, real.clone()));
+        let ok = |a: &Alerted, i: &case::AcceptInfo| crate::arb::accept_stake(a, i, seen).is_some();
+        assert!(ok(&a, &i));
+        assert_eq!(i.forfeits.len(), 4, "fee, lapse, whole bond, never came");
+        // one missing, two swapped, or another key's
+        for f in [i.forfeits[..3].to_vec(), vec![], [1, 0, 2, 3].map(|k| i.forfeits[k].clone()).to_vec(), staked(&a, 22).1.forfeits] {
+            assert!(!ok(&a, &case::AcceptInfo { forfeits: f, ..i.clone() }));
+        }
+        // signed for another alert: another committee, or another case of the same caller
+        let mut other = alert();
+        other.stall.as_mut().unwrap().committee[4] = hx(17);
+        assert!(!ok(&other, &i));
+        let mut other = alert();
+        other.case_id = [0xac; 32];
+        assert!(!ok(&other, &i));
+        // a bond of another value, or that is not the output the accept describes
+        assert!(crate::arb::accept_stake(&a, &i, |_| Some((BOND - 1, real.clone()))).is_none());
+        assert!(crate::arb::accept_stake(&a, &i, |_| Some((BOND, spk(9)))).is_none());
+        assert!(crate::arb::accept_stake(&a, &i, |_| None).is_none());
+    }
+
+    #[test]
+    fn a_bond_too_small_or_too_near_its_end_gives_no_seat() {
+        let a = alert();
+        let need = case::exposure_bond(&a, crate::sats(crate::roles::BOND_FLOOR));
+        assert_eq!(need, crate::sats(crate::roles::BOND_FLOOR).max(2 * 900_000), "twice what it could cost the others");
+        let i = staked(&a, 21).1;
+        let last = i.bond_fallback - crate::roles::fallback_blocks() / 2;
+        assert!(backed(&a, &i, need, last));
+        assert!(!backed(&a, &i, need - 1, last) && !backed(&a, &i, need, last + 1));
+    }
+
+    #[test]
+    fn a_roster_names_the_accept_each_seat_was_given_for() {
+        let a = alert();
+        let seats: Vec<Seat> = [21u8, 22]
+            .iter()
+            .map(|n| Seat { who: hx(*n), accept: format!("{n:064x}"), spk: spk(*n).to_hex_string(), musig: crate::node::point_hex(&(kp(*n).0 * musig2::secp::G)) })
+            .collect();
+        let mut r = roster(&a, &[21, 22], true);
+        assert!(!seats_match(&r, &seats), "it names none");
+        r.accepts = seats.iter().map(|s| s.accept.clone()).collect();
+        assert!(seats_match(&r, &seats));
+        // another accept of the same responder, with the same key and destination
+        r.accepts[1] = "ff".repeat(32);
+        assert!(!seats_match(&r, &seats));
+    }
+
+    #[test]
+    fn a_verdict_counts_as_the_chain_stood_at_the_hold() {
+        let tier = |txid: &str| env("arb", 1, Msg::TierCommitted { case_id: "c".into(), tier: 1, txid: txid.into(), revealed: vec![], committed: vec![] });
+        let fee = |txid: &str| env("s", 1, Msg::FeePaid { case_id: "c".into(), tier: 1, txid: txid.into() });
+        let at = |t: &str| {
+            Ok(match t {
+                "early" => Some(900),
+                "last" => Some(1_000),
+                "late" => Some(1_001),
+                _ => None,
+            })
+        };
+        let release = |case: &str, h: u32| env("s", h, Msg::IntakeRelease { case_id: case.into() });
+        let hist = vec![tier("early"), tier("last"), tier("late"), tier("unconfirmed"), fee("last"), fee("late"), release("c", 1_000), release("c", 1_001), release("other", 5_000)];
+        assert!(as_of(&hist, "c", 1_000, &at, &|_| Err("the chain cannot be asked".into())).is_err());
+        let then = as_of(&hist, "c", 1_000, &at, &at).unwrap();
+        let ids: Vec<String> = then
+            .iter()
+            .map(|e| match &e.msg {
+                Msg::TierCommitted { txid, .. } => format!("tier {txid}"),
+                Msg::FeePaid { txid, .. } => format!("fee {txid}"),
+                m => format!("{} {}", m.case_id().unwrap(), e.height),
+            })
+            .collect();
+        assert_eq!(ids, ["tier early", "tier last", "fee last", "c 1000", "other 5000"]);
+    }
+
+    #[test]
+    fn no_node_is_paid_more_than_it_has_at_stake() {
+        let b = 500_000u64;
+        let sum = |x: &(Vec<u64>, u64)| x.0.iter().sum::<u64>() + x.1;
+        // twenty nodes or more, and money for all: equal shares, and none for the next in the order
+        let x = keepers_shares(2_000_010, &[b; 30]);
+        assert_eq!((x.0.len(), x.0[0], x.0[9], x.0[10], x.1), (20, 100_001, 100_001, 100_000, 0));
+        // more than their bonds: the next nodes keep more copies, up to their own bonds
+        let x = keepers_shares(12_000_000, &[b; 40]);
+        assert_eq!((x.0.len(), x.0.iter().all(|s| *s == b), x.1), (24, true, 0));
+        // a node that staked more can answer for more, and splitting a stake gains nothing
+        let x = keepers_shares(1_940_000, &[4 * b, b]);
+        assert_eq!(x, (vec![970_000, b], 470_000));
+        assert_eq!(keepers_shares(1_940_000, &[b; 2]), (vec![b, b], 940_000));
+        assert_eq!(keepers_shares(1_940_000, &[b; 4]).0.iter().sum::<u64>(), 1_940_000);
+        // too little for twenty shares that relay
+        assert_eq!(keepers_shares(3 * payouts::DUST + 10, &[b; 30]).0.len(), 3);
+        assert_eq!(keepers_shares(5, &[b; 30]), (vec![5], 0));
+        assert_eq!(keepers_shares(900, &[]), (vec![], 900));
+        // what the deposit paid counts against the same bond: a case never pays a node more than its stake
+        let bonds = [b, b, 300_000];
+        for (deposit, left) in [(9_000_000, 2_000_000), (100_000, 1_600_000), (10_000_000, 5_000_000), (0, 90_000)] {
+            let first = slot_budgets(deposit, &bonds);
+            let free: Vec<u64> = bonds.iter().zip(&first).map(|(b, x)| b - x).collect();
+            let (then, rest) = keepers_shares(left, &free);
+            assert!(first.iter().zip(&then).zip(&bonds).all(|((x, y), b)| x + y <= *b), "{first:?} {then:?}");
+            assert_eq!(then.iter().sum::<u64>() + rest, left);
+        }
+        assert_eq!(keepers_shares(1_000_000, &[0, b, 100]), (vec![0, 333_333, 0], 666_667));
+        for left in [1, 545, 10_919, 999_999, 30_000_000] {
+            for n in [1, 7, 20, 21, 40] {
+                let x = keepers_shares(left, &vec![b; n]);
+                assert_eq!(sum(&x), left);
+                assert!(x.0.iter().all(|s| *s <= b));
+            }
+        }
+    }
+
+    #[test]
+    fn a_commitment_that_cannot_be_checked_here_is_no_answer() {
+        let shown = [(1, "a".to_string(), 90), (1, "b".to_string(), 100), (2, "c".to_string(), 101), (crate::arb::REVIEW_BASE, "r".to_string(), 50)];
+        let (a, b, c) = ("a".to_string(), "b".to_string(), "c".to_string());
+        assert!(!unchecked(&shown, &HashSet::from([&a, &b]), 100), "a later one, and one of a review, say nothing here");
+        assert!(unchecked(&shown, &HashSet::from([&a]), 100), "another commitment of the same tier may count more reveals");
+        assert!(unchecked(&shown, &HashSet::from([&a, &b]), 101) && !unchecked(&shown, &HashSet::from([&a, &b, &c]), 101));
+    }
+
+    #[test]
+    fn a_bond_already_spent_keeps_no_other_from_being_taken() {
+        use wire::{Class::*, Severity};
+        let a = alert();
+        let mut v = verdict(&[Intervention, Documentation, Documentation], true);
+        v.faults = [0, 1].map(|seat| wire::Fault { seat, severity: Severity::Misconduct, harmed: Option::None }).into();
+        let rp = replayed(&a, false, &[(23, v)]);
+        let all = rp.penalties();
+        assert_eq!(all.len(), 2);
+        let (first, taken) = (all[0].bond.op, all[1].tx.compute_txid());
+        let left = |by: Option<bitcoin::Txid>| crate::arb::keep_live(rp.penalties(), |op, t| Ok((*op == first || by.is_some()) && Some(*t) != by)).unwrap();
+        // the first bond is gone: the second is taken and distributed by itself
+        assert_eq!(left(Option::None).iter().map(|p| p.bond.op).collect::<Vec<_>>(), [all[1].bond.op]);
+        assert_eq!(rp.distribution(&left(Option::None)).unwrap().0.input.len(), 1);
+        // spent by its own forfeiture is not gone
+        assert_eq!(left(Some(taken)).iter().map(|p| p.bond.op).collect::<Vec<_>>(), [all[1].bond.op]);
+        // a chain that cannot be asked is no answer
+        assert!(crate::arb::keep_live(all, |_, _| Err("down".into())).is_err());
+    }
+
+    fn roster(a: &Alerted, n: &[u8], signed: bool) -> case::Rostered {
+        let point = |n: u8| kp(n).0 * musig2::secp::G;
+        case::Rostered {
+            set_version: 0,
+            seats: n.iter().map(|x| hx(*x)).collect(),
+            musig_keys: n.iter().map(|x| point(*x)).collect(),
+            payout_spks: n.iter().map(|x| spk(*x)).collect(),
+            oracle_nonces: [point(1); 3],
+            refund_height: 0,
+            incident_txid: bitcoin::Txid::from_byte_array([u8::from(signed); 32]),
+            sealed_keys: vec![],
+            archivists: if signed { vec![hx(31), hx(32)] } else { a.stall.as_ref().unwrap().committee.clone() },
+            caller_musig: Some(point(1)),
+            pot_slices: None,
+            slice_nonces_reward: vec![],
+            slice_nonces_bounty: vec![],
+            candidates: vec![],
+            reissue: 0,
+            dropped_faults: vec![],
+            witness_lists: vec![],
+            answered_omissions: vec![],
+            accepts: vec![],
+        }
+    }
+    /// The case replayed with tiers of `(who paid, what it ruled)`, each unanimous.
+    fn replayed(a: &Alerted, signed: bool, tiers: &[(u8, wire::Ballot)]) -> crate::arb::Replay {
+        let seats = [21, 22, 23];
+        let mut rp = crate::arb::Replay::blank(a, &roster(a, &seats, signed), Default::default()).unwrap();
+        for n in seats {
+            let (b, i) = staked(a, n);
+            rp.loser_pays.insert(hx(n), (b, i.forfeits));
+            rp.seat_accepts.insert(hx(n), (100, 60));
+        }
+        for (k, (by, v)) in tiers.iter().enumerate() {
+            let tier = k as u32 + 1;
+            let whos: Vec<String> = (0..crate::arb::panel_size(tier)).map(|x| format!("arb{tier}-{x}")).collect();
+            let reveals = whos.iter().map(|w| (w.clone(), v.clone())).collect();
+            rp.tiers.insert(tier, crate::arb::Tier { escalator: hx(*by), seats: whos.clone(), fee_paid: true, committers: whos, reveals, committed: true, ..Default::default() });
+        }
+        rp
+    }
+
+    #[test]
+    fn a_fault_costs_the_same_bond_whether_or_not_the_caller_signed() {
+        use wire::{Class::*, Severity};
+        let a = alert();
+        let found = |classes: &[wire::Class], f: Option<Severity>| {
+            let mut v = verdict(classes, true);
+            v.faults = f.map(|severity| wire::Fault { seat: 1, severity, harmed: Some(2) }).into_iter().collect();
+            v
+        };
+        let taken = |signed: bool, v: wire::Ballot| -> Vec<(String, u64, bitcoin::Txid)> {
+            let mut rp = replayed(&a, signed, &[(21, v.clone())]);
+            if signed {
+                // (the attending vote was held, and went as the panel ruled)
+                rp.ballots = [21, 22, 23].iter().map(|n| (hx(*n), v.clone())).collect();
+            }
+            for p in rp.penalties() {
+                assert!(p.bond.verify_forfeit_sig(&p.digest, &p.pre), "signed with the accept");
+            }
+            rp.penalties().into_iter().map(|p| (p.arbitrator, p.amount, p.tx.compute_txid())).collect()
+        };
+        let all = [Intervention, Documentation, Documentation];
+        for (v, sats) in [
+            (found(&all, Some(Severity::Lapse)), BOND / 4),
+            (found(&all, Some(Severity::Misconduct)), BOND),
+            (found(&all, Some(Severity::GrossNegligence)), BOND),
+            (found(&all, Some(Severity::Bannable)), BOND),
+            // never came: the caller gets one tier-1 panel fee of it, and the rest is seized
+            (found(&[Intervention, None, Documentation], Option::None), BOND - 60_000),
+        ] {
+            let unsigned = taken(false, v.clone());
+            assert_eq!(unsigned.iter().map(|x| (x.0.clone(), x.1)).collect::<Vec<_>>(), vec![(hx(22), sats)]);
+            assert_eq!(unsigned, taken(true, v), "the same transactions");
+        }
+        // nobody at fault: nobody pays, though no seat could vote in a case nobody signed
+        assert!(taken(false, found(&all, Option::None)).is_empty());
+        // there, and nothing of it could be read: no pay and no penalty
+        assert!(taken(false, found(&[Intervention, Present, Documentation], Option::None)).is_empty());
+        // a claimant at fault does not escape by being the one that claimed
+        let mut v = verdict(&[None, Documentation, Documentation], true);
+        assert_eq!(taken(false, v.clone()).iter().map(|x| x.0.clone()).collect::<Vec<_>>(), vec![hx(21)]);
+        v.misuse = true;
+        assert!(taken(false, v).is_empty(), "a caller that lied is owed no show");
+    }
+
+    #[test]
+    fn seized_money_repays_the_harmed_and_no_fee_twice() {
+        use wire::Class::*;
+        let a = alert();
+        let paid = |rp: &crate::arb::Replay| -> Vec<(u64, u8)> {
+            let (tx, prev) = rp.distribution(&rp.penalties()).expect("something was seized");
+            let sum: u64 = prev.iter().map(|o| o.value.to_sat()).sum();
+            assert_eq!(sum, tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>(), "every sat is paid out");
+            // each input is an output one of the forfeitures really has
+            for (i, o) in tx.input.iter().zip(&prev) {
+                let made = rp.penalties().into_iter().find(|p| p.tx.compute_txid() == i.previous_output.txid).unwrap().tx;
+                assert_eq!(made.output[i.previous_output.vout as usize], *o);
+            }
+            let who = |s: &ScriptBuf| (21..24u8).find(|n| spk(*n) == *s).unwrap_or(0);
+            tx.output.iter().filter(|o| o.value.to_sat() > 0).map(|o| (o.value.to_sat(), who(&o.script_pubkey))).collect()
+        };
+        // seat 1 harmed seat 2, which is repaid its share of the pots first
+        let mut v = verdict(&[Intervention, Documentation, Documentation], true);
+        v.faults = vec![wire::Fault { seat: 1, severity: wire::Severity::Misconduct, harmed: Some(2) }];
+        let rp = replayed(&a, false, &[(21, v)]);
+        let outs = paid(&rp);
+        let share = rp.pot_share(&rp.final_ruling().unwrap().1, 2);
+        assert!(share > 0 && outs.contains(&(share, 23)), "{outs:?}");
+        // the deposit repaid the claimant's panel: the culprit's bond does not repay it again
+        assert_eq!(fees_from_deposit(&rp), vec![(1, 0, 60_000)]);
+        assert!(!outs.iter().any(|o| o.1 == 21), "{outs:?}");
+        // one that never came: the caller's share is the first output, and what is distributed is the second
+        for signed in [false, true] {
+            let v = verdict(&[Intervention, None, Documentation], true);
+            let mut rp = replayed(&a, signed, &[(21, v.clone())]);
+            rp.ballots = if signed { [21, 22, 23].iter().map(|n| (hx(*n), v.clone())).collect() } else { Default::default() };
+            // two nodes keep the case and take equal shares, neither more than its own bond, of which the
+            // deposit paid 2,000 already, and there is none for those that sign, who hold the footage. What
+            // no bond answers for waits in the output
+            rp.barred = vec![(hx(41), 2 * BOND), (hx(42), 500_000)];
+            assert_eq!(paid(&rp).iter().map(|o| o.0).sum::<u64>(), BOND - 60_000);
+            let to = |k: &str| ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(k).unwrap(), Option::None);
+            let tx = rp.distribution(&rp.penalties()).unwrap().0;
+            let got = |s: ScriptBuf| tx.output.iter().filter(|o| o.script_pubkey == s).map(|o| o.value.to_sat()).sum::<u64>();
+            let (node, kept) = ((BOND - 60_000) / 2, rp.seizure_spk().unwrap());
+            let committee: u64 = a.stall.as_ref().unwrap().committee.iter().map(|k| got(to(k))).sum();
+            assert_eq!(committee, 0);
+            assert_eq!((got(to(&hx(41))), got(to(&hx(42))), got(kept)), if signed { (0, 0, 0) } else { (node, 498_000, node - 498_000) });
+            if !signed {
+                // what is left is less than twenty shares that relay: the first nodes drawn get one each
+                rp.barred = (41..61).map(|n| (hx(n), 500_000)).collect();
+                let mut p = rp.penalties();
+                p.truncate(1);
+                p[0].amount = 60_000 + 3 * payouts::DUST + 10;
+                let tx = rp.distribution(&p).unwrap().0;
+                let out: Vec<u64> = tx.output.iter().map(|o| o.value.to_sat()).filter(|x| *x > 0).collect();
+                assert_eq!(out.iter().sum::<u64>(), p[0].amount, "nothing goes to the miners: {out:?}");
+                assert!(out.iter().all(|x| *x >= payouts::DUST));
+            }
+        }
+        // in a signed case, where no deposit repays it, the bond does
+        let mut signed = replayed(&a, true, &[(21, rp.final_ruling().unwrap().1)]);
+        signed.ballots = [21, 22, 23].iter().map(|n| (hx(*n), rp.final_ruling().unwrap().1)).collect();
+        assert!(paid(&signed).contains(&(60_000, 21)));
+        // the caller opened the panel, in its time, and was right: the culprit's bond repays it, and the
+        // deposit, which the caller has lost, never does. If the ruling finds nobody at fault nothing does
+        let mut v = verdict(&[Intervention, Documentation, Documentation], true);
+        assert!(replayed(&a, false, &[(1, v.clone())]).penalties().is_empty());
+        v.faults = vec![wire::Fault { seat: 0, severity: wire::Severity::Misconduct, harmed: Option::None }];
+        let rp = replayed(&a, false, &[(1, v)]);
+        assert!(fees_from_deposit(&rp).is_empty());
+        let mine = crate::arb::caller_restitution_spk(&a).unwrap();
+        let tx = rp.distribution(&rp.penalties()).unwrap().0;
+        assert_eq!(tx.output.iter().filter(|o| o.script_pubkey == mine).map(|o| o.value.to_sat()).sum::<u64>(), 60_000);
+        // a deposit too small for two tiers leaves the rest of the appeal to what was seized
+        let wrong = verdict(&[Documentation, Documentation, None], true);
+        let right = verdict(&[Intervention, Documentation, None], true);
+        let rp = replayed(&a, false, &[(21, wrong), (21, right)]);
+        let fees = fees_from_deposit(&rp);
+        assert_eq!(fees.iter().map(|x| x.2).sum::<u64>(), 100_000, "the whole deposit");
+        let cost = 60_000 + crate::arb::panel_size(2) as u64 * crate::arb::seat_fee(20_000, 2);
+        let got: u64 = paid(&rp).iter().filter(|o| o.1 == 21).map(|o| o.0).sum();
+        assert!(got >= cost - 100_000, "{got} of {}", cost - 100_000);
+    }
+
+    #[test]
+    fn one_seizure_output_for_every_ending_of_an_alert() {
+        let mut a = alert();
+        let out = |a: &Alerted, r: Option<&case::Rostered>| crate::arb::case_seizure(a, r).map(|t| t.0.script_pubkey());
+        let (signed, not) = (roster(&a, &[21, 22], true), roster(&a, &[21, 22, 23], false));
+        let before = out(&a, None);
+        assert!(before.is_some(), "known before anyone is seated");
+        assert_eq!(before, out(&a, Some(&signed)));
+        assert_eq!(before, out(&a, Some(&not)));
+        assert_eq!(crate::arb::seizure_holders(&a, &signed), a.stall.clone().unwrap().committee);
+        assert_eq!(crate::arb::case_seizure(&a, None).unwrap().1.threshold, 3, "a majority of the five, with the pool");
+        // without the exit it stays with the roster's archivists, and there is none before a roster
+        a.stall = None;
+        assert!(out(&a, None).is_none());
+        assert_eq!(crate::arb::seizure_holders(&a, &signed), signed.archivists);
     }
 
     #[test]

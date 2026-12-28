@@ -7,6 +7,43 @@ fn kp() -> Keypair {
 }
 
 #[test]
+fn a_receipt_is_for_blobs_that_are_there() {
+    let dir = std::env::temp_dir().join(format!("bitaid-receipt-{}", rand::random::<u32>()));
+    let (party, archive, other) = (kp(), kp(), kp());
+    let id = |k: &Keypair| hex::encode(k.x_only_public_key().0.serialize());
+    let case = hex::encode([7u8; 32]);
+    let policy = Policy::default();
+    let srv = blossom::spawn("127.0.0.1:0", dir.clone(), policy.clone()).unwrap();
+    policy.allow(&case, &id(&party));
+    let hashes: Vec<String> = [b"one", b"two"].iter().map(|b| hex::encode(sha256(&b[..]))).collect();
+    blossom::upload(&srv.url, &party, &case, b"one").unwrap();
+    assert!(blossom::ask_receipt(&srv.url, &party, &case, &hashes[..1]).is_err(), "an archive that signs nothing");
+    policy.sign_with(archive);
+    assert!(blossom::ask_receipt(&srv.url, &party, &case, &hashes).is_err(), "one of them was never uploaded");
+    blossom::upload(&srv.url, &party, &case, b"two").unwrap();
+    assert!(blossom::ask_receipt(&srv.url, &other, &case, &hashes).is_err(), "no party to the case");
+    policy.allow(&case, &id(&other));
+    assert!(blossom::ask_receipt(&srv.url, &other, &case, &hashes).is_err(), "a party, but it uploaded none of it");
+    let case2 = hex::encode([9u8; 32]);
+    policy.allow(&case2, &id(&party));
+    assert!(blossom::ask_receipt(&srv.url, &party, &case2, &hashes).is_err(), "uploaded for another case");
+    let big = vec![1u8; blossom::RECEIPT_BLOB as usize + 1];
+    blossom::upload(&srv.url, &party, &case, &big).unwrap();
+    assert!(blossom::ask_receipt(&srv.url, &party, &case, &[hex::encode(sha256(&big))]).is_err(), "too big to be told from lost");
+    assert!(blossom::ask_receipt(&srv.url, &party, &case, &["../x".into()]).is_err());
+    let g = blossom::ask_receipt(&srv.url, &party, &case, &hashes).unwrap();
+    let from = vec![id(&archive), id(&other)];
+    let n = |case: &str, who: &Keypair, h: &[String], given: Vec<(String, String)>| blossom::receipts(case, &id(who), h, &given, &from);
+    let one = (id(&archive), g.clone());
+    assert_eq!(n(&case, &party, &hashes, vec![one.clone(), one.clone()]), 1, "each archive once");
+    assert_eq!(n(&case, &party, &hashes, vec![(id(&other), g.clone())]), 0, "in another's name");
+    assert_eq!(n(&case, &other, &hashes, vec![one.clone()]), 0, "for another uploader");
+    assert_eq!(n(&hex::encode([8u8; 32]), &party, &hashes, vec![one.clone()]), 0, "for another case");
+    assert_eq!(n(&case, &party, &hashes[..1], vec![one.clone()]), 0, "for other blobs");
+    assert_eq!(blossom::receipts(&case, &id(&party), &hashes, &[one], &[id(&other)]), 0, "not one of the committee");
+}
+
+#[test]
 fn archivist_stores_only_live_case_evidence_from_parties() {
     let dir = std::env::temp_dir().join(format!("bitaid-blossom-{}", rand::random::<u32>()));
     let policy = Policy::default();

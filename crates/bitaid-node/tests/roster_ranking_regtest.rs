@@ -284,6 +284,7 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
         bond_fallback: bf,
         bond_scoped_keys: vec![],
         bond_scoped_threshold: None,
+        forfeits: vec![],
         twofa_sig: None,
         twofa_digest: None,
         offered_packages: vec![],
@@ -322,6 +323,7 @@ fn m3_ordinary_enforced_ranking_on_live_utxos() {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
         Rostered::from_msg(&msg).unwrap()
     };

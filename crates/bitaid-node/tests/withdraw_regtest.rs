@@ -418,6 +418,7 @@ fn setup_responder_case(
         lon: None,
         accuracy_m: None,
         offered_packages: vec![],
+        forfeits: vec![],
         twofa_sig: None,
     };
 
@@ -447,6 +448,7 @@ fn setup_responder_case(
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -472,6 +474,7 @@ fn setup_responder_case(
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
 
     let mut inc_signed = inc_tx;

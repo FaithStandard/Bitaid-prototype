@@ -683,6 +683,7 @@ mod tests {
             lon: Some(-89.2),
             accuracy_m: Some(8.0),
             offered_packages: vec![],
+            forfeits: vec![],
             twofa_sig: None,
         };
         let acc_digest = twofa::action_digest(&acc_msg).unwrap();

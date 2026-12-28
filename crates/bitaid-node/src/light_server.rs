@@ -753,21 +753,28 @@ pub fn handle_forfeit_cosign_request(
     if a.case_hex != *case_id {
         return Err("alert case_id mismatch".into());
     }
-    let r_env = wire::verify(roster_raw).map_err(|e| format!("bad roster envelope: {e}"))?;
-    if r_env.sender != a_env.sender {
-        return Err("roster sender does not match alert caller".into());
-    }
-    let r = crate::case::Rostered::from_msg(&r_env.msg)
-        .ok_or_else(|| "invalid Roster payload".to_string())?;
-    if r_env.msg.case_id() != Some(case_id.as_str()) {
-        return Err("roster case_id mismatch".into());
-    }
-    if !r.seats.iter().any(|s| s == sender) {
-        return Err("requesting phone identity is not seated in roster".into());
-    }
-    if crate::case::incident_tx(&a, &r).compute_txid() != r.incident_txid {
-        return Err("roster incident_txid mismatch".into());
-    }
+    // with the unsigned-case exit the forfeitures go out with the accept, before any roster exists: the alert
+    // alone says where they pay (§3.6)
+    let r = if a.stall.is_some() {
+        None
+    } else {
+        let r_env = wire::verify(roster_raw).map_err(|e| format!("bad roster envelope: {e}"))?;
+        if r_env.sender != a_env.sender {
+            return Err("roster sender does not match alert caller".into());
+        }
+        let r = crate::case::Rostered::from_msg(&r_env.msg)
+            .ok_or_else(|| "invalid Roster payload".to_string())?;
+        if r_env.msg.case_id() != Some(case_id.as_str()) {
+            return Err("roster case_id mismatch".into());
+        }
+        if !r.seats.iter().any(|s| s == sender) {
+            return Err("requesting phone identity is not seated in roster".into());
+        }
+        if crate::case::incident_tx(&a, &r).compute_txid() != r.incident_txid {
+            return Err("roster incident_txid mismatch".into());
+        }
+        Some(r)
+    };
 
     let primary_scoped = bond_scoped_keys
         .first()
@@ -830,13 +837,8 @@ pub fn handle_forfeit_cosign_request(
         return Err(why);
     }
 
-    let (seizure_tree, _) = crate::arb::seizure_tree(
-        &r.archivists,
-        &case_oracle,
-        &crate::case::parties_key(&a, &r),
-        &crate::case::party_keys(&a, &r),
-    )
-    .ok_or_else(|| "cannot build case seizure output".to_string())?;
+    let (seizure_tree, _) =
+        crate::arb::case_seizure(&a, r.as_ref()).ok_or_else(|| "cannot build case seizure output".to_string())?;
     let ds = crate::arb::attendee_forfeit_digests_for_case(
         &a,
         &bond,

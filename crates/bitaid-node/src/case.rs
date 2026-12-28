@@ -222,6 +222,8 @@ pub struct Rostered {
     pub dropped_faults: Vec<wire::SigningFaultProof>,
     pub witness_lists: Vec<String>,
     pub answered_omissions: Vec<String>,
+    /// the hash of the accept each seat was given for, in an alert with the unsigned-case exit
+    pub accepts: Vec<String>,
 }
 
 impl Rostered {
@@ -245,6 +247,7 @@ impl Rostered {
             dropped_faults,
             witness_lists,
             answered_omissions,
+            accepts,
             ..
         } = m
         else {
@@ -281,6 +284,7 @@ impl Rostered {
             dropped_faults: dropped_faults.clone(),
             witness_lists: witness_lists.clone(),
             answered_omissions: answered_omissions.clone(),
+            accepts: accepts.clone(),
         })
     }
 }
@@ -299,6 +303,8 @@ pub struct AcceptInfo {
     pub offered_packages: Vec<bitaid_core::packages::PackageCode>,
     pub claimed_eta_secs: u32,
     pub accept_hash: String,
+    /// the bond's forfeitures it carries, in an alert with the unsigned-case exit (§3.6)
+    pub forfeits: Vec<String>,
     pub twofa_sig: Option<String>,
     pub twofa_digest: Option<[u8; 32]>,
 }
@@ -320,6 +326,7 @@ impl AcceptInfo {
             bond_scoped_threshold,
             claimed_eta_secs,
             offered_packages,
+            forfeits,
             twofa_sig,
             ..
         } = m
@@ -338,6 +345,7 @@ impl AcceptInfo {
             offered_packages: offered_packages.clone(),
             claimed_eta_secs: *claimed_eta_secs,
             accept_hash: event_id.to_string(),
+            forfeits: forfeits.clone(),
             twofa_sig: twofa_sig.clone(),
             twofa_digest: crate::twofa::action_digest(m),
         })
@@ -2196,6 +2204,7 @@ mod tests {
             offered_packages: pkgs,
             claimed_eta_secs: 120,
             accept_hash: xo_hex(c),
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
         };
@@ -2228,6 +2237,7 @@ mod tests {
                 dropped_faults: vec![],
                 witness_lists: vec![],
                 answered_omissions: vec![],
+                accepts: vec![],
             };
             r.incident_txid = incident_tx(&alerted, &r).compute_txid();
             r
@@ -2363,6 +2373,7 @@ mod tests {
             offered_packages: pkgs,
             claimed_eta_secs: 120,
             accept_hash: ah.into(),
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
         };
@@ -2411,6 +2422,7 @@ mod tests {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
 
         // 1. Valid SP1 roster picking [r0, r1] over [r0, r1, r2] passes
@@ -2596,6 +2608,7 @@ mod tests {
             bond_fallback: bf,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
             offered_packages: vec![],
@@ -2645,6 +2658,7 @@ mod tests {
             dropped_faults: vec![],
             witness_lists: vec![],
             answered_omissions: vec![],
+            accepts: vec![],
         };
 
         // 1. Canonical ordinary roster picks [r0, r1] over [r0, r1, r2]
@@ -2951,6 +2965,7 @@ mod tests {
             bond_fallback: bf,
             bond_scoped_keys: vec![],
             bond_scoped_threshold: None,
+            forfeits: vec![],
             twofa_sig: None,
             twofa_digest: None,
             offered_packages: vec![],
@@ -3026,6 +3041,7 @@ mod tests {
                 dropped_faults: vec![],
                 witness_lists: vec![],
                 answered_omissions: vec![],
+                accepts: vec![],
             };
             r.incident_txid = incident_tx(&alerted, &r).compute_txid();
             r
@@ -3480,6 +3496,7 @@ mod tests {
                     dropped_faults: vec![],
                     witness_lists: vec![],
                     answered_omissions: r.answered_omissions.clone(),
+                    accepts: vec![],
                 }))
             };
             let spks: Vec<String> = r.payout_spks.iter().map(|x| x.to_hex_string()).collect();

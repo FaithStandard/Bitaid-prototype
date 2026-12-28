@@ -64,7 +64,7 @@ pub const KIND_TIER: u8 = 6;
 /// The pool's certificate for a case nobody signed.
 pub const KIND_UNSIGNED: u8 = 9;
 /// The rules a certificate was made under: another version's certificate is not this one's.
-pub const UNSIGNED_RULES: u8 = 1;
+pub const UNSIGNED_RULES: u8 = 5;
 /// The most seats a certificate can name.
 pub const UNSIGNED_SEATS: usize = 32;
 
@@ -76,11 +76,24 @@ pub struct UnsignedClaim {
     pub funding: OutPoint,
     /// the pool's co-signing key, under which A is locked
     pub pool: XOnlyPublicKey,
+    /// the caller, who may claim too: only in the seats' own time, when it can no longer sign instead
+    pub caller: XOnlyPublicKey,
+    /// what else A's script is made of, so that a reader of the chain alone can tell that A is a real
+    /// escrow of this pool: the caller's wallet and scoped keys, the pool's preferred key, the block of
+    /// the wallet fallback, and the committee
+    pub wallet: XOnlyPublicKey,
+    pub scoped: XOnlyPublicKey,
+    pub preferred: XOnlyPublicKey,
+    pub fallback_height: u32,
+    pub committee: [XOnlyPublicKey; 5],
     /// the final signing deadline, and its block
     pub deadline: u32,
     pub deadline_hash: String,
-    /// the last block in which a seat may claim
+    /// the last block in which a seat, or the caller, may claim
     pub claim_by: u32,
+    /// the pool's members among the first 256 archival nodes in the draw's order, one bit each: the draw
+    /// passes over them, and looks no further than these, so a reader who does not know the pool's members derives the same candidates
+    pub passed: [u8; 32],
     /// commits to the whole replay: lists, ranking, and each seat's accept and payout destination
     pub record: [u8; 32],
     /// the derived seats in order: each one's key and the hash of its signed accept, which fixes the key
@@ -101,10 +114,15 @@ impl UnsignedClaim {
         v.extend(h32(&self.case)?);
         v.extend(self.funding.txid.to_byte_array());
         v.extend(self.funding.vout.to_le_bytes());
-        v.extend(self.pool.serialize());
+        for k in [&self.pool, &self.caller, &self.wallet, &self.scoped, &self.preferred] {
+            v.extend(k.serialize());
+        }
+        v.extend(self.fallback_height.to_le_bytes());
+        self.committee.iter().for_each(|k| v.extend(k.serialize()));
         v.extend(self.deadline.to_le_bytes());
         v.extend(h32(&self.deadline_hash)?);
         v.extend(self.claim_by.to_le_bytes());
+        v.extend(self.passed);
         v.extend(self.record);
         v.push(self.seats.len() as u8);
         for (k, accept) in &self.seats {
@@ -119,6 +137,13 @@ impl UnsignedClaim {
         Some(bitaid_core::hashes::tagged("Bitaid/unsigned-case/v1", &self.body()?))
     }
 
+    /// The script A must have on the chain.
+    pub fn escrow_script(&self) -> Option<bitcoin::ScriptBuf> {
+        let committee: Vec<String> = self.committee.iter().map(|k| k.to_string()).collect();
+        let [w, s, o, p] = [&self.wallet, &self.scoped, &self.pool, &self.preferred].map(|k| k.to_string());
+        Some(crate::stall_live::a_tree(&w, &s, &o, &p, self.fallback_height, &committee)?.script_pubkey())
+    }
+
     pub fn record(&self, sig: &[u8; 64]) -> Option<Vec<u8>> {
         let mut v = self.body()?;
         v.extend_from_slice(sig);
@@ -129,7 +154,7 @@ impl UnsignedClaim {
     pub fn read(p: &[u8]) -> Option<Self> {
         use bitcoin::hashes::Hash;
         use bitcoin::secp256k1::{schnorr, Message, Secp256k1};
-        const HEAD: usize = 6 + 32 + 36 + 32 + 4 + 32 + 4 + 32 + 1;
+        const HEAD: usize = 6 + 32 + 36 + 5 * 32 + 4 + 5 * 32 + 4 + 32 + 4 + 32 + 32 + 1;
         if p.len() < HEAD || !p.starts_with(MAGIC) || p[4] != KIND_UNSIGNED || p[5] != UNSIGNED_RULES {
             return None;
         }
@@ -137,19 +162,36 @@ impl UnsignedClaim {
         if n == 0 || n > UNSIGNED_SEATS || p.len() != HEAD + 64 * n + 64 {
             return None;
         }
+        let mut at = 6;
+        let mut take = |n: usize| {
+            at += n;
+            &p[at - n..at]
+        };
+        let key = |b: &[u8]| XOnlyPublicKey::from_slice(b).ok();
         let c = Self {
-            case: hex::encode(&p[6..38]),
-            funding: OutPoint { txid: Txid::from_byte_array(p[38..70].try_into().ok()?), vout: le32(&p[70..74]) },
-            pool: XOnlyPublicKey::from_slice(&p[74..106]).ok()?,
-            deadline: le32(&p[106..110]),
-            deadline_hash: hex::encode(&p[110..142]),
-            claim_by: le32(&p[142..146]),
-            record: p[146..178].try_into().ok()?,
+            case: hex::encode(take(32)),
+            funding: OutPoint { txid: Txid::from_byte_array(take(32).try_into().ok()?), vout: le32(take(4)) },
+            pool: key(take(32))?,
+            caller: key(take(32))?,
+            wallet: key(take(32))?,
+            scoped: key(take(32))?,
+            preferred: key(take(32))?,
+            fallback_height: le32(take(4)),
+            committee: take(160).chunks(32).map(key).collect::<Option<Vec<_>>>()?.try_into().ok()?,
+            deadline: le32(take(4)),
+            deadline_hash: hex::encode(take(32)),
+            claim_by: le32(take(4)),
+            passed: take(32).try_into().ok()?,
+            record: take(32).try_into().ok()?,
             seats: p[HEAD..HEAD + 64 * n]
                 .chunks(64)
-                .map(|x| Some((XOnlyPublicKey::from_slice(&x[..32]).ok()?, x[32..].try_into().ok()?)))
+                .map(|x| Some((key(&x[..32])?, x[32..].try_into().ok()?)))
                 .collect::<Option<_>>()?,
         };
+        let once = c.seats.iter().map(|s| s.0).collect::<std::collections::HashSet<_>>().len() == n;
+        if c.claim_by <= c.deadline || !once {
+            return None;
+        }
         let sig = schnorr::Signature::from_slice(&p[HEAD + 64 * n..]).ok()?;
         Secp256k1::verification_only().verify_schnorr(&sig, &Message::from_digest(c.digest()?), &c.pool).ok()?;
         Some(c)
@@ -163,9 +205,12 @@ pub struct Unsigned {
     pub txid: Txid,
     pub height: u32,
     pub pos: usize,
-    /// whether the chain bears out what it names: A, funded before the deadline, and the deadline's
-    /// block. None until the reader has looked it up, and until then it counts for nothing
+    /// whether the chain bears out what it names: A, with the very script of such an escrow, funded by the
+    /// deadline and not spent before this record, and the deadline's block. None until the reader has
+    /// looked it up, and until then it counts for nothing
     pub real: Option<bool>,
+    /// the block in which A was spent after this record: the case has been paid out
+    pub settled: Option<u32>,
 }
 
 /// A no-show's bill paid into its case (§10.3): the case and the bill's own hash. 4 + 1 + 32 + 32.
@@ -388,6 +433,8 @@ pub struct Ledger {
     pub anchor_txs: Vec<(String, Txid, u32, u32)>,
     /// recorded outputs still unspent: (is a posting, index)
     watch: HashMap<OutPoint, (bool, usize)>,
+    /// the escrows of recorded certificates, while unspent
+    escrows: std::collections::HashSet<OutPoint>,
     /// every block read: (height, hash), oldest first
     blocks: Vec<(u32, String)>,
 }
@@ -452,7 +499,11 @@ impl Ledger {
             for i in tx["vin"].as_array().into_iter().flatten() {
                 let (Some(t), Some(v)) = (i["txid"].as_str(), i["vout"].as_u64()) else { continue };
                 let Ok(txid) = Txid::from_str(t) else { continue };
-                if let Some((posting, ix)) = self.watch.remove(&OutPoint { txid, vout: v as u32 }) {
+                let op = OutPoint { txid, vout: v as u32 };
+                if self.escrows.remove(&op) {
+                    self.unsigned.iter_mut().filter(|u| u.claim.funding == op).for_each(|u| u.settled = Some(height));
+                }
+                if let Some((posting, ix)) = self.watch.remove(&op) {
                     match posting {
                         true => {
                             self.postings[ix].at.spent = Some(height);
@@ -501,7 +552,12 @@ impl Ledger {
                 }),
                 (Some(&KIND_UNSIGNED), _) => {
                     if let Some(claim) = UnsignedClaim::read(&p) {
-                        self.unsigned.push(Unsigned { claim, txid, height, pos, real: None });
+                        // (once spent it is not spent again: a record after that finds nothing to watch)
+                        let settled = self.unsigned.iter().find(|u| u.claim.funding == claim.funding).and_then(|u| u.settled);
+                        if settled.is_none() {
+                            self.escrows.insert(claim.funding);
+                            self.unsigned.push(Unsigned { claim, txid, height, pos, real: None, settled: None });
+                        }
                     }
                 }
                 (Some(&KIND_INCIDENT), 37) => {
@@ -561,6 +617,8 @@ impl Ledger {
         self.anchor_txs.retain(|a| a.2 < height);
         self.incidents.retain(|i| i.height < height);
         self.unsigned.retain(|u| u.height < height);
+        self.unsigned.iter_mut().filter(|u| u.settled.is_some_and(|s| s >= height)).for_each(|u| u.settled = None);
+        self.escrows = self.unsigned.iter().filter(|u| u.settled.is_none()).map(|u| u.claim.funding).collect();
         self.bills.retain(|x| x.height < height);
         self.tiers.retain(|t| t.height < height);
         self.flags.retain(|f| f.height < height);
@@ -640,6 +698,56 @@ mod tests {
         }
         let vin: Vec<Value> = spends.iter().map(|(t, v)| json!({"txid": txid(*t), "vout": v})).collect();
         json!({"txid": txid(id), "vin": vin, "vout": vout})
+    }
+
+    #[test]
+    fn an_escrow_spent_after_its_certificate_is_paid_out() {
+        use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
+        let s = Secp256k1::new();
+        let k = Keypair::from_seckey_slice(&s, &[9; 32]).unwrap();
+        let claim = UnsignedClaim {
+            case: "ab".repeat(32),
+            funding: OutPoint { txid: Txid::from_str(&txid(1)).unwrap(), vout: 0 },
+            pool: key(9),
+            caller: key(20),
+            wallet: key(21),
+            scoped: key(22),
+            preferred: key(23),
+            fallback_height: 9_000,
+            committee: [31, 32, 33, 34, 35].map(key),
+            passed: [0; 32],
+            deadline: 90,
+            deadline_hash: "cd".repeat(32),
+            claim_by: 95,
+            record: [0; 32],
+            seats: vec![(key(1), [1; 32])],
+        };
+        let sig = s.sign_schnorr_no_aux_rand(&Message::from_digest(claim.digest().unwrap()), &k).serialize();
+        let rec = claim.record(&sig).unwrap();
+        let cert = json!({"txid": txid(2), "vin": [], "vout": [{"value": 0.0, "scriptPubKey": {"hex": format!("6a4d{}{}", hex::encode((rec.len() as u16).to_le_bytes()), hex::encode(&rec))}}]});
+        let spend = |id: u8| tx(id, &[(1, 0)], &[(0.1, "5120aa")], None);
+        let settled = |l: &Ledger| l.unsigned.iter().map(|u| u.settled).collect::<Vec<_>>();
+        // before the record, in its block or an earlier one: nothing here shows it spent since
+        let mut l = Ledger::default();
+        l.absorb(100, "h", &[spend(3), cert.clone()]);
+        assert_eq!(settled(&l), [None]);
+        // after it, in the same block or a later one
+        let mut l = Ledger::default();
+        l.absorb(100, "h", &[cert.clone(), spend(3)]);
+        assert_eq!(settled(&l), [Some(100)]);
+        let mut l = Ledger::default();
+        l.absorb(100, "h", &[cert.clone()]);
+        l.absorb(101, "i", &[tx(4, &[(1, 1)], &[], None)]);
+        assert_eq!(settled(&l), [None], "another output of the same transaction");
+        l.absorb(102, "j", &[spend(3)]);
+        l.absorb(103, "k", &[cert]);
+        assert_eq!(settled(&l), [Some(102)], "a record made afterwards finds nothing");
+        // a reorganisation takes the spend back, and it is seen again
+        l.truncate(102);
+        assert_eq!(settled(&l), [None]);
+        l.absorb(102, "j2", &[]);
+        l.absorb(103, "k2", &[spend(3)]);
+        assert_eq!(settled(&l), [Some(103)]);
     }
 
     #[test]

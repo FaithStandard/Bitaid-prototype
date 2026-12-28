@@ -569,6 +569,11 @@ pub enum Msg {
         /// SP1 service packages this responder offers to cover for this case (empty for legacy alerts).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         offered_packages: Vec<bitaid_core::packages::PackageCode>,
+        /// In an alert with the unsigned-case exit (§3.6): the forfeitures of this bond, signed with the
+        /// accept to an output the alert alone fixes, so they bind whether or not the caller ever signs.
+        /// The same four, in the same order, that other alerts sign with the roster (`Forfeits`, tier 0).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        forfeits: Vec<String>,
         /// Opt-in 2FA signature/assertion (`bip340`, `fido2-es256`, `fido2-eddsa`, or `btc-message`) over `Bitaid/2fa` digest (`case_id || "accept" || sha256(msg_without_twofa_sig)`) (§B.4, PR #62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         twofa_sig: Option<String>,
@@ -705,6 +710,10 @@ pub enum Msg {
         /// envelopes answered by this re-issue. Required non-empty for `reissue >= 1`, empty for `reissue == 0`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answered_omissions: Vec<Hex32>,
+        /// the accept each seat was given for, by the hash of its signed bytes, in an alert with the
+        /// unsigned-case exit: a seat may have signed others with the same key (§3.6)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accepts: Vec<Hex32>,
     },
     /// A pool member's confirmation that it checked a roster (every seat accepted with these keys and
     /// payout scripts, bonds on chain, refund height, its own reserved nonces) and will attest under it:
@@ -890,6 +899,9 @@ pub enum Msg {
         /// Signed clip intervals (Unix epoch seconds) for clip-derived monitoring (§11.4.1).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         clips: Vec<EvidenceClip>,
+        /// What archives signed for these blobs, each with its key (`blossom::receipt_digest`; §3.6).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receipts: Vec<(Hex32, String)>,
     },
     /// Attendee, blind ballot commitment, then the reveal.
     BallotCommit {
@@ -1024,11 +1036,15 @@ pub enum Msg {
     IntakeRelease {
         case_id: Hex32,
     },
-    /// In a case nobody signed for the caller (§3.6): the key its evidence is sealed under, made by the seat
-    /// that claimed and sealed to each seat, in the certificate's order. The caller gave none.
-    ClaimKey {
+    /// In a case nobody signed for the caller (§3.6): the key of one seat's footage, sealed to each of its
+    /// readers. The caller gave no case key, so each seat has its own. Any seat that holds one may pass it
+    /// on, so that no seat can keep the footage of another from a panel; whether it is the right key shows
+    /// when it opens what that seat uploaded.
+    UploadKey {
         case_id: Hex32,
-        sealed_keys: Vec<String>,
+        uploader: Hex32,
+        /// (reader, the key sealed to it by the sender)
+        to: Vec<(Hex32, String)>,
     },
     /// The caller's side is there and asks the seats to sign (§3.6): its roster as it was signed (base64).
     /// Anchored with time to spare, a set left incomplete is not held against it.
@@ -1574,7 +1590,8 @@ impl Msg {
                 if alert_raw.is_empty() || alert_raw.len() > 32_768 {
                     return Err("forfeit cosign alert_raw out of bounds".into());
                 }
-                if roster_raw.is_empty() || roster_raw.len() > 65_536 {
+                // (empty only before a roster exists, with the unsigned-case exit: the Home Node decides)
+                if roster_raw.len() > 65_536 {
                     return Err("forfeit cosign roster_raw out of bounds".into());
                 }
                 Ok(())
@@ -1700,7 +1717,7 @@ impl Msg {
             Msg::StallDraw { .. } => "stall-draw",
             Msg::IntakeList { .. } => "intake-list",
             Msg::IntakeRelease { .. } => "intake-release",
-            Msg::ClaimKey { .. } => "claim-key",
+            Msg::UploadKey { .. } => "upload-key",
             Msg::CallerOpened { .. } => "caller-opened",
             Msg::SeatPart { .. } => "seat-part",
             Msg::CallerSigned { .. } => "caller-signed",
@@ -1805,7 +1822,7 @@ impl Msg {
             | Msg::StallDraw { case_id, .. }
             | Msg::IntakeList { case_id, .. }
             | Msg::IntakeRelease { case_id, .. }
-            | Msg::ClaimKey { case_id, .. }
+            | Msg::UploadKey { case_id, .. }
             | Msg::CallerOpened { case_id, .. }
             | Msg::SeatPart { case_id, .. }
             | Msg::CallerSigned { case_id, .. }

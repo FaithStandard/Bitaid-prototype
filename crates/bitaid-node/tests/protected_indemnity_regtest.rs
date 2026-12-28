@@ -323,6 +323,7 @@ fn t01_protected_payout_end_to_end() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let mut rostered = Rostered::from_msg(&roster_prelim).unwrap();
     let inc_tx = case::incident_tx(&alerted, &rostered);
@@ -508,6 +509,7 @@ fn t01_protected_payout_end_to_end() {
         dropped_faults: vec![],
         witness_lists: vec![],
         answered_omissions: vec![],
+        accepts: vec![],
     };
     let hist = vec![alert_env, env_at(&caller, h_inc, roster_final)];
     let rp = Replay::build(&hist, &alerted, &rostered, &rt.rpc).unwrap();
