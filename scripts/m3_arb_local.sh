@@ -109,9 +109,10 @@ done
 # RIVAL_FLAG=1 (with FLAG): a second hunter flags the same case at the same moment, its budget whole
 # too. The first on chain funds the review; the other's comes back whole
 [ -n "$FLAG" ] && [ -n "$RIVAL_FLAG" ] && { BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name rival $P --tiers 99 --flag-after $FLAG --review-price 25000 --offer-window 8 --exit-after 600 >$L/rival.out 2>$L/rival.log & PIDS="$PIDS $!"; }
-# NEXT_FLAG=S (with FLAG): another hunter flags the case once the first flag's review cleared it at the
-# preliminary panel. It starts looking S seconds after the case is final; its flag opens a new review
-[ -n "$FLAG" ] && [ -n "$NEXT_FLAG" ] && { BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name next $P --tiers 99 --flag-after $NEXT_FLAG --flag-again --review-price 25000 --offer-window 8 --exit-after 900 >$L/next.out 2>$L/next.log & PIDS="$PIDS $!"; }
+# NEXT_FLAG=S (with FLAG): two more hunters try to flag the case from S seconds after it is final, until the
+# first flag's review ends with a unanimous preliminary clearance. Whoever pays first opens a new review.
+# (Two, since the first review may have drawn one of them, and a reviewer cannot flag the case it sat on)
+[ -n "$FLAG" ] && [ -n "$NEXT_FLAG" ] && for i in 1 2; do BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name next$i $P --tiers 99 --flag-after $NEXT_FLAG --flag-again --review-price 25000 --offer-window 8 --exit-after 900 >$L/next$i.out 2>$L/next$i.log & PIDS="$PIDS $!"; done
 # LATE_ARBS=N (with LATE_AFTER=seconds): N more arbitrators join that long after the start, on no
 # tier, so a flagged review waiting in a network below the floor can resume when it grows
 [ -n "$LATE_ARBS" ] && ( sleep ${LATE_AFTER:-200}; for j in $(seq 1 $LATE_ARBS); do BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name late$j $P --tiers 99 --review-price 25000 --offer-window 8 --exit-after 600 >$L/late$j.out 2>$L/late$j.log & echo $! >> $L/late.pids; done; wait ) & PIDS="$PIDS $!"
