@@ -2551,10 +2551,14 @@ impl Replay {
                 break;
             }
         }
-        // a flag paid after the last block in which a panel can still vote waits until that panel is on
-        // record: it may open the next review. Every other one is due back
-        let open = rp.voting_until(a).filter(|_| matches!(rp.review, ReviewState::Pending(_)));
-        for f in flags.into_iter().filter(|f| open.is_none_or(|end| f.height <= end)) {
+        // while a flagged review stands at its preliminary panel, a later flag may still open the next one:
+        // it waits, unless it was quoted before that panel could have finished. The chain alone says when
+        // that is. What this node has received of the review does not: a node that lacks a part of it would
+        // return the very payment that opened the next review elsewhere (Neon)
+        let first_end = rp.budget.as_ref()
+            .filter(|_| matches!(rp.review, ReviewState::Pending(0) | ReviewState::NotDrawn))
+            .map(|b| b.height + crate::draw_blocks() + a.template.commit_blocks + a.template.reveal_blocks);
+        for f in flags.into_iter().filter(|f| first_end.is_none_or(|end| f.quoted <= end)) {
             rp.unused_flags.push(rp.unjudged(&f));
         }
         let mut book = std::mem::take(&mut rp.book);
@@ -2736,13 +2740,6 @@ impl Replay {
     /// The tier of round `r`'s `j`-th supplementary panel in the review now running.
     pub fn review_tier(&self, r: u32, j: u32) -> u32 {
         review_tier(r, j) + self.past.len() as u32 * REVIEW_ATTEMPT
-    }
-
-    /// The last block in which the panel now seated can vote: None while there is none, or once its votes
-    /// are on record.
-    fn voting_until(&self, a: &Alerted) -> Option<u32> {
-        let (_, t) = self.reviews.iter().max_by_key(|(k, _)| (review_round(**k), **k))?;
-        (!t.committed).then(|| t.stage_start.map(|h| h + a.template.commit_blocks + a.template.reveal_blocks))?
     }
 
     /// The last voting block of a flagged review that its preliminary panel cleared unanimously. From the next
@@ -3559,11 +3556,7 @@ impl Replay {
                         .zip(had)
                         .filter_map(|((w, bond), had)| Some((ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None), bond - had)))
                         .collect();
-                    let (shares, rest) = crate::stall_live::keepers_shares(left, &nodes.iter().map(|x| x.1).collect::<Vec<_>>());
-                    outs.extend(shares.into_iter().zip(nodes).filter(|(x, _)| *x > 0).map(|(x, n)| (x, n.0)));
-                    if rest > 0 {
-                        outs.push((rest, spk.clone()));
-                    }
+                    outs = crate::stall_live::seizure_outs(left, outs, nodes, &spk);
                 }
                 true => {
                     let mut ks: Vec<XOnlyPublicKey> = self

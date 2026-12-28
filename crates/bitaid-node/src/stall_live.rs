@@ -363,6 +363,15 @@ pub fn keepers_shares(left: u64, bonds: &[u64]) -> (Vec<u64>, u64) {
     (out, rest)
 }
 
+/// The outputs of a seizure in a case nobody signed: `owed` to the parties first, and the rest, `left`, to the
+/// `nodes` that keep the case, each up to the bond given with it. What no bond answers for goes back to `spk`,
+/// to wait there. None is too small to relay, and none of what is too small lifts a node above its bond.
+pub fn seizure_outs(left: u64, mut owed: Vec<(u64, ScriptBuf)>, nodes: Vec<(ScriptBuf, u64)>, spk: &ScriptBuf) -> Vec<(u64, ScriptBuf)> {
+    let (shares, rest) = keepers_shares(left, &nodes.iter().map(|x| x.1).collect::<Vec<_>>());
+    owed.push((rest, spk.clone()));
+    join_outs(owed, shares.into_iter().zip(nodes).map(|(x, n)| (x, n.0)).collect()).1
+}
+
 /// What a panel's final ruling pays in a case the caller's side never signed (§3.6). Bounty and reward go
 /// by the very rules of a signed case, with two differences: an outcome not achieved pays no good-faith
 /// share, and the deposit never goes to a responder, a misuse ruling included, so that none gains by
@@ -1377,6 +1386,35 @@ mod tests {
             for cap in [D, 600, 1_091, 1_500, 2_999] {
                 pay(deposit, &[], &[cap; SLOTS]);
                 pay(deposit, &[(D, 1), (3, 2)], &[cap; SLOTS]);
+            }
+        }
+    }
+
+    /// The same in the seizure (Neon): what was left to wait, too small to relay, went to the largest output.
+    #[test]
+    fn a_seizure_never_lifts_a_node_above_its_bond_either() {
+        const D: u64 = payouts::DUST;
+        let nodes = |n: usize, bond: u64| (0..n).map(|i| (spk(31 + i as u8), bond)).collect::<Vec<_>>();
+        let split = |left: u64, owed: &[(u64, u8)], n: usize, bond: u64| {
+            let outs = seizure_outs(left, owed.iter().map(|(x, to)| (*x, spk(*to))).collect(), nodes(n, bond), &spk(9));
+            assert_eq!(outs.iter().map(|x| x.0).sum::<u64>(), left + owed.iter().map(|x| x.0).sum::<u64>());
+            if left >= D {
+                assert!(outs.iter().all(|x| x.0 >= D), "{left} {owed:?} {n} {bond}: {outs:?}");
+                for (to, bond) in nodes(n, bond) {
+                    assert!(outs.iter().filter(|x| x.1 == to).map(|x| x.0).sum::<u64>() <= bond, "{left} {owed:?}: {outs:?}");
+                }
+            }
+            outs
+        };
+        // Neon's figures: two nodes at stake for 5,000 each, and 10,100 to share
+        assert_eq!(split(10_100, &[], 2, 5_000), vec![(D, spk(9)), (5_000, spk(31)), (5_100 - D, spk(32))]);
+        // an exact split leaves nothing waiting, and takes nothing from the nodes
+        assert_eq!(split(10_000, &[], 2, 5_000), vec![(5_000, spk(31)), (5_000, spk(32))]);
+        for left in (D..40_000).step_by(13) {
+            for (n, bond) in [(0, 0), (1, 600), (2, 5_000), (25, 700), (40, 1_500)] {
+                split(left, &[], n, bond);
+                split(left, &[(3, 1)], n, bond);
+                split(left, &[(9_000, 1), (2, 2)], n, bond);
             }
         }
     }

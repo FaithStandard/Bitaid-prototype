@@ -275,8 +275,11 @@ pub fn tier_record(case: &str, tier: u32, commitment: &[u8; 32]) -> Vec<u8> {
 
 /// A tier's number as its record gives it.
 pub fn recorded_tier(tier: u32) -> u32 {
-    tier.min(255)
+    tier.min(MANY_TIERS)
 }
+
+/// The number that stands for every tier from 255 on: a record with it does not say which one it is.
+pub const MANY_TIERS: u32 = 255;
 
 /// A tier commitment, as recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]

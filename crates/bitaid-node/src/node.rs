@@ -814,7 +814,7 @@ impl Node {
         let timed = msg.timed();
         if let Msg::TierCommitted { txid, case_id, tier, .. } = &msg {
             self.committed.insert(txid.clone());
-            self.tiers_read.insert((case_id.to_string(), crate::ledger::recorded_tier(*tier)));
+            self.tiers_read.insert((case_id.to_string(), *tier));
         }
         let h = self.height();
         let bytes = wire::sign(&self.keys, h, msg);
@@ -1153,7 +1153,7 @@ impl Node {
             }
             Msg::TierCommitted { txid, case_id, tier, .. } => {
                 self.committed.insert(txid.clone());
-                self.tiers_read.insert((case_id.to_string(), crate::ledger::recorded_tier(*tier)));
+                self.tiers_read.insert((case_id.to_string(), *tier));
             }
             _ => {}
         }
@@ -1442,7 +1442,7 @@ impl Node {
             l.tiers
                 .iter()
                 .filter(|t| t.case == case && t.height >= from)
-                .filter(|t| !self.committed.contains(&t.txid.to_string()) && !self.tiers_read.contains(&(case.to_string(), t.tier)))
+                .filter(|t| !self.committed.contains(&t.txid.to_string()) && !self.tier_read(case, t.tier))
                 .filter(|t| !self.fetched.get(case).is_some_and(|at| t.height <= *at))
                 .filter(|t| !asked.is_some_and(|at| t.height + 3 <= at))
                 .count()
@@ -1530,12 +1530,18 @@ impl Node {
         cases
     }
 
+    /// Whether this node holds the commitment of the tier a record names. Never by the number that later
+    /// reviews of a case share: holding one of their commitments says nothing of another (Neon).
+    fn tier_read(&self, case: &str, recorded: u32) -> bool {
+        holds_tier(&self.tiers_read, case, recorded)
+    }
+
     /// Whether a tier record needs no reading: a panel's commitment this node holds, or one no
     /// panel made: another record for a tier whose commitment is held, a record of a case whose
     /// log was read, or of a case no archivist holds and no link brought.
     fn no_panel(&self, txid: &str, case: &str, tier: u32, height: u32) -> bool {
         self.committed.contains(txid)
-            || self.tiers_read.contains(&(case.to_string(), tier))
+            || self.tier_read(case, tier)
             || self.fetched.get(case).is_some_and(|at| height + 3 <= *at)
             || self.archive_list.as_ref().is_some_and(|(h, at)| height + 3 <= *at && !h.contains(case) && !self.tiers_read.iter().any(|(c, _)| c == case))
     }
@@ -2948,9 +2954,23 @@ pub fn scalar_from(s: &str) -> Option<Scalar> {
     Scalar::from_slice(&hex::decode(s).ok()?).ok()
 }
 
+fn holds_tier(held: &std::collections::HashSet<(String, u32)>, case: &str, recorded: u32) -> bool {
+    recorded < crate::ledger::MANY_TIERS && held.contains(&(case.to_string(), recorded))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_commitment_of_a_later_review_says_nothing_of_the_others() {
+        use crate::{arb::{REVIEW_ATTEMPT, REVIEW_BASE}, ledger::recorded_tier};
+        let held: std::collections::HashSet<_> = [1, REVIEW_BASE, REVIEW_BASE + REVIEW_ATTEMPT, 255].map(|t| ("c".to_string(), t)).into();
+        let read = |t: u32| super::holds_tier(&held, "c", recorded_tier(t));
+        assert!(read(1) && read(REVIEW_BASE) && !read(2) && !read(REVIEW_BASE + 1));
+        // the second review's rounds are recorded under the same number as its first panel
+        assert!((0..4).all(|r| !read(REVIEW_BASE + REVIEW_ATTEMPT + r)));
+    }
 
     #[test]
     fn a_hidden_log_delays_and_never_stops() {

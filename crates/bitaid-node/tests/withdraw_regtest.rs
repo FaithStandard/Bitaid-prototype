@@ -1190,12 +1190,23 @@ fn w12_a_flag_after_a_unanimous_preliminary_clearance_opens_a_new_review() {
     fx.history.push(late);
     assert_eq!(replay(&rt, &fx).review, arb::ReviewState::Pending(0));
 
-    // without the record of A's clearance, C waits: neither the review's budget nor due back
-    let mut lost = fx.history.clone();
-    lost.retain(|e| !matches!(&e.msg, Msg::TierCommitted { tier, .. } if *tier == first));
-    let before = Replay::build(&lost, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
-    assert_eq!((&before.review, before.past.len()), (&arb::ReviewState::Pending(0), 0));
-    assert_eq!((before.budget.as_ref().unwrap().op, ops(&before.unused_flags)), (by_a, vec![by_b]));
+    // on a node that has not received all of A's review, C waits: neither the review's budget nor due back.
+    // Whichever message is missing: its panel's seating, the declaration, a vote, or the record (Neon)
+    let of = |e: &Envelope, name: &str| match &e.msg {
+        Msg::Seated { tier, .. } => *tier == first && name == "seated",
+        Msg::ReviewSeats { tier, .. } => *tier == first && name == "declared",
+        Msg::VerdictReveal { tier, .. } => *tier == first && name == "votes",
+        Msg::TierCommitted { tier, .. } => *tier == first && name == "record",
+        _ => false,
+    };
+    for gone in [&["record"][..], &["declared"], &["seated"], &["votes"], &["seated", "declared", "votes", "record"]] {
+        let mut lost = fx.history.clone();
+        lost.retain(|e| !gone.iter().any(|x| of(e, x)));
+        let before = Replay::build(&lost, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+        assert_eq!((&before.review, before.past.len()), (&arb::ReviewState::Pending(0), 0), "{gone:?}");
+        assert_eq!((before.budget.as_ref().unwrap().op, ops(&before.unused_flags)), (by_a, vec![by_b]), "{gone:?}");
+        assert!(before.deposit_settlements().iter().all(|x| x.0.input[0].previous_output != by_c), "{gone:?}");
+    }
 
     // the first budget settles while the second review runs: its three seats, the rest to whom it cleared
     let paid = |tx: &bitcoin::Transaction, spk: &ScriptBuf| tx.output.iter().filter(|o| o.script_pubkey == *spk).map(|o| o.value.to_sat()).sum::<u64>();
