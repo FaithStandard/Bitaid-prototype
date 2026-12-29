@@ -1195,8 +1195,11 @@ mod replay_checks {
         for seed in 0..512u64 {
             let mut rng = StdRng::seed_from_u64(40_000 + seed);
             // 1. seizure_outs conservation, dust floor, and bond caps.
+            // Half of the trials leave a little more than equal bonds can take: random amounts hardly ever do,
+            // and that is where a part too small to relay is left over.
+            let tight = seed % 2 == 1;
             let left = rng.gen_range(0..=50_000u64);
-            let owed_n = rng.gen_range(0..=3usize);
+            let owed_n = if tight { 0 } else { rng.gen_range(0..=3usize) };
             let owed: Vec<(u64, ScriptBuf)> = (0..owed_n)
                 .map(|_| (rng.gen_range(1..=10_000u64), spk(rng.gen_range(1..=5))))
                 .collect();
@@ -1204,6 +1207,12 @@ mod replay_checks {
             let nodes: Vec<(ScriptBuf, u64)> = (0..node_n)
                 .map(|i| (spk(40 + i as u8), rng.gen_range(0..=6_000u64)))
                 .collect();
+            let (left, nodes) = if tight {
+                let (n, bond) = (rng.gen_range(1..=20u64), rng.gen_range(2 * D..=6_000));
+                (n * bond + rng.gen_range(0..2 * D), (0..n).map(|i| (spk(40 + i as u8), bond)).collect())
+            } else {
+                (left, nodes)
+            };
             let owed_sum: u64 = owed.iter().map(|x| x.0).sum();
             let outs = seizure_outs(left, owed, nodes.clone(), &spk(9));
             assert_eq!(outs.iter().map(|x| x.0).sum::<u64>(), left + owed_sum, "seizure sum seed {seed}");
