@@ -289,6 +289,8 @@ pub struct Node {
     /// BITAID_DEAF_AFTER (a test): once a message of this kind has arrived, the links' case messages
     /// are dropped, as a device whose link keeps dropping loses them
     deaf: (Option<String>, bool),
+    /// BITAID_TEST_LOSE=kind+n: the n messages it lets through
+    let_through: std::collections::HashSet<String>,
     /// this node's own timed messages not yet anchored: id -> the chain height when sent
     /// this node's own timed messages: the tip when sent, and how long it waits before anchoring
     /// one the checkpoints left out
@@ -567,9 +569,18 @@ pub fn link_credential(name: &str, rpc: &Rpc) -> Option<Credential> {
     Some(Credential { keys: kp, stake })
 }
 
-/// (tests, regtest only) Whether this node is told to lose messages of this kind.
-fn lost(var: &str, e: &Event) -> bool {
-    crate::config::var(var).is_ok_and(|k| e.tag("t") == Some(k.as_str()) && crate::chain::on_regtest())
+/// (tests, regtest only) Whether this node is told to lose messages of this kind: `kind`, or `kind+3` for those
+/// after the first three, which `seen` counts.
+fn lost(var: &str, e: &Event, seen: &mut std::collections::HashSet<String>) -> bool {
+    let Ok(v) = crate::config::var(var) else { return false };
+    let (kind, first) = v.split_once('+').map_or((v.as_str(), 0), |(k, n)| (k, n.parse().unwrap_or(0)));
+    if e.tag("t") != Some(kind) || !crate::chain::on_regtest() {
+        return false;
+    }
+    if seen.len() < first {
+        seen.insert(e.id.clone());
+    }
+    !seen.contains(&e.id)
 }
 
 impl Node {
@@ -712,6 +723,7 @@ impl Node {
             parked: VecDeque::new(),
             listed: HashMap::new(),
             roots: Default::default(),
+            let_through: Default::default(),
             deaf: (crate::config::var("BITAID_DEAF_AFTER").ok().filter(|v| !v.is_empty()), false),
             own_timed: HashMap::new(),
             anchoring: HashMap::new(),
@@ -1071,7 +1083,7 @@ impl Node {
 
     fn decode(&mut self, e: &Event) -> Option<Envelope> {
         // BITAID_TEST_LOSE_ALL: nor from anywhere else
-        if lost("BITAID_TEST_LOSE_ALL", e) {
+        if lost("BITAID_TEST_LOSE_ALL", e, &mut Default::default()) {
             return None;
         }
         let raw = unb64(&e.content)?;
@@ -1442,7 +1454,7 @@ impl Node {
             l.tiers
                 .iter()
                 .filter(|t| t.case == case && t.height >= from)
-                .filter(|t| !self.committed.contains(&t.txid.to_string()) && !self.tiers_read.contains(&(case.to_string(), t.tier)))
+                .filter(|t| !self.committed.contains(&t.txid.to_string()) && !self.tier_read(case, t.tier))
                 .filter(|t| !self.fetched.get(case).is_some_and(|at| t.height <= *at))
                 .filter(|t| !asked.is_some_and(|at| t.height + 3 <= at))
                 .count()
@@ -1530,12 +1542,18 @@ impl Node {
         cases
     }
 
+    /// Whether this node holds the commitment of the tier a record names. Never by the number that later
+    /// reviews of a case share: holding one of their commitments says nothing of another (Neon).
+    fn tier_read(&self, case: &str, recorded: u32) -> bool {
+        holds_tier(&self.tiers_read, case, recorded)
+    }
+
     /// Whether a tier record needs no reading: a panel's commitment this node holds, or one no
     /// panel made: another record for a tier whose commitment is held, a record of a case whose
     /// log was read, or of a case no archivist holds and no link brought.
     fn no_panel(&self, txid: &str, case: &str, tier: u32, height: u32) -> bool {
         self.committed.contains(txid)
-            || self.tiers_read.contains(&(case.to_string(), tier))
+            || self.tier_read(case, tier)
             || self.fetched.get(case).is_some_and(|at| height + 3 <= *at)
             || self.archive_list.as_ref().is_some_and(|(h, at)| height + 3 <= *at && !h.contains(case) && !self.tiers_read.iter().any(|(c, _)| c == case))
     }
@@ -2638,7 +2656,7 @@ impl Node {
             }
         };
         // BITAID_TEST_LOSE: messages of this kind never come over this node's links (the archive has them)
-        let got = got.filter(|(_, e)| !lost("BITAID_TEST_LOSE", e));
+        let got = got.filter(|(_, e)| !lost("BITAID_TEST_LOSE", e, &mut self.let_through));
         // BITAID_DEAF_AFTER: past the named kind, case messages from the links are lost
         let got = match got {
             Some((_, e)) if self.deaf.1 && e.tag("c").is_some() => None,
@@ -2948,9 +2966,23 @@ pub fn scalar_from(s: &str) -> Option<Scalar> {
     Scalar::from_slice(&hex::decode(s).ok()?).ok()
 }
 
+fn holds_tier(held: &std::collections::HashSet<(String, u32)>, case: &str, recorded: u32) -> bool {
+    recorded < crate::ledger::MANY_TIERS && held.contains(&(case.to_string(), recorded))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_commitment_of_a_later_review_says_nothing_of_the_others() {
+        use crate::{arb::{REVIEW_ATTEMPT, REVIEW_BASE}, ledger::recorded_tier};
+        let held: std::collections::HashSet<_> = [1, REVIEW_BASE, REVIEW_BASE + REVIEW_ATTEMPT, 255].map(|t| ("c".to_string(), t)).into();
+        let read = |t: u32| super::holds_tier(&held, "c", recorded_tier(t));
+        assert!(read(1) && read(REVIEW_BASE) && !read(2) && !read(REVIEW_BASE + 1));
+        // the second review's rounds are recorded under the same number as its first panel
+        assert!((0..4).all(|r| !read(REVIEW_BASE + REVIEW_ATTEMPT + r)));
+    }
 
     #[test]
     fn a_hidden_log_delays_and_never_stops() {
