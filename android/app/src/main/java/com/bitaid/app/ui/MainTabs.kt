@@ -2047,11 +2047,56 @@ private fun SettingsTabBody(
     var customMapSha by remember { mutableStateOf("") }
     val ctx = LocalContext.current
     var recTick by remember { mutableIntStateOf(0) }
-    val recFolders = remember(recTick, openCategory, snap.recording.segmentsCompleted) {
+    val recFolders = remember(recTick, openCategory, snap.recording.segmentsCompleted, snap.recording.active) {
         com.bitaid.app.RecordingService.listFolders(ctx)
     }
     var deleteRecTarget by remember { mutableStateOf<String?>(null) }
     var deleteRecPin by remember { mutableStateOf("") }
+    var playRecFolder by remember { mutableStateOf<String?>(null) }
+
+    playRecFolder?.let { folder ->
+        val clips = remember(folder) { com.bitaid.app.RecordingService.clipsOf(ctx, folder) }
+        var clip by remember(folder) { mutableIntStateOf(0) }
+        AlertDialog(
+            onDismissRequest = { playRecFolder = null },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = {
+                Text(if (clips.isEmpty()) "No clip to play" else "Clip ${clip + 1} of ${clips.size}", color = BitaidDark)
+            },
+            text = {
+                if (clips.isNotEmpty()) {
+                    androidx.compose.ui.viewinterop.AndroidView(
+                        modifier = Modifier.fillMaxWidth().height(360.dp),
+                        factory = { c ->
+                            android.widget.VideoView(c).apply {
+                                var i = 0
+                                setOnPreparedListener { start() }
+                                // (a clip that cannot be played is passed over, not left on a black screen)
+                                val next = {
+                                    if (i + 1 < clips.size) {
+                                        i += 1
+                                        clip = i
+                                        setVideoPath(clips[i].absolutePath)
+                                    }
+                                }
+                                setOnCompletionListener { next() }
+                                setOnErrorListener { _, _, _ -> next(); true }
+                                setVideoPath(clips[0].absolutePath)
+                            }
+                        },
+                        onRelease = { it.stopPlayback() },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { playRecFolder = null }) {
+                    Text("Close", color = BitaidOrange, fontWeight = FontWeight.Bold)
+                }
+            },
+        )
+    }
 
     deleteRecTarget?.let { targetFolder ->
         AlertDialog(
@@ -2799,10 +2844,55 @@ private fun SettingsTabBody(
         onToggle = { openCategory = if (openCategory == "recordings") "" else "recordings" },
     ) {
         Text(
-            "Saved locally on this phone only (60 s segments + SHA-256 manifest.json). Never uploaded automatically.",
+            "Kept on this phone as short clips. During an alert, encrypted copies also go to the network.",
             fontSize = 12.sp,
             color = BitaidMuted,
         )
+        val rec = snap.recording
+        if (rec.active && rec.test) {
+            var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    nowMs = System.currentTimeMillis()
+                    delay(1_000L)
+                }
+            }
+            val s = ((nowMs - rec.startedAtMs) / 1000L).coerceAtLeast(0L)
+            Text(
+                "Test recording: %d:%02d, %d clip(s) finished (%s)".format(s / 60, s % 60, rec.segmentsCompleted, rec.modeLabel),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BitaidDark,
+            )
+            Button(
+                onClick = { com.bitaid.app.RecordingService.stop(ctx) },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = BitaidRed, contentColor = Color.White),
+            ) {
+                Text("Stop test recording", fontWeight = FontWeight.SemiBold)
+            }
+        } else if (!rec.active) {
+            OutlinedButton(
+                onClick = { com.bitaid.app.RecordingService.start(ctx, test = true) },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, BitaidOrange),
+            ) {
+                Text("Start a test recording", color = BitaidDark, fontWeight = FontWeight.SemiBold)
+            }
+            Text(
+                "Tests the camera only: no alert goes out and nothing is sent. Record for about 5 minutes.",
+                fontSize = 12.sp,
+                color = BitaidMuted,
+            )
+            if (!rec.error.isNullOrBlank()) {
+                Text(rec.error, fontSize = 13.sp, color = BitaidRed)
+            }
+            if (rec.testResult.isNotBlank()) {
+                Text(rec.testResult, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = BitaidDark)
+            }
+        }
         if (recFolders.isEmpty()) {
             Text("No local recordings yet.", fontSize = 13.sp, color = BitaidMuted)
         } else {
@@ -2820,6 +2910,13 @@ private fun SettingsTabBody(
                             fontSize = 11.sp,
                             color = BitaidMuted,
                         )
+                    }
+                    if (folder.name.startsWith(com.bitaid.app.RecordingService.TEST_PREFIX + "_") &&
+                        !(rec.active && rec.folderName == folder.name)
+                    ) {
+                        TextButton(onClick = { playRecFolder = folder.name }) {
+                            Text("Play", fontSize = 12.sp, color = BitaidOrange, fontWeight = FontWeight.Bold)
+                        }
                     }
                     OutlinedButton(
                         onClick = { deleteRecTarget = folder.name },

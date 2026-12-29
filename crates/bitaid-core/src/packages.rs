@@ -30,6 +30,10 @@ fn default_true_bool() -> bool {
     true
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PackageCode {
@@ -1147,6 +1151,13 @@ pub enum ClipSource {
 pub struct SignedClip {
     pub clip_id: String,
     pub source: ClipSource,
+    /// Recording stream identifier (device + camera + session). Empty strings cannot bridge a gap.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stream: String,
+    /// True when the recorder rolled automatically to this file from the previous segment on the
+    /// same stream (as opposed to starting fresh or resuming after a deliberate pause).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_rollover: bool,
     pub start_secs: u64,
     pub end_secs: u64,
 }
@@ -1165,17 +1176,30 @@ pub struct MonitoringInterval {
     pub views: BTreeMap<usize, MonitoringView>,
     pub declared_system: bool,
     pub undeclared_system: bool,
+    /// True for an uncovered automatic file-rollover pause (<= `CLIP_JOIN_SECS`) on a named stream.
+    /// Pays nobody, counts toward total wait and toward the 1/10 uncovered rollover cap (§11.4.1).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rollover_pause: bool,
 }
 
-/// The longest pause between two clips of one recorder that is still one recording: a phone closes a
-/// file every minute and needs a moment to start the next (provisional).
+/// The longest pause between two clips of one recording stream that is still an automatic file
+/// rollover (provisional, §11.4.1).
 pub const CLIP_JOIN_SECS: u64 = 10;
+
+/// Uncovered automatic rollover pauses may total at most `wait / MAX_UNCOVERED_ROLLOVER_DEN` (§11.4.1).
+pub const MAX_UNCOVERED_ROLLOVER_DEN: u64 = 10;
+
+/// Allowed difference (seconds) between a clip's stated length and its MP4 container duration.
+pub const CLIP_DURATION_TOLERANCE_SECS: u64 = 5;
+
+/// Allowed skew (seconds) between a clip's stated end and the block time anchoring it (Bitcoin 2h rule).
+pub const CLIP_ANCHOR_SKEW_SECS: u64 = 7_200;
 
 /// Derives contiguous monitoring intervals from signed clip timestamps and the restrainer set.
 ///
 /// Arbitrators only select which signed clips are valid and belong to the transfer wait; the node
-/// computes exact interval lengths, unbroken run starts, and overlaps from the signed clip times
-/// so two honest arbitrators cannot disagree by a second (§11.4.1).
+/// computes exact interval lengths, unbroken run starts, uncovered automatic rollover pauses, and
+/// overlaps from the signed clip times so two honest arbitrators cannot disagree by a second (§11.4.1).
 pub fn derive_monitoring_intervals(
     clips: &[SignedClip],
     restrainers: &BTreeSet<usize>,
@@ -1218,6 +1242,7 @@ pub fn derive_monitoring_intervals(
             views,
             declared_system,
             undeclared_system,
+            rollover_pause: false,
         }]);
     }
 
@@ -1230,45 +1255,67 @@ pub fn derive_monitoring_intervals(
         ));
     }
 
-    // Merge clips of one recorder into maximal unbroken runs: overlapping, touching, or apart by no
-    // more than its device takes to start the next file. A pause between two recorders is a gap.
-    let mut seat_raw: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
-    let mut sys_declared: Vec<(u64, u64)> = Vec::new();
-    let mut sys_undeclared: Vec<(u64, u64)> = Vec::new();
+    // Group positive-duration clips by recording stream. Clips without a stream ID are isolated
+    // so they can never bridge a positive gap (even from the same seat).
+    type StreamKey = (ClipSource, Option<String>, usize);
+    let mut groups: BTreeMap<StreamKey, Vec<&SignedClip>> = BTreeMap::new();
     let mut pts: BTreeSet<u64> = BTreeSet::new();
     pts.insert(min_start);
     pts.insert(max_end);
-    for c in clips {
+    for (idx, c) in clips.iter().enumerate() {
         pts.insert(c.start_secs);
         pts.insert(c.end_secs);
         if c.end_secs > c.start_secs {
-            match c.source {
-                ClipSource::Seat(s) => seat_raw.entry(s).or_default().push((c.start_secs, c.end_secs)),
-                ClipSource::DeclaredSystem => sys_declared.push((c.start_secs, c.end_secs)),
-                ClipSource::UndeclaredSystem => sys_undeclared.push((c.start_secs, c.end_secs)),
+            let key = if !c.stream.is_empty() {
+                (c.source, Some(c.stream.clone()), 0)
+            } else {
+                (c.source, None, idx)
+            };
+            groups.entry(key).or_default().push(c);
+        }
+    }
+
+    // Build active filmed segments `(start, end, run_began)` and rollover bridges `(gap_start, gap_end)`.
+    // Rollover bridges never extend a clip's active filmed coverage: seconds nobody filmed stay empty.
+    let mut seat_active: BTreeMap<usize, Vec<(u64, u64, u64)>> = BTreeMap::new();
+    let mut sys_declared: Vec<(u64, u64)> = Vec::new();
+    let mut sys_undeclared: Vec<(u64, u64)> = Vec::new();
+    let mut rollover_bridges: Vec<(u64, u64)> = Vec::new();
+
+    for ((source, stream_name, _), mut segs) in groups {
+        let named = stream_name.is_some();
+        segs.sort_by(|a, b| (a.start_secs, a.end_secs, &a.clip_id).cmp(&(b.start_secs, b.end_secs, &b.clip_id)));
+        let mut run_began = segs[0].start_secs;
+        let mut cur_end = segs[0].end_secs;
+        let mut active: Vec<(u64, u64, u64)> = vec![(segs[0].start_secs, segs[0].end_secs, run_began)];
+        for c in segs.into_iter().skip(1) {
+            if c.start_secs <= cur_end {
+                cur_end = cur_end.max(c.end_secs);
+            } else if named && c.auto_rollover && c.start_secs - cur_end <= CLIP_JOIN_SECS {
+                rollover_bridges.push((cur_end, c.start_secs));
+                cur_end = c.end_secs;
+            } else {
+                run_began = c.start_secs;
+                cur_end = c.end_secs;
+            }
+            active.push((c.start_secs, c.end_secs, run_began));
+        }
+        match source {
+            ClipSource::Seat(s) => seat_active.entry(s).or_default().extend(active),
+            ClipSource::DeclaredSystem => {
+                sys_declared.extend(active.into_iter().map(|(s, e, _)| (s, e)));
+            }
+            ClipSource::UndeclaredSystem => {
+                sys_undeclared.extend(active.into_iter().map(|(s, e, _)| (s, e)));
             }
         }
     }
 
-    let join = |mut segs: Vec<(u64, u64)>| {
-        segs.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (s, e) in segs {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1.saturating_add(CLIP_JOIN_SECS) {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-        merged
-    };
-    let seat_runs: BTreeMap<usize, Vec<(u64, u64)>> = seat_raw.into_iter().map(|(seat, segs)| (seat, join(segs))).collect();
-    let (sys_declared, sys_undeclared) = (join(sys_declared), join(sys_undeclared));
-
     let sorted_pts: Vec<u64> = pts.into_iter().collect();
     let mut out: Vec<MonitoringInterval> = Vec::new();
+    let mut prev_seat_began: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut uncovered_rollover_secs = 0u64;
+
     for w in sorted_pts.windows(2) {
         let (t0, t1) = (w[0], w[1]);
         if t1 <= t0 {
@@ -1276,26 +1323,45 @@ pub fn derive_monitoring_intervals(
         }
         let duration_secs = t1 - t0;
         let mut views = BTreeMap::new();
-        for (&seat, runs) in &seat_runs {
-            if let Some(&(rs, _)) = runs.iter().find(|&&(rs, re)| rs <= t0 && t1 <= re) {
+        let mut next_seat_began: BTreeMap<usize, u64> = BTreeMap::new();
+        for (&seat, segs) in &seat_active {
+            if let Some(min_rb) = segs
+                .iter()
+                .filter(|&&(s, e, _)| s <= t0 && t1 <= e)
+                .map(|&(_, _, rb)| rb)
+                .min()
+            {
+                let began = prev_seat_began
+                    .get(&seat)
+                    .map_or(min_rb, |&pb| pb.min(min_rb));
+                next_seat_began.insert(seat, began);
                 views.insert(
                     seat,
                     MonitoringView {
                         restrained: restrainers.contains(&seat),
-                        began_secs: rs,
+                        began_secs: began,
                     },
                 );
             }
         }
+        prev_seat_began = next_seat_began;
+
         let declared_system = sys_declared.iter().any(|&(s, e)| s <= t0 && t1 <= e);
         let undeclared_system = sys_undeclared.iter().any(|&(s, e)| s <= t0 && t1 <= e);
+        let mut rollover_pause = false;
         if views.is_empty() && !declared_system && !undeclared_system {
-            return Err(format!("monitoring gap between {t0} and {t1}"));
+            if rollover_bridges.iter().any(|&(s, e)| s <= t0 && t1 <= e) {
+                rollover_pause = true;
+                uncovered_rollover_secs = uncovered_rollover_secs.saturating_add(duration_secs);
+            } else {
+                return Err(format!("monitoring gap between {t0} and {t1}"));
+            }
         }
         if let Some(last) = out.last_mut() {
             let same = last.views == views
                 && last.declared_system == declared_system
-                && last.undeclared_system == undeclared_system;
+                && last.undeclared_system == undeclared_system
+                && last.rollover_pause == rollover_pause;
             if let (true, Some(sum)) = (same, last.duration_secs.checked_add(duration_secs)) {
                 last.duration_secs = sum;
                 continue;
@@ -1306,9 +1372,152 @@ pub fn derive_monitoring_intervals(
             views,
             declared_system,
             undeclared_system,
+            rollover_pause,
         });
     }
+    if uncovered_rollover_secs.saturating_mul(MAX_UNCOVERED_ROLLOVER_DEN) > span {
+        return Err(format!(
+            "uncovered rollover pauses ({uncovered_rollover_secs}s) exceed 1/{MAX_UNCOVERED_ROLLOVER_DEN} of wait ({span}s)"
+        ));
+    }
     Ok(out)
+}
+
+/// Reads an ISO BMFF (`.mp4` / `.mov`) container's duration in seconds (rounded to nearest second).
+/// Checks `moov -> mvhd` (v0 and v1), falling back to the longest `moov -> trak -> mdia -> mdhd`
+/// duration when `mvhd.duration == 0`. Returns `None` on non-MP4 or truncated/malformed input.
+pub fn mp4_duration_secs(bytes: &[u8]) -> Option<u64> {
+    fn iter_boxes(buf: &[u8], mut f: impl FnMut([u8; 4], &[u8])) {
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let size32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as u64;
+            let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            let (hdr, total) = if size32 == 1 {
+                if pos + 16 > buf.len() {
+                    break;
+                }
+                let ext = u64::from_be_bytes([
+                    buf[pos + 8],
+                    buf[pos + 9],
+                    buf[pos + 10],
+                    buf[pos + 11],
+                    buf[pos + 12],
+                    buf[pos + 13],
+                    buf[pos + 14],
+                    buf[pos + 15],
+                ]);
+                (16usize, ext)
+            } else if size32 == 0 {
+                (8usize, (buf.len() - pos) as u64)
+            } else {
+                (8usize, size32)
+            };
+            if total < hdr as u64 {
+                break;
+            }
+            let Some(end_u64) = (pos as u64).checked_add(total) else { break };
+            let Ok(end) = usize::try_from(end_u64) else { break };
+            if end > buf.len() {
+                break;
+            }
+            f(kind, &buf[pos + hdr..end]);
+            pos = end;
+        }
+    }
+
+    fn parse_header_secs(payload: &[u8]) -> Option<u64> {
+        let version = *payload.first()?;
+        let (timescale, duration): (u64, u64) = match version {
+            0 if payload.len() >= 20 => {
+                let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]) as u64;
+                let dur = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]) as u64;
+                (ts, dur)
+            }
+            1 if payload.len() >= 32 => {
+                let ts = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]) as u64;
+                let dur = u64::from_be_bytes([
+                    payload[24],
+                    payload[25],
+                    payload[26],
+                    payload[27],
+                    payload[28],
+                    payload[29],
+                    payload[30],
+                    payload[31],
+                ]);
+                (ts, dur)
+            }
+            _ => return None,
+        };
+        if timescale == 0 || duration == 0 {
+            return None;
+        }
+        let rounded = ((duration as u128).saturating_add((timescale as u128) / 2)) / (timescale as u128);
+        u64::try_from(rounded).ok()
+    }
+
+    let mut mvhd_secs: Option<u64> = None;
+    let mut mdhd_max: Option<u64> = None;
+    iter_boxes(bytes, |kind, payload| {
+        if &kind == b"moov" {
+            iter_boxes(payload, |mk, mp| match &mk {
+                b"mvhd" => {
+                    if mvhd_secs.is_none() {
+                        mvhd_secs = parse_header_secs(mp);
+                    }
+                }
+                b"trak" => {
+                    iter_boxes(mp, |tk, tp| {
+                        if &tk == b"mdia" {
+                            iter_boxes(tp, |dk, dp| {
+                                if &dk == b"mdhd" {
+                                    if let Some(secs) = parse_header_secs(dp) {
+                                        mdhd_max = Some(mdhd_max.map_or(secs, |m| m.max(secs)));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                _ => {}
+            });
+        }
+    });
+    mvhd_secs.or(mdhd_max)
+}
+
+/// Checks that a clip's stated length `(end_secs - start_secs)` matches the video's container
+/// duration within `CLIP_DURATION_TOLERANCE_SECS`.
+pub fn check_clip_duration(start_secs: u64, end_secs: u64, video_secs: u64) -> Result<(), String> {
+    if end_secs < start_secs {
+        return Err(format!("clip end_secs {end_secs} < start_secs {start_secs}"));
+    }
+    let stated = end_secs - start_secs;
+    if stated.abs_diff(video_secs) > CLIP_DURATION_TOLERANCE_SECS {
+        return Err(format!(
+            "stated clip duration {stated}s disagrees with video duration {video_secs}s (tolerance {CLIP_DURATION_TOLERANCE_SECS}s)"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses `bytes` as MP4 and checks that `end_secs - start_secs` matches its container duration.
+pub fn verify_clip_bytes(bytes: &[u8], start_secs: u64, end_secs: u64) -> Result<u64, String> {
+    let video_secs = mp4_duration_secs(bytes)
+        .ok_or_else(|| "could not read MP4 duration from clip bytes".to_string())?;
+    check_clip_duration(start_secs, end_secs, video_secs)?;
+    Ok(video_secs)
+}
+
+/// Checks that a clip's stated end is not impossibly after the block time that anchored it.
+pub fn check_clip_anchor_end(end_secs: u64, anchor_block_time_secs: u64) -> Result<(), String> {
+    let limit = anchor_block_time_secs.saturating_add(CLIP_ANCHOR_SKEW_SECS);
+    if end_secs > limit {
+        return Err(format!(
+            "clip end_secs {end_secs} exceeds anchor block time {anchor_block_time_secs} + {CLIP_ANCHOR_SKEW_SECS}s skew"
+        ));
+    }
+    Ok(())
 }
 
 /// Per-aggressor outcome inside Package 01's apprehension ballot (§11.4.1).
@@ -1353,8 +1562,9 @@ impl AggressorOutcome {
             if !catalog.contains(c) {
                 return Err(format!("monitoring clip {} ({:?}) is not in the signed evidence with these times", c.clip_id, c.source));
             }
-            if resolved[..k].iter().any(|x| (&x.clip_id, x.source) == (&c.clip_id, c.source)) {
-                return Err(format!("monitoring clip {} named with two different times", c.clip_id));
+            // one file counts once, whoever lists it
+            if resolved[..k].iter().any(|x| x.clip_id == c.clip_id) {
+                return Err(format!("monitoring clip {} named twice, as two listings of one file", c.clip_id));
             }
         }
         let restrainers: BTreeSet<usize> = self
@@ -1417,14 +1627,18 @@ impl AggressorOutcome {
         }
         let mut out: Vec<MonitoringInterval> = Vec::new();
         for iv in std::mem::take(&mut self.monitoring_intervals) {
-            let recorded = !iv.views.is_empty() || iv.declared_system || iv.undeclared_system;
+            let recorded = !iv.views.is_empty()
+                || iv.declared_system
+                || iv.undeclared_system
+                || iv.rollover_pause;
             if iv.duration_secs == 0 && recorded {
                 continue;
             }
             if let Some(last) = out.last_mut() {
                 let same = last.views == iv.views
                     && last.declared_system == iv.declared_system
-                    && last.undeclared_system == iv.undeclared_system;
+                    && last.undeclared_system == iv.undeclared_system
+                    && last.rollover_pause == iv.rollover_pause;
                 if let (true, Some(sum)) = (same, last.duration_secs.checked_add(iv.duration_secs)) {
                     last.duration_secs = sum;
                     continue;
@@ -1701,21 +1915,36 @@ fn compute_monitoring_shares(
     intervals: &[MonitoringInterval],
 ) -> Result<BTreeMap<usize, Frac>, String> {
     if intervals.is_empty()
-        || intervals
-            .iter()
-            .any(|x| x.views.is_empty() && !x.declared_system && !x.undeclared_system)
+        || intervals.iter().any(|x| {
+            if x.rollover_pause {
+                !x.views.is_empty() || x.declared_system || x.undeclared_system
+            } else {
+                x.views.is_empty() && !x.declared_system && !x.undeclared_system
+            }
+        })
     {
         return Err("monitoring wait is not continuous".into());
     }
     let mut total = 0u64;
+    let mut rollover_secs = 0u64;
     for x in intervals {
         total = total
             .checked_add(x.duration_secs)
             .ok_or_else(|| "monitoring wait duration overflows u64".to_string())?;
+        if x.rollover_pause {
+            rollover_secs = rollover_secs
+                .checked_add(x.duration_secs)
+                .ok_or_else(|| "rollover pause duration overflows u64".to_string())?;
+        }
     }
     if total > MAX_MONITORING_WAIT_SECS {
         return Err(format!(
             "monitoring wait {total}s exceeds maximum {MAX_MONITORING_WAIT_SECS}s"
+        ));
+    }
+    if rollover_secs.saturating_mul(MAX_UNCOVERED_ROLLOVER_DEN) > total {
+        return Err(format!(
+            "uncovered rollover pauses ({rollover_secs}s) exceed 1/{MAX_UNCOVERED_ROLLOVER_DEN} of wait ({total}s)"
         ));
     }
     let mut out: BTreeMap<usize, Frac> = BTreeMap::new();
@@ -3242,12 +3471,14 @@ mod tests {
                             views: [(2, MonitoringView { restrained: false, began_secs: 0 })].into(),
                             declared_system: true,
                             undeclared_system: false,
+                            rollover_pause: false,
                         },
                         MonitoringInterval {
                             duration_secs: 600,
                             views: [(2, MonitoringView { restrained: false, began_secs: 0 })].into(),
                             declared_system: false,
                             undeclared_system: false,
+                            rollover_pause: false,
                         },
                     ],
                     monitoring_clips: vec![],
@@ -3277,6 +3508,7 @@ mod tests {
                             views: [(1, MonitoringView { restrained: true, began_secs: 0 })].into(),
                             declared_system: false,
                             undeclared_system: false,
+                            rollover_pause: false,
                         },
                         MonitoringInterval {
                             duration_secs: 600,
@@ -3287,6 +3519,7 @@ mod tests {
                             .into(),
                             declared_system: false,
                             undeclared_system: false,
+                            rollover_pause: false,
                         },
                     ],
                     monitoring_clips: vec![],
@@ -3334,12 +3567,14 @@ mod tests {
                 .into(),
                 declared_system: false,
                 undeclared_system: false,
+                rollover_pause: false,
             },
             MonitoringInterval {
                 duration_secs: 600,
                 views: [(2, MonitoringView { restrained: false, began_secs: 600 })].into(),
                 declared_system: false,
                 undeclared_system: false,
+                rollover_pause: false,
             },
         ])
         .unwrap();
@@ -3356,6 +3591,7 @@ mod tests {
             .into(),
             declared_system: false,
             undeclared_system: false,
+            rollover_pause: false,
         }])
         .unwrap();
         assert_eq!(oldest.len(), 1);
@@ -3371,6 +3607,7 @@ mod tests {
             .into(),
             declared_system: false,
             undeclared_system: false,
+            rollover_pause: false,
         }])
         .unwrap();
         assert_eq!(instant[&0], (1, 2));
@@ -3382,6 +3619,7 @@ mod tests {
             views: [(0, MonitoringView { restrained: false, began_secs: 0 })].into(),
             declared_system: false,
             undeclared_system: true,
+            rollover_pause: false,
         }])
         .unwrap();
         assert_eq!(undecl[&0], (1, 1));
@@ -3390,6 +3628,7 @@ mod tests {
             views: BTreeMap::new(),
             declared_system: false,
             undeclared_system: true,
+            rollover_pause: false,
         }])
         .unwrap()
         .is_empty());
@@ -3400,6 +3639,7 @@ mod tests {
             views: [(0, MonitoringView { restrained: true, began_secs: 0 })].into(),
             declared_system: false,
             undeclared_system: false,
+            rollover_pause: false,
         }])
         .is_ok());
         assert!(monitoring_shares(&[MonitoringInterval {
@@ -3407,6 +3647,7 @@ mod tests {
             views: [(0, MonitoringView { restrained: true, began_secs: 0 })].into(),
             declared_system: false,
             undeclared_system: false,
+            rollover_pause: false,
         }])
         .is_err());
 
@@ -3417,12 +3658,14 @@ mod tests {
                 views: [(0, MonitoringView { restrained: true, began_secs: 0 })].into(),
                 declared_system: false,
                 undeclared_system: false,
+                rollover_pause: false,
             },
             MonitoringInterval {
                 duration_secs: 1,
                 views: BTreeMap::new(),
                 declared_system: false,
                 undeclared_system: false,
+                rollover_pause: false,
             },
         ])
         .is_err());
@@ -3488,6 +3731,16 @@ mod tests {
         let clip = |id: &str, source: ClipSource, start_secs: u64, end_secs: u64| SignedClip {
             clip_id: id.into(),
             source,
+            stream: format!("{source:?}:cam"),
+            auto_rollover: false,
+            start_secs,
+            end_secs,
+        };
+        let auto = |id: &str, source: ClipSource, stream: &str, start_secs: u64, end_secs: u64| SignedClip {
+            clip_id: id.into(),
+            source,
+            stream: stream.into(),
+            auto_rollover: true,
             start_secs,
             end_secs,
         };
@@ -3569,20 +3822,29 @@ mod tests {
         )
         .is_err());
 
-        // Gap between clips is rejected.
+        // Gap of 11s on same auto-rollover stream is rejected; 9s and 10s keep priority while unpaid.
         assert!(derive_monitoring_intervals(
             &[
                 clip("g1", ClipSource::Seat(0), 100, 200),
-                clip("g2", ClipSource::Seat(0), 211, 300),
+                auto("g2", ClipSource::Seat(0), "Seat(0):cam", 211, 300),
             ],
             &BTreeSet::new(),
         )
         .is_err());
-        // A phone's pause between two of its files is no gap, and does not break its run; the same
-        // pause between two recorders is a gap.
-        let minute = [clip("m1", ClipSource::Seat(0), 100, 160), clip("m2", ClipSource::Seat(0), 163, 223), clip("m3", ClipSource::Seat(0), 224, 284)];
+        let minute = [
+            clip("m1", ClipSource::Seat(0), 100, 160),
+            auto("m2", ClipSource::Seat(0), "Seat(0):cam", 163, 223),
+            auto("m3", ClipSource::Seat(0), "Seat(0):cam", 224, 284),
+        ];
         let one = derive_monitoring_intervals(&minute, &BTreeSet::new()).unwrap();
-        assert_eq!((one.len(), one[0].duration_secs, one[0].views[&0].began_secs), (1, 184, 100));
+        assert_eq!(one.len(), 5, "3 filmed segments + 2 unpaid rollover pauses");
+        assert_eq!((one[0].duration_secs, one[0].rollover_pause), (60, false));
+        assert_eq!((one[1].duration_secs, one[1].rollover_pause), (3, true));
+        assert_eq!(one[2].views[&0].began_secs, 100, "rollover preserves run start");
+        assert_eq!((one[3].duration_secs, one[3].rollover_pause), (1, true));
+        assert_eq!(one[4].views[&0].began_secs, 100);
+        // Uncovered rollover seconds pay nobody: 180 of 184 seconds paid.
+        assert_eq!(monitoring_shares(&one).unwrap()[&0], (45, 46));
         let mut two = minute.clone();
         two[1].source = ClipSource::Seat(1);
         assert!(derive_monitoring_intervals(&two, &BTreeSet::new()).is_err());
@@ -3648,5 +3910,226 @@ mod tests {
         assert!(ok_ag.monitoring_clips.is_empty());
         assert!(ok_ag.monitoring_intervals[0].undeclared_system);
         assert!(ok_ag.monitoring_intervals[0].views.is_empty());
+    }
+
+    #[test]
+    fn rollover_rules_gaps_devices_tenth_cap_and_six_hours() {
+        let mk = |id: &str, src: ClipSource, stream: &str, auto: bool, s: u64, e: u64| SignedClip {
+            clip_id: id.into(),
+            source: src,
+            stream: stream.into(),
+            auto_rollover: auto,
+            start_secs: s,
+            end_secs: e,
+        };
+        let none = BTreeSet::new();
+
+        // 1. Gaps of 9, 10, and 11 seconds on the same stream with auto_rollover = true.
+        for (gap, should_ok) in [(9u64, true), (10, true), (11, false)] {
+            let clips = [
+                mk("c1", ClipSource::Seat(0), "dev0:back:s1", false, 1000, 1100),
+                mk("c2", ClipSource::Seat(0), "dev0:back:s1", true, 1100 + gap, 1200 + gap),
+            ];
+            let res = derive_monitoring_intervals(&clips, &none);
+            assert_eq!(res.is_ok(), should_ok, "uncovered gap={gap}");
+            if let Ok(ivs) = res {
+                let total = 200 + gap;
+                let pause: u64 = ivs.iter().filter(|x| x.rollover_pause).map(|x| x.duration_secs).sum();
+                assert_eq!(pause, gap, "uncovered rollover seconds must stay unpaid");
+                let (num, den) = monitoring_shares(&ivs).unwrap()[&0];
+                assert_eq!(num * (total as u128), 200 * den, "seat 0 paid only for 200 filmed seconds");
+            }
+        }
+        // Covered 11s gap breaks priority; covered 10s gap keeps priority.
+        for (gap, keep_prio) in [(10u64, true), (11, false)] {
+            let clips = [
+                mk("s0a", ClipSource::Seat(0), "dev0:back:s1", false, 0, 100),
+                mk("s0b", ClipSource::Seat(0), "dev0:back:s1", true, 100 + gap, 200 + gap),
+                mk("s2", ClipSource::Seat(2), "dev2:back:s1", false, 50, 200 + gap),
+            ];
+            let ivs = derive_monitoring_intervals(&clips, &none).unwrap();
+            let last = ivs.last().unwrap();
+            if keep_prio {
+                assert_eq!(last.views[&0].began_secs, 0, "10s auto-rollover keeps run start");
+                let shares = monitoring_shares(&ivs).unwrap();
+                // Seat 0 gets [0,100] + [100+gap, 200+gap] = 200; Seat 2 gets [100, 100+gap] = gap.
+                let total = (200 + gap) as u128;
+                assert_eq!(shares[&0].0 * total, 200 * shares[&0].1);
+                assert_eq!(shares[&2].0 * total, (gap as u128) * shares[&2].1);
+            } else {
+                assert_eq!(last.views[&0].began_secs, 100 + gap, "11s gap resets run start");
+                let shares = monitoring_shares(&ivs).unwrap();
+                // Seat 0 gets [0,100] = 100; Seat 2 gets [100, 200+gap] = 100+gap.
+                let total = (200 + gap) as u128;
+                assert_eq!(shares[&0].0 * total, 100 * shares[&0].1);
+                assert_eq!(shares[&2].0 * total, ((100 + gap) as u128) * shares[&2].1);
+            }
+        }
+
+        // 2. Two devices / cameras on one seat cannot bridge a 5s gap even with auto_rollover = true.
+        let two_devs = [
+            mk("d1", ClipSource::Seat(0), "devA:back:s1", false, 0, 100),
+            mk("d2", ClipSource::Seat(0), "devB:back:s1", true, 105, 200),
+        ];
+        assert!(derive_monitoring_intervals(&two_devs, &none).is_err());
+        // If covered by Seat 2 (starting at 50), Seat 0's run broke and Seat 2 wins after 100.
+        let two_devs_cov = [
+            mk("d1", ClipSource::Seat(0), "devA:back:s1", false, 0, 100),
+            mk("d2", ClipSource::Seat(0), "devB:back:s1", true, 105, 200),
+            mk("s2", ClipSource::Seat(2), "dev2:back:s1", false, 50, 200),
+        ];
+        let ivs = derive_monitoring_intervals(&two_devs_cov, &none).unwrap();
+        assert_eq!(ivs.last().unwrap().views[&0].began_secs, 105);
+        assert_eq!(monitoring_shares(&ivs).unwrap()[&0], (1, 2));
+        assert_eq!(monitoring_shares(&ivs).unwrap()[&2], (1, 2));
+
+        // Unnamed stream cannot bridge a gap either.
+        let unnamed = [
+            mk("u1", ClipSource::Seat(0), "", false, 0, 100),
+            mk("u2", ClipSource::Seat(0), "", true, 102, 200),
+        ];
+        assert!(derive_monitoring_intervals(&unnamed, &none).is_err());
+
+        // 3. Many short gaps: exactly 1/10 uncovered succeeds (10 * 10 = 100s in 1000s); 101s fails.
+        let mut at_tenth = Vec::new();
+        let mut t = 0u64;
+        for i in 0..10 {
+            at_tenth.push(mk(&format!("t{i}"), ClipSource::Seat(0), "dev:back:s", i > 0, t, t + 80));
+            t += 90;
+        }
+        at_tenth.push(mk("t10", ClipSource::Seat(0), "dev:back:s", true, 900, 1000));
+        let ivs_tenth = derive_monitoring_intervals(&at_tenth, &none).unwrap();
+        let pause_tenth: u64 = ivs_tenth.iter().filter(|x| x.rollover_pause).map(|x| x.duration_secs).sum();
+        assert_eq!(pause_tenth, 100);
+        assert_eq!(monitoring_shares(&ivs_tenth).unwrap()[&0], (9, 10));
+
+        // 101s uncovered in 1000s fails (10 gaps of 10s + 1 gap of 1s = 101s; 101 * 10 = 1010 > 1000).
+        let mut over_tenth = Vec::new();
+        t = 0;
+        for i in 0..10 {
+            over_tenth.push(mk(&format!("o{i}"), ClipSource::Seat(0), "dev:back:s", i > 0, t, t + 80));
+            t += 90;
+        }
+        over_tenth.push(mk("o10", ClipSource::Seat(0), "dev:back:s", true, 900, 998));
+        over_tenth.push(mk("o11", ClipSource::Seat(0), "dev:back:s", true, 999, 1000));
+        assert!(derive_monitoring_intervals(&over_tenth, &none).is_err(), "101s in 1000s exceeds 1/10");
+        // Direct check in compute_monitoring_shares too.
+        assert!(monitoring_shares(&[
+            MonitoringInterval {
+                duration_secs: 899,
+                views: [(0, MonitoringView { restrained: true, began_secs: 0 })].into(),
+                declared_system: false,
+                undeclared_system: false,
+                rollover_pause: false,
+            },
+            MonitoringInterval {
+                duration_secs: 101,
+                views: BTreeMap::new(),
+                declared_system: false,
+                undeclared_system: false,
+                rollover_pause: true,
+            },
+        ])
+        .is_err());
+
+        // 4. Covered rollover pauses do NOT count against the 1/10 uncovered cap.
+        let mut cov_many = Vec::new();
+        t = 0;
+        for i in 0..15 {
+            cov_many.push(mk(&format!("c{i}"), ClipSource::Seat(0), "dev0:back:s", i > 0, t, t + 50));
+            cov_many.push(mk(&format!("b{i}"), ClipSource::Seat(2), "dev2:back:s", false, t + 50, t + 60));
+            t += 60;
+        }
+        let ivs_cov = derive_monitoring_intervals(&cov_many, &none).unwrap();
+        assert!(ivs_cov.iter().all(|x| !x.rollover_pause));
+        let cov_shares = monitoring_shares(&ivs_cov).unwrap();
+        assert_eq!(cov_shares[&0], (5, 6));
+        assert_eq!(cov_shares[&2], (1, 6));
+
+        // 5. Deliberate pause (auto_rollover = false) of 3s breaks transfer when uncovered and breaks priority when covered.
+        let pause_uncov = [
+            mk("p1", ClipSource::Seat(0), "dev0:back:s1", false, 0, 100),
+            mk("p2", ClipSource::Seat(0), "dev0:back:s1", false, 103, 200),
+        ];
+        assert!(derive_monitoring_intervals(&pause_uncov, &none).is_err());
+        let pause_cov = [
+            mk("p1", ClipSource::Seat(0), "dev0:back:s1", false, 0, 100),
+            mk("p2", ClipSource::Seat(0), "dev0:back:s1", false, 103, 200),
+            mk("s2", ClipSource::Seat(2), "dev2:back:s1", false, 50, 200),
+        ];
+        let ivs_pause = derive_monitoring_intervals(&pause_cov, &none).unwrap();
+        assert_eq!(ivs_pause.last().unwrap().views[&0].began_secs, 103);
+        let ps = monitoring_shares(&ivs_pause).unwrap();
+        assert_eq!(ps[&0], (1, 2));
+        assert_eq!(ps[&2], (1, 2));
+
+        // 6. Six-hour limit with multi-clip rollovers: 21,600s ok, 21,601s rejected.
+        let ok_6h = [
+            mk("h1", ClipSource::Seat(0), "dev0:back:s1", false, 0, 10_800),
+            mk("h2", ClipSource::Seat(0), "dev0:back:s1", true, 10_805, MAX_MONITORING_WAIT_SECS),
+        ];
+        assert!(derive_monitoring_intervals(&ok_6h, &none).is_ok());
+        let over_6h = [
+            mk("h1", ClipSource::Seat(0), "dev0:back:s1", false, 0, 10_800),
+            mk("h2", ClipSource::Seat(0), "dev0:back:s1", true, 10_805, MAX_MONITORING_WAIT_SECS + 1),
+        ];
+        assert!(derive_monitoring_intervals(&over_6h, &none).is_err());
+    }
+
+    #[test]
+    fn mp4_duration_and_anchor_checks() {
+        fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(kind);
+            v.extend_from_slice(payload);
+            v
+        }
+        fn make_mvhd_v0(timescale: u32, duration: u32) -> Vec<u8> {
+            let mut p = vec![0u8; 20];
+            p[12..16].copy_from_slice(&timescale.to_be_bytes());
+            p[16..20].copy_from_slice(&duration.to_be_bytes());
+            make_box(b"mvhd", &p)
+        }
+        fn make_mvhd_v1(timescale: u32, duration: u64) -> Vec<u8> {
+            let mut p = vec![0u8; 32];
+            p[0] = 1;
+            p[20..24].copy_from_slice(&timescale.to_be_bytes());
+            p[24..32].copy_from_slice(&duration.to_be_bytes());
+            make_box(b"mvhd", &p)
+        }
+        fn make_mdhd_v0(timescale: u32, duration: u32) -> Vec<u8> {
+            let mut p = vec![0u8; 20];
+            p[12..16].copy_from_slice(&timescale.to_be_bytes());
+            p[16..20].copy_from_slice(&duration.to_be_bytes());
+            make_box(b"mdhd", &p)
+        }
+
+        // v0 mvhd (59.8s rounds to 60s)
+        let v0 = make_box(b"moov", &make_mvhd_v0(1000, 59_800));
+        assert_eq!(mp4_duration_secs(&v0), Some(60));
+        assert_eq!(verify_clip_bytes(&v0, 1000, 1060), Ok(60));
+        assert!(verify_clip_bytes(&v0, 1000, 1065).is_ok(), "within tolerance");
+        assert!(verify_clip_bytes(&v0, 1000, 1066).is_err(), "exceeds tolerance");
+
+        // v1 mvhd
+        let v1 = make_box(b"moov", &make_mvhd_v1(1000, 120_000));
+        assert_eq!(mp4_duration_secs(&v1), Some(120));
+
+        // mdhd fallback when mvhd duration == 0
+        let mut moov_body = make_mvhd_v0(1000, 0);
+        let mdia = make_box(b"mdia", &make_mdhd_v0(90_000, 90_000 * 45));
+        moov_body.extend(make_box(b"trak", &mdia));
+        let fb = make_box(b"moov", &moov_body);
+        assert_eq!(mp4_duration_secs(&fb), Some(45));
+
+        // Truncated / corrupt input returns None safely.
+        assert_eq!(mp4_duration_secs(b""), None);
+        assert_eq!(mp4_duration_secs(b"\x00\x00\x00\x04moov"), None);
+        assert_eq!(mp4_duration_secs(b"\xff\xff\xff\xffmoov"), None);
+        assert_eq!(mp4_duration_secs(b"\x00\x00\x00\x01moov\xff\xff"), None);
+
+        // Anchor end check.
+        assert!(check_clip_anchor_end(10_000 + CLIP_ANCHOR_SKEW_SECS, 10_000).is_ok());
+        assert!(check_clip_anchor_end(10_000 + CLIP_ANCHOR_SKEW_SECS + 1, 10_000).is_err());
     }
 }

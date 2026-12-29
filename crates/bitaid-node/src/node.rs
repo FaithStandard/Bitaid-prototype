@@ -271,7 +271,7 @@ pub struct Node {
     pub(crate) evidence_streamers: HashMap<String, crate::blossom::EvidenceStreamer>,
     /// Cases whose `Msg::Evidence` has already been committed; never spawn a second streamer for them.
     pub(crate) evidence_committed: std::collections::HashSet<String>,
-    pending_segments: HashMap<String, VecDeque<(String, String, String, u64, u64)>>,
+    pending_segments: HashMap<String, VecDeque<(String, String, String, bool, String, u64, u64)>>,
     /// Active seated-case coord + scene channel pump (runs on every `Node::pull`).
     pub(crate) active_channel: Option<ActiveChannelPump>,
     /// subscriptions whose messages only go to the history (read by replays), never to the mailbox
@@ -2479,6 +2479,8 @@ impl Node {
             case,
             path,
             camera,
+            stream_id,
+            auto_rollover,
             sha256,
             start_secs,
             end_secs,
@@ -2488,7 +2490,7 @@ impl Node {
             self.pending_segments
                 .entry(case)
                 .or_default()
-                .push_back((path, camera, sha256, start_secs, end_secs));
+                .push_back((path, camera, stream_id, auto_rollover, sha256, start_secs, end_secs));
         }
 
         let ready_cases: Vec<String> = self
@@ -2535,8 +2537,8 @@ impl Node {
                 self.evidence_streamers.get_mut(&cid),
                 self.pending_segments.remove(&cid),
             ) {
-                while let Some((path, camera, sha256, start_secs, end_secs)) = q.pop_front() {
-                    streamer.queue_segment(path, camera, sha256, start_secs, end_secs);
+                while let Some((path, camera, stream_id, auto_rollover, sha256, start_secs, end_secs)) = q.pop_front() {
+                    streamer.queue_segment(path, camera, stream_id, auto_rollover, sha256, start_secs, end_secs);
                 }
             }
         }

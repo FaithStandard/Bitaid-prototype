@@ -429,6 +429,8 @@ enum StreamerMsg {
     Segment {
         path: String,
         camera: String,
+        stream_id: String,
+        auto_rollover: bool,
         sha256: String,
         start_secs: u64,
         end_secs: u64,
@@ -501,17 +503,22 @@ impl EvidenceStreamer {
                     Ok(StreamerMsg::Segment {
                         path,
                         camera,
+                        stream_id,
+                        auto_rollover,
                         sha256: seg_sha256,
                         start_secs,
                         end_secs,
                     }) => {
                         // read 256 KiB at a time, seal, and spool the ciphertext next to the segment
+                        const MAX_PROBE_BYTES: usize = 16 * 1024 * 1024;
                         let spool_dir = std::path::PathBuf::from(format!("{path}.bcaen"));
-                        let res = (|| -> std::io::Result<(u64, usize)> {
+                        let res = (|| -> std::io::Result<(u64, usize, Option<u64>)> {
                             use std::io::Read;
                             std::fs::create_dir_all(&spool_dir)?;
                             let mut f = std::fs::File::open(&path)?;
                             let mut buf = vec![0u8; EVIDENCE_CHUNK];
+                            let mut probe: Vec<u8> = Vec::new();
+                            let mut probe_ok = true;
                             let (mut total, mut n_chunks) = (0u64, 0usize);
                             loop {
                                 let mut filled = 0;
@@ -524,6 +531,14 @@ impl EvidenceStreamer {
                                 }
                                 if filled == 0 {
                                     break;
+                                }
+                                if probe_ok {
+                                    if probe.len().saturating_add(filled) <= MAX_PROBE_BYTES {
+                                        probe.extend_from_slice(&buf[..filled]);
+                                    } else {
+                                        probe.clear();
+                                        probe_ok = false;
+                                    }
                                 }
                                 let blob = seal_chunk(&evidence_key, &case_id, next_chunk_idx, &buf[..filled]);
                                 let h = sha256(&blob);
@@ -543,17 +558,31 @@ impl EvidenceStreamer {
                                     break;
                                 }
                             }
-                            Ok((total, n_chunks))
+                            let video_secs = if probe_ok {
+                                bitaid_core::packages::mp4_duration_secs(&probe)
+                            } else {
+                                None
+                            };
+                            Ok((total, n_chunks, video_secs))
                         })();
                         match res {
-                            Ok((total, n_chunks)) if n_chunks > 0 => {
+                            Ok((total, n_chunks, video_secs)) if n_chunks > 0 => {
                                 segments_uploaded += 1;
+                                let mut checked_end = end_secs.max(start_secs);
+                                if let Some(vs) = video_secs {
+                                    if let Err(e) = bitaid_core::packages::check_clip_duration(start_secs, checked_end, vs) {
+                                        crate::say!("[{node_name}] BCAEN {camera} clip duration mismatch ({e}); clamping to container length {vs}s");
+                                        checked_end = start_secs.saturating_add(vs);
+                                    }
+                                }
                                 if !seg_sha256.is_empty() {
                                     clips.push(crate::wire::EvidenceClip {
                                         clip_id: seg_sha256,
                                         camera: camera.clone(),
+                                        stream_id,
+                                        auto_rollover,
                                         start_secs,
-                                        end_secs: end_secs.max(start_secs),
+                                        end_secs: checked_end,
                                     });
                                 }
                                 crate::say!(
@@ -684,10 +713,13 @@ impl EvidenceStreamer {
         Self { tx, queued_segments: 0 }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_segment(
         &mut self,
         path: String,
         camera: String,
+        stream_id: String,
+        auto_rollover: bool,
         sha256: String,
         start_secs: u64,
         end_secs: u64,
@@ -696,6 +728,8 @@ impl EvidenceStreamer {
         let _ = self.tx.send(StreamerMsg::Segment {
             path,
             camera,
+            stream_id,
+            auto_rollover,
             sha256,
             start_secs,
             end_secs,

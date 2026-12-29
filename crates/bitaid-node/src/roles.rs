@@ -2495,7 +2495,7 @@ fn pool_member(mut n: Node) -> i32 {
                         .iter()
                         .filter(|e| e.msg.case_id() == Some(c.as_str()))
                         .collect();
-                    let cat = arb::clip_catalog(&mine, a, r);
+                    let cat = arb::clip_catalog_with_rpc(&mine, a, r, &n.rpc);
                     ballots = ballots
                         .into_iter()
                         .map(|b| arb::resolve_ballot_or_clear(&b, &cat))

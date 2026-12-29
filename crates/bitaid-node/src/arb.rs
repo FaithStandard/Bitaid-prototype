@@ -371,8 +371,13 @@ pub fn canon_package_ballots_tally(v: &Ballot) -> Vec<bitaid_core::packages::Pac
 }
 
 /// Builds the case's signed clip catalog from `Msg::Evidence` messages in `mine`.
-/// Everything signed is in it, two different times for one clip too: which of them was judged is in the
-/// ballot, so the order in which a node received them decides nothing.
+/// Applies stream identity (`sender:camera[:stream_id]`) and max clip duration. A sender's first anchored
+/// listing of a file is the one that counts: it cannot give it other times later, or make a pause of its own
+/// an automatic change of file. Every sender's is in it, so the order in which a node received them decides
+/// nothing. Of two senders' listings of one file the first anchored counts whose sender really gave the file, and only an arbitrator
+/// who opens it can tell: its ballot names one of them (`clip_listings`), never both. (The chain alone cannot
+/// choose. A clip is named by its hash, which the other seats read as soon as it is sent, so one that listed
+/// it first, with no file behind it, would take the clip from whoever filmed it.)
 pub fn clip_catalog(
     mine: &[&Envelope],
     a: &Alerted,
@@ -381,12 +386,37 @@ pub fn clip_catalog(
     clip_catalog_for(&a.case_hex, &r.seats, mine)
 }
 
+/// Same as [`clip_catalog`], also rejecting clips whose stated end time is impossibly past the
+/// block time anchoring their `Msg::Evidence` envelope (`CLIP_ANCHOR_SKEW_SECS`, §11.4.1).
+pub fn clip_catalog_with_rpc(
+    mine: &[&Envelope],
+    a: &Alerted,
+    r: &Rostered,
+    rpc: &Rpc,
+) -> std::collections::BTreeSet<bitaid_core::packages::SignedClip> {
+    let bt = |h: u32| rpc.block_time_at(h);
+    clip_catalog_checked(&a.case_hex, &r.seats, mine, Some(&bt), None)
+}
+
 fn clip_catalog_for(
     case_hex: &str,
     seats: &[String],
     mine: &[&Envelope],
 ) -> std::collections::BTreeSet<bitaid_core::packages::SignedClip> {
-    use bitaid_core::packages::{ClipSource, SignedClip};
+    clip_catalog_checked(case_hex, seats, mine, None, None)
+}
+
+/// Builds a checked signed clip catalog with optional chain anchor-time and container-duration checks.
+pub fn clip_catalog_checked(
+    case_hex: &str,
+    seats: &[String],
+    mine: &[&Envelope],
+    anchor_time: Option<&dyn Fn(u32) -> Option<u64>>,
+    verified_durations: Option<&HashMap<String, u64>>,
+) -> std::collections::BTreeSet<bitaid_core::packages::SignedClip> {
+    use bitaid_core::packages::{
+        check_clip_anchor_end, check_clip_duration, ClipSource, SignedClip, MAX_MONITORING_WAIT_SECS,
+    };
     let mut delegations: HashMap<String, (usize, String)> = HashMap::new();
     let mut device_owner: HashMap<String, usize> = HashMap::new();
     let mut conflicted_devices: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -421,7 +451,7 @@ fn clip_catalog_for(
         }
     }
 
-    let mut out = std::collections::BTreeSet::new();
+    let mut out: std::collections::BTreeMap<(&str, &str), (u32, SignedClip)> = Default::default();
     for e in mine {
         if let Msg::Evidence {
             case_id,
@@ -456,15 +486,63 @@ fn clip_catalog_for(
                 ClipSource::UndeclaredSystem
             };
 
+            let block_time = anchor_time.and_then(|f| f(e.height));
             for c in clips {
                 if c.clip_id.is_empty() || c.end_secs < c.start_secs {
                     continue;
                 }
-                out.insert(SignedClip { clip_id: c.clip_id.clone(), source, start_secs: c.start_secs, end_secs: c.end_secs });
+                if c.end_secs - c.start_secs > MAX_MONITORING_WAIT_SECS {
+                    continue;
+                }
+                if let Some(bt) = block_time {
+                    if check_clip_anchor_end(c.end_secs, bt).is_err() {
+                        continue;
+                    }
+                }
+                if let Some(durs) = verified_durations {
+                    if let Some(&vs) = durs.get(&c.clip_id) {
+                        if check_clip_duration(c.start_secs, c.end_secs, vs).is_err() {
+                            continue;
+                        }
+                    }
+                }
+                let stream = if !c.stream_id.is_empty() {
+                    format!("{}:{}:{}", e.sender, c.camera, c.stream_id)
+                } else if !c.camera.is_empty() {
+                    format!("{}:{}", e.sender, c.camera)
+                } else {
+                    String::new()
+                };
+                let clip = SignedClip {
+                    clip_id: c.clip_id.clone(),
+                    source,
+                    stream,
+                    auto_rollover: c.auto_rollover,
+                    start_secs: c.start_secs,
+                    end_secs: c.end_secs,
+                };
+                // (two in one block: the lower one, whatever the order of arrival)
+                let first = out.entry((&e.sender, &c.clip_id)).or_insert_with(|| (e.height, clip.clone()));
+                if (e.height, &clip) < (first.0, &first.1) {
+                    *first = (e.height, clip);
+                }
             }
         }
     }
-    out
+    out.into_values().map(|x| x.1).collect()
+}
+
+/// Who listed the clip `clip_id` of the case, and the block that anchors each listing, the first one first: the order in
+/// which an arbitrator looks for the listing whose sender gave the file.
+pub fn clip_listings(case_hex: &str, mine: &[&Envelope], clip_id: &str) -> Vec<(u32, String)> {
+    let mut v: Vec<(u32, String)> = mine
+        .iter()
+        .filter(|e| matches!(&e.msg, Msg::Evidence { case_id, clips, .. } if case_id == case_hex && clips.iter().any(|c| c.clip_id == clip_id)))
+        .map(|e| (e.height, e.sender.clone()))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// Resolves clip-referenced monitoring waits on every SP1 package ballot in `b`.
@@ -2335,7 +2413,7 @@ impl Replay {
             .iter()
             .filter(|e| e.msg.case_id() == Some(case.as_str()))
             .collect();
-        rp.clip_catalog = clip_catalog(&mine, a, r);
+        rp.clip_catalog = clip_catalog_with_rpc(&mine, a, r, rpc);
         for e in &mine {
             match &e.msg {
                 Msg::Accept { claimed_eta_secs, .. } => {
@@ -6393,6 +6471,7 @@ mod tests {
             views: [(seat, MonitoringView { restrained: false, began_secs: 0 })].into(),
             declared_system: false,
             undeclared_system: false,
+            rollover_pause: false,
         };
         let ag = |tier, w: BTreeMap<usize, u8>, ivs| AggressorOutcome {
             tier,
@@ -6465,12 +6544,16 @@ mod tests {
                     wire::EvidenceClip {
                         clip_id: "c2a".into(),
                         camera: "back".into(),
+                        stream_id: String::new(),
+                        auto_rollover: false,
                         start_secs: 1000,
                         end_secs: 1600,
                     },
                     wire::EvidenceClip {
                         clip_id: "c2b".into(),
                         camera: "back".into(),
+                        stream_id: String::new(),
+                        auto_rollover: false,
                         start_secs: 1600,
                         end_secs: 2200,
                     },
@@ -6492,6 +6575,8 @@ mod tests {
                 clips: vec![wire::EvidenceClip {
                     clip_id: "c2a".into(),
                     camera: "cctv".into(),
+                    stream_id: String::new(),
+                    auto_rollover: false,
                     start_secs: 0,
                     end_secs: 10,
                 }],
@@ -6512,6 +6597,8 @@ mod tests {
                 clips: vec![wire::EvidenceClip {
                     clip_id: "c2a".into(),
                     camera: "back".into(),
+                    stream_id: String::new(),
+                    auto_rollover: false,
                     start_secs: 1000,
                     end_secs: 5000,
                 }],
@@ -6531,6 +6618,8 @@ mod tests {
                 clips: vec![wire::EvidenceClip {
                     clip_id: "home1".into(),
                     camera: "porch".into(),
+                    stream_id: String::new(),
+                    auto_rollover: false,
                     start_secs: 1600,
                     end_secs: 2200,
                 }],
@@ -6546,6 +6635,7 @@ mod tests {
         let cat = clip_catalog_for(&cid, &seats, &mine);
         let back: Vec<&Envelope> = envs.iter().rev().collect();
         assert_eq!(cat, clip_catalog_for(&cid, &seats, &back), "whatever order they came in");
+        assert_eq!(cat.len(), 4, "every sender's first listing of a file is in it: not c2a again, with a longer time");
 
         let make_ballot = |refs: Vec<SignedClip>| Ballot {
             acts: vec![],
@@ -6575,15 +6665,17 @@ mod tests {
             }],
             disputed_items: vec![],
         };
+        let r2_stream = format!("{}:back", h(&r2));
+        let home_stream = format!("{}:porch", h(&caller));
         let b1 = make_ballot(vec![
-            SignedClip { clip_id: "home1".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
-            SignedClip { clip_id: "c2b".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
-            SignedClip { clip_id: "c2a".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
+            SignedClip { clip_id: "home1".into(), source: ClipSource::DeclaredSystem, stream: home_stream.clone(), auto_rollover: false, start_secs: 1600, end_secs: 2200 },
+            SignedClip { clip_id: "c2b".into(), source: ClipSource::Seat(2), stream: r2_stream.clone(), auto_rollover: false, start_secs: 1600, end_secs: 2200 },
+            SignedClip { clip_id: "c2a".into(), source: ClipSource::Seat(2), stream: r2_stream.clone(), auto_rollover: false, start_secs: 1000, end_secs: 1600 },
         ]);
         let b2 = make_ballot(vec![
-            SignedClip { clip_id: "c2a".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
-            SignedClip { clip_id: "c2b".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
-            SignedClip { clip_id: "home1".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
+            SignedClip { clip_id: "c2a".into(), source: ClipSource::Seat(2), stream: r2_stream.clone(), auto_rollover: false, start_secs: 1000, end_secs: 1600 },
+            SignedClip { clip_id: "c2b".into(), source: ClipSource::Seat(2), stream: r2_stream, auto_rollover: false, start_secs: 1600, end_secs: 2200 },
+            SignedClip { clip_id: "home1".into(), source: ClipSource::DeclaredSystem, stream: home_stream, auto_rollover: false, start_secs: 1600, end_secs: 2200 },
         ]);
         assert_eq!(pay_key(&b1), pay_key(&b2));
         assert_eq!(verdict_key(&b1), verdict_key(&b2));
@@ -6593,6 +6685,212 @@ mod tests {
         assert_eq!(verdict_key(&b1), verdict_key(&resolved));
         let ivs = &resolved.package_ballots[0].apprehension.as_ref().unwrap().aggressors[0].monitoring_intervals;
         assert_eq!(monitoring_shares(ivs).unwrap(), [(2, (1, 2))].into_iter().collect());
+    }
+
+    #[test]
+    fn clip_catalog_first_anchored_devices_and_bounds() {
+        use bitcoin::secp256k1::{Keypair, SecretKey};
+        let secp = Secp256k1::new();
+        let kp = |b: u8| Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[b; 32]).unwrap());
+        let h = |k: &Keypair| hex::encode(k.x_only_public_key().0.serialize());
+        let r0 = kp(0x21);
+        let r0_drone = kp(0x25);
+        let r1 = kp(0x22);
+        let cid = "cd".repeat(32);
+        let seats = vec![h(&r0), h(&r1)];
+
+        // 1. Same clip_id listed by two seats at different heights -> both are kept, whatever the arrival order.
+        let r1_early = wire::verify(&wire::sign(
+            &r1,
+            100,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: None,
+                unit_member_note_hash: None,
+                receipts: vec![],
+                clips: vec![wire::EvidenceClip {
+                    clip_id: "shared".into(),
+                    camera: "back".into(),
+                    stream_id: "s1".into(),
+                    auto_rollover: false,
+                    start_secs: 1000,
+                    end_secs: 1060,
+                }],
+            },
+        ))
+        .unwrap();
+        let r0_late = wire::verify(&wire::sign(
+            &r0,
+            101,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: None,
+                unit_member_note_hash: None,
+                receipts: vec![],
+                clips: vec![wire::EvidenceClip {
+                    clip_id: "shared".into(),
+                    camera: "back".into(),
+                    stream_id: "s0".into(),
+                    auto_rollover: false,
+                    start_secs: 1000,
+                    end_secs: 1060,
+                }],
+            },
+        ))
+        .unwrap();
+        let cat_a = clip_catalog_for(&cid, &seats, &[&r0_late, &r1_early]);
+        let cat_b = clip_catalog_for(&cid, &seats, &[&r1_early, &r0_late]);
+        assert_eq!(cat_a, cat_b);
+        // both listings stay, or seat 1, who read the hash off the wire and listed it first, would take the
+        // clip from seat 0, who filmed it. The arbitrators open them in this order, and a ballot names one
+        assert_eq!(cat_a.len(), 2);
+        assert_eq!(clip_listings(&cid, &[&r0_late, &r1_early], "shared"), vec![(100, h(&r1)), (101, h(&r0))]);
+        assert!(clip_listings("another case", &[&r0_late, &r1_early], "shared").is_empty());
+        let wait = |clips: Vec<bitaid_core::packages::SignedClip>| bitaid_core::packages::AggressorOutcome {
+            tier: bitaid_core::packages::ApprehensionTier::Transfer,
+            attempt: true, killed: false, released: false, signed: true,
+            identifiers: [(0, 1)].into(),
+            apprehenders: [(0, 1)].into(),
+            monitoring_intervals: vec![],
+            monitoring_clips: clips,
+        };
+        // the same sender's second listing of the file changes nothing: neither its times nor a pause of its
+        // own that it would now call automatic
+        let mut again = r0_late.clone();
+        again.height = 105;
+        if let Msg::Evidence { clips, .. } = &mut again.msg {
+            (clips[0].start_secs, clips[0].auto_rollover) = (900, true);
+        }
+        assert_eq!(clip_catalog_for(&cid, &seats, &[&again, &r0_late, &r1_early]), cat_a);
+        assert_eq!(clip_catalog_for(&cid, &seats, &[&r0_late, &r1_early, &again]), cat_a);
+        for c in &cat_a {
+            let mut w = wait(vec![c.clone()]);
+            w.resolve_monitoring_clips(&cat_a).unwrap();
+            assert_eq!(w.monitoring_intervals.len(), 1);
+        }
+        let e = wait(cat_a.iter().cloned().collect()).resolve_monitoring_clips(&cat_a).unwrap_err();
+        assert!(e.contains("named twice"), "one file is paid once: {e}");
+
+        // 2. Two devices on one seat (UnitMember drone + seat phone, both camera "back", same stream_id)
+        //    get distinct stream identifiers and cannot bridge a 5s gap.
+        let note = Msg::UnitMember {
+            case_id: cid.clone(),
+            seat_key: h(&r0),
+            member_device_key: h(&r0_drone),
+            role: "drone".into(),
+            sealed_scene_key: String::new(),
+        };
+        let mut note_buf = Vec::new();
+        ciborium::into_writer(&note, &mut note_buf).unwrap();
+        let note_hash = hex::encode(tagged("Bitaid/unit-member", &note_buf));
+        let note_env = wire::verify(&wire::sign(&r0, 99, note)).unwrap();
+        let ev_phone = wire::verify(&wire::sign(
+            &r0,
+            100,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: None,
+                unit_member_note_hash: None,
+                receipts: vec![],
+                clips: vec![wire::EvidenceClip {
+                    clip_id: "phone1".into(),
+                    camera: "back".into(),
+                    stream_id: "same".into(),
+                    auto_rollover: false,
+                    start_secs: 1000,
+                    end_secs: 1060,
+                }],
+            },
+        ))
+        .unwrap();
+        let ev_drone = wire::verify(&wire::sign(
+            &r0_drone,
+            100,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: None,
+                unit_member_note_hash: Some(note_hash),
+                receipts: vec![],
+                clips: vec![wire::EvidenceClip {
+                    clip_id: "drone1".into(),
+                    camera: "back".into(),
+                    stream_id: "same".into(),
+                    auto_rollover: true,
+                    start_secs: 1065,
+                    end_secs: 1125,
+                }],
+            },
+        ))
+        .unwrap();
+        let dev_cat = clip_catalog_for(&cid, &seats, &[&note_env, &ev_phone, &ev_drone]);
+        let dev_clips: Vec<_> = dev_cat.into_iter().collect();
+        assert_eq!(dev_clips.len(), 2);
+        assert_ne!(dev_clips[0].stream, dev_clips[1].stream);
+        assert!(bitaid_core::packages::derive_monitoring_intervals(&dev_clips, &Default::default()).is_err());
+
+        // 3. Anchor block-time and verified video duration checks reject tampered clips.
+        let bad_ev = wire::verify(&wire::sign(
+            &r0,
+            105,
+            Msg::Evidence {
+                case_id: cid.clone(),
+                blobs: vec![],
+                slice_roots: vec![],
+                archivists: vec![],
+                source_declaration: None,
+                unit_member_note_hash: None,
+                receipts: vec![],
+                clips: vec![
+                    wire::EvidenceClip {
+                        clip_id: "future".into(),
+                        camera: "back".into(),
+                        stream_id: "s".into(),
+                        auto_rollover: false,
+                        start_secs: 1000,
+                        end_secs: 1000 + bitaid_core::packages::CLIP_ANCHOR_SKEW_SECS + 100,
+                    },
+                    wire::EvidenceClip {
+                        clip_id: "stretched".into(),
+                        camera: "back".into(),
+                        stream_id: "s".into(),
+                        auto_rollover: false,
+                        start_secs: 1000,
+                        end_secs: 1060,
+                    },
+                    wire::EvidenceClip {
+                        clip_id: "valid".into(),
+                        camera: "back".into(),
+                        stream_id: "s".into(),
+                        auto_rollover: false,
+                        start_secs: 1000,
+                        end_secs: 1060,
+                    },
+                ],
+            },
+        ))
+        .unwrap();
+        let bt = |_: u32| Some(1000u64);
+        let durs: HashMap<String, u64> = [
+            ("stretched".into(), 20u64),
+            ("valid".into(), 59u64),
+        ]
+        .into_iter()
+        .collect();
+        let checked = clip_catalog_checked(&cid, &seats, &[&bad_ev], Some(&bt), Some(&durs));
+        let ids: Vec<_> = checked.iter().map(|c| c.clip_id.as_str()).collect();
+        assert_eq!(ids, vec!["valid"]);
     }
 
     #[test]
@@ -7083,7 +7381,7 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
         max_commit_by
     };
     let reveal_by = commit_by.saturating_add(a.template.reveal_blocks);
-    let catalog = clip_catalog(mine, a, r);
+    let catalog = clip_catalog_with_rpc(mine, a, r, rpc);
     // once every commitment is here, no missing message moves the reveal window later: an earlier
     // commitment of a seat would only move it earlier. (The vote itself closes with the last reveal, which
     // may prove to be of a commitment that was not the seat's first)

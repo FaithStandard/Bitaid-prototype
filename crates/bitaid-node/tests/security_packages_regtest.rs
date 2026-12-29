@@ -461,6 +461,7 @@ fn p01_capture_67_33_paid_through_protected_distribution() {
                         views: [(2, MonitoringView { restrained: false, began_secs: 0 })].into(),
                         declared_system: false,
                         undeclared_system: false,
+                        rollover_pause: false,
                     },
                     MonitoringInterval {
                         duration_secs: 600,
@@ -471,6 +472,7 @@ fn p01_capture_67_33_paid_through_protected_distribution() {
                         .into(),
                         declared_system: false,
                         undeclared_system: false,
+                        rollover_pause: false,
                     },
                 ],
                 monitoring_clips: vec![],
@@ -520,12 +522,14 @@ fn p01_capture_67_33_paid_through_protected_distribution() {
                         views: [(2, MonitoringView { restrained: false, began_secs: 0 })].into(),
                         declared_system: true,
                         undeclared_system: false,
+                        rollover_pause: false,
                     },
                     MonitoringInterval {
                         duration_secs: 600,
                         views: [(2, MonitoringView { restrained: false, began_secs: 0 })].into(),
                         declared_system: false,
                         undeclared_system: false,
+                        rollover_pause: false,
                     },
                 ],
                 monitoring_clips: vec![],
@@ -868,12 +872,16 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
                 EvidenceClip {
                     clip_id: "clip_r2_1".into(),
                     camera: "back".into(),
+                    stream_id: String::new(),
+                    auto_rollover: false,
                     start_secs: 1000,
                     end_secs: 1600,
                 },
                 EvidenceClip {
                     clip_id: "clip_r2_2".into(),
                     camera: "back".into(),
+                    stream_id: String::new(),
+                    auto_rollover: false,
                     start_secs: 1600,
                     end_secs: 2200,
                 },
@@ -895,6 +903,8 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
             clips: vec![EvidenceClip {
                 clip_id: "clip_r0_late".into(),
                 camera: "back".into(),
+                stream_id: String::new(),
+                auto_rollover: false,
                 start_secs: 1200,
                 end_secs: 1600,
             }],
@@ -915,6 +925,8 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
             clips: vec![EvidenceClip {
                 clip_id: "clip_home".into(),
                 camera: "porch".into(),
+                stream_id: String::new(),
+                auto_rollover: false,
                 start_secs: 1600,
                 end_secs: 2200,
             }],
@@ -958,17 +970,20 @@ fn p01_capture_with_insurer_source_and_clip_derived_monitoring() {
         }],
         disputed_items: vec![],
     };
+    let r2_stream = format!("{}:back", ev_r2.sender);
+    let r0_stream = format!("{}:back", ev_r0_late.sender);
+    let home_stream = format!("{}:porch", ev_home.sender);
     let b1 = make_ballot(vec![
-        SignedClip { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
-        SignedClip { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
-        SignedClip { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0), start_secs: 1200, end_secs: 1600 },
-        SignedClip { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
+        SignedClip { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2), stream: r2_stream.clone(), auto_rollover: false, start_secs: 1600, end_secs: 2200 },
+        SignedClip { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem, stream: home_stream.clone(), auto_rollover: false, start_secs: 1600, end_secs: 2200 },
+        SignedClip { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0), stream: r0_stream.clone(), auto_rollover: false, start_secs: 1200, end_secs: 1600 },
+        SignedClip { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2), stream: r2_stream.clone(), auto_rollover: false, start_secs: 1000, end_secs: 1600 },
     ]);
     let b2 = make_ballot(vec![
-        SignedClip { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2), start_secs: 1000, end_secs: 1600 },
-        SignedClip { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2), start_secs: 1600, end_secs: 2200 },
-        SignedClip { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0), start_secs: 1200, end_secs: 1600 },
-        SignedClip { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem, start_secs: 1600, end_secs: 2200 },
+        SignedClip { clip_id: "clip_r2_1".into(), source: ClipSource::Seat(2), stream: r2_stream.clone(), auto_rollover: false, start_secs: 1000, end_secs: 1600 },
+        SignedClip { clip_id: "clip_r2_2".into(), source: ClipSource::Seat(2), stream: r2_stream, auto_rollover: false, start_secs: 1600, end_secs: 2200 },
+        SignedClip { clip_id: "clip_r0_late".into(), source: ClipSource::Seat(0), stream: r0_stream, auto_rollover: false, start_secs: 1200, end_secs: 1600 },
+        SignedClip { clip_id: "clip_home".into(), source: ClipSource::DeclaredSystem, stream: home_stream, auto_rollover: false, start_secs: 1600, end_secs: 2200 },
     ]);
     assert_eq!(arb::pay_key(&b1), arb::pay_key(&b2));
     assert_eq!(arb::verdict_key(&b1), arb::verdict_key(&b2));

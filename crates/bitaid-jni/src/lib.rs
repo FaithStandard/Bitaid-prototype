@@ -1001,21 +1001,25 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_sendSceneVoice(
 }
 
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_bitaid_app_NativeBridge_queueEvidenceSegment(
     mut env: JNIEnv,
     _class: JClass,
     case_id: JString,
     path: JString,
     camera: JString,
+    stream_id: JString,
+    auto_rollover: jboolean,
     sha256: JString,
     start_secs: jlong,
     end_secs: jlong,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let (Some(case), Some(p), Some(cam), Some(sha)) = (
+        if let (Some(case), Some(p), Some(cam), Some(stream), Some(sha)) = (
             get_string(&mut env, &case_id),
             get_string(&mut env, &path),
             get_string(&mut env, &camera),
+            get_string(&mut env, &stream_id),
             get_string(&mut env, &sha256),
         ) {
             let start = start_secs.max(0) as u64;
@@ -1024,6 +1028,8 @@ pub extern "system" fn Java_com_bitaid_app_NativeBridge_queueEvidenceSegment(
                 case,
                 path: p,
                 camera: cam,
+                stream_id: stream,
+                auto_rollover: auto_rollover != 0,
                 sha256: sha,
                 start_secs: start,
                 end_secs: end,
