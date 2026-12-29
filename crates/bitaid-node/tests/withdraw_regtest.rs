@@ -1044,9 +1044,9 @@ fn w11_first_fully_funded_flag_opens_the_review_and_the_rest_come_back_whole() {
 
     // twelve others could sit beside a flagger: nine seats, three case fees each
     let (short, first, second, seated) = (kp(0xd0), kp(0xd1), kp(0xd2), kp(150));
-    let (sats, _) = rp.quote_flag(&fx.alerted, &fx.rostered, &fx.history, &rt.rpc, &h32(&first)).unwrap();
+    let (sats, _, _) = rp.quote_flag(&fx.alerted, &fx.history, &rt.rpc, &h32(&first)).unwrap();
     assert_eq!(sats, 9 * 3 * 10_000);
-    assert!(rp.quote_flag(&fx.alerted, &fx.rostered, &fx.history, &rt.rpc, &h32(&seated)).is_err());
+    assert!(rp.quote_flag(&fx.alerted, &fx.history, &rt.rpc, &h32(&seated)).is_err());
     let flag = |k: &Keypair, sats: u64, to: &ScriptBuf| {
         let rec = bitaid_node::ledger::flag_record(&case, &xo(k), rt.rpc.height());
         let op = rt.rpc.fund_with_record(to, sats, &rec).unwrap();
@@ -1067,7 +1067,7 @@ fn w11_first_fully_funded_flag_opens_the_review_and_the_rest_come_back_whole() {
     assert_eq!(rp.review_sched.unwrap().total_seats(), 9, "no more seats than the budget pays");
     assert_eq!(rp.stage_draw_height(&fx.alerted, &rt.rpc, &fx.history, 0), Some(b.height + bitaid_node::draw_blocks()));
     assert_eq!(rp.unused_flags.iter().map(|x| x.op).collect::<Vec<_>>(), vec![by_seated, by_short, by_second]);
-    assert!(rp.quote_flag(&fx.alerted, &fx.rostered, &fx.history, &rt.rpc, &h32(&second)).is_err(), "one review at a time");
+    assert!(rp.quote_flag(&fx.alerted, &fx.history, &rt.rpc, &h32(&second)).is_err(), "one review at a time");
 
     // each unused budget goes back whole, signed by the pool and the case's archivists
     let back = rp.deposit_settlements();
@@ -1087,6 +1087,270 @@ fn w11_first_fully_funded_flag_opens_the_review_and_the_rest_come_back_whole() {
     drawn.template.review_pct = Some(100);
     let rp = Replay::build(&fx.history, &drawn, &fx.rostered, &rt.rpc).unwrap();
     assert!(rp.budget.is_none() && rp.flagger.is_none());
+}
+
+/// A closed case the draw passed over, with thirteen independent arbitrators registered.
+fn passed_over(name: &'static str) -> (RegtestNode, FrostPool, Keypair, CaseFixture) {
+    let rt = RegtestNode::start(name);
+    let pool = FrostPool::new_3of4();
+    let (caller, resp_id, scoped, cold, attest, arch) = (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36));
+    let mut fx = setup_responder_case(&rt, &pool, 41, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
+    clean_ruling(&rt, &pool, &mut fx, &caller);
+    register_pool(&rt, &pool, &mut fx);
+    rt.mine(10);
+    (rt, pool, arch, fx)
+}
+
+fn replay(rt: &RegtestNode, fx: &CaseFixture) -> Replay {
+    Replay::build(&fx.history, &fx.alerted, &fx.rostered, &rt.rpc).unwrap()
+}
+
+/// Pays a flag by `k` for the nine seats of a review here, quoted on the block it is sent at.
+fn pay_flag(rt: &RegtestNode, fx: &CaseFixture, k: &Keypair) -> OutPoint {
+    let case = bitaid_node::wire::h32(&fx.case_id).unwrap();
+    let rec = bitaid_node::ledger::flag_record(&case, &xo(k), rt.rpc.height());
+    let op = rt.rpc.fund_with_record(&replay(rt, fx).seizure_spk().unwrap(), 9 * 3 * 10_000, &rec).unwrap();
+    rt.mine(1);
+    op
+}
+
+/// Seats the panel that opens round `st` of the review now running, and has every seat vote: the first
+/// `dissent` of them against the verdict. Returns its tier and seats.
+fn run_panel(rt: &RegtestNode, fx: &mut CaseFixture, arch: &Keypair, st: u32, dissent: usize) -> (u32, Vec<String>) {
+    let rp = replay(rt, fx);
+    let k = rp.review_tier(st, 0);
+    let due = rp.stage_draw_height(&fx.alerted, &rt.rpc, &fx.history, st).unwrap();
+    rt.mine((due + bitaid_node::draw_depth()).saturating_sub(rt.rpc.height()));
+    let rp = replay(rt, fx);
+    let mut out = rp.review_excluded();
+    out.extend(rp.case_parties.iter().cloned());
+    let mut offers: Vec<String> = rp.eligible_reviewers(&fx.history, &rt.rpc, due, &out).into_keys().collect();
+    offers.sort();
+    let hash = rt.rpc.block_hash(due).unwrap();
+    let seats = arb::draw(&hash, &fx.case_id, k, &offers, rp.review_size(k));
+    let case_id = fx.case_id.clone();
+    let h = rt.rpc.height();
+    fx.history.push(env_at(arch, h, Msg::Seated { case_id: case_id.clone(), tier: k, height: due, block_hash: hash, offers, seats: seats.clone(), refund_spk: String::new(), sealed_keys: vec![] }));
+    fx.history.push(env_at(arch, h, Msg::ReviewSeats { case_id: case_id.clone(), tier: k, seats: seats.clone() }));
+    let (_, keep) = rp.final_ruling().unwrap();
+    let against = Ballot { outcome_achieved: !keep.outcome_achieved, ..keep.clone() };
+    let mut votes = vec![];
+    for (i, w) in seats.iter().enumerate() {
+        let key = (0..13).map(|i| kp(0xd0 + i)).find(|x| h32(x) == *w).unwrap();
+        let v = if i < dissent { against.clone() } else { keep.clone() };
+        let salt = [0x70 + i as u8; 32];
+        fx.history.push(env_at(&key, h, Msg::VerdictCommit { case_id: case_id.clone(), tier: k, commitment: hex::encode(v.commitment(&salt, w)), twofa_sig: None }));
+        fx.history.push(env_at(&key, h + 1, Msg::VerdictReveal { case_id: case_id.clone(), tier: k, verdict: v.clone(), salt: hex::encode(salt) }));
+        votes.push((w.clone(), v));
+    }
+    let com = arb::tier_commitment(&case_id, k, &seats, &votes);
+    let op = rt.rpc.fund_with_record(&p2tr_spk(arch), 1_000, &bitaid_node::ledger::tier_record(&case_id, k, &com)).unwrap();
+    fx.history.push(env_at(arch, h + 1, Msg::TierCommitted { case_id, tier: k, txid: op.txid.to_string(), revealed: seats.clone(), committed: vec![] }));
+    // the message is here before its transaction confirms: what was read of the case then must not stay
+    let known = |fx: &CaseFixture| arb::ledger(&fx.history, &rt.rpc, &bitaid_node::case::pool_id_full(&fx.alerted.oracle_key, &fx.alerted.attest_key, &fx.alerted.preferred_key)).iter().any(|t| t.tier == k);
+    assert!(!known(fx));
+    rt.mine(1);
+    assert!(known(fx), "tier {k} is on the chain and was not read again");
+    // to the end of its voting time
+    rt.mine(fx.alerted.template.commit_blocks + fx.alerted.template.reveal_blocks);
+    (k, seats)
+}
+
+/// §10.3: a unanimous preliminary clearance closes only the review it ends. Astra's acceptance test
+/// (research/arbitration/RETRIES.md): A opens a review, B competes with it and comes back, A is cleared, C
+/// opens a review of its own, and nothing said late in A's counts in C's.
+#[test]
+fn w12_a_flag_after_a_unanimous_preliminary_clearance_opens_a_new_review() {
+    let (rt, pool, arch, mut fx) = passed_over("w12");
+    let (a, b, c) = (kp(0xd1), kp(0xd2), kp(0xd3));
+    let ops = |v: &[arb::ReviewBudget]| v.iter().map(|x| x.op).collect::<Vec<_>>();
+    let quote = |fx: &CaseFixture, k: &Keypair| replay(&rt, fx).quote_flag(&fx.alerted, &fx.history, &rt.rpc, &h32(k));
+
+    let by_a = pay_flag(&rt, &fx, &a);
+    let by_b = pay_flag(&rt, &fx, &b);
+    rt.mine(bitaid_node::draw_depth());
+    let (first, seated) = run_panel(&rt, &mut fx, &arch, 0, 0);
+    assert_eq!(first, arb::REVIEW_BASE);
+    let rp = replay(&rt, &fx);
+    assert_eq!((&rp.review, rp.past.len()), (&arb::ReviewState::Cleared(0), 0));
+    assert_eq!((rp.budget.as_ref().unwrap().op, ops(&rp.unused_flags)), (by_a, vec![by_b]));
+    rt.mine(1);
+    // the reviewers of the first know the case; the flagger may try again
+    assert!(seated.iter().all(|w| rp.quote_flag(&fx.alerted, &fx.history, &rt.rpc, w).is_err()));
+    assert_eq!(quote(&fx, &a).unwrap().2, 1);
+    let c = [c, kp(0xd4), kp(0xd5), kp(0xd6)].into_iter().find(|k| !seated.contains(&h32(k))).unwrap();
+    assert_eq!(quote(&fx, &c).map(|q| (q.0, q.2)), Ok((270_000, 1)));
+
+    let by_c = pay_flag(&rt, &fx, &c);
+    rt.mine(bitaid_node::draw_depth());
+    let rp = replay(&rt, &fx);
+    assert_eq!((&rp.review, rp.past.len(), rp.reviews.len()), (&arb::ReviewState::Pending(0), 1, 0));
+    assert_eq!((rp.budget.as_ref().unwrap().op, rp.past[0].budget.op, ops(&rp.unused_flags)), (by_c, by_a, vec![by_b]));
+    assert!(quote(&fx, &kp(0xd9)).is_err() || seated.contains(&h32(&kp(0xd9))));
+    assert_eq!(rp.review_tier(0, 0), arb::REVIEW_BASE + arb::REVIEW_ATTEMPT);
+
+    // a declaration of the first review, repeated now, moves nothing
+    let late = env_at(&arch, rt.rpc.height(), Msg::ReviewSeats { case_id: fx.case_id.clone(), tier: first, seats: seated.clone() });
+    fx.history.push(late);
+    assert_eq!(replay(&rt, &fx).review, arb::ReviewState::Pending(0));
+
+    // on a node that has not received all of A's review, C waits: neither the review's budget nor due back.
+    // Whichever message is missing: its panel's seating, the declaration, a vote, or the record (Neon)
+    let of = |e: &Envelope, name: &str| match &e.msg {
+        Msg::Seated { tier, .. } => *tier == first && name == "seated",
+        Msg::ReviewSeats { tier, .. } => *tier == first && name == "declared",
+        Msg::VerdictReveal { tier, .. } => *tier == first && name == "votes",
+        Msg::TierCommitted { tier, .. } => *tier == first && name == "record",
+        _ => false,
+    };
+    for gone in [&["record"][..], &["declared"], &["seated"], &["votes"], &["seated", "declared", "votes", "record"]] {
+        let mut lost = fx.history.clone();
+        lost.retain(|e| !gone.iter().any(|x| of(e, x)));
+        let before = Replay::build(&lost, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+        assert_eq!((&before.review, before.past.len()), (&arb::ReviewState::Pending(0), 0), "{gone:?}");
+        assert_eq!((before.budget.as_ref().unwrap().op, ops(&before.unused_flags)), (by_a, vec![by_b]), "{gone:?}");
+        assert!(before.deposit_settlements().iter().all(|x| x.0.input[0].previous_output != by_c), "{gone:?}");
+    }
+
+    // the first budget settles while the second review runs: its three seats, the rest to whom it cleared
+    let paid = |tx: &bitcoin::Transaction, spk: &ScriptBuf| tx.output.iter().filter(|o| o.script_pubkey == *spk).map(|o| o.value.to_sat()).sum::<u64>();
+    let (mut tx, prev, _) = replay(&rt, &fx).deposit_settlements().into_iter().find(|x| x.0.input[0].previous_output == by_a).unwrap();
+    let to = |w: &String| p2tr_spk(&(0..13).map(|i| kp(0xd0 + i)).find(|x| h32(x) == *w).unwrap());
+    assert!(seated.iter().all(|w| paid(&tx, &to(w)) == 3 * 10_000));
+    assert_eq!(paid(&tx, &p2tr_spk(&a)), 0, "a flag that found nothing gets nothing back");
+    let rp = replay(&rt, &fx);
+    let d = rp.distribution_digest(&tx, &prev, 0).unwrap();
+    rp.distribution_witness(&mut tx, 0, &pool.cosign(&d), &HashMap::from([(xo(&arch), schnorr_sign(&arch, &d).to_vec())])).unwrap();
+    rt.rpc.package(&tx).expect("the first review's budget settles");
+    rt.mine(1);
+
+    // C's own panel: none of A's reviewers, and its own votes
+    let (second, again) = run_panel(&rt, &mut fx, &arch, 0, 0);
+    assert_eq!(second, arb::REVIEW_BASE + arb::REVIEW_ATTEMPT);
+    assert!(again.iter().all(|w| !seated.contains(w) && *w != h32(&a) && *w != h32(&c)));
+    let rp = replay(&rt, &fx);
+    assert_eq!((&rp.review, rp.past.len()), (&arb::ReviewState::Cleared(0), 1));
+    assert_eq!(rp.deposit_settlements().iter().filter(|x| [by_a, by_c].contains(&x.0.input[0].previous_output)).count(), 2);
+    rt.mine(1);
+    assert_eq!(quote(&fx, &a).unwrap().2, 2);
+}
+
+/// A review that went on to its rounds and left the verdict standing was the last a private flag could
+/// open (FaithStandard).
+#[test]
+fn w13_a_verdict_that_stood_after_the_rounds_takes_no_other_flag() {
+    let (rt, _pool, arch, mut fx) = passed_over("w13");
+    pay_flag(&rt, &fx, &kp(0xd1));
+    rt.mine(bitaid_node::draw_depth());
+    run_panel(&rt, &mut fx, &arch, 0, 1);
+    assert_eq!(replay(&rt, &fx).review, arb::ReviewState::Pending(1));
+    let (k, _) = run_panel(&rt, &mut fx, &arch, 1, 0);
+    assert_eq!((k, replay(&rt, &fx).review), (arb::REVIEW_BASE + 1, arb::ReviewState::Cleared(1)));
+    rt.mine(1);
+    let sat = replay(&rt, &fx).review_excluded();
+    let next = (0..13).map(|i| kp(0xd0 + i)).find(|x| !sat.contains(&h32(x))).unwrap();
+    let e = replay(&rt, &fx).quote_flag(&fx.alerted, &fx.history, &rt.rpc, &h32(&next)).unwrap_err();
+    assert!(e.contains("rounds"), "{e}");
+    let op = pay_flag(&rt, &fx, &next);
+    rt.mine(bitaid_node::draw_depth());
+    let rp = replay(&rt, &fx);
+    assert_eq!((rp.past.len(), rp.unused_flags.last().map(|x| x.op)), (0, Some(op)), "paid anyway, it comes back whole");
+}
+
+/// An appeal counts up to the last block of its window. One block later it opens nothing, and the parties
+/// and arbitrators learn that by the same rule before they pay for a panel or wait for one.
+#[test]
+fn w14_a_late_appeal_opens_nothing_and_nobody_waits_for_it() {
+    let (rt, _pool, _arch, fx) = passed_over("w14");
+    let close = fx.close_height + fx.alerted.template.dispute_blocks;
+    let appeal = |h: u32| {
+        let mut x = fx.history.clone();
+        x.push(env_at(&kp(31), h, Msg::Escalate { case_id: fx.case_id.clone(), tier: 2, reason: "appeal".into(), post: String::new() }));
+        x
+    };
+    for (h, late) in [(close, false), (close + 1, true)] {
+        let hist = appeal(h);
+        let rp = Replay::build(&hist, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+        assert_eq!(rp.appeal_closes(&rt.rpc, &fx.alerted, 2), Some(close));
+        assert_eq!(rp.tiers.contains_key(&2), !late, "anchored at {h}, the window closes at {close}");
+        assert_eq!(arb::appeal_late(&hist, &rt.rpc, &fx.alerted, 2, h), late);
+        assert_eq!(arb::appeals_all_late(&hist, &rt.rpc, &fx.alerted, 2), late);
+    }
+    // two appeals, one in time: the tier opens
+    let mut both = appeal(close + 1);
+    both.push(appeal(close).pop().unwrap());
+    assert!(!arb::appeals_all_late(&both, &rt.rpc, &fx.alerted, 2));
+    // a stranger's appeal in time is worth nothing, and saves no late one
+    let mut stranger = appeal(close + 1);
+    stranger.push(env_at(&kp(99), close, Msg::Escalate { case_id: fx.case_id.clone(), tier: 2, reason: "x".into(), post: String::new() }));
+    assert!(arb::appeals_all_late(&stranger, &rt.rpc, &fx.alerted, 2));
+    assert!(!Replay::build(&stranger, &fx.alerted, &fx.rostered, &rt.rpc).unwrap().tiers.contains_key(&2));
+    // nobody appealed, or the ruling below has not arrived: nothing is called late
+    assert!(!arb::appeals_all_late(&fx.history, &rt.rpc, &fx.alerted, 2));
+    let mut unruled = appeal(close + 1);
+    unruled.retain(|e| !matches!(&e.msg, Msg::TierCommitted { .. }));
+    assert!(!arb::appeals_all_late(&unruled, &rt.rpc, &fx.alerted, 2));
+    // the first tier was opened by a posting made in time
+    assert!(!arb::appeal_late(&fx.history, &rt.rpc, &fx.alerted, 1, 0));
+    // a member that lacks messages may take a late appeal for a good one, and finds out later. It must never
+    // take a good one for late: it would pay out a ruling the others hold open
+    let full = appeal(close);
+    let never = |hist: &[Envelope], what: &str| {
+        for k in [1, 2] {
+            assert!(!arb::appeal_late(hist, &rt.rpc, &fx.alerted, k, close), "tier {k} without {what}");
+        }
+    };
+    let names: std::collections::BTreeSet<&str> = full.iter().map(|e| e.msg.name()).collect();
+    for i in 0..full.len() {
+        let mut h = full.clone();
+        let gone = h.remove(i);
+        never(&h, gone.msg.name());
+    }
+    for x in &names {
+        for y in &names {
+            let h: Vec<Envelope> = full.iter().filter(|e| ![*x, *y].contains(&e.msg.name())).cloned().collect();
+            never(&h, &format!("{x}, {y}"));
+            // nor call any appeal late before it holds the ruling itself: without a seat's messages, a panel
+            // that is still sitting reads as one that lapsed long ago
+            let h: Vec<Envelope> = h.into_iter().filter(|e| e.msg.name() != "tier-committed").collect();
+            assert!(!arb::appeal_late(&h, &rt.rpc, &fx.alerted, 2, close + 10_000), "unruled, without {x}, {y}");
+        }
+    }
+}
+
+/// The first panel is asked for with a posting. Once the window of the attending vote has closed without
+/// one, no message asking for that panel counts, nor a posting made after it.
+#[test]
+fn w15_a_first_panel_asked_for_too_late_opens_nothing() {
+    let rt = RegtestNode::start("w15");
+    let pool = FrostPool::new_3of4();
+    let (caller, resp_id, scoped, cold, attest, arch) = (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36));
+    let mut fx = setup_responder_case(&rt, &pool, 41, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
+    let mine: Vec<&Envelope> = fx.history.iter().filter(|e| e.msg.case_id() == Some(fx.case_id.as_str())).collect();
+    let vote = arb::attending_vote(&mine, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let close = vote.close.unwrap() + fx.alerted.template.dispute_blocks;
+    let sure = vote.latest + fx.alerted.template.dispute_blocks;
+    assert!(sure > close, "the last reveal came before the reveal window ended");
+    let late = |fx: &CaseFixture| {
+        rt.rpc.sync();
+        arb::late(&fx.history, &rt.rpc, &fx.alerted, 1, 0)
+    };
+    rt.mine(close.checked_sub(rt.rpc.height()).expect("the window is still open"));
+    assert_eq!(late(&fx), arb::Late::No, "a posting may confirm in this block still");
+    for i in 0..fx.history.len() {
+        let mut h = fx.history.clone();
+        let gone = h.remove(i);
+        assert!(!arb::appeal_late(&h, &rt.rpc, &fx.alerted, 1, 0), "without {}", gone.msg.name());
+    }
+    rt.mine(1);
+    assert_eq!(late(&fx), arb::Late::AsRead);
+    rt.mine(sure.checked_sub(rt.rpc.height()).unwrap());
+    assert_eq!(late(&fx), arb::Late::AsRead);
+    rt.mine(1);
+    assert_eq!(late(&fx), arb::Late::Sure);
+    clean_ruling(&rt, &pool, &mut fx, &caller);
+    assert_eq!(late(&fx), arb::Late::Sure, "a posting made after the window");
+    assert!(replay(&rt, &fx).tiers.is_empty());
 }
 
 #[test]

@@ -109,6 +109,10 @@ done
 # RIVAL_FLAG=1 (with FLAG): a second hunter flags the same case at the same moment, its budget whole
 # too. The first on chain funds the review; the other's comes back whole
 [ -n "$FLAG" ] && [ -n "$RIVAL_FLAG" ] && { BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name rival $P --tiers 99 --flag-after $FLAG --review-price 25000 --offer-window 8 --exit-after 600 >$L/rival.out 2>$L/rival.log & PIDS="$PIDS $!"; }
+# NEXT_FLAG=S (with FLAG): two more hunters try to flag the case from S seconds after it is final, until the
+# first flag's review ends with a unanimous preliminary clearance. Whoever pays first opens a new review.
+# (Two, since the first review may have drawn one of them, and a reviewer cannot flag the case it sat on)
+[ -n "$FLAG" ] && [ -n "$NEXT_FLAG" ] && for i in 1 2; do BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name next$i $P --tiers 99 --flag-after $NEXT_FLAG --flag-again --review-price 25000 --offer-window 8 --exit-after 900 >$L/next$i.out 2>$L/next$i.log & PIDS="$PIDS $!"; done
 # LATE_ARBS=N (with LATE_AFTER=seconds): N more arbitrators join that long after the start, on no
 # tier, so a flagged review waiting in a network below the floor can resume when it grows
 [ -n "$LATE_ARBS" ] && ( sleep ${LATE_AFTER:-200}; for j in $(seq 1 $LATE_ARBS); do BITAID_WALLET=w $BIN/bitaid-node --role arbitrator --name late$j $P --tiers 99 --review-price 25000 --offer-window 8 --exit-after 600 >$L/late$j.out 2>$L/late$j.log & echo $! >> $L/late.pids; done; wait ) & PIDS="$PIDS $!"
@@ -149,9 +153,16 @@ for c in $(seq 1 ${CASES:-1}); do
 # that is not a party's. The case must be heard as if none of it existed.
 [ -n "$HOSTILE" ] && [ $c = 1 ] && { BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=w $BIN/bitaid-node --role hostile --name hostile $P --wait 900 > $L/hostile.out 2>$L/hostile.log & HP="$!"; }
 BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --act I --claim I --others D $R3APPEAL --offer-window 8 --broadcast > $L/r3.out 2>$L/r3.log & RP="$!"
-BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D --claim I --others D --escalate $R1APPEAL --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
+# LOSE_VOTES=1: r1-liar receives the votes of tier 1 and none of tier 2's, though it learns that tier 2 is
+# recorded. It has to read them from the archive
+# POST_LATE=1: r1 agrees with the others, then asks for the first panel just after the window. The pool cannot
+# be sure at once that it is late: it reads the archive, and pays out on the ballots some blocks later
+R1CLAIM="--claim I --others D --escalate $R1APPEAL"; [ -n "$POST_LATE" ] && R1CLAIM="--claim D --others I --post-late"
+BITAID_TEST_LOSE=${LOSE_VOTES:+verdict-reveal+3} BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D $R1CLAIM --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
 sleep 2
-BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --window ${WINDOW:-6} --dispute-blocks ${DISPUTE_BLOCKS:-6} --alert-delay 4 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} ${REVIEW_PCT:+--review-pct $REVIEW_PCT} ${ARB_FEE:+--arb-fee $ARB_FEE} > $L/caller.out 2>$L/caller.log
+# (the window to appeal is ten blocks of two seconds: with six, the losing side's appeal was sometimes
+# anchored one block late. DISPUTE_BLOCKS=3 makes it late on purpose: the first ruling must be paid out)
+BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --window ${WINDOW:-6} --dispute-blocks ${DISPUTE_BLOCKS:-10} --alert-delay 4 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} ${REVIEW_PCT:+--review-pct $REVIEW_PCT} ${ARB_FEE:+--arb-fee $ARB_FEE} > $L/caller.out 2>$L/caller.log
 for p in $RP; do wait $p; done
 # §10.2-10.3: every seated arbitrator waits for the case's review draw and, if passed over, releases its
 # units with the pool's co-signature; give them time before stopping the network

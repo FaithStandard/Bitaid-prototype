@@ -1885,6 +1885,83 @@ fn cache_verified_witness_list(
     }
 }
 
+/// The late appeals a pool member is not sure of: its own log says late, but may lack a message that keeps
+/// the window open longer (`arb::late`). To call a good appeal late would pay out a ruling the other members
+/// hold open; to wait for a late one for good would freeze the case. So the member takes such an appeal up,
+/// reads the case from the archive meanwhile, and after four times the grace its log decides.
+///
+/// Each party has that time once per tier: more appeals by the same party never hold the case up again,
+/// and nobody can use up another's (Neon's review of PR #20: an early message, even a stranger's, ran the
+/// time out before the good appeal came). Strangers share one time, which only says how long their
+/// messages are looked at again. And an appeal that comes after its time is called late only over an
+/// archive read since (`fresh`).
+#[derive(Default)]
+struct Doubts {
+    /// case, tier and party (empty for strangers): the block the time runs from
+    since: HashMap<(String, u32, String), u32>,
+    /// case: the last block the archive was read at for this
+    read: HashMap<String, u32>,
+}
+
+impl Doubts {
+    fn grace() -> u32 {
+        2 * crate::checkpoint_blocks() + 2
+    }
+
+    /// Whether the time of `who` for tier `k` still runs; it starts with the first call.
+    fn running(&mut self, case: &str, k: u32, who: &str, tip: u32) -> bool {
+        let since = *self.since.entry((case.to_string(), k, who.to_string())).or_insert(tip);
+        tip < since + 4 * Self::grace()
+    }
+
+    /// Whether to read the archive now, before an appeal whose time is over is called late: once a block.
+    fn fresh(&mut self, case: &str, tip: u32) -> bool {
+        self.read.insert(case.to_string(), tip).is_none_or(|r| r < tip)
+    }
+
+    /// Whether the appeal `who` holds the case with is to be dropped as late: the time of every party that
+    /// appealed the same tier is over, and the archive was read in the last grace of it.
+    fn over(&mut self, l: arb::Late, case: &str, k: u32, who: &str, tip: u32) -> bool {
+        match l {
+            arb::Late::No => false,
+            arb::Late::Sure => true,
+            arb::Late::AsRead => {
+                self.running(case, k, who, tip);
+                let last = self
+                    .since
+                    .iter()
+                    .filter(|((c, t, w), _)| c == case && *t == k && (!w.is_empty() || w == who))
+                    .map(|(_, h)| *h)
+                    .max()
+                    .unwrap_or(tip);
+                tip >= last + 4 * Self::grace()
+                    && self.read.get(case).is_some_and(|r| *r >= last + 3 * Self::grace())
+            }
+        }
+    }
+
+    /// The cases to read from the archive at this block: at once, and once every grace while a time runs.
+    fn to_read(&mut self, tip: u32) -> Vec<String> {
+        let g = Self::grace();
+        let mut out: Vec<String> = self
+            .since
+            .iter()
+            .filter(|((c, _, _), since)| {
+                let read = self.read.get(c).copied();
+                let running = tip < **since + 4 * g;
+                (running && read.is_none_or(|r| tip >= r + g)) || (!running && read.is_none_or(|r| r < **since + 3 * g))
+            })
+            .map(|((c, _, _), _)| c.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        for c in &out {
+            self.read.insert(c.clone(), tip);
+        }
+        out
+    }
+}
+
 /// One member of the oracle pool: joins key generation and the nonce batch, then serves cases.
 fn pool_member(mut n: Node) -> i32 {
     n.follow_tiers = true;
@@ -2049,6 +2126,7 @@ fn pool_member(mut n: Node) -> i32 {
     // the clock while the party, by the chain, carried the case on to tier 2)
     let mut lapse: HashMap<String, (u32, Option<(u32, String, u32)>, Option<u32>)> = HashMap::new();
     let mut lapse_seen: u32 = 0;
+    let mut doubts = Doubts::default();
     let idle = num("--exit-after", 900u64);
     let mut last = Instant::now();
     // the setup again every hour (real time: the relays' day is real time), so a node joining
@@ -2079,21 +2157,32 @@ fn pool_member(mut n: Node) -> i32 {
         }
         // a tier lapses when the replay finds it lapsed (its draw never anchored, a seat unstaked
         // with no offer left, or a panel never paid) and its escalation window has closed with no
-        // tier above it opened; looked at once a block
+        // tier above it opened, or when its escalation proves late (this member took it up before it
+        // had the ruling it appeals); looked at once a block
         let lapsed: Vec<String> = if tip != lapse_seen {
             lapse_seen = tip;
             let grace = 2 * crate::checkpoint_blocks() + 2;
-            lapse
+            let lapsed = lapse
                 .iter()
                 .filter(|(c, (k, _, _))| esc.get(*c).is_some_and(|x| x.0 == *k))
                 .filter(|(c, (k, _, _))| {
                     let (Some(a), Some(r)) = (alerts.get(*c), rosters.get(*c)) else { return false };
-                    arb::Replay::build(&n.history, a, r, &n.rpc)
-                        .and_then(|rp| rp.tiers.get(k).and_then(|t| t.lapsed_at))
-                        .is_some_and(|l| tip >= l + a.template.dispute_blocks + grace)
+                    match arb::Replay::build(&n.history, a, r, &n.rpc).and_then(|rp| rp.tiers.get(k).map(|t| t.lapsed_at)) {
+                        // the tier is open: whether an appeal of it was late no longer matters
+                        Some(l) => l.is_some_and(|l| tip >= l + a.template.dispute_blocks + grace),
+                        None => {
+                            let Some((_, by, h)) = esc.get(*c) else { return false };
+                            let who = if a.caller == *by || r.seats.contains(by) { by.as_str() } else { "" };
+                            doubts.over(arb::late(&n.history, &n.rpc, a, *k, *h), c, *k, who, tip)
+                        }
+                    }
                 })
                 .map(|(c, _)| c.clone())
-                .collect()
+                .collect();
+            for c in doubts.to_read(tip) {
+                n.fetch_case(&c, tip, true);
+            }
+            lapsed
         } else {
             vec![]
         };
@@ -4324,9 +4413,28 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 };
                 let cur = esc.get(case_id).map(|x| x.0).unwrap_or(0);
+                let party = a.caller == s || r.seats.contains(&s);
+                // one that came after the window opens nothing, whoever sent it, and holds nothing up:
+                // taken for an appeal it cancelled the payout and waited for a panel that never comes
+                if [cur, cur + 1].contains(tier) && !done.contains(case_id) && {
+                    let l = arb::late(&n.history, &n.rpc, a, *tier, env.height);
+                    let tip = n.rpc.height();
+                    l == arb::Late::Sure
+                        || l == arb::Late::AsRead && !doubts.running(case_id, *tier, if party { &s } else { "" }, tip) && {
+                            // (what the archive brings is in the record as soon as it is read)
+                            if doubts.fresh(case_id, tip) {
+                                n.fetch_case(case_id, tip, true);
+                            }
+                            arb::late(&n.history, &n.rpc, a, *tier, env.height) != arb::Late::No
+                        }
+                } {
+                    if party {
+                        n.log(&format!("case {}: escalation to tier {tier} by {} ignored: it came after the window closed", crate::pre(&case_id, 8), crate::pre(&s, 8)));
+                    }
+                    continue;
+                }
                 // only the next tier, by a bonded party to the case or by a dissenting arbitrator of the
                 // tier below buying the re-roll itself (§10.4), as this member's replay of the log finds
-                let party = a.caller == s || r.seats.contains(&s);
                 let challenger = !party
                     && arb::Replay::build(&n.history, a, r, &n.rpc)
                         .and_then(|rp| rp.tiers.get(tier).map(|t| t.escalator == s && t.challenger))
@@ -8415,6 +8523,10 @@ fn escalate_tier(
     let mut escrow: Option<arb::Bond> = None;
     let mut post = String::new();
     if tier == 1 {
+        while flag("--post-late") && arb::late(&n.history, &n.rpc, a, 1, 0) == arb::Late::No {
+            n.collect(Duration::from_millis(500), |_, _| None::<()>, |_| false);
+            n.rpc.sync();
+        }
         let fee1 = arb::seat_fee(a.template.arb_fee, 1);
         let me = n.keys.x_only_public_key().0;
         let lock = n.rpc.height() + arb::post_lock() + 6;
@@ -8578,7 +8690,18 @@ fn escalate_tier(
             }
         },
     };
-    if arb::appeal_late(&n.history, &n.rpc, a, tier, h_esc) {
+    // (another's appeal in time opens the tier all the same. If only this node's log says late, the archive
+    // is asked before this party gives its appeal up, or pays a panel for nothing)
+    let is_late = |n: &Node| {
+        let first = arb::first_appeal(&n.history, &n.rpc, a, tier).map_or(h_esc, |f| f.0.min(h_esc));
+        arb::late(&n.history, &n.rpc, a, tier, first)
+    };
+    if is_late(n) == arb::Late::AsRead {
+        let tip = n.rpc.height();
+        n.fetch_case(&c, tip, true);
+        n.collect(Duration::from_secs(5), |_, _| None::<()>, |_| false);
+    }
+    if is_late(n) != arb::Late::No {
         n.log(&format!("tier {tier}: the escalation was anchored at block {h_esc}, after the window of the tier below closed; the verdict below is final"));
         CLOSED.with(|x| x.set(true));
         return None;
@@ -8589,12 +8712,7 @@ fn escalate_tier(
     let mut h_esc = h_esc;
     if tier >= 2 && !review {
         let me = n.me();
-        let first = n
-            .history
-            .iter()
-            .filter(|e| matches!(&e.msg, Msg::Escalate { case_id, tier: t, .. } if *case_id == c && *t == tier))
-            .map(|e| (e.height, e.sender.clone()))
-            .min();
+        let first = arb::first_appeal(&n.history, &n.rpc, a, tier);
         if let Some((h1, who)) = first.filter(|f| f.1 != me && f.0 <= h_esc) {
             h_esc = h1;
             let grace = 2 * crate::checkpoint_blocks() + 2;
@@ -9372,6 +9490,20 @@ fn watch_tier(n: &mut Node, a: &Alerted, tier: u32, until: u32) -> Option<Option
     if opened.is_empty() {
         return None;
     }
+    // an appeal anchored after the window opens nothing: the verdict below is final, and no panel will
+    // ever answer. An earlier one may still be on its way here, so the archive is asked before giving up
+    for left in (0..3).rev() {
+        if arb::appeals_late(&n.history, &n.rpc, a, tier) == arb::Late::No {
+            break;
+        }
+        if left == 0 {
+            n.log(&format!("tier {tier}: asked for after the window of the tier below closed; the verdict below is final"));
+            return None;
+        }
+        let tip = n.rpc.height();
+        n.fetch_case(&c, tip, true);
+        n.collect(Duration::from_secs(5), |_, _| None::<()>, |_| false);
+    }
     n.log(&format!(
         "tier {tier} opened by another party; following it"
     ));
@@ -9429,6 +9561,7 @@ fn watch_tier(n: &mut Node, a: &Alerted, tier: u32, until: u32) -> Option<Option
     // a device asleep: the tablet in the 2026-11-22 public run read a tier with seven reveals as hung)
     // is read from the archive, and the replay waits for the commitment before deciding
     let cap = Instant::now() + secs(num("--verdict-wait", 600u64));
+    let mut round = 0u32;
     loop {
         let decided = arb::pinned_roster(&n.history, a, &n.rpc)
             .and_then(|r| arb::Replay::build(&n.history, a, &r, &n.rpc))
@@ -9440,6 +9573,13 @@ fn watch_tier(n: &mut Node, a: &Alerted, tier: u32, until: u32) -> Option<Option
             break;
         }
         n.sync_cases();
+        // `sync_cases` asks only about commitments this node does not hold. With the commitment here and a
+        // vote it counts missing, only the whole log helps: read after 10 s, 20 s, 40 s and so on
+        if round.is_power_of_two() {
+            let tip = n.rpc.height();
+            n.fetch_case(&c, tip, true);
+        }
+        round += 1;
         n.collect(Duration::from_secs(10), |_, _| None::<()>, |_| false);
     }
     n.log(&format!("tier {tier}: no commitment on chain by the end of the wait; deciding from the reveals received"));
@@ -9921,8 +10061,8 @@ fn convene_review(
             // the round's panel to work on: a supplementary panel it needs, or its latest panel
             // (its own or a supplementary one still running), or its own panel to seat
             let due_supp = rp.supplement_due(a, &n.rpc).filter(|(sk, _)| arb::review_round(*sk) == st).map(|x| x.0);
-            let last = (0..).take_while(|j| rp.reviews.contains_key(&arb::review_tier(st, *j))).last();
-            let k = due_supp.or(last.map(|j| arb::review_tier(st, j))).unwrap_or(arb::REVIEW_BASE + st);
+            let last = (0..).take_while(|j| rp.reviews.contains_key(&rp.review_tier(st, *j))).last();
+            let k = due_supp.or(last.map(|j| rp.review_tier(st, j))).unwrap_or(rp.review_tier(st, 0));
             // a panel this relayer is already moving: one more step, never a wait
             if relays.contains_key(&(c.clone(), k)) {
                 first_seen.insert(format!("conv:{c}:{k}"), Instant::now());
@@ -10070,22 +10210,27 @@ fn convene_review(
             false
         }
         arb::ReviewState::Cleared(st) => {
-            n.check(
-                &format!(
-                    "case {}: {}",
-                    crate::pre(&c, 8),
-                    // the recorded reason, from replay: a unanimous preliminary clearance, or a stage
-                    // that did not pass its gate
-                    match rp.review_outcome.as_ref() {
-                        Some(o) if o.prelim_clear => "the 3-seat preliminary review cleared the verdict unanimously".to_string(),
-                        _ => format!("the staged review cleared the verdict at stage {st}"),
-                    }
-                ),
-                true,
-                "",
-            );
-            // a flagged review's budget pays its reviewers now; looked at again until that is on chain
-            rp.budget.is_none() || settle_deposits(n, view, a, r, first_seen)
+            let early = rp.review_outcome.as_ref().is_some_and(|o| o.prelim_clear);
+            if first_seen.insert(format!("cleared:{c}:{}", rp.past.len()), Instant::now()).is_none() {
+                n.check(
+                    &format!(
+                        "case {}: {}",
+                        crate::pre(&c, 8),
+                        // the recorded reason, from replay: a unanimous preliminary clearance, or a stage
+                        // that did not pass its gate
+                        if early {
+                            "the 3-seat preliminary review cleared the verdict unanimously".to_string()
+                        } else {
+                            format!("the staged review cleared the verdict at stage {st}")
+                        }
+                    ),
+                    true,
+                    "",
+                );
+            }
+            // a flagged review's budget pays its reviewers now; looked at again until that is on chain, and
+            // after a unanimous preliminary clearance for good, since another flag can open a new review
+            rp.budget.is_none() || settle_deposits(n, view, a, r, first_seen) && !early
         }
         arb::ReviewState::Confirmed(v) => {
             if first_seen.insert(format!("overturned:{c}"), Instant::now()).is_none() {
@@ -10115,9 +10260,13 @@ fn review_stage_label(tier: u32) -> String {
         0 => "preliminary panel".to_string(),
         r => format!("round {r}"),
     };
-    match arb::review_supplement(tier) {
+    let base = match arb::review_supplement(tier) {
         0 => base,
         j => format!("{base}, supplementary panel {j}"),
+    };
+    match arb::review_attempt(tier) {
+        0 => base,
+        n => format!("{base} of review {}", n + 1),
     }
 }
 
@@ -10190,19 +10339,18 @@ fn fund_flag(n: &mut Node, a: &Alerted, r: &Rostered) -> Result<Option<(String, 
     if rp.review_draw(a, &n.rpc).is_none() {
         return Ok(None);
     }
-    let tag = format!("bitaid-flag:{c}");
     // one already on its way keeps its own size and block: only a payment the chain can no longer
     // take is quoted again
-    let known = payments_book("review_budgets", &me).contains_key(&tag);
-    let (sats, quoted) = match rp.quote_flag(a, r, &n.history, &n.rpc, &me) {
+    let tag = |nth: usize| if nth == 0 { format!("bitaid-flag:{c}") } else { format!("bitaid-flag:{c}:{nth}") };
+    let (sats, quoted, nth) = match rp.quote_flag(a, &n.history, &n.rpc, &me) {
         Ok(q) => q,
-        Err(e) if known => return Err(format!("{e}; the budget already sent comes back whole if it was not first")),
+        Err(e) if payments_book("review_budgets", &me).contains_key(&tag(rp.past.len())) => return Err(format!("{e}; the budget already sent comes back whole if it was not first")),
         Err(e) => return Err(e),
     };
     let spk = rp.seizure_spk().ok_or("no seizure script")?;
     let case: [u8; 32] = wire::h32(&c).ok_or("malformed case")?;
     let record = crate::ledger::flag_record(&case, &n.keys.x_only_public_key().0, quoted);
-    match pay_once(n, "review_budgets", &tag, serde_json::json!(c), &[(spk, sats)], Some(&record)) {
+    match pay_once(n, "review_budgets", &tag(nth), serde_json::json!(c), &[(spk, sats)], Some(&record)) {
         Ok((txid, _)) => {
             n.rpc.mine(1).ok();
             Ok(Some((txid, sats, (sats / (arb::FLAGGED_SEAT_FEES * rp.base_fee.max(1))) as usize)))
@@ -11949,6 +12097,12 @@ fn arbitrator(mut n: Node) -> i32 {
                 }
                 Ok(None) => {
                     flag_at.insert(c.clone(), Instant::now() + secs(5));
+                }
+                // --flag-again: ask again while another flag's review runs, which may end with a unanimous
+                // preliminary clearance and leave room for this one
+                Err(e) if flag("--flag-again") && (e.contains("came first") || e.contains("closes at block")) => {
+                    n.log(&format!("case {} not flagged yet: {e}", crate::pre(&c, 8)));
+                    flag_at.insert(c.clone(), Instant::now() + secs(10));
                 }
                 Err(e) => {
                     flag_at.remove(&c);
@@ -17755,7 +17909,12 @@ fn responder(mut n: Node) -> i32 {
     // --escalate: if the attending vote does not settle the case, take it to arbitration (§10.1).
     // --appeal: re-roll a verdict that rules against this attendee's claim to the next tier (§10.5),
     // up to --max-tier. Every party follows each tier, including appeals filed by others.
-    if flag("--escalate") || flag("--appeal") {
+    if flag("--post-late") {
+        // (a test: a party that asks for the first panel just after the window, to hold the payout up)
+        collect_reveals(&mut n, &a, &r);
+        let v = escalate_tier(&mut n, &a, &view, 1, "too late");
+        n.check("tier 1: asked for after the window, and no panel heard it (expected for this test)", v.is_none() && CLOSED.with(|x| x.get()), "");
+    } else if flag("--escalate") || flag("--appeal") {
         let ballots = collect_reveals(&mut n, &a, &r);
         if let Decision::Escalate(why) =
             decide(r.seats.len(), a.template.pots, &a.template, &ballots)
@@ -18562,5 +18721,76 @@ mod sp1_offer_tests {
                 .capture_share_bps,
             DEFAULT_CAPTURE_SHARE_BPS
         );
+    }
+}
+
+#[cfg(test)]
+mod doubt_checks {
+    use super::Doubts;
+    use crate::arb::Late::{AsRead, No, Sure};
+
+    #[test]
+    fn a_doubtful_appeal_waits_once_for_the_archive() {
+        let g = Doubts::grace();
+        let mut d = Doubts::default();
+        assert!(d.over(Sure, "a", 1, "x", 100) && !d.over(No, "a", 1, "x", 100));
+        assert!(d.to_read(100).is_empty(), "nothing was in doubt");
+        // in doubt from block 100: the case is read at once and again every grace, and new appeals by the
+        // same party do not start the time again
+        let mut reads = vec![];
+        for tip in 100..100 + 4 * g {
+            assert!(d.running("a", 1, "x", tip) && !d.over(AsRead, "a", 1, "x", tip), "{tip}");
+            reads.extend(d.to_read(tip).iter().map(|_| tip));
+        }
+        assert_eq!(reads, (0..4).map(|i| 100 + i * g).collect::<Vec<_>>());
+        let end = 100 + 4 * g;
+        assert!(!d.running("a", 1, "x", end) && d.over(AsRead, "a", 1, "x", end));
+        assert!(d.to_read(end).is_empty());
+        assert!(!d.running("a", 1, "x", end + 99) && d.over(AsRead, "a", 1, "x", end + 99), "for good");
+        // what the archive brought can still show the appeal was in time; another tier has its own time
+        assert!(!d.over(No, "a", 1, "x", end + 99));
+        assert!(d.running("a", 2, "x", end + 99));
+        // a member that slept through the time reads the case before it decides
+        let mut d = Doubts::default();
+        assert!(!d.over(AsRead, "b", 1, "x", 100));
+        let woke = 100 + 20 * g;
+        assert!(!d.over(AsRead, "b", 1, "x", woke));
+        assert_eq!(d.to_read(woke), vec!["b".to_string()]);
+        assert!(d.over(AsRead, "b", 1, "x", woke));
+    }
+
+    #[test]
+    fn nobody_uses_up_the_time_of_another_party() {
+        let g = Doubts::grace();
+        let mut d = Doubts::default();
+        // a stranger and the winner send early appeals; their time runs out while the window is still open
+        assert!(d.running("a", 1, "", 100) && d.running("a", 1, "winner", 100));
+        for tip in 100..100 + 9 * g {
+            d.to_read(tip);
+        }
+        let now = 100 + 9 * g;
+        assert!(!d.running("a", 1, "", now) && !d.running("a", 1, "winner", now));
+        // the loser's appeal still has all of its time, with the archive read again meanwhile
+        assert!(d.running("a", 1, "loser", now));
+        assert_eq!(d.to_read(now), vec!["a".to_string()]);
+        // and while it runs, the winner's appeal, which took the case first, is not dropped alone
+        assert!(!d.over(AsRead, "a", 1, "winner", now + 1));
+        for tip in now + 1..now + 4 * g {
+            assert!(!d.over(AsRead, "a", 1, "winner", tip));
+            d.to_read(tip);
+        }
+        assert!(d.over(AsRead, "a", 1, "winner", now + 4 * g));
+        // a stranger's message never prolongs it
+        let mut d = Doubts::default();
+        assert!(d.running("a", 1, "loser", 100));
+        for tip in 100..100 + 4 * g {
+            d.to_read(tip);
+        }
+        assert!(d.running("a", 1, "", 100 + 4 * g - 1));
+        assert!(d.over(AsRead, "a", 1, "loser", 100 + 4 * g));
+        // an appeal that comes after its time has the archive read once a block before it is called late, and a
+        // party that has it read at every block does not keep its appeal alive by that
+        assert!(d.fresh("a", 100 + 6 * g) && !d.fresh("a", 100 + 6 * g) && d.fresh("a", 101 + 6 * g));
+        assert!(d.over(AsRead, "a", 1, "loser", 101 + 6 * g));
     }
 }
