@@ -2082,6 +2082,7 @@ fn pool_member(mut n: Node) -> i32 {
         // tier above it opened, or when its escalation proves late (this member took it up before it
         // had the ruling it appeals). An appeal of a tier that lapsed itself is judged only after four times
         // the grace, once a member that lacks messages has had time to read them; looked at once a block
+        let mut fetch_late: Vec<String> = vec![];
         let lapsed: Vec<String> = if tip != lapse_seen {
             lapse_seen = tip;
             let grace = 2 * crate::checkpoint_blocks() + 2;
@@ -2091,17 +2092,38 @@ fn pool_member(mut n: Node) -> i32 {
                 .filter(|(c, (k, _, _))| {
                     let (Some(a), Some(r)) = (alerts.get(*c), rosters.get(*c)) else { return false };
                     let rp = arb::Replay::build(&n.history, a, r, &n.rpc);
+                    let replay_opened = rp.as_ref().is_some_and(|rp| rp.tiers.contains_key(k));
+                    let first_esc_h = n
+                        .history
+                        .iter()
+                        .filter(|e| matches!(&e.msg, Msg::Escalate { case_id, tier, .. } if case_id == *c && tier == k))
+                        .map(|e| e.height)
+                        .min()
+                        .or_else(|| esc.get(*c).map(|x| x.2));
+                    let late_on_lapse = !replay_opened
+                        && rp
+                            .as_ref()
+                            .and_then(|rp| rp.appeal_closes(&n.rpc, a, *k))
+                            .zip(first_esc_h)
+                            .is_some_and(|(close, h)| {
+                                if h > close && tip >= h + grace && tip < h + 4 * grace {
+                                    fetch_late.push((*c).clone());
+                                }
+                                h > close && tip >= h + 4 * grace
+                            });
                     rp.as_ref().and_then(|rp| rp.tiers.get(k).and_then(|t| t.lapsed_at))
                         .is_some_and(|l| tip >= l + a.template.dispute_blocks + grace)
-                        || rp.as_ref().and_then(|rp| rp.appeal_closes(&n.rpc, a, *k)).zip(esc.get(*c))
-                            .is_some_and(|(close, x)| x.2 > close && tip >= x.2 + 4 * grace)
-                        || esc.get(*c).is_some_and(|x| arb::appeal_late(&n.history, &n.rpc, a, *k, x.2))
+                        || late_on_lapse
+                        || (!replay_opened && arb::appeals_all_late(&n.history, &n.rpc, a, *k))
                 })
                 .map(|(c, _)| c.clone())
                 .collect()
         } else {
             vec![]
         };
+        for c in fetch_late {
+            n.fetch_case(&c, tip, true);
+        }
         for c in lapsed {
             let (_, prev, consent) = lapse.remove(&c).unwrap();
             match prev {
@@ -8591,7 +8613,7 @@ fn escalate_tier(
             }
         },
     };
-    if arb::appeal_late(&n.history, &n.rpc, a, tier, h_esc) {
+    if arb::appeals_all_late(&n.history, &n.rpc, a, tier) {
         n.log(&format!("tier {tier}: the escalation was anchored at block {h_esc}, after the window of the tier below closed; the verdict below is final"));
         CLOSED.with(|x| x.set(true));
         return None;

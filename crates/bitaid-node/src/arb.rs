@@ -6058,9 +6058,51 @@ pub fn appeal_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32, h: u32) ->
             .is_some_and(|close| h > close);
     }
     let mine: Vec<&Envelope> = hist.iter().filter(|e| e.msg.case_id() == Some(a.case_hex.as_str())).collect();
-    let Some(close) = attending_vote(&mine, a, &r, rpc).and_then(|v| v.close).map(|f| f + a.template.dispute_blocks) else {
+    let Some(v) = attending_vote(&mine, a, &r, rpc) else {
         return false;
     };
+    let Some(mut vote_close) = v.close else {
+        return false;
+    };
+    // When fewer than all seated responders have OnScene on record and not all seats have revealed,
+    // a missing OnScene from another seat can raise the majority threshold in resolution_height and
+    // push res_h later (up to caller_resolve.min(endpoint_h)). Do not call a Tier-1 posting late
+    // before that upper bound closes.
+    if v.ballots.len() < r.seats.len() {
+        let on_scene: std::collections::HashSet<&str> = mine
+            .iter()
+            .filter_map(|e| match &e.msg {
+                Msg::OnScene { case_id, accuracy_m, .. }
+                    if *case_id == a.case_hex
+                        && r.seats.contains(&e.sender)
+                        && accuracy_m.is_finite()
+                        && *accuracy_m >= 0.0 =>
+                {
+                    Some(e.sender.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if on_scene.len() < r.seats.len() {
+            let Some(i) = rpc.tx_height(&r.incident_txid.to_string()) else {
+                return false;
+            };
+            let endpoint_h = i.saturating_add(a.template.endpoint_blocks);
+            let caller_resolve = mine
+                .iter()
+                .filter_map(|e| match &e.msg {
+                    Msg::Resolve { case_id, .. } if *case_id == a.case_hex && e.sender == a.caller => Some(e.height),
+                    _ => None,
+                })
+                .min();
+            let safe_res_h = caller_resolve.map_or(endpoint_h, |ch| ch.min(endpoint_h));
+            let safe_close = safe_res_h
+                .saturating_add(a.template.commit_blocks)
+                .saturating_add(a.template.reveal_blocks);
+            vote_close = vote_close.max(safe_close);
+        }
+    }
+    let close = vote_close.saturating_add(a.template.dispute_blocks);
     let Some(oracle) = wire::xonly(&a.oracle_key) else { return false };
     let parties: Vec<&str> = std::iter::once(a.caller.as_str()).chain(r.seats.iter().map(|x| x.as_str())).collect();
     // (the postings are read up to the ledger's own tip, which can be behind the chain's)
