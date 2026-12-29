@@ -6042,7 +6042,9 @@ pub fn may_appeal(rp: &Replay, k: u32, who: &str) -> bool {
 /// Whether an escalation to tier `k` anchored at `h` came after the window of the tier below closed, by the
 /// rule of the replay itself, as far as this node's log shows how that tier ended. No such tier will ever
 /// count: a pool member that waited for one never paid the ruling out, and a party or an arbitrator would
-/// pay for a hearing, or wait for one, for nothing. Tier 1 is opened by a posting on the chain, whatever
+/// pay for a hearing, or wait for one, for nothing. Only the recorded ruling of the tier below says so: a node
+/// that lacks a seat's messages may read a panel still sitting as lapsed (`Replay::appeal_closes`), and
+/// would shut out an appeal the others count. Tier 1 is opened by a posting on the chain, whatever
 /// height its message has: late once the window of the attending vote closed without a party's posting.
 pub fn appeal_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32, h: u32) -> bool {
     if is_review(k) || k == 0 {
@@ -6050,7 +6052,10 @@ pub fn appeal_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32, h: u32) ->
     }
     let Some(r) = pinned_roster(hist, a, rpc) else { return false };
     if k >= 2 {
-        return Replay::build_core(hist, a, &r, rpc).and_then(|rp| rp.appeal_closes(rpc, a, k)).is_some_and(|close| h > close);
+        return Replay::build_core(hist, a, &r, rpc)
+            .filter(|rp| rp.tiers.get(&(k - 1)).is_some_and(|t| t.commit_txid.is_some()))
+            .and_then(|rp| rp.appeal_closes(rpc, a, k))
+            .is_some_and(|close| h > close);
     }
     let mine: Vec<&Envelope> = hist.iter().filter(|e| e.msg.case_id() == Some(a.case_hex.as_str())).collect();
     let Some(close) = attending_vote(&mine, a, &r, rpc).and_then(|v| v.close).map(|f| f + a.template.dispute_blocks) else {

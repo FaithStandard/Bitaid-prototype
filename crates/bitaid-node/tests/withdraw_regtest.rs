@@ -1287,6 +1287,30 @@ fn w14_a_late_appeal_opens_nothing_and_nobody_waits_for_it() {
     assert!(!arb::appeals_all_late(&unruled, &rt.rpc, &fx.alerted, 2));
     // the first tier was opened by a posting made in time
     assert!(!arb::appeal_late(&fx.history, &rt.rpc, &fx.alerted, 1, 0));
+    // a member that lacks messages may take a late appeal for a good one, and finds out later. It must never
+    // take a good one for late: it would pay out a ruling the others hold open
+    let full = appeal(close);
+    let never = |hist: &[Envelope], what: &str| {
+        for k in [1, 2] {
+            assert!(!arb::appeal_late(hist, &rt.rpc, &fx.alerted, k, close), "tier {k} without {what}");
+        }
+    };
+    let names: std::collections::BTreeSet<&str> = full.iter().map(|e| e.msg.name()).collect();
+    for i in 0..full.len() {
+        let mut h = full.clone();
+        let gone = h.remove(i);
+        never(&h, gone.msg.name());
+    }
+    for x in &names {
+        for y in &names {
+            let h: Vec<Envelope> = full.iter().filter(|e| ![*x, *y].contains(&e.msg.name())).cloned().collect();
+            never(&h, &format!("{x}, {y}"));
+            // nor call any appeal late before it holds the ruling itself: without a seat's messages, a panel
+            // that is still sitting reads as one that lapsed long ago
+            let h: Vec<Envelope> = h.into_iter().filter(|e| e.msg.name() != "tier-committed").collect();
+            assert!(!arb::appeal_late(&h, &rt.rpc, &fx.alerted, 2, close + 10_000), "unruled, without {x}, {y}");
+        }
+    }
 }
 
 /// The first panel is asked for with a posting. Once the window of the attending vote has closed without
@@ -1305,6 +1329,11 @@ fn w15_a_first_panel_asked_for_too_late_opens_nothing() {
     };
     rt.mine(close.checked_sub(rt.rpc.height()).expect("the window is still open"));
     assert!(!late(&fx), "a posting may confirm in this block still");
+    for i in 0..fx.history.len() {
+        let mut h = fx.history.clone();
+        let gone = h.remove(i);
+        assert!(!arb::appeal_late(&h, &rt.rpc, &fx.alerted, 1, 0), "without {}", gone.msg.name());
+    }
     rt.mine(1);
     assert!(late(&fx));
     clean_ruling(&rt, &pool, &mut fx, &caller);

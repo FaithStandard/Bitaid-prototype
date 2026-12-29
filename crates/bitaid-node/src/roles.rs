@@ -2080,7 +2080,8 @@ fn pool_member(mut n: Node) -> i32 {
         // a tier lapses when the replay finds it lapsed (its draw never anchored, a seat unstaked
         // with no offer left, or a panel never paid) and its escalation window has closed with no
         // tier above it opened, or when its escalation proves late (this member took it up before it
-        // had the ruling it appeals); looked at once a block
+        // had the ruling it appeals). An appeal of a tier that lapsed itself is judged only after four times
+        // the grace, once a member that lacks messages has had time to read them; looked at once a block
         let lapsed: Vec<String> = if tip != lapse_seen {
             lapse_seen = tip;
             let grace = 2 * crate::checkpoint_blocks() + 2;
@@ -2089,9 +2090,11 @@ fn pool_member(mut n: Node) -> i32 {
                 .filter(|(c, (k, _, _))| esc.get(*c).is_some_and(|x| x.0 == *k))
                 .filter(|(c, (k, _, _))| {
                     let (Some(a), Some(r)) = (alerts.get(*c), rosters.get(*c)) else { return false };
-                    arb::Replay::build(&n.history, a, r, &n.rpc)
-                        .and_then(|rp| rp.tiers.get(k).and_then(|t| t.lapsed_at))
+                    let rp = arb::Replay::build(&n.history, a, r, &n.rpc);
+                    rp.as_ref().and_then(|rp| rp.tiers.get(k).and_then(|t| t.lapsed_at))
                         .is_some_and(|l| tip >= l + a.template.dispute_blocks + grace)
+                        || rp.as_ref().and_then(|rp| rp.appeal_closes(&n.rpc, a, *k)).zip(esc.get(*c))
+                            .is_some_and(|(close, x)| x.2 > close && tip >= x.2 + 4 * grace)
                         || esc.get(*c).is_some_and(|x| arb::appeal_late(&n.history, &n.rpc, a, *k, x.2))
                 })
                 .map(|(c, _)| c.clone())
