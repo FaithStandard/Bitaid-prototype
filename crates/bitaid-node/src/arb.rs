@@ -2416,18 +2416,9 @@ impl Replay {
             // first commitment. One anchored later opens nothing: the verdict below is final, the
             // pots are paid on it, and no later panel changes what anyone owes
             let close = if k >= 2 {
-                match prev
-                    .as_ref()
-                    .and_then(|t| t.commit_txid.as_ref())
-                    .and_then(|x| rpc.tx_height(x))
-                {
-                    Some(h) => h + a.template.dispute_blocks,
-                    // a tier below that lapsed decides nothing: like a hung one, a party may carry the
-                    // case to this tier within the window counted from its lapse
-                    None => match prev.as_ref().filter(|t| t.lapse_carries).and_then(|t| t.lapsed_at) {
-                        Some(l) => l + a.template.dispute_blocks,
-                        None => break,
-                    },
+                match rp.appeal_closes(rpc, a, k) {
+                    Some(h) => h,
+                    None => break,
                 }
             } else {
                 u32::MAX
@@ -2738,6 +2729,20 @@ impl Replay {
             .as_ref()
             .map(|o| o.state.clone())
             .unwrap_or(ReviewState::NotDrawn);
+    }
+
+    /// The last block an escalation to tier `k` (from the second on) may be anchored in: `dispute_blocks`
+    /// after the first commitment of the tier below. A tier below that lapsed decides nothing: like a hung
+    /// one, a party may carry the case on within the window counted from its lapse. None while neither
+    /// has happened.
+    pub fn appeal_closes(&self, rpc: &Rpc, a: &Alerted, k: u32) -> Option<u32> {
+        let prev = self.tiers.get(&k.checked_sub(1)?)?;
+        let end = prev
+            .commit_txid
+            .as_ref()
+            .and_then(|x| rpc.tx_height(x))
+            .or(prev.lapsed_at.filter(|_| prev.lapse_carries))?;
+        Some(end + a.template.dispute_blocks)
     }
 
     /// The tier of round `r`'s `j`-th supplementary panel in the review now running.
@@ -6034,24 +6039,50 @@ pub fn may_appeal(rp: &Replay, k: u32, who: &str) -> bool {
         })
 }
 
-/// Whether an escalation to tier `k` anchored at `h` came after the escalation window of the tier
-/// below closed, as far as this node's log shows that tier (the replay decides; this spares a party
-/// and an arbitrator the cost of a hearing that will count for nothing).
+/// Whether an escalation to tier `k` anchored at `h` came after the window of the tier below closed, by the
+/// rule of the replay itself, as far as this node's log shows how that tier ended. No such tier will ever
+/// count: a pool member that waited for one never paid the ruling out, and a party or an arbitrator would
+/// pay for a hearing, or wait for one, for nothing. Tier 1 is opened by a posting on the chain, whatever
+/// height its message has: late once the window of the attending vote closed without a party's posting.
 pub fn appeal_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32, h: u32) -> bool {
-    k >= 2
-        && !is_review(k)
-        && ledger(hist, rpc, &a.oracle_key)
-            .iter()
-            .find(|t| t.case == a.case_hex && t.tier == k - 1)
-            .is_some_and(|t| h > t.height + a.template.dispute_blocks)
+    if is_review(k) || k == 0 {
+        return false;
+    }
+    let Some(r) = pinned_roster(hist, a, rpc) else { return false };
+    if k >= 2 {
+        return Replay::build_core(hist, a, &r, rpc).and_then(|rp| rp.appeal_closes(rpc, a, k)).is_some_and(|close| h > close);
+    }
+    let mine: Vec<&Envelope> = hist.iter().filter(|e| e.msg.case_id() == Some(a.case_hex.as_str())).collect();
+    let Some(close) = attending_vote(&mine, a, &r, rpc).and_then(|v| v.close).map(|f| f + a.template.dispute_blocks) else {
+        return false;
+    };
+    let Some(oracle) = wire::xonly(&a.oracle_key) else { return false };
+    let parties: Vec<&str> = std::iter::once(a.caller.as_str()).chain(r.seats.iter().map(|x| x.as_str())).collect();
+    // (the postings are read up to the ledger's own tip, which can be behind the chain's)
+    let read = rpc.ledger(|l| l.tip()).unwrap_or(0);
+    tier1_posted(rpc, &oracle, &a.case_hex, &parties).unwrap_or(read) > close
+}
+
+/// Whether tier `k` was asked for, and every escalation this node holds came after the window closed:
+/// no such tier will ever count, so there is nothing to wait for.
+pub fn appeals_all_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32) -> bool {
+    let first = hist
+        .iter()
+        .filter(|e| matches!(&e.msg, Msg::Escalate { case_id, tier, .. } if *case_id == a.case_hex && *tier == k))
+        .map(|e| e.height)
+        .min();
+    first.is_some_and(|h| appeal_late(hist, rpc, a, k, h))
 }
 
 /// Every committed tier of every case in the log, ordered by the height of its commitment. Old cases
 /// are replayed from the log and the chain, their funding outputs read as created (spent or not).
 pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
-    // per case, the logs read from its messages: kept while the case gets no new message, once every
-    // commitment they rest on is confirmed (replaying every case for every seat grows with the log)
-    type Cache = HashMap<(String, String, usize), Vec<TierLog>>;
+    // per case, the logs read from its messages (replaying every case for every seat grows with the
+    // log): kept while the case gets no new message, and only for the block they were read at (the
+    // last number, 0 once settled) while a tier waits for its commitment. A commitment confirms without
+    // any new message: kept past its block, a tier read just before stayed missing from its
+    // voters' record
+    type Cache = HashMap<(String, String, usize), (u32, Vec<TierLog>)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -6060,6 +6091,14 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
             *counts.entry(c).or_default() += 1;
         }
     }
+    // the commitments the messages of each case name
+    let mut named: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in hist {
+        if let Msg::TierCommitted { case_id, txid, .. } = &e.msg {
+            named.entry(case_id).or_default().push(txid);
+        }
+    }
+    let mut tip: Option<u32> = None;
     let mut out = vec![];
     let mut seen = std::collections::HashSet::new();
     for e in hist {
@@ -6074,12 +6113,17 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
             oracle_key.to_string(),
             counts.get(case_id.as_str()).copied().unwrap_or(0),
         );
-        if let Some(v) = cache.lock().unwrap().get(&key) {
-            out.extend(v.iter().cloned());
-            continue;
+        let kept = cache.lock().unwrap().get(&key).cloned();
+        if let Some((at, v)) = kept {
+            if at == 0 || at == *tip.get_or_insert_with(|| rpc.height()) {
+                out.extend(v);
+                continue;
+            }
         }
         let start = out.len();
         let mut complete = true;
+        // the block before the chain is read: one that comes meanwhile makes the next call read again
+        let at = *tip.get_or_insert_with(|| rpc.height());
         let Ok(a) = Alerted::check(&e.sender, &e.msg, |op| rpc.output(op), oracle_key) else {
             continue;
         };
@@ -6090,11 +6134,13 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
             continue;
         };
         let last_tier = rp.review_tier(REVIEW_STAGES, 0);
+        let mut read: std::collections::HashSet<String> = Default::default();
         for (k, t) in rp.tiers {
             let Some(h) = t.commit_txid.as_ref().and_then(|x| rpc.tx_height(x)) else {
-                complete &= t.commit_txid.is_none();
+                complete &= t.commit_txid.is_none() && t.lapsed_at.is_some();
                 continue;
             };
+            read.extend(t.commit_txid.clone());
             out.push(TierLog {
                 case: a.case_hex.clone(),
                 tier: k,
@@ -6124,6 +6170,7 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
                 continue;
             };
             last = last.max(h);
+            read.extend(t.commit_txid.clone());
             out.push(TierLog {
                 case: a.case_hex.clone(),
                 tier: *k,
@@ -6149,8 +6196,9 @@ pub fn ledger(hist: &[Envelope], rpc: &Rpc, oracle_key: &str) -> Vec<TierLog> {
                 review_questions: completed_qs,
             });
         }
-        if complete {
-            cache.lock().unwrap().insert(key, out[start..].to_vec());
+        complete &= named.get(case_id.as_str()).is_none_or(|v| v.iter().all(|x| read.contains(*x)));
+        if complete || at > 0 {
+            cache.lock().unwrap().insert(key, (if complete { 0 } else { at }, out[start..].to_vec()));
         }
     }
     out.sort_by(|x, y| (x.height, &x.case, x.tier).cmp(&(y.height, &y.case, y.tier)));

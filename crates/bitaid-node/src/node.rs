@@ -289,6 +289,8 @@ pub struct Node {
     /// BITAID_DEAF_AFTER (a test): once a message of this kind has arrived, the links' case messages
     /// are dropped, as a device whose link keeps dropping loses them
     deaf: (Option<String>, bool),
+    /// BITAID_TEST_LOSE=kind+n: the n messages it lets through
+    let_through: std::collections::HashSet<String>,
     /// this node's own timed messages not yet anchored: id -> the chain height when sent
     /// this node's own timed messages: the tip when sent, and how long it waits before anchoring
     /// one the checkpoints left out
@@ -567,9 +569,18 @@ pub fn link_credential(name: &str, rpc: &Rpc) -> Option<Credential> {
     Some(Credential { keys: kp, stake })
 }
 
-/// (tests, regtest only) Whether this node is told to lose messages of this kind.
-fn lost(var: &str, e: &Event) -> bool {
-    crate::config::var(var).is_ok_and(|k| e.tag("t") == Some(k.as_str()) && crate::chain::on_regtest())
+/// (tests, regtest only) Whether this node is told to lose messages of this kind: `kind`, or `kind+3` for those
+/// after the first three, which `seen` counts.
+fn lost(var: &str, e: &Event, seen: &mut std::collections::HashSet<String>) -> bool {
+    let Ok(v) = crate::config::var(var) else { return false };
+    let (kind, first) = v.split_once('+').map_or((v.as_str(), 0), |(k, n)| (k, n.parse().unwrap_or(0)));
+    if e.tag("t") != Some(kind) || !crate::chain::on_regtest() {
+        return false;
+    }
+    if seen.len() < first {
+        seen.insert(e.id.clone());
+    }
+    !seen.contains(&e.id)
 }
 
 impl Node {
@@ -712,6 +723,7 @@ impl Node {
             parked: VecDeque::new(),
             listed: HashMap::new(),
             roots: Default::default(),
+            let_through: Default::default(),
             deaf: (crate::config::var("BITAID_DEAF_AFTER").ok().filter(|v| !v.is_empty()), false),
             own_timed: HashMap::new(),
             anchoring: HashMap::new(),
@@ -1071,7 +1083,7 @@ impl Node {
 
     fn decode(&mut self, e: &Event) -> Option<Envelope> {
         // BITAID_TEST_LOSE_ALL: nor from anywhere else
-        if lost("BITAID_TEST_LOSE_ALL", e) {
+        if lost("BITAID_TEST_LOSE_ALL", e, &mut Default::default()) {
             return None;
         }
         let raw = unb64(&e.content)?;
@@ -2644,7 +2656,7 @@ impl Node {
             }
         };
         // BITAID_TEST_LOSE: messages of this kind never come over this node's links (the archive has them)
-        let got = got.filter(|(_, e)| !lost("BITAID_TEST_LOSE", e));
+        let got = got.filter(|(_, e)| !lost("BITAID_TEST_LOSE", e, &mut self.let_through));
         // BITAID_DEAF_AFTER: past the named kind, case messages from the links are lost
         let got = match got {
             Some((_, e)) if self.deaf.1 && e.tag("c").is_some() => None,

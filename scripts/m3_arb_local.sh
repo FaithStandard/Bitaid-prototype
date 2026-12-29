@@ -153,9 +153,13 @@ for c in $(seq 1 ${CASES:-1}); do
 # that is not a party's. The case must be heard as if none of it existed.
 [ -n "$HOSTILE" ] && [ $c = 1 ] && { BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=w $BIN/bitaid-node --role hostile --name hostile $P --wait 900 > $L/hostile.out 2>$L/hostile.log & HP="$!"; }
 BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --act I --claim I --others D $R3APPEAL --offer-window 8 --broadcast > $L/r3.out 2>$L/r3.log & RP="$!"
-BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D --claim I --others D --escalate $R1APPEAL --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
+# LOSE_VOTES=1: r1-liar receives the votes of tier 1 and none of tier 2's, though it learns that tier 2 is
+# recorded. It has to read them from the archive
+BITAID_TEST_LOSE=${LOSE_VOTES:+verdict-reveal+3} BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D --claim I --others D --escalate $R1APPEAL --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
 sleep 2
-BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --window ${WINDOW:-6} --dispute-blocks ${DISPUTE_BLOCKS:-6} --alert-delay 4 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} ${REVIEW_PCT:+--review-pct $REVIEW_PCT} ${ARB_FEE:+--arb-fee $ARB_FEE} > $L/caller.out 2>$L/caller.log
+# (the window to appeal is ten blocks of two seconds: with six, the losing side's appeal was sometimes
+# anchored one block late. DISPUTE_BLOCKS=3 makes it late on purpose: the first ruling must be paid out)
+BITAID_WALLET=caller $BIN/bitaid-node --role caller --name caller $COMMON --window ${WINDOW:-6} --dispute-blocks ${DISPUTE_BLOCKS:-10} --alert-delay 4 --commit-blocks ${COMMIT_BLOCKS:-30} --reveal-blocks ${REVEAL_BLOCKS:-6} ${REVIEW_PCT:+--review-pct $REVIEW_PCT} ${ARB_FEE:+--arb-fee $ARB_FEE} > $L/caller.out 2>$L/caller.log
 for p in $RP; do wait $p; done
 # §10.2-10.3: every seated arbitrator waits for the case's review draw and, if passed over, releases its
 # units with the pool's co-signature; give them time before stopping the network

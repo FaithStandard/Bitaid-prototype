@@ -2079,7 +2079,8 @@ fn pool_member(mut n: Node) -> i32 {
         }
         // a tier lapses when the replay finds it lapsed (its draw never anchored, a seat unstaked
         // with no offer left, or a panel never paid) and its escalation window has closed with no
-        // tier above it opened; looked at once a block
+        // tier above it opened, or when its escalation proves late (this member took it up before it
+        // had the ruling it appeals); looked at once a block
         let lapsed: Vec<String> = if tip != lapse_seen {
             lapse_seen = tip;
             let grace = 2 * crate::checkpoint_blocks() + 2;
@@ -2091,6 +2092,7 @@ fn pool_member(mut n: Node) -> i32 {
                     arb::Replay::build(&n.history, a, r, &n.rpc)
                         .and_then(|rp| rp.tiers.get(k).and_then(|t| t.lapsed_at))
                         .is_some_and(|l| tip >= l + a.template.dispute_blocks + grace)
+                        || esc.get(*c).is_some_and(|x| arb::appeal_late(&n.history, &n.rpc, a, *k, x.2))
                 })
                 .map(|(c, _)| c.clone())
                 .collect()
@@ -4324,6 +4326,14 @@ fn pool_member(mut n: Node) -> i32 {
                     continue;
                 };
                 let cur = esc.get(case_id).map(|x| x.0).unwrap_or(0);
+                // one that came after the window opens nothing, whoever sent it, and holds nothing up:
+                // taken for an appeal it cancelled the payout and waited for a panel that never comes
+                if [cur, cur + 1].contains(tier) && !done.contains(case_id) && arb::appeal_late(&n.history, &n.rpc, a, *tier, env.height) {
+                    if a.caller == s || r.seats.contains(&s) {
+                        n.log(&format!("case {}: escalation to tier {tier} by {} ignored: it came after the window closed", crate::pre(&case_id, 8), crate::pre(&s, 8)));
+                    }
+                    continue;
+                }
                 // only the next tier, by a bonded party to the case or by a dissenting arbitrator of the
                 // tier below buying the re-roll itself (§10.4), as this member's replay of the log finds
                 let party = a.caller == s || r.seats.contains(&s);
@@ -9372,6 +9382,20 @@ fn watch_tier(n: &mut Node, a: &Alerted, tier: u32, until: u32) -> Option<Option
     if opened.is_empty() {
         return None;
     }
+    // an appeal anchored after the window opens nothing: the verdict below is final, and no panel will
+    // ever answer. An earlier one may still be on its way here, so the archive is asked before giving up
+    for left in (0..3).rev() {
+        if !arb::appeals_all_late(&n.history, &n.rpc, a, tier) {
+            break;
+        }
+        if left == 0 {
+            n.log(&format!("tier {tier}: asked for after the window of the tier below closed; the verdict below is final"));
+            return None;
+        }
+        let tip = n.rpc.height();
+        n.fetch_case(&c, tip, true);
+        n.collect(Duration::from_secs(5), |_, _| None::<()>, |_| false);
+    }
     n.log(&format!(
         "tier {tier} opened by another party; following it"
     ));
@@ -9429,6 +9453,7 @@ fn watch_tier(n: &mut Node, a: &Alerted, tier: u32, until: u32) -> Option<Option
     // a device asleep: the tablet in the 2026-11-22 public run read a tier with seven reveals as hung)
     // is read from the archive, and the replay waits for the commitment before deciding
     let cap = Instant::now() + secs(num("--verdict-wait", 600u64));
+    let mut round = 0u32;
     loop {
         let decided = arb::pinned_roster(&n.history, a, &n.rpc)
             .and_then(|r| arb::Replay::build(&n.history, a, &r, &n.rpc))
@@ -9440,6 +9465,13 @@ fn watch_tier(n: &mut Node, a: &Alerted, tier: u32, until: u32) -> Option<Option
             break;
         }
         n.sync_cases();
+        // `sync_cases` asks only about commitments this node does not hold. With the commitment here and a
+        // vote it counts missing, only the whole log helps: read after 10 s, 20 s, 40 s and so on
+        if round.is_power_of_two() {
+            let tip = n.rpc.height();
+            n.fetch_case(&c, tip, true);
+        }
+        round += 1;
         n.collect(Duration::from_secs(10), |_, _| None::<()>, |_| false);
     }
     n.log(&format!("tier {tier}: no commitment on chain by the end of the wait; deciding from the reveals received"));

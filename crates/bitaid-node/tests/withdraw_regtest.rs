@@ -1145,8 +1145,12 @@ fn run_panel(rt: &RegtestNode, fx: &mut CaseFixture, arch: &Keypair, st: u32, di
     }
     let com = arb::tier_commitment(&case_id, k, &seats, &votes);
     let op = rt.rpc.fund_with_record(&p2tr_spk(arch), 1_000, &bitaid_node::ledger::tier_record(&case_id, k, &com)).unwrap();
+    fx.history.push(env_at(arch, h + 1, Msg::TierCommitted { case_id, tier: k, txid: op.txid.to_string(), revealed: seats.clone(), committed: vec![] }));
+    // the message is here before its transaction confirms: what was read of the case then must not stay
+    let known = |fx: &CaseFixture| arb::ledger(&fx.history, &rt.rpc, &bitaid_node::case::pool_id_full(&fx.alerted.oracle_key, &fx.alerted.attest_key, &fx.alerted.preferred_key)).iter().any(|t| t.tier == k);
+    assert!(!known(fx));
     rt.mine(1);
-    fx.history.push(env_at(arch, rt.rpc.height(), Msg::TierCommitted { case_id, tier: k, txid: op.txid.to_string(), revealed: seats.clone(), committed: vec![] }));
+    assert!(known(fx), "tier {k} is on the chain and was not read again");
     // to the end of its voting time
     rt.mine(fx.alerted.template.commit_blocks + fx.alerted.template.reveal_blocks);
     (k, seats)
@@ -1251,6 +1255,61 @@ fn w13_a_verdict_that_stood_after_the_rounds_takes_no_other_flag() {
     rt.mine(bitaid_node::draw_depth());
     let rp = replay(&rt, &fx);
     assert_eq!((rp.past.len(), rp.unused_flags.last().map(|x| x.op)), (0, Some(op)), "paid anyway, it comes back whole");
+}
+
+/// An appeal counts up to the last block of its window. One block later it opens nothing, and the parties
+/// and arbitrators learn that by the same rule before they pay for a panel or wait for one.
+#[test]
+fn w14_a_late_appeal_opens_nothing_and_nobody_waits_for_it() {
+    let (rt, _pool, _arch, fx) = passed_over("w14");
+    let close = fx.close_height + fx.alerted.template.dispute_blocks;
+    let appeal = |h: u32| {
+        let mut x = fx.history.clone();
+        x.push(env_at(&kp(31), h, Msg::Escalate { case_id: fx.case_id.clone(), tier: 2, reason: "appeal".into(), post: String::new() }));
+        x
+    };
+    for (h, late) in [(close, false), (close + 1, true)] {
+        let hist = appeal(h);
+        let rp = Replay::build(&hist, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+        assert_eq!(rp.appeal_closes(&rt.rpc, &fx.alerted, 2), Some(close));
+        assert_eq!(rp.tiers.contains_key(&2), !late, "anchored at {h}, the window closes at {close}");
+        assert_eq!(arb::appeal_late(&hist, &rt.rpc, &fx.alerted, 2, h), late);
+        assert_eq!(arb::appeals_all_late(&hist, &rt.rpc, &fx.alerted, 2), late);
+    }
+    // two appeals, one in time: the tier opens
+    let mut both = appeal(close + 1);
+    both.push(appeal(close).pop().unwrap());
+    assert!(!arb::appeals_all_late(&both, &rt.rpc, &fx.alerted, 2));
+    // nobody appealed, or the ruling below has not arrived: nothing is called late
+    assert!(!arb::appeals_all_late(&fx.history, &rt.rpc, &fx.alerted, 2));
+    let mut unruled = appeal(close + 1);
+    unruled.retain(|e| !matches!(&e.msg, Msg::TierCommitted { .. }));
+    assert!(!arb::appeals_all_late(&unruled, &rt.rpc, &fx.alerted, 2));
+    // the first tier was opened by a posting made in time
+    assert!(!arb::appeal_late(&fx.history, &rt.rpc, &fx.alerted, 1, 0));
+}
+
+/// The first panel is asked for with a posting. Once the window of the attending vote has closed without
+/// one, no message asking for that panel counts, nor a posting made after it.
+#[test]
+fn w15_a_first_panel_asked_for_too_late_opens_nothing() {
+    let rt = RegtestNode::start("w15");
+    let pool = FrostPool::new_3of4();
+    let (caller, resp_id, scoped, cold, attest, arch) = (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36));
+    let mut fx = setup_responder_case(&rt, &pool, 41, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
+    let mine: Vec<&Envelope> = fx.history.iter().filter(|e| e.msg.case_id() == Some(fx.case_id.as_str())).collect();
+    let close = arb::attending_vote(&mine, &fx.alerted, &fx.rostered, &rt.rpc).unwrap().close.unwrap() + fx.alerted.template.dispute_blocks;
+    let late = |fx: &CaseFixture| {
+        rt.rpc.sync();
+        arb::appeal_late(&fx.history, &rt.rpc, &fx.alerted, 1, 0)
+    };
+    rt.mine(close.checked_sub(rt.rpc.height()).expect("the window is still open"));
+    assert!(!late(&fx), "a posting may confirm in this block still");
+    rt.mine(1);
+    assert!(late(&fx));
+    clean_ruling(&rt, &pool, &mut fx, &caller);
+    assert!(late(&fx), "a posting made after the window");
+    assert!(replay(&rt, &fx).tiers.is_empty());
 }
 
 #[test]
