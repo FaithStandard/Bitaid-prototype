@@ -478,7 +478,7 @@ mod replay_checks {
         }
 
         /// Records a confirmed `KIND_INCIDENT` tx with a tapscript witness closing on `oracle`.
-        fn add_incident(&self, case_id: &[u8; 32], oracle: &XOnlyPublicKey) {
+        fn add_incident(&self, case_id: &[u8; 32], oracle: &XOnlyPublicKey) -> bitcoin::Txid {
             let mut st = self.state.lock().unwrap();
             let seed = st.next_seed;
             st.next_seed = st.next_seed.wrapping_add(1);
@@ -509,6 +509,7 @@ mod replay_checks {
             let idx = st.blocks[h as usize - 1].txs.len();
             st.tx_loc.insert(txid.to_string(), (h, idx));
             st.blocks[h as usize - 1].txs.push(tx);
+            txid
         }
     }
 
@@ -844,7 +845,30 @@ mod replay_checks {
         mc.rpc.sync_force();
 
         // Review 2 preliminary panel has 1 dissent -> advances to round 1.
+        // Repeat late Review 1 messages (seated, declared, commit, reveal, record) both before and after
+        // Review 2's preliminary panel: none may leak into or disturb Review 2 (catches missing REVIEW_ATTEMPT).
+        let r1_tier = crate::arb::REVIEW_BASE;
+        let r1_msgs: Vec<Envelope> = hist
+            .iter()
+            .filter(|e| matches!(&e.msg,
+                Msg::Seated { tier, .. }
+                | Msg::ReviewSeats { tier, .. }
+                | Msg::VerdictCommit { tier, .. }
+                | Msg::VerdictReveal { tier, .. }
+                | Msg::TierCommitted { tier, .. }
+                if *tier == r1_tier))
+            .cloned()
+            .collect();
+        assert!(r1_msgs.len() >= 5, "expected Review 1 messages to replay late");
+        for mut late in r1_msgs.clone() {
+            late.height = mc.height();
+            hist.push(late);
+        }
         let _r2_seats = run_review_prelim(&mut hist, 1);
+        for mut late in r1_msgs {
+            late.height = mc.height();
+            hist.push(late);
+        }
         mc.rpc.sync_force();
 
         let full = crate::arb::Replay::build(&hist, &a, &r, &mc.rpc).unwrap();
@@ -852,6 +876,7 @@ mod replay_checks {
         assert_eq!(full.past.len(), 1, "Review 1 must be in past");
         assert_eq!(full.past[0].budget.op, op_a, "op_a={op_a} op_b={op_b} op_c={op_c} op_d={op_d} unused={unused_ops:?} cur={:?}", full.budget);
         assert_eq!(full.budget.as_ref().unwrap().op, op_c);
+        assert_eq!(full.review, crate::arb::ReviewState::Pending(1), "late Review 1 messages must not disturb Review 2");
         assert_eq!(unused_ops, vec![op_b, op_d]);
         // Both unused flags (op_b via next_review, op_d via leftover loop) must refund to each flagger's registered payout_spk.
         let settles = full.deposit_settlements();
@@ -1255,6 +1280,489 @@ mod replay_checks {
                     let got: u64 = p_outs.iter().filter(|x| &x.1 == to).map(|x| x.0).sum();
                     assert!(got <= *bond, "panel_outs slot cap seed {seed}: got {got} > bond {bond}");
                 }
+            }
+        }
+    }
+
+    fn sign_forfeits(
+        n: u8,
+        bond: &crate::arb::Bond,
+        stake_op: OutPoint,
+        value: u64,
+        oracle: &XOnlyPublicKey,
+        fee: u64,
+        seizure: &ScriptBuf,
+        refund: &ScriptBuf,
+        max: u64,
+        _case_value: u64,
+    ) -> Vec<String> {
+        let secp = Secp256k1::new();
+        let st = bond.stake(stake_op, value);
+        let key = keypair(n);
+        st.forfeit_digests(oracle, fee, seizure, refund, max)
+            .into_iter()
+            .map(|d| {
+                hex::encode(
+                    secp.sign_schnorr_no_aux_rand(&bitcoin::secp256k1::Message::from_digest(d), &key)
+                        .serialize(),
+                )
+            })
+            .collect()
+    }
+
+    /// Attack `appeal_late` and `appeals_all_late` under reordering and message loss:
+    /// a lagging node must NEVER call a valid appeal "late" (which would split the pool).
+    #[test]
+    fn appeal_late_never_rejects_valid_appeal_under_reordering_and_loss() {
+        // ---- Subcase A: Tier 1 (k == 1), 4 seated responders ----
+        {
+            let mc = MockChain::start();
+            mc.mine(1);
+            let mut a = alert();
+            a.stall = None;
+            a.template.endpoint_blocks = 60;
+            a.template.commit_blocks = 2;
+            a.template.reveal_blocks = 2;
+            a.template.dispute_blocks = 3;
+            let oracle = wire::xonly(&a.oracle_key).unwrap();
+            let inc_h = mc.mine(1);
+            let inc_txid = mc.add_incident(&a.case_id, &oracle);
+            let mut r = roster(&a, &[21, 22, 23, 24], true);
+            r.incident_txid = inc_txid;
+
+            let mut hist: Vec<Envelope> = Vec::new();
+            hist.push(env(
+                &a.caller,
+                inc_h,
+                Msg::Roster {
+                    case_id: a.case_hex.clone(),
+                    set_version: r.set_version,
+                    seats: r.seats.clone(),
+                    musig_keys: r.musig_keys.iter().map(crate::node::point_hex).collect(),
+                    payout_spks: r.payout_spks.iter().map(|s| s.to_hex_string()).collect(),
+                    oracle_nonces: r.oracle_nonces.iter().map(crate::node::point_hex).collect(),
+                    refund_height: r.refund_height,
+                    incident_txid: r.incident_txid.to_string(),
+                    sealed_keys: vec![],
+                    archivists: r.archivists.clone(),
+                    caller_musig: r.caller_musig.as_ref().map(crate::node::point_hex).unwrap_or_default(),
+                    pot_slices: None,
+                    slice_nonces_reward: vec![],
+                    slice_nonces_bounty: vec![],
+                    candidates: vec![],
+                    reissue: 0,
+                    dropped_faults: vec![],
+                    dropped_releases: vec![],
+                    witness_lists: vec![],
+                    answered_omissions: vec![],
+                    accepts: vec![],
+                },
+            ));
+            // All 4 arrive on scene (need = (4 / 2 + 1).max(2) = 3).
+            for (i, n) in [21u8, 22, 23, 24].iter().enumerate() {
+                hist.push(env(
+                    &hx(*n),
+                    inc_h + 1 + i as u32,
+                    Msg::OnScene {
+                        case_id: a.case_hex.clone(),
+                        lat: 0.0,
+                        lon: 0.0,
+                        accuracy_m: 5.0,
+                        at_secs: 1_700_000_000 + i as u64,
+                    },
+                ));
+            }
+            // Seats 21 & 22 resolve early; seat 23 resolves at inc_h + 30 (3rd of 4 -> res_h = inc_h + 30).
+            hist.push(env(&hx(21), inc_h + 5, Msg::Resolve { case_id: a.case_hex.clone(), reason: "done".into() }));
+            hist.push(env(&hx(22), inc_h + 6, Msg::Resolve { case_id: a.case_hex.clone(), reason: "done".into() }));
+            hist.push(env(&hx(23), inc_h + 30, Msg::Resolve { case_id: a.case_hex.clone(), reason: "done".into() }));
+
+            // Caller posts a valid Tier-1 posting at inc_h + 25 (<= close = inc_h + 37).
+            mc.mine(25);
+            let fee = crate::arb::seat_fee(a.template.arb_fee, 1);
+            let lock = mc.height() + crate::arb::post_lock() + 100;
+            let esc_spk = crate::arb::escrow(&kp(1).1, lock, OutPoint::default(), 0, ScriptBuf::new())
+                .tree(&oracle)
+                .script_pubkey();
+            let post_rec = crate::ledger::post_record(&a.case_id, 1, fee as u32, &kp(1).1, lock);
+            mc.fund_with_record(esc_spk, crate::arb::panel_size(1) as u64 * fee, &post_rec);
+            mc.mine(15); // tip = inc_h + 40
+            mc.rpc.sync_force();
+
+            let posted = crate::arb::tier1_posted(&mc.rpc, &oracle, &a.case_hex, &[&a.caller, &hx(21), &hx(22), &hx(23), &hx(24)]);
+            assert_eq!(posted, Some(inc_h + 25));
+            assert!(
+                !crate::arb::appeal_late(&hist, &mc.rpc, &a, 1, 0),
+                "full history: Tier-1 posting at inc_h+25 <= close=inc_h+37 must not be late"
+            );
+
+            // Targeted drop: drop ONLY seat 24's OnScene!
+            // Without fixing appeal_late(k==1), on_scene drops 4 -> 3, need drops 3 -> 2,
+            // res_h jumps earlier to inc_h+6, close jumps to inc_h+13 < inc_h+25 -> false "late"!
+            let without_24: Vec<Envelope> = hist
+                .iter()
+                .filter(|e| !(e.sender == hx(24) && matches!(e.msg, Msg::OnScene { .. })))
+                .cloned()
+                .collect();
+            assert!(
+                !crate::arb::appeal_late(&without_24, &mc.rpc, &a, 1, 0),
+                "dropping seat 24's OnScene must NOT make a valid Tier-1 posting appear late"
+            );
+
+            // 128 random subsets + shuffles (keeping Roster): must never falsely say "late".
+            for seed in 0..128u64 {
+                let mut rng = StdRng::seed_from_u64(50_000 + seed);
+                let p = rng.gen_range(0.25..=0.90);
+                let mut sub: Vec<Envelope> = hist
+                    .iter()
+                    .filter(|e| matches!(e.msg, Msg::Roster { .. }) || rng.gen_bool(p))
+                    .cloned()
+                    .collect();
+                sub.shuffle(&mut rng);
+                assert!(
+                    !crate::arb::appeal_late(&sub, &mc.rpc, &a, 1, 0),
+                    "Tier-1 subset seed {seed} (p={p:.2}) falsely called a valid posting late"
+                );
+            }
+        }
+
+        // ---- Subcase B: Tier 1 -> Tier 2 (k == 2) ----
+        {
+            let mc = MockChain::start();
+            mc.mine(1);
+            let mut a = alert();
+            a.stall = None;
+            a.template.commit_blocks = 1;
+            a.template.reveal_blocks = 1;
+            a.template.dispute_blocks = 3;
+            a.template.arb_fee = 10_000;
+            let oracle = wire::xonly(&a.oracle_key).unwrap();
+            let arch = hx(31);
+            let inc_txid = mc.add_incident(&a.case_id, &oracle);
+            let mut r = roster(&a, &[21, 22, 23], true);
+            r.incident_txid = inc_txid;
+            let fallback = 50_000;
+            let mut hist: Vec<Envelope> = Vec::new();
+            hist.push(env(
+                &a.caller,
+                mc.height(),
+                Msg::Roster {
+                    case_id: a.case_hex.clone(),
+                    set_version: r.set_version,
+                    seats: r.seats.clone(),
+                    musig_keys: r.musig_keys.iter().map(crate::node::point_hex).collect(),
+                    payout_spks: r.payout_spks.iter().map(|s| s.to_hex_string()).collect(),
+                    oracle_nonces: r.oracle_nonces.iter().map(crate::node::point_hex).collect(),
+                    refund_height: r.refund_height,
+                    incident_txid: r.incident_txid.to_string(),
+                    sealed_keys: vec![],
+                    archivists: r.archivists.clone(),
+                    caller_musig: r.caller_musig.as_ref().map(crate::node::point_hex).unwrap_or_default(),
+                    pot_slices: None,
+                    slice_nonces_reward: vec![],
+                    slice_nonces_bounty: vec![],
+                    candidates: vec![],
+                    reissue: 0,
+                    dropped_faults: vec![],
+                    dropped_releases: vec![],
+                    witness_lists: vec![],
+                    answered_omissions: vec![],
+                    accepts: vec![],
+                },
+            ));
+            let mut t1_offers = Vec::new();
+            let mut t1_bonds = HashMap::new();
+            for n in [150u8, 151, 152] {
+                let (b, _) = mk_arb_bond(&mc, &oracle, n, fallback);
+                t1_offers.push(hx(n));
+                t1_bonds.insert(hx(n), (n, b));
+            }
+            let h_offer = mc.mine(1);
+            for (_, (n, b)) in &t1_bonds {
+                hist.push(seat_offer_env(*n, h_offer, &a.case_hex, 1, b));
+            }
+            let fee = crate::arb::seat_fee(a.template.arb_fee, 1);
+            let h_open = mc.mine(1);
+            let lock = h_open + crate::arb::post_lock() + 100;
+            let esc_spk = crate::arb::escrow(&kp(1).1, lock, OutPoint::default(), 0, ScriptBuf::new())
+                .tree(&oracle)
+                .script_pubkey();
+            let post_rec = crate::ledger::post_record(&a.case_id, 1, fee as u32, &kp(1).1, lock);
+            let post_op = mc.fund_with_record(esc_spk, crate::arb::panel_size(1) as u64 * fee, &post_rec);
+            hist.push(env(&a.caller, h_open, Msg::Escalate { case_id: a.case_hex.clone(), tier: 1, reason: "t1".into(), post: post_op.txid.to_string() }));
+            let draw_h = h_open + crate::draw_blocks();
+            let h_draw = mc.mine(crate::draw_blocks() + crate::draw_depth() + 1);
+            let t1_hash = mc.hash_at(draw_h);
+            let t1_seats = crate::arb::draw(&t1_hash, &a.case_hex, 1, &t1_offers, crate::arb::panel_size(1));
+            hist.push(env(&a.caller, h_draw, Msg::Seated { case_id: a.case_hex.clone(), tier: 1, height: draw_h, block_hash: t1_hash, offers: t1_offers.clone(), seats: t1_seats.clone(), sealed_keys: vec![], refund_spk: spk(1).to_hex_string() }));
+            let fee_outs: Vec<_> = t1_seats.iter().map(|w| (fee, t1_bonds[w].1.payout.clone())).collect();
+            let fee_op = mc.add_tx(fee_outs, None);
+            mc.mine(1);
+            hist.push(env(&a.caller, mc.height(), Msg::FeePaid { case_id: a.case_hex.clone(), tier: 1, txid: fee_op.txid.to_string() }));
+            let keep = verdict(&[wire::Class::Intervention], true);
+            let mut votes = Vec::new();
+            for (i, w) in t1_seats.iter().enumerate() {
+                let salt = [0x20 + i as u8; 32];
+                hist.push(env(w, mc.height(), Msg::VerdictCommit { case_id: a.case_hex.clone(), tier: 1, commitment: hex::encode(keep.commitment(&salt, w)), twofa_sig: None }));
+                hist.push(env(w, mc.height() + 1, Msg::VerdictReveal { case_id: a.case_hex.clone(), tier: 1, verdict: keep.clone(), salt: hex::encode(salt) }));
+                votes.push((w.clone(), keep.clone()));
+            }
+            let com1 = crate::arb::tier_commitment(&a.case_hex, 1, &t1_seats, &votes);
+            let h_c = mc.mine(1);
+            let com1_op = mc.fund_with_record(spk(31), 1_000, &crate::ledger::tier_record(&a.case_hex, 1, &com1));
+            hist.push(env(&arch, h_c, Msg::TierCommitted { case_id: a.case_hex.clone(), tier: 1, txid: com1_op.txid.to_string(), revealed: t1_seats.clone(), committed: vec![] }));
+            let close = h_c + a.template.dispute_blocks;
+            let e_good = env(&a.caller, close, Msg::Escalate { case_id: a.case_hex.clone(), tier: 2, reason: "good".into(), post: String::new() });
+            let e_late = env(&hx(21), close + 2, Msg::Escalate { case_id: a.case_hex.clone(), tier: 2, reason: "late".into(), post: String::new() });
+            hist.push(e_good.clone());
+            hist.push(e_late);
+            mc.mine(a.template.dispute_blocks + 3);
+            mc.rpc.sync_force();
+
+            let full = crate::arb::Replay::build(&hist, &a, &r, &mc.rpc).unwrap();
+            assert!(full.tiers.contains_key(&2), "valid appeal at close must open Tier 2");
+            assert!(!crate::arb::appeal_late(&hist, &mc.rpc, &a, 2, close));
+            assert!(crate::arb::appeal_late(&hist, &mc.rpc, &a, 2, close + 1));
+            assert!(!crate::arb::appeals_all_late(&hist, &mc.rpc, &a, 2));
+
+            // 64 shuffles/dupes + 256 random subset removals across keep probability 0.25..=0.90.
+            for seed in 0..64u64 {
+                let mut rng = StdRng::seed_from_u64(60_000 + seed);
+                let mut h = hist.clone();
+                let extra: Vec<_> = h.choose_multiple(&mut rng, 4).cloned().collect();
+                h.extend(extra);
+                h.shuffle(&mut rng);
+                assert!(!crate::arb::appeal_late(&h, &mc.rpc, &a, 2, close), "Tier-2 shuffle seed {seed}");
+                assert!(crate::arb::appeal_late(&h, &mc.rpc, &a, 2, close + 1), "Tier-2 shuffle seed {seed}");
+                assert!(!crate::arb::appeals_all_late(&h, &mc.rpc, &a, 2), "Tier-2 shuffle seed {seed}");
+            }
+            for seed in 0..256u64 {
+                let mut rng = StdRng::seed_from_u64(70_000 + seed);
+                let p = rng.gen_range(0.25..=0.90);
+                let mut sub: Vec<Envelope> = hist
+                    .iter()
+                    .filter(|e| matches!(e.msg, Msg::SeatOffer { .. } | Msg::Roster { .. }) || rng.gen_bool(p))
+                    .cloned()
+                    .collect();
+                sub.shuffle(&mut rng);
+                assert!(!crate::arb::appeal_late(&sub, &mc.rpc, &a, 2, close), "Tier-2 subset seed {seed} (p={p:.2}) falsely called close late");
+                let has_good = sub.iter().any(|e| matches!(&e.msg, Msg::Escalate { tier: 2, reason, .. } if reason == "good"));
+                if has_good {
+                    assert!(!crate::arb::appeals_all_late(&sub, &mc.rpc, &a, 2), "Tier-2 subset seed {seed} falsely called appeals_all_late");
+                }
+            }
+        }
+    }
+
+    /// Signed case with attending vote, real Msg::Forfeits, unstaked-seat Msg::Reseated replacement,
+    /// and a fault ruling producing penalties/distribution: verify exact invariance under shuffles/dupes
+    /// and no unauthorized payments under random subset removal.
+    #[test]
+    fn signed_case_payout_noshows_and_reseat_survive_reordering_and_loss() {
+        let mc = MockChain::start();
+        mc.mine(1);
+        let mut a = alert();
+        a.stall = None;
+        a.template.commit_blocks = 2;
+        a.template.reveal_blocks = 2;
+        a.template.dispute_blocks = 3;
+        a.template.arb_fee = 10_000;
+        let oracle = wire::xonly(&a.oracle_key).unwrap();
+        let arch = hx(31);
+        let inc_h = mc.mine(1);
+        let inc_txid = mc.add_incident(&a.case_id, &oracle);
+        let mut r = roster(&a, &[21, 22, 23], true);
+        r.incident_txid = inc_txid;
+        let fallback = 50_000;
+        let case_val: u64 = a.template.pots.iter().sum();
+
+        let mut hist: Vec<Envelope> = Vec::new();
+        // Attending vote: 21 and 22 arrive on scene & resolve; 23 is absent (no-show).
+        for (i, n) in [21u8, 22].iter().enumerate() {
+            hist.push(env(&hx(*n), inc_h + 1 + i as u32, Msg::OnScene { case_id: a.case_hex.clone(), lat: 0.0, lon: 0.0, accuracy_m: 4.0, at_secs: 1_700_000_000 + i as u64 }));
+            hist.push(env(&hx(*n), inc_h + 3 + i as u32, Msg::Resolve { case_id: a.case_hex.clone(), reason: "ok".into() }));
+        }
+        let att_v = verdict(&[wire::Class::Intervention, wire::Class::Documentation, wire::Class::Documentation], true);
+        for (i, n) in [21u8, 22].iter().enumerate() {
+            let w = hx(*n);
+            let salt = [0x90 + i as u8; 32];
+            hist.push(env(&w, inc_h + 4, Msg::BallotCommit { case_id: a.case_hex.clone(), commitment: hex::encode(att_v.commitment(&salt, &w)) }));
+            hist.push(env(&w, inc_h + 5, Msg::BallotReveal { case_id: a.case_hex.clone(), ballot: att_v.clone(), salt: hex::encode(salt) }));
+        }
+
+        // 4 registered Tier-1 arbitrators so 1 unstaked seat is replaced by the 4th offer.
+        let mut t1_offers = Vec::new();
+        let mut t1_bonds: HashMap<String, (u8, crate::arb::Bond)> = HashMap::new();
+        for n in [150u8, 151, 152, 153] {
+            let (b, _) = mk_arb_bond(&mc, &oracle, n, fallback);
+            t1_offers.push(hx(n));
+            t1_bonds.insert(hx(n), (n, b));
+        }
+        let h_offer = mc.mine(1);
+        for (_, (n, b)) in &t1_bonds {
+            hist.push(seat_offer_env(*n, h_offer, &a.case_hex, 1, b));
+        }
+
+        // Open Tier 1.
+        let fee = crate::arb::seat_fee(a.template.arb_fee, 1);
+        let h_open = mc.mine(1);
+        let lock = h_open + crate::arb::post_lock() + 100;
+        let esc_spk = crate::arb::escrow(&kp(1).1, lock, OutPoint::default(), 0, ScriptBuf::new())
+            .tree(&oracle)
+            .script_pubkey();
+        let post_rec = crate::ledger::post_record(&a.case_id, 1, fee as u32, &kp(1).1, lock);
+        let post_op = mc.fund_with_record(esc_spk, crate::arb::panel_size(1) as u64 * fee, &post_rec);
+        hist.push(env(&a.caller, h_open, Msg::Escalate { case_id: a.case_hex.clone(), tier: 1, reason: "dispute".into(), post: post_op.txid.to_string() }));
+        let draw_h = h_open + crate::draw_blocks();
+        let h_draw = mc.mine(crate::draw_blocks() + crate::draw_depth() + 1);
+        let t1_hash = mc.hash_at(draw_h);
+        let init_seats = crate::arb::draw(&t1_hash, &a.case_hex, 1, &t1_offers, crate::arb::panel_size(1));
+        let spare = t1_offers.iter().find(|w| !init_seats.contains(*w)).unwrap().clone();
+        let refund_spk = spk(1);
+        hist.push(env(&a.caller, h_draw, Msg::Seated {
+            case_id: a.case_hex.clone(),
+            tier: 1,
+            height: draw_h,
+            block_hash: t1_hash,
+            offers: t1_offers.clone(),
+            seats: init_seats.clone(),
+            sealed_keys: vec![],
+            refund_spk: refund_spk.to_hex_string(),
+        }));
+
+        // Compute seizure_spk identically to Replay::seizure_spk().
+        let parties_xo = crate::case::parties_key(&a, &r);
+        let party_keys: Vec<XOnlyPublicKey> = std::iter::once(&a.caller)
+            .chain(r.seats.iter())
+            .filter_map(|x| wire::xonly(x))
+            .collect();
+        let seiz_spk = crate::arb::seizure_tree(&r.archivists, &oracle, &parties_xo, &party_keys)
+            .unwrap()
+            .0
+            .script_pubkey();
+
+        // First two drawn seats stake with valid Msg::Forfeits before the deadline (h_draw + commit_blocks);
+        // the third drawn seat misses its stake and is replaced via Msg::Reseated from the spare offer.
+        let replaced = init_seats[2].clone();
+        let mut final_seats = init_seats.clone();
+        final_seats[2] = spare.clone();
+        let stake_val = 2 * case_val + crate::arb::unit_value(case_val, crate::arb::max_step(0.0), fee);
+        for w in [&init_seats[0], &init_seats[1]] {
+            let (n, ref b) = t1_bonds[w];
+            let st_op = mc.add_tx(vec![(stake_val, b.tree(&oracle).script_pubkey())], None);
+            let sigs = sign_forfeits(n, b, st_op, stake_val, &oracle, fee, &seiz_spk, &refund_spk, crate::arb::max_step(0.0), case_val);
+            hist.push(env(w, h_draw + 1, Msg::Forfeits {
+                case_id: a.case_hex.clone(),
+                tier: 1,
+                stake: st_op.to_string(),
+                value: stake_val,
+                sigs,
+                holders: vec![],
+                preferred: String::new(),
+            }));
+        }
+
+        // Advance to replacement draw block (d + draw_blocks()) and bury it.
+        let d_unstake = h_draw + a.template.commit_blocks;
+        let reseat_draw_h = d_unstake + crate::draw_blocks();
+        let h_reseat = mc.mine((reseat_draw_h + crate::draw_depth() + 1).saturating_sub(mc.height()));
+        let reseat_hash = mc.hash_at(reseat_draw_h);
+        assert_eq!(crate::arb::draw(&reseat_hash, &a.case_hex, 1, &[spare.clone()], 1), vec![spare.clone()]);
+        hist.push(env(&a.caller, h_reseat, Msg::Reseated {
+            case_id: a.case_hex.clone(),
+            tier: 1,
+            height: reseat_draw_h,
+            block_hash: reseat_hash,
+            replaced: replaced.clone(),
+            seat: spare.clone(),
+            sealed_key: String::new(),
+            from: vec![],
+        }));
+
+        // Replacement seat also stakes so the panel is fully staked.
+        {
+            let (n, ref b) = t1_bonds[&spare];
+            let st_op = mc.add_tx(vec![(stake_val, b.tree(&oracle).script_pubkey())], None);
+            let sigs = sign_forfeits(n, b, st_op, stake_val, &oracle, fee, &seiz_spk, &refund_spk, crate::arb::max_step(0.0), case_val);
+            hist.push(env(&spare, h_reseat + 1, Msg::Forfeits {
+                case_id: a.case_hex.clone(),
+                tier: 1,
+                stake: st_op.to_string(),
+                value: stake_val,
+                sigs,
+                holders: vec![],
+                preferred: String::new(),
+            }));
+        }
+
+        // Pay fees for the final 3 seats.
+        mc.mine(1);
+        let fee_outs: Vec<_> = final_seats.iter().map(|w| (fee, t1_bonds[w].1.payout.clone())).collect();
+        let fee_op = mc.add_tx(fee_outs, None);
+        mc.mine(1);
+        hist.push(env(&a.caller, mc.height(), Msg::FeePaid { case_id: a.case_hex.clone(), tier: 1, txid: fee_op.txid.to_string() }));
+
+        // All 3 final seats vote a Misconduct fault on responder seat 1 (harming seat 2) -> triggers penalties/distribution.
+        let mut fault_v = verdict(&[wire::Class::Intervention, wire::Class::Documentation, wire::Class::Documentation], true);
+        fault_v.faults = vec![wire::Fault { seat: 1, severity: wire::Severity::Misconduct, harmed: Some(2) }];
+        let mut votes = Vec::new();
+        for (i, w) in final_seats.iter().enumerate() {
+            let salt = [0x40 + i as u8; 32];
+            hist.push(env(w, mc.height(), Msg::VerdictCommit { case_id: a.case_hex.clone(), tier: 1, commitment: hex::encode(fault_v.commitment(&salt, w)), twofa_sig: None }));
+            hist.push(env(w, mc.height() + 1, Msg::VerdictReveal { case_id: a.case_hex.clone(), tier: 1, verdict: fault_v.clone(), salt: hex::encode(salt) }));
+            votes.push((w.clone(), fault_v.clone()));
+        }
+        let com1 = crate::arb::tier_commitment(&a.case_hex, 1, &final_seats, &votes);
+        let h_c = mc.mine(1);
+        let com1_op = mc.fund_with_record(spk(31), 1_000, &crate::ledger::tier_record(&a.case_hex, 1, &com1));
+        hist.push(env(&arch, h_c, Msg::TierCommitted { case_id: a.case_hex.clone(), tier: 1, txid: com1_op.txid.to_string(), revealed: final_seats.clone(), committed: vec![] }));
+        mc.mine(a.template.dispute_blocks + 2);
+        mc.rpc.sync_force();
+
+        let full = crate::arb::Replay::build(&hist, &a, &r, &mc.rpc).unwrap();
+        assert_eq!(full.tiers[&1].seats, final_seats, "replacement seat must be seated in final panel");
+        assert!(full.final_ruling().is_some(), "Tier 1 must finalize after reseating");
+        let full_pays = all_payments(&full);
+        assert_no_double_spend(&full_pays, "full signed history");
+        let full_mine: Vec<&Envelope> = hist.iter().filter(|e| e.msg.case_id() == Some(a.case_hex.as_str())).collect();
+        let full_vote = crate::arb::attending_vote(&full_mine, &a, &r, &mc.rpc);
+
+        // 1. 64 shuffles + duplicates: exact match.
+        for seed in 0..64u64 {
+            let mut rng = StdRng::seed_from_u64(80_000 + seed);
+            let mut h = hist.clone();
+            let extra: Vec<_> = h.choose_multiple(&mut rng, 5).cloned().collect();
+            h.extend(extra);
+            h.shuffle(&mut rng);
+            let got = crate::arb::Replay::build(&h, &a, &r, &mc.rpc).unwrap();
+            assert_eq!(got.tiers[&1].seats, final_seats, "signed shuffle seed {seed}");
+            assert_eq!(got.final_ruling(), full.final_ruling(), "signed shuffle seed {seed}");
+            assert_eq!(all_payments(&got), full_pays, "signed shuffle seed {seed}");
+            let gm: Vec<&Envelope> = h.iter().filter(|e| e.msg.case_id() == Some(a.case_hex.as_str())).collect();
+            assert_eq!(
+                crate::arb::attending_vote(&gm, &a, &r, &mc.rpc).map(|v| (v.commit_by, v.reveal_by, v.close, v.ballots)),
+                full_vote.as_ref().map(|v| (v.commit_by, v.reveal_by, v.close, v.ballots.clone())),
+                "signed attending_vote shuffle seed {seed}"
+            );
+        }
+
+        // 2. 256 random subset removals (keeping SeatOffers): no subset may emit a payment not in full_pays.
+        for seed in 0..256u64 {
+            let mut rng = StdRng::seed_from_u64(90_000 + seed);
+            let mut sub: Vec<Envelope> = hist
+                .iter()
+                .filter(|e| matches!(e.msg, Msg::SeatOffer { .. }) || rng.gen_bool(0.65))
+                .cloned()
+                .collect();
+            sub.shuffle(&mut rng);
+            let Some(got) = crate::arb::Replay::build(&sub, &a, &r, &mc.rpc) else { continue };
+            let pays = all_payments(&got);
+            assert_no_double_spend(&pays, &format!("signed subset seed {seed}"));
+            for p in &pays {
+                assert!(
+                    full_pays.contains(p),
+                    "signed subset seed {seed} produced payment not in full history: {p:?}"
+                );
             }
         }
     }
