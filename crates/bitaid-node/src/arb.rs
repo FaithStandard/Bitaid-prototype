@@ -2559,6 +2559,9 @@ impl Replay {
             .filter(|_| matches!(rp.review, ReviewState::Pending(0) | ReviewState::NotDrawn))
             .map(|b| b.height + crate::draw_blocks() + a.template.commit_blocks + a.template.reveal_blocks);
         for f in flags.into_iter().filter(|f| first_end.is_none_or(|end| f.quoted <= end)) {
+            if let Some(b) = reg_all.get(&f.flagger) {
+                rp.flagger_spks.insert(f.flagger.clone(), b.payout.clone());
+            }
             rp.unused_flags.push(rp.unjudged(&f));
         }
         let mut book = std::mem::take(&mut rp.book);
