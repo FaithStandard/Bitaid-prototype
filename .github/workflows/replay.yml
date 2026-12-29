@@ -1,0 +1,20 @@
+name: Replay checks
+on:
+  push:
+    branches: [astra/replay-checks, m4-stall-exit, main]
+    paths: ['crates/**', 'Cargo.*', '.github/workflows/replay.yml']
+  pull_request:
+    paths: ['crates/**', 'Cargo.*', '.github/workflows/replay.yml']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p bitaid-node --lib replay_checks -- --nocapture
