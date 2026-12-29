@@ -724,7 +724,8 @@ class RecordingService : LifecycleService() {
                 )
             }
         }
-        return finished != null && finished.length() > 0L
+        // (a file Android changed to follows one already filed, even if nothing reached it yet)
+        return finishedAuto || (finished != null && finished.length() > 0L)
     }
 
     /** The app itself changes recorders here: with footage already on file, the recording goes on after a short
