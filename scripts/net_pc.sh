@@ -9,7 +9,7 @@
 #     phone's app is the one that accepts; then  sh scripts/net_pc.sh alert  starts the caller
 # Logs also go to LOGDIR (default: the Windows "Files for Claude\pc_logs" folder) so they can be read there.
 cd "$(dirname "$0")/.."
-. "$HOME/.cargo/env" 2>/dev/null
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 V=31.1; B=${BITCOIN_BIN:-$HOME/bitcoin-$V/bin}
 # CHAIN=signet: a custom signet (challenge OP_TRUE) instead of regtest: nobody mines on demand, a block
 # producer on this PC makes a block every BLOCK seconds (default 20), and every node waits for blocks as

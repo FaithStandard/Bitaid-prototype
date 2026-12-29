@@ -11,7 +11,8 @@
 #   sh scripts/home_node.sh status | stop | newpair | pair <64-hex> | unpair <64-hex> | wallet | newaddress
 set -u
 [ -f "$0" ] && cd "$(dirname "$0")/.."
-. "$HOME/.cargo/env" 2>/dev/null || true
+# (a missing file here ends sh at once, without a word, whatever follows it)
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
 HOME_DIR="${BITAID_HOME_DIR:-$HOME/.bitaid-home}"
 mkdir -p "$HOME_DIR"
@@ -228,6 +229,7 @@ start)
   if [ "$CHAIN" != public ] && [ "$CHAIN" != mainnet ]; then
     TOR_PORTS="7700 18443:$RPC_PORT"
   fi
+  echo "Connecting to Tor (usually under a minute; up to 8 if the first tries fail)..."
   OUT=$(tr -d '\r' < scripts/tor_up.sh | sh -s -- $TOR_PORTS) || { echo "$OUT"; exit 1; }
   ONION=$(echo "$OUT" | sed -n 's/^ONION=//p')
   [ -n "$ONION" ] || { echo "TOR_FAILED: no onion address returned"; exit 1; }
