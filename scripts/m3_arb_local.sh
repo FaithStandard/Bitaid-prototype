@@ -155,7 +155,10 @@ for c in $(seq 1 ${CASES:-1}); do
 BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r3 $BIN/bitaid-node --role responder --name r3 $COMMON --act I --claim I --others D $R3APPEAL --offer-window 8 --broadcast > $L/r3.out 2>$L/r3.log & RP="$!"
 # LOSE_VOTES=1: r1-liar receives the votes of tier 1 and none of tier 2's, though it learns that tier 2 is
 # recorded. It has to read them from the archive
-BITAID_TEST_LOSE=${LOSE_VOTES:+verdict-reveal+3} BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D --claim I --others D --escalate $R1APPEAL --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
+# POST_LATE=1: r1 agrees with the others, then asks for the first panel just after the window. The pool cannot
+# be sure at once that it is late: it reads the archive, and pays out on the ballots some blocks later
+R1CLAIM="--claim I --others D --escalate $R1APPEAL"; [ -n "$POST_LATE" ] && R1CLAIM="--claim D --others I --post-late"
+BITAID_TEST_LOSE=${LOSE_VOTES:+verdict-reveal+3} BITAID_TEST_FAULT= BITAID_TEST_Q4= BITAID_WALLET=r1 $BIN/bitaid-node --role responder --name r1-liar $COMMON --act D $R1CLAIM --offer-window 8 --accept-delay-ms 300 > $L/r1.out 2>$L/r1.log & RP="$RP $!"
 sleep 2
 # (the window to appeal is ten blocks of two seconds: with six, the losing side's appeal was sometimes
 # anchored one block late. DISPUTE_BLOCKS=3 makes it late on purpose: the first ruling must be paid out)

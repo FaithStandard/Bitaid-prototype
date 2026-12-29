@@ -1280,6 +1280,11 @@ fn w14_a_late_appeal_opens_nothing_and_nobody_waits_for_it() {
     let mut both = appeal(close + 1);
     both.push(appeal(close).pop().unwrap());
     assert!(!arb::appeals_all_late(&both, &rt.rpc, &fx.alerted, 2));
+    // a stranger's appeal in time is worth nothing, and saves no late one
+    let mut stranger = appeal(close + 1);
+    stranger.push(env_at(&kp(99), close, Msg::Escalate { case_id: fx.case_id.clone(), tier: 2, reason: "x".into(), post: String::new() }));
+    assert!(arb::appeals_all_late(&stranger, &rt.rpc, &fx.alerted, 2));
+    assert!(!Replay::build(&stranger, &fx.alerted, &fx.rostered, &rt.rpc).unwrap().tiers.contains_key(&2));
     // nobody appealed, or the ruling below has not arrived: nothing is called late
     assert!(!arb::appeals_all_late(&fx.history, &rt.rpc, &fx.alerted, 2));
     let mut unruled = appeal(close + 1);
@@ -1322,22 +1327,29 @@ fn w15_a_first_panel_asked_for_too_late_opens_nothing() {
     let (caller, resp_id, scoped, cold, attest, arch) = (kp(31), kp(32), kp(33), kp(34), kp(35), kp(36));
     let mut fx = setup_responder_case(&rt, &pool, 41, &caller, &resp_id, &scoped, &cold, &attest, &arch, false, true);
     let mine: Vec<&Envelope> = fx.history.iter().filter(|e| e.msg.case_id() == Some(fx.case_id.as_str())).collect();
-    let close = arb::attending_vote(&mine, &fx.alerted, &fx.rostered, &rt.rpc).unwrap().close.unwrap() + fx.alerted.template.dispute_blocks;
+    let vote = arb::attending_vote(&mine, &fx.alerted, &fx.rostered, &rt.rpc).unwrap();
+    let close = vote.close.unwrap() + fx.alerted.template.dispute_blocks;
+    let sure = vote.latest + fx.alerted.template.dispute_blocks;
+    assert!(sure > close, "the last reveal came before the reveal window ended");
     let late = |fx: &CaseFixture| {
         rt.rpc.sync();
-        arb::appeal_late(&fx.history, &rt.rpc, &fx.alerted, 1, 0)
+        arb::late(&fx.history, &rt.rpc, &fx.alerted, 1, 0)
     };
     rt.mine(close.checked_sub(rt.rpc.height()).expect("the window is still open"));
-    assert!(!late(&fx), "a posting may confirm in this block still");
+    assert_eq!(late(&fx), arb::Late::No, "a posting may confirm in this block still");
     for i in 0..fx.history.len() {
         let mut h = fx.history.clone();
         let gone = h.remove(i);
         assert!(!arb::appeal_late(&h, &rt.rpc, &fx.alerted, 1, 0), "without {}", gone.msg.name());
     }
     rt.mine(1);
-    assert!(late(&fx));
+    assert_eq!(late(&fx), arb::Late::AsRead);
+    rt.mine(sure.checked_sub(rt.rpc.height()).unwrap());
+    assert_eq!(late(&fx), arb::Late::AsRead);
+    rt.mine(1);
+    assert_eq!(late(&fx), arb::Late::Sure);
     clean_ruling(&rt, &pool, &mut fx, &caller);
-    assert!(late(&fx), "a posting made after the window");
+    assert_eq!(late(&fx), arb::Late::Sure, "a posting made after the window");
     assert!(replay(&rt, &fx).tiers.is_empty());
 }
 

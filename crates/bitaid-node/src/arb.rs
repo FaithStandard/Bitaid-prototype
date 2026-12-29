@@ -6039,86 +6039,95 @@ pub fn may_appeal(rp: &Replay, k: u32, who: &str) -> bool {
         })
 }
 
+/// What a node can say of an escalation that may have come after its window closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Late {
+    /// in time, or this node's log does not show how the tier below ended
+    No,
+    /// late by this node's log, which may lack a message that keeps the window open longer
+    AsRead,
+    /// late whatever messages this node lacks
+    Sure,
+}
+
 /// Whether an escalation to tier `k` anchored at `h` came after the window of the tier below closed, by the
-/// rule of the replay itself, as far as this node's log shows how that tier ended. No such tier will ever
-/// count: a pool member that waited for one never paid the ruling out, and a party or an arbitrator would
-/// pay for a hearing, or wait for one, for nothing. Only the recorded ruling of the tier below says so: a node
-/// that lacks a seat's messages may read a panel still sitting as lapsed (`Replay::appeal_closes`), and
-/// would shut out an appeal the others count. Tier 1 is opened by a posting on the chain, whatever
-/// height its message has: late once the window of the attending vote closed without a party's posting.
-pub fn appeal_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32, h: u32) -> bool {
+/// rule of the replay itself. No such tier will ever count: a pool member that waited for one never paid the
+/// ruling out, and a party or an arbitrator would pay for a hearing, or wait for one, for nothing. But a pool
+/// member that calls a good appeal late pays out a ruling the others hold open, so it must know which of
+/// the two it has: `Sure`, or only what its own log says, to act on once it has asked the archive.
+///
+/// From tier 2 on, only the recorded ruling of the tier below is sure: without a seat's messages, a panel
+/// still sitting reads as lapsed (`Replay::appeal_closes`). Tier 1 is opened by a posting on the chain,
+/// whatever height its message has (`h` is not used): late once the window of the attending vote closed
+/// without a party's posting, and sure once the latest block that vote can have closed in is past too.
+pub fn late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32, h: u32) -> Late {
     if is_review(k) || k == 0 {
-        return false;
+        return Late::No;
     }
-    let Some(r) = pinned_roster(hist, a, rpc) else { return false };
+    let Some(r) = pinned_roster(hist, a, rpc) else { return Late::No };
     if k >= 2 {
-        return Replay::build_core(hist, a, &r, rpc)
-            .filter(|rp| rp.tiers.get(&(k - 1)).is_some_and(|t| t.commit_txid.is_some()))
-            .and_then(|rp| rp.appeal_closes(rpc, a, k))
-            .is_some_and(|close| h > close);
+        let Some(rp) = Replay::build_core(hist, a, &r, rpc) else { return Late::No };
+        return match rp.appeal_closes(rpc, a, k) {
+            Some(close) if h > close => {
+                if rp.tiers.get(&(k - 1)).is_some_and(|t| t.commit_txid.is_some()) {
+                    Late::Sure
+                } else {
+                    Late::AsRead
+                }
+            }
+            _ => Late::No,
+        };
     }
     let mine: Vec<&Envelope> = hist.iter().filter(|e| e.msg.case_id() == Some(a.case_hex.as_str())).collect();
-    let Some(v) = attending_vote(&mine, a, &r, rpc) else {
-        return false;
-    };
-    let Some(mut vote_close) = v.close else {
-        return false;
-    };
-    // When fewer than all seated responders have OnScene on record and not all seats have revealed,
-    // a missing OnScene from another seat can raise the majority threshold in resolution_height and
-    // push res_h later (up to caller_resolve.min(endpoint_h)). Do not call a Tier-1 posting late
-    // before that upper bound closes.
-    if v.ballots.len() < r.seats.len() {
-        let on_scene: std::collections::HashSet<&str> = mine
-            .iter()
-            .filter_map(|e| match &e.msg {
-                Msg::OnScene { case_id, accuracy_m, .. }
-                    if *case_id == a.case_hex
-                        && r.seats.contains(&e.sender)
-                        && accuracy_m.is_finite()
-                        && *accuracy_m >= 0.0 =>
-                {
-                    Some(e.sender.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        if on_scene.len() < r.seats.len() {
-            let Some(i) = rpc.tx_height(&r.incident_txid.to_string()) else {
-                return false;
-            };
-            let endpoint_h = i.saturating_add(a.template.endpoint_blocks);
-            let caller_resolve = mine
-                .iter()
-                .filter_map(|e| match &e.msg {
-                    Msg::Resolve { case_id, .. } if *case_id == a.case_hex && e.sender == a.caller => Some(e.height),
-                    _ => None,
-                })
-                .min();
-            let safe_res_h = caller_resolve.map_or(endpoint_h, |ch| ch.min(endpoint_h));
-            let safe_close = safe_res_h
-                .saturating_add(a.template.commit_blocks)
-                .saturating_add(a.template.reveal_blocks);
-            vote_close = vote_close.max(safe_close);
-        }
-    }
-    let close = vote_close.saturating_add(a.template.dispute_blocks);
-    let Some(oracle) = wire::xonly(&a.oracle_key) else { return false };
+    let Some(v) = attending_vote(&mine, a, &r, rpc) else { return Late::No };
+    let (Some(close), Some(oracle)) = (v.close, wire::xonly(&a.oracle_key)) else { return Late::No };
     let parties: Vec<&str> = std::iter::once(a.caller.as_str()).chain(r.seats.iter().map(|x| x.as_str())).collect();
     // (the postings are read up to the ledger's own tip, which can be behind the chain's)
     let read = rpc.ledger(|l| l.tip()).unwrap_or(0);
-    tier1_posted(rpc, &oracle, &a.case_hex, &parties).unwrap_or(read) > close
+    let posted = tier1_posted(rpc, &oracle, &a.case_hex, &parties).unwrap_or(read);
+    if posted <= close.saturating_add(a.template.dispute_blocks) {
+        Late::No
+    } else if posted <= v.latest.saturating_add(a.template.dispute_blocks) {
+        Late::AsRead
+    } else {
+        Late::Sure
+    }
 }
 
-/// Whether tier `k` was asked for, and every escalation this node holds came after the window closed:
-/// no such tier will ever count, so there is nothing to wait for.
-pub fn appeals_all_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32) -> bool {
-    let first = hist
-        .iter()
+/// Whether an escalation is late whatever messages this node lacks (`late`).
+pub fn appeal_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32, h: u32) -> bool {
+    late(hist, rpc, a, k, h) == Late::Sure
+}
+
+/// The first escalation to tier `k` in this node's log by someone who may appeal the tier below: its
+/// height and its sender. A stranger's is worth nothing, however early.
+pub fn first_appeal(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32) -> Option<(u32, String)> {
+    let r = pinned_roster(hist, a, rpc)?;
+    let mut rp: Option<Option<Replay>> = None;
+    hist.iter()
         .filter(|e| matches!(&e.msg, Msg::Escalate { case_id, tier, .. } if *case_id == a.case_hex && *tier == k))
-        .map(|e| e.height)
-        .min();
-    first.is_some_and(|h| appeal_late(hist, rpc, a, k, h))
+        .filter(|e| {
+            e.sender == a.caller
+                || r.seats.contains(&e.sender)
+                || (k >= 2
+                    && rp
+                        .get_or_insert_with(|| Replay::build_core(hist, a, &r, rpc))
+                        .as_ref()
+                        .is_some_and(|rp| may_appeal(rp, k, &e.sender)))
+        })
+        .map(|e| (e.height, e.sender.clone()))
+        .min()
+}
+
+/// The same for all the escalations to tier `k` this node holds: the earliest that could count decides.
+/// `No` if nobody who may appeal has.
+pub fn appeals_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32) -> Late {
+    first_appeal(hist, rpc, a, k).map_or(Late::No, |(h, _)| late(hist, rpc, a, k, h))
+}
+
+/// Whether every escalation to tier `k` this node holds is late whatever messages it lacks.
+pub fn appeals_all_late(hist: &[Envelope], rpc: &Rpc, a: &Alerted, k: u32) -> bool {
+    appeals_late(hist, rpc, a, k) == Late::Sure
 }
 
 /// Every committed tier of every case in the log, ordered by the height of its commitment. Old cases
@@ -6940,6 +6949,8 @@ pub struct Vote {
     pub reveal_by: u32,
     /// the block the vote closed at (None while it is open)
     pub close: Option<u32>,
+    /// the last block it can close in, whatever messages this node lacks
+    pub latest: u32,
 }
 
 /// Computes the chain-anchored resolution height for a case (§9, PR #52): whichever comes first of
@@ -6952,6 +6963,14 @@ pub struct Vote {
 /// Returns `(resolution_height, explicitly_resolved)` where `explicitly_resolved` is `true` if
 /// either the on-scene majority or the caller resolved the case before the template endpoint.
 pub fn resolution_height(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_h: u32) -> (u32, bool) {
+    let (h, explicit, _) = resolution_bounds(mine, a, seats, inc_h);
+    (h, explicit)
+}
+
+/// `resolution_height`, and the last block the resolution can be in whatever messages this node lacks. Any
+/// other message it lacks makes the resolution look later than it is, but a seat's missing `OnScene` lowers
+/// the majority, so the seats' resolution may come too early (Neon's review of PR #20).
+fn resolution_bounds(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_h: u32) -> (u32, bool, u32) {
     let endpoint_h = inc_h.saturating_add(a.template.endpoint_blocks);
     let mut on_scene: HashMap<&str, u32> = HashMap::new();
     let mut seat_resolves: HashMap<&str, u32> = HashMap::new();
@@ -7023,15 +7042,21 @@ pub fn resolution_height(mine: &[&Envelope], a: &Alerted, seats: &[String], inc_
     };
 
     let explicit = [on_scene_majority, caller_resolve].into_iter().flatten().min();
-    match explicit {
+    let (h, explicit) = match explicit {
         Some(h) if h <= endpoint_h => (h, true),
         _ => (endpoint_h, false),
-    }
+    };
+    let latest = if seats.len() <= 1 || on_scene.len() >= seats.len() {
+        h
+    } else {
+        caller_resolve.map_or(endpoint_h, |c| c.min(endpoint_h))
+    };
+    (h, explicit, latest)
 }
 
 pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) -> Option<Vote> {
     let i = rpc.tx_height(&r.incident_txid.to_string())?;
-    let (res_h, _) = resolution_height(mine, a, &r.seats, i);
+    let (res_h, _, res_latest) = resolution_bounds(mine, a, &r.seats, i);
     let max_commit_by = res_h.saturating_add(a.template.commit_blocks);
     let mut commits: HashMap<&str, (u32, &str)> = HashMap::new();
     for e in mine {
@@ -7051,14 +7076,23 @@ pub fn attending_vote(mine: &[&Envelope], a: &Alerted, r: &Rostered, rpc: &Rpc) 
     }
     // Early close: once every seated attendee has committed, the commit window closes at the
     // last commitment's block; pre-resolution commits wait and count from resolution (§9, PR #52).
-    let commit_by = if !r.seats.is_empty() && commits.len() == r.seats.len() {
+    let all_in = !r.seats.is_empty() && commits.len() == r.seats.len();
+    let commit_by = if all_in {
         commits.values().map(|(h, _)| *h).max().unwrap_or(max_commit_by)
     } else {
         max_commit_by
     };
     let reveal_by = commit_by.saturating_add(a.template.reveal_blocks);
     let catalog = clip_catalog(mine, a, r);
-    let mut v = Vote { commit_by, reveal_by, ..Default::default() };
+    // once every commitment is here, no missing message moves the reveal window later: an earlier
+    // commitment of a seat would only move it earlier. (The vote itself closes with the last reveal, which
+    // may prove to be of a commitment that was not the seat's first)
+    let latest = if all_in {
+        reveal_by
+    } else {
+        res_latest.saturating_add(a.template.commit_blocks).saturating_add(a.template.reveal_blocks)
+    };
+    let mut v = Vote { commit_by, reveal_by, latest, ..Default::default() };
     let mut last = 0;
     for e in mine {
         if let Msg::BallotReveal { case_id, ballot, salt } = &e.msg {

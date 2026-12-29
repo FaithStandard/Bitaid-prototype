@@ -1409,6 +1409,32 @@ mod replay_checks {
                 "dropping seat 24's OnScene must NOT make a valid Tier-1 posting appear late"
             );
 
+            // But it is late as that log reads, so a member that finds nothing more in the archive can say so.
+            // `No` here would hold the payout for good: that is also the log of a case seat 24 never came to
+            use crate::arb::{late, Late};
+            assert_eq!(late(&without_24, &mc.rpc, &a, 1, 0), Late::AsRead);
+            assert_eq!(late(&hist, &mc.rpc, &a, 1, 0), Late::No);
+
+            // Every seat commits, seat 24 twice, and reveals only its second ballot. Its first commitment is the
+            // one that counts, so the vote stays open to the end of the reveal window. A member that lacks
+            // that first commitment sees every seat revealed and the vote closed three blocks earlier.
+            let ballot = Ballot { outcome_achieved: true, ..Default::default() };
+            let salt = [7u8; 32];
+            let mut twice: Vec<Envelope> = hist.iter().filter(|e| !matches!(e.msg, Msg::Resolve { .. })).cloned().collect();
+            for n in [21u8, 22, 23, 24] {
+                let c = hex::encode(ballot.commitment(&salt, &hx(n)));
+                let commit = |h: u32, commitment: String| env(&hx(n), h, Msg::BallotCommit { case_id: a.case_hex.clone(), commitment });
+                if n == 24 {
+                    twice.push(commit(inc_h + 19, "00".repeat(32)));
+                }
+                twice.push(commit(inc_h + 20, c));
+                twice.push(env(&hx(n), inc_h + 20, Msg::BallotReveal { case_id: a.case_hex.clone(), ballot: ballot.clone(), salt: hex::encode(salt) }));
+            }
+            assert_eq!(late(&twice, &mc.rpc, &a, 1, 0), Late::No, "open until inc_h + 22, so posted in time at inc_h + 25");
+            let without_first: Vec<Envelope> =
+                twice.iter().filter(|e| !(e.sender == hx(24) && e.height == inc_h + 19)).cloned().collect();
+            assert_eq!(late(&without_first, &mc.rpc, &a, 1, 0), Late::AsRead);
+
             // 128 random subsets + shuffles (keeping Roster): must never falsely say "late".
             for seed in 0..128u64 {
                 let mut rng = StdRng::seed_from_u64(50_000 + seed);
