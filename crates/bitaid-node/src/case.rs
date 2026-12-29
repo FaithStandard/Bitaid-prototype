@@ -3509,6 +3509,7 @@ mod tests {
                 height: tip,
                 sender: xo_hex(&caller),
                 msg: Msg::CallerSigned { case_id: alerted.case_hex.clone(), roster, nonces, partials, sig },
+                seen: Default::default(),
             };
             let good = roster(&caller, spks.clone(), r.seats.clone());
             let ok = msg(good.clone(), nonces.clone(), partials(mine.clone()), sg(&caller));
