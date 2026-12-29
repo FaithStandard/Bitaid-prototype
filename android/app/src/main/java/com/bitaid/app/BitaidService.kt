@@ -493,6 +493,8 @@ class BitaidService : Service() {
             args.toString(),
             object : EventCallback {
                 override fun onEvent(json: String) {
+                    // (an exit clears the case from the state, so how it stood is read first)
+                    val before = BitaidState.snapshot
                     val type = BitaidState.applyNativeEvent(json)
                     when (type) {
                         "Listening" -> {
@@ -741,6 +743,7 @@ class BitaidService : Service() {
                                 1
                             }
                             if (!wantOnDuty.get() || cfg.role != "responder" || BitaidState.snapshot.status == ServiceStatus.FAULT) {
+                                endAlertRecording(before)
                                 finishOffDuty()
                                 return
                             }
@@ -782,12 +785,30 @@ class BitaidService : Service() {
         }
     }
 
+    /** A recording ends with its alert only if the caller is safe: cancelled, or resolved. An alert that nobody
+     *  accepted ends after seconds, and a node fault can end one at any time; the phone may then be the only
+     *  witness, so it records on until the caller stops it. */
+    private fun endAlertRecording(before: AppSnapshot) {
+        if (before.callerCancelling || before.callerResolved) {
+            RecordingService.stop(applicationContext)
+            return
+        }
+        val rec = BitaidState.snapshot.recording
+        if (!rec.active || rec.test || before.callerActiveCase == null) return
+        val why = if (before.callerResponders == 0) "Nobody accepted your alert." else "Your alert has ended."
+        BitaidState.update {
+            it.copy(
+                keptRecordingNote = why,
+                logs = (it.logs + "[rec] the alert ended unresolved; recording goes on").takeLast(200),
+            )
+        }
+    }
+
     private fun finishOffDuty() {
         cancelIdleKeepaliveAlarm()
         stopVolumeFlipDetector()
         stopDutyLocationUpdates()
         stopBatteryDutySession("off_duty")
-        RecordingService.stop(applicationContext)
         NativeBridge.setTorDormant(true)
         BitaidState.update {
             if (it.status == ServiceStatus.FAULT) it
@@ -993,6 +1014,8 @@ class BitaidService : Service() {
             BitaidState.update {
                 it.copy(
                     callerSending = true,
+                    keptRecordingNote = "",
+                    duressEntered = false,
                     logs = (it.logs + line).takeLast(200),
                 )
             }

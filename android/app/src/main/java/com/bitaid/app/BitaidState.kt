@@ -314,6 +314,10 @@ data class AppSnapshot(
     val onSceneRefusedNote: String? = null,
     val callerResolved: Boolean = false,
     val callerCancelling: Boolean = false,
+    /** the alert ended without being cancelled or resolved, and this phone goes on recording: what to tell the caller */
+    val keptRecordingNote: String = "",
+    /** the duress PIN was typed: nothing on the caller's screen may show that the phone still records */
+    val duressEntered: Boolean = false,
     /** SOS pressed, alert not out yet (GPS wait, sending). Blocks a second press and the auto re-arm. */
     val callerSending: Boolean = false,
     /** Sticky caller escrow-confirmation wait note (not overwritten by routine chain/gossip logs). */

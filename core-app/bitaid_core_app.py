@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2166,6 +2167,21 @@ def open_desktop_window(url: str) -> None:
     webbrowser.open(url)
 
 
+class AppServer(ThreadingHTTPServer):
+    # On Windows, address reuse lets a second copy of the app take the same port without an error; the window
+    # then talks to either copy, and closing one can cut it off. Elsewhere it only skips a wait after a restart.
+    allow_reuse_address = not IS_WINDOWS
+
+
+def already_open(url: str) -> bool:
+    """Whether a copy of this app answers at url."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return b"<title>Bitaid Home Node</title>" in r.read(4096)
+    except (OSError, ValueError):
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Bitaid Core PC App")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -2176,8 +2192,16 @@ def main() -> None:
 
     win_dir = find_win_dir(args.win_dir)
     ctrl = CoreController(REPO_DIR, win_dir, wsl_repo=args.wsl_repo)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(ctrl, args.port))
     url = f"http://127.0.0.1:{args.port}/"
+    try:
+        server = AppServer(("127.0.0.1", args.port), make_handler(ctrl, args.port))
+    except OSError as exc:
+        if already_open(url):
+            print("Bitaid Core App is already open; showing its window. Keep the first terminal window open.")
+            if not args.no_browser:
+                open_desktop_window(url)
+            return
+        sys.exit(f"Port {args.port} is taken by another program ({exc}).")
     print(f"Bitaid Core App listening at {url}")
     print(f"  Repo: {REPO_DIR}")
     print(f"  Logs/QR dir: {win_dir}")

@@ -679,7 +679,7 @@ class MainActivity : AppCompatActivity() {
         // One press, one alert: a second trigger while this one is still getting a fix or sending
         // would raise a second alert.
         if (BitaidState.snapshot.callerSending) return
-        BitaidState.update { it.copy(callerSending = true) }
+        BitaidState.update { it.copy(callerSending = true, keptRecordingNote = "", duressEntered = false) }
         val line = "[telemetry] sos_trigger=$triggerKind touch_to_fire_ms=$touchToFireMs abandoned_before=$abandonedSosAttempts"
         // 1. Start local dual-camera recording immediately while Activity is in foreground (Android 11+ FGS rule).
         RecordingService.start(this, BitaidState.snapshot.callerActiveCase.orEmpty())

@@ -927,6 +927,10 @@ private fun CallerTabBody(
     onStopRecording: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    // (never after the duress PIN: whoever forced it would learn that the phone still records)
+    if (snap.recording.active && !snap.recording.test && snap.callerActiveCase == null && !snap.callerSending && !snap.duressEntered) {
+        KeptRecordingCard(snap.keptRecordingNote, form.normalPin, form.duressPin, onStopRecording)
+    }
     when {
         snap.status == ServiceStatus.ACTIVE_CASE && snap.callerActiveCase != null -> {
             CallerActiveBody(
@@ -2871,6 +2875,11 @@ private fun SettingsTabBody(
                 colors = ButtonDefaults.buttonColors(containerColor = BitaidRed, contentColor = Color.White),
             ) {
                 Text("Stop test recording", fontWeight = FontWeight.SemiBold)
+            }
+        } else if (rec.active && snap.callerActiveCase == null && !snap.callerSending) {
+            // (also after the duress PIN: the caller needs one place to stop it)
+            KeptRecordingCard(snap.keptRecordingNote, form.normalPin, form.duressPin) {
+                com.bitaid.app.RecordingService.stop(ctx)
             }
         } else if (!rec.active) {
             OutlinedButton(

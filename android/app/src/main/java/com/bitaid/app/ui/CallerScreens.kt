@@ -1154,6 +1154,7 @@ fun CallerActiveBody(
                         // Duress PIN: show decoy cancelled screen, silently alert responders!
                         // NEVER emits sendCancelAlert (Msg::Cancel) and NEVER stops RecordingService.
                         duressDecoyActive = true
+                        com.bitaid.app.BitaidState.update { it.copy(duressEntered = true) }
                         onSendUpdate("duress", "Caller entered duress PIN (coerced cancel)")
                     } else if (normalPin.isEmpty() || entered == normalPin) {
                         // Normal-PIN cancel: stop local recording, keep caller role alive to settle.
@@ -2100,6 +2101,73 @@ private fun TriageTileIcon(
                     lineTo(13.5f * s, 17.5f * s)
                 }
                 drawPath(head, color = color, style = st)
+            }
+        }
+    }
+}
+
+/** An alert's recording that goes on after the alert ended, with the way to stop it (normal PIN, if one is set).
+ *  The duress PIN looks as if it stopped it. */
+@Composable
+internal fun KeptRecordingCard(note: String, normalPin: String, duressPin: String, onStop: () -> Unit) {
+    var asking by remember { mutableStateOf(false) }
+    var pin by remember { mutableStateOf("") }
+    if (asking) {
+        AlertDialog(
+            onDismissRequest = { asking = false; pin = "" },
+            containerColor = BitaidCard,
+            titleContentColor = BitaidDark,
+            textContentColor = BitaidDark,
+            title = { Text("Stop recording", color = BitaidDark) },
+            text = {
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { pin = it },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    placeholder = { Text("PIN", color = BitaidMuted) },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val entered = pin.trim()
+                    pin = ""
+                    asking = false
+                    if (duressPin.isNotEmpty() && entered == duressPin) {
+                        com.bitaid.app.BitaidState.update { it.copy(duressEntered = true) }
+                    } else if (entered == normalPin) {
+                        onStop()
+                    }
+                }) {
+                    Text("Confirm", color = BitaidDark, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { asking = false; pin = "" }) { Text("Back", color = BitaidMuted) }
+            },
+        )
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = BitaidCard,
+        border = BorderStroke(1.5.dp, BitaidRed),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Still recording", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = BitaidRed)
+            Text(
+                (note + " This phone keeps recording until you stop it. New clips stay on this phone only.").trim(),
+                fontSize = 14.sp,
+                color = BitaidDark,
+            )
+            OutlinedButton(
+                onClick = { if (normalPin.isEmpty()) onStop() else asking = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, BitaidRed),
+            ) {
+                Text("Stop recording", color = BitaidDark, fontWeight = FontWeight.SemiBold)
             }
         }
     }
