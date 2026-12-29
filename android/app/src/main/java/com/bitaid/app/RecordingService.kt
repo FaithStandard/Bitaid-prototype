@@ -124,6 +124,17 @@ class RecordingService : LifecycleService() {
     private var isDualCamera: Boolean = false
     private var frontStillDisabled: Boolean = false
 
+    /** A test recording (Settings): the same recorder, with no alert and nothing sent. */
+    private var testMode: Boolean = false
+    /** The case of an alert raised while a test recording was closing: its recording starts right after. */
+    private var alertWaiting: String? = null
+
+    /** One finished back-camera clip, by the clock ([startedMs]..[finMs]) and by its own length. */
+    private class ClipTime(val startedMs: Long, val finMs: Long, val durMs: Long?, val seamless: Boolean)
+
+    /** (used on [hashExecutor] only) */
+    private val clipTimes = mutableListOf<ClipTime>()
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
@@ -139,11 +150,24 @@ class RecordingService : LifecycleService() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                if (BitaidState.snapshot.recording.active) {
+                val test = intent.getBooleanExtra(EXTRA_TEST, false)
+                val hint = intent.getStringExtra(EXTRA_CASE_HINT).orEmpty().trim()
+                if (testMode && !test) {
+                    // a real alert during a test recording takes it over, without closing the camera
+                    if (stopping.get()) {
+                        alertWaiting = hint
+                    } else {
+                        testMode = false
+                        logRec("an alert was raised during a test recording; it goes on as the alert's")
+                        BitaidState.update { it.copy(recording = it.recording.copy(test = false)) }
+                    }
                     return START_NOT_STICKY
                 }
-                val hint = intent.getStringExtra(EXTRA_CASE_HINT).orEmpty().trim()
-                startSession(hint)
+                if (BitaidState.snapshot.recording.active || testMode) {
+                    return START_NOT_STICKY
+                }
+                testMode = test
+                startSession(if (test) TEST_PREFIX else hint)
                 return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
@@ -153,6 +177,7 @@ class RecordingService : LifecycleService() {
     private fun startSession(caseHint: String) {
         stopping.set(false)
         openRecordings.set(0)
+        hashExecutor.execute { clipTimes.clear() }
         // start() only starts this service once the camera permission and free space checked out:
         // a service started with startForegroundService() that ends before startForeground() is a
         // crash, and this service shares the process with the node that carries the alert.
@@ -454,6 +479,8 @@ class RecordingService : LifecycleService() {
                     error = null,
                     folderName = folderName,
                     segmentsCompleted = 0,
+                    test = testMode,
+                    startedAtMs = System.currentTimeMillis(),
                 ),
             )
         }
@@ -860,6 +887,7 @@ class RecordingService : LifecycleService() {
             hashExecutor.execute {
                 val digest = sha256Hex(outFile)
                 val durMs = containerDurationMs ?: mp4DurationMs(outFile)
+                if (cameraTag == "back") clipTimes += ClipTime(startedMs, finMs, durMs, seamless)
                 // A seamless recording goes by the clock at each change of file, where one ends and the next
                 // starts: no second is lost between them, and small differences with the video's own length
                 // never add up. Its first file counts back from its end, since the camera takes a while to open.
@@ -1138,6 +1166,7 @@ class RecordingService : LifecycleService() {
             val sha = sha256BytesHex(jpegBytes)
             appendManifestStillEntry(dir, stillFile.name, cameraTag, atMs, jpegBytes.size.toLong(), sha)
             logRec("still captured ($cameraTag, ${jpegBytes.size} B, sha=${sha.take(12)})")
+            if (testMode) return // nothing of a test recording is ever sent
 
             val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
             // Retry up to 30x (60 s) if callerActiveCase isn't set yet (e.g. startup front still
@@ -1206,9 +1235,52 @@ class RecordingService : LifecycleService() {
             )
         }
         logRec(if (error != null) "stopped ($error)" else "stopped cleanly ($completedSegments segments)")
+        if (testMode) {
+            testMode = false
+            // (after the last clip, on the same queue)
+            runCatching { hashExecutor.execute { reportTest() } }
+        }
+        val waiting = alertWaiting
+        if (waiting != null) {
+            alertWaiting = null
+            startSession(waiting)
+            return
+        }
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /** Whether the clips of a test recording follow each other: the clock between two changes of file against
+     *  the length of the video in each. The first clip is left out, as the camera takes a while to open. */
+    private fun reportTest() {
+        val clips = clipTimes.toList()
+        fun secs(ms: Long) = "%.1f s".format(Locale.US, ms / 1000.0)
+        val lines = mutableListOf<String>()
+        val unread = clips.count { it.durMs == null }
+        val last = clips.lastOrNull()
+        if (last == null) {
+            lines += "PROBLEM: no clip was saved"
+        } else {
+            lines += "${clips.size} clips, ${secs(clips.sumOf { it.durMs ?: 0L })} of video"
+            if (clips.size < 2) lines += "Too short to test: it never changed clips. Record for longer"
+            val missing = clips.mapIndexed { i, c ->
+                (if (i + 1 < clips.size) clips[i + 1].startedMs else c.finMs) - c.startedMs - (c.durMs ?: 0L)
+            }.drop(1)
+            if (missing.isNotEmpty() && unread == 0) {
+                val worst = missing.max()
+                val total = missing.sum().coerceAtLeast(0L)
+                val ok = worst <= TEST_GAP_MS && total <= TEST_GAP_MS
+                lines += (if (ok) "OK: no gap found" else "PROBLEM: video is missing") +
+                    " (longest ${secs(worst.coerceAtLeast(0L))}, in total ${secs(total)})"
+            }
+            if (unread > 0) lines += "PROBLEM: $unread clip(s) cannot be read"
+            val ordinary = clips.count { !it.seamless }
+            lines += if (ordinary == 0) "The recorder without pauses worked all the time"
+            else "PROBLEM: $ordinary of ${clips.size} clips came from the ordinary recorder, which pauses"
+        }
+        lines.forEach { logRec("test: $it") }
+        BitaidState.update { it.copy(recording = it.recording.copy(testResult = lines.joinToString("\n"))) }
     }
 
     override fun onDestroy() {
@@ -1401,6 +1473,11 @@ class RecordingService : LifecycleService() {
         const val ACTION_SNAP_STILL = "com.bitaid.app.REC_SNAP_STILL"
         const val EXTRA_CASE_HINT = "case_hint"
         const val EXTRA_CAMERA_LENS = "camera_lens"
+        const val EXTRA_TEST = "test"
+        const val TEST_PREFIX = "test"
+        /** Missing video a test recording lets pass, in one place or in total: the clock of a change of file is
+         *  read when Android's notice of it arrives, a little after the change itself. */
+        private const val TEST_GAP_MS = 1_000L
 
         private const val CHANNEL_ID = "bitaid_recording"
         private const val NOTIF_ID = 4202
@@ -1424,7 +1501,7 @@ class RecordingService : LifecycleService() {
         private const val AUTO_STILL_INTERVAL_MS = 30_000L
         private const val AUTO_STILL_MAX_COUNT = 10
 
-        fun start(context: Context, caseHint: String = "") {
+        fun start(context: Context, caseHint: String = "", test: Boolean = false) {
             val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             val lowSpace = runCatching {
                 val st = StatFs(recordingsRoot(context).apply { mkdirs() }.absolutePath)
@@ -1443,6 +1520,7 @@ class RecordingService : LifecycleService() {
             val intent = Intent(context, RecordingService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CASE_HINT, caseHint)
+                putExtra(EXTRA_TEST, test)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -1481,6 +1559,16 @@ class RecordingService : LifecycleService() {
                     lastModifiedMs = dir.lastModified(),
                 )
             }.sortedByDescending { it.lastModifiedMs }
+        }
+
+        /** The back-camera clips of a recording, in order. */
+        fun clipsOf(context: Context, folderName: String): List<File> {
+            val root = recordingsRoot(context)
+            val dir = File(root, folderName)
+            if (dir.parentFile?.canonicalPath != root.canonicalPath) return emptyList()
+            return dir.listFiles().orEmpty()
+                .filter { it.name.startsWith("back_") && it.name.endsWith(".mp4") && it.length() > 0L }
+                .sortedBy { it.name }
         }
 
         fun deleteFolder(context: Context, folderName: String): Boolean {

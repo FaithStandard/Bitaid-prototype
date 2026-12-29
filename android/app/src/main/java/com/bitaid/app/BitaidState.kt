@@ -139,6 +139,11 @@ data class RecordingState(
     val chunksUploaded: Int = 0,
     val chunksPending: Int = 0,
     val merkleRoot: String = "",
+    /** a test recording from Settings: no alert, nothing sent */
+    val test: Boolean = false,
+    val startedAtMs: Long = 0L,
+    /** what the last test recording showed, one finding per line */
+    val testResult: String = "",
 )
 
 data class PoolHealthRow(
