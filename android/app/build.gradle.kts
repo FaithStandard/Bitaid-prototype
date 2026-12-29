@@ -20,6 +20,19 @@ android {
         }
     }
 
+    // Every debug build has the same signature, so a new test build installs over the last one and keeps
+    // its data. The key is in this public repository: anyone can sign with it, so it proves nothing about
+    // who made an app. TEST CHAINS ONLY. A release must have its own key, kept outside the repository;
+    // the release type below has none on purpose, so it cannot be installed as it is.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("test-only.keystore")
+            storePassword = "bitaid-test"
+            keyAlias = "bitaid-test"
+            keyPassword = "bitaid-test"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
