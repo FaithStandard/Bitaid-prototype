@@ -1920,7 +1920,7 @@ impl Doubts {
     }
 
     /// Whether the appeal `who` holds the case with is to be dropped as late: the time of every party that
-    /// appealed the same tier is over, and the archive was read in the last grace of it.
+    /// appealed the same tier is over, and the archive was read after it: what it got in the last grace counts.
     fn over(&mut self, l: arb::Late, case: &str, k: u32, who: &str, tip: u32) -> bool {
         match l {
             arb::Late::No => false,
@@ -1935,12 +1935,13 @@ impl Doubts {
                     .max()
                     .unwrap_or(tip);
                 tip >= last + 4 * Self::grace()
-                    && self.read.get(case).is_some_and(|r| *r >= last + 3 * Self::grace())
+                    && self.read.get(case).is_some_and(|r| *r >= last + 4 * Self::grace())
             }
         }
     }
 
-    /// The cases to read from the archive at this block: at once, and once every grace while a time runs.
+    /// The cases to read from the archive at this block: at once, once every grace while a time runs, and once
+    /// more when it is over.
     fn to_read(&mut self, tip: u32) -> Vec<String> {
         let g = Self::grace();
         let mut out: Vec<String> = self
@@ -1949,7 +1950,7 @@ impl Doubts {
             .filter(|((c, _, _), since)| {
                 let read = self.read.get(c).copied();
                 let running = tip < **since + 4 * g;
-                (running && read.is_none_or(|r| tip >= r + g)) || (!running && read.is_none_or(|r| r < **since + 3 * g))
+                (running && read.is_none_or(|r| tip >= r + g)) || (!running && read.is_none_or(|r| r < **since + 4 * g))
             })
             .map(|((c, _, _), _)| c.clone())
             .collect();
@@ -2763,7 +2764,9 @@ fn pool_member(mut n: Node) -> i32 {
         else {
             continue;
         };
-        let sent_at = ev.created_at;
+        // (the date is the sender's to choose: one from the future would never grow old, and what waits here
+        // for an hour would wait for good)
+        let sent_at = if ev.created_at > crate::nostr::now() + crate::gossip::FUTURE_SECS { 0 } else { ev.created_at };
         // a message whose prerequisites this member does not hold yet (the escalation it belongs to,
         // the panel, a commitment not yet confirmed) goes back in the mailbox for 10 s, for up to an
         // hour (stretched with the blocks), instead of being dropped: what arrived out of order is
@@ -4439,7 +4442,8 @@ fn pool_member(mut n: Node) -> i32 {
                     && arb::Replay::build(&n.history, a, r, &n.rpc)
                         .and_then(|rp| rp.tiers.get(tier).map(|t| t.escalator == s && t.challenger))
                         .unwrap_or(false);
-                if *tier == cur + 1 && !party && !challenger && !done.contains(case_id) {
+                // (below tier 1 there is no tier to dissent from: a stranger's holds nothing)
+                if *tier == cur + 1 && *tier >= 2 && !party && !challenger && !done.contains(case_id) {
                     // perhaps a dissenter's re-roll whose tier below this member cannot yet see whole
                     // (its commitment still unconfirmed, or a message still on its way after a dropped
                     // link): looked at again every 10 s for an hour before it is ignored
@@ -18744,8 +18748,10 @@ mod doubt_checks {
         }
         assert_eq!(reads, (0..4).map(|i| 100 + i * g).collect::<Vec<_>>());
         let end = 100 + 4 * g;
-        assert!(!d.running("a", 1, "x", end) && d.over(AsRead, "a", 1, "x", end));
-        assert!(d.to_read(end).is_empty());
+        // what reached the archive in the last grace is read before the appeal is dropped (Neon, 29 December)
+        assert!(!d.running("a", 1, "x", end) && !d.over(AsRead, "a", 1, "x", end));
+        assert_eq!(d.to_read(end), vec!["a".to_string()]);
+        assert!(d.over(AsRead, "a", 1, "x", end) && d.to_read(end).is_empty());
         assert!(!d.running("a", 1, "x", end + 99) && d.over(AsRead, "a", 1, "x", end + 99), "for good");
         // what the archive brought can still show the appeal was in time; another tier has its own time
         assert!(!d.over(No, "a", 1, "x", end + 99));
@@ -18779,11 +18785,12 @@ mod doubt_checks {
             assert!(!d.over(AsRead, "a", 1, "winner", tip));
             d.to_read(tip);
         }
+        d.to_read(now + 4 * g);
         assert!(d.over(AsRead, "a", 1, "winner", now + 4 * g));
         // a stranger's message never prolongs it
         let mut d = Doubts::default();
         assert!(d.running("a", 1, "loser", 100));
-        for tip in 100..100 + 4 * g {
+        for tip in 100..=100 + 4 * g {
             d.to_read(tip);
         }
         assert!(d.running("a", 1, "", 100 + 4 * g - 1));
