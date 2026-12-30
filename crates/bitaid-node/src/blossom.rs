@@ -101,6 +101,27 @@ pub fn receipt_digest(case: &str, uploader: &str, blobs: &[(String, u64)], roots
 /// The largest blob a receipt covers: a sealed chunk. What takes for ever to fetch must not pass for lost.
 pub const RECEIPT_BLOB: u64 = EVIDENCE_CHUNK as u64 + 1024;
 
+/// Where an archivist keeps an anchored message, or the list behind an anchor.
+pub fn event_file(id: &str) -> String {
+    format!("ev-{id}")
+}
+/// About as much as one answer carries.
+const EVENTS_BYTES: usize = 8 << 20;
+
+/// Reads anchored messages and lists by id from an archivist. Nothing of them is taken on trust.
+pub fn fetch_events(server: &str, ids: &[&String]) -> Result<Vec<Event>, String> {
+    let server = &crate::local_url(server);
+    let body = ids.iter().map(|x| x.as_str()).collect::<Vec<_>>().join("\n");
+    let resp = crate::http_for(server)
+        .put(&format!("{server}/events"))
+        .timeout(std::time::Duration::from_secs(if server.contains(".onion") { 90 } else { 20 }))
+        .send_bytes(body.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut b = Vec::new();
+    resp.into_reader().take(2 * EVENTS_BYTES as u64).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    Ok(b.split(|x| *x == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect())
+}
+
 /// The file that says that this archive took a blob from this uploader for this case. Its name is no blob's.
 fn taken(case: &str, uploader: &str, hash: &str) -> String {
     format!("from-{}", hex::encode(sha256(format!("{case}/{uploader}/{hash}").as_bytes())))
@@ -234,6 +255,21 @@ fn serve(
                         Ok(g) => tiny_http::Response::from_string(json!({ "receipt": g }).to_string()).with_status_code(200),
                         Err(e) => tiny_http::Response::from_string(e).with_status_code(401),
                     }
+                }
+                // anchored messages and the lists behind anchors, asked for by id, one a line (`Node::fill_gaps`).
+                // What does not fit is left out: it is asked for again, by itself if need be
+                tiny_http::Method::Put if path == "events" => {
+                    let mut body = String::new();
+                    let _ = req.as_reader().take(1 << 17).read_to_string(&mut body);
+                    let mut out: Vec<u8> = vec![];
+                    for id in body.lines().filter(|c| c.len() == 64 && c.bytes().all(|x| x.is_ascii_hexdigit())).take(1_024) {
+                        let f = dir.join(event_file(id));
+                        let n = f.metadata().map_or(0, |m| m.len() as usize);
+                        if n > 0 && (out.is_empty() || out.len() + n <= EVENTS_BYTES) {
+                            out.extend(std::fs::read(f).unwrap_or_default());
+                        }
+                    }
+                    tiny_http::Response::from_data(out).with_status_code(200)
                 }
                 // a case's log (§8): the signed messages of the case, as this archivist read them
                 // the cases this archivist holds a log for, one id per line
