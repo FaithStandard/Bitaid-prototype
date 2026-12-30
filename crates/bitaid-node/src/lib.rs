@@ -171,6 +171,7 @@ pub mod fiat;
 pub mod maps;
 pub mod gossip;
 pub mod hosts;
+pub mod keeping;
 pub mod layer0;
 pub mod ledger;
 /// Phone-side light client (`ChainSource`, `CoreLight`, 2-source tip cross-check, sign gate; §7.2, M4).

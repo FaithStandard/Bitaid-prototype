@@ -96,6 +96,96 @@ struct Kept {
     archivists: Vec<String>,
     looked: Option<u32>,
     since: Option<u32>,
+    /// each sender's plain anchored messages on record
+    timed: HashMap<String, Timed>,
+}
+
+/// One sender's plain anchored messages of a case. What an unsigned case's record is made of must not depend
+/// on the order in which a node received them (§3.6), so past a stranger's bound the first `PER_KEY` + 1 by
+/// block are recorded all the same: with those a node knows of every block whether more than `PER_KEY` came
+/// by then, and has all of them if not.
+#[derive(Default)]
+struct Timed(HashMap<[u8; 32], TimedAt>);
+
+struct TimedAt {
+    height: u32,
+    /// the event that carried it
+    id: String,
+    /// recorded only as one of the first
+    extra: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn a_crowded_record_is_the_same_in_whatever_order_it_came() {
+    use rand::seq::SliceRandom;
+    let key = |i: usize| bitaid_core::hashes::sha256(&i.to_le_bytes());
+    let bound = crate::keeping::PER_KEY;
+    // what a node with this arrival order says of each block: the messages anchored by then, or too many
+    let read = |v: &[(usize, u32)], within: usize| -> Vec<Option<std::collections::BTreeSet<usize>>> {
+        let (mut t, mut has) = (Timed::default(), HashMap::<String, (usize, u32)>::new());
+        for (n, (i, h)) in v.iter().enumerate() {
+            let id = format!("{n}");
+            if n < within {
+                t.within(key(*i), *h, &id);
+            } else if let Some(out) = t.beyond(key(*i), *h, &id) {
+                out.iter().for_each(|x| assert!(has.remove(x).is_some()));
+            } else {
+                continue;
+            }
+            has.insert(id, (*i, *h));
+        }
+        assert!(has.len() <= within + bound + 1, "{}", has.len());
+        (0..=60).map(|by| {
+            let s: std::collections::BTreeSet<usize> = has.values().filter(|x| x.1 <= by).map(|x| x.0).collect();
+            (s.len() <= bound).then_some(s)
+        }).collect()
+    };
+    // 300 messages over 60 blocks, some of them anchored twice, and one block with more than the bound
+    let mut v: Vec<(usize, u32)> = (0..300).map(|i| (i, 1 + (i as u32 * 7) % 60)).collect();
+    v.extend((0..80).map(|i| (i, 1 + (i as u32 * 11) % 60)));
+    let truth: Vec<Option<std::collections::BTreeSet<usize>>> = (0..=60).map(|by| {
+        let s: std::collections::BTreeSet<usize> = v.iter().filter(|x| x.1 <= by).map(|x| x.0).collect();
+        (s.len() <= bound).then_some(s)
+    }).collect();
+    assert!(truth.iter().any(|x| x.is_none()) && truth.iter().any(|x| x.as_ref().is_some_and(|s| s.len() > 20)));
+    let newest_first = { let mut x = v.clone(); x.sort_by_key(|m| std::cmp::Reverse(m.1)); x };
+    let mut orders = vec![newest_first];
+    for _ in 0..30 {
+        v.shuffle(&mut rand::thread_rng());
+        orders.push(v.clone());
+    }
+    for o in &orders {
+        assert_eq!(read(o, PER_SENDER_OPEN), truth);
+        assert_eq!(read(o, 0), truth);
+    }
+}
+
+impl Timed {
+    /// The sender's bound let this one in.
+    fn within(&mut self, m: [u8; 32], height: u32, id: &str) {
+        if self.0.get(&m).is_none_or(|x| height < x.height) {
+            self.0.insert(m, TimedAt { height, id: id.into(), extra: false });
+        }
+    }
+
+    /// Whether to record one that the bound refused, and the events that leave the record for it.
+    fn beyond(&mut self, m: [u8; 32], height: u32, id: &str) -> Option<Vec<String>> {
+        let most = crate::keeping::PER_KEY + 1;
+        if self.0.get(&m).is_some_and(|x| x.height <= height)
+            || self.0.iter().filter(|(k, x)| **k != m && x.height <= height).count() >= most
+        {
+            return None;
+        }
+        let mut out = vec![];
+        // (the same message under a later block says nothing more)
+        out.extend(self.0.insert(m, TimedAt { height, id: id.into(), extra: true }).filter(|x| x.extra).map(|x| x.id));
+        if self.0.values().filter(|x| x.extra).count() > most {
+            let last = self.0.iter().filter(|x| x.1.extra).max_by_key(|x| (x.1.height, *x.0)).map(|x| *x.0);
+            out.extend(last.and_then(|k| self.0.remove(&k)).map(|x| x.id));
+        }
+        Some(out)
+    }
 }
 
 /// The messages the case's work takes: seating, disclosing and signing. An archivist or a pool member
@@ -1006,6 +1096,26 @@ impl Node {
                 v.push(root.clone());
             }
         }
+        self.count_earlier(&root, leaves);
+    }
+
+    /// A message counts from the first block that anchors it, on every node alike. One that was read when only
+    /// a later checkpoint with it was known here counts from the earlier one as soon as that is read.
+    fn count_earlier(&mut self, root: &str, leaves: &[String]) {
+        let at = match &self.light {
+            Some(cl) => cl.anchored(root),
+            None => self.rpc.ledger(|l| l.anchored(root)),
+        };
+        let Some(at) = at else { return };
+        let read: std::collections::HashSet<&String> = leaves.iter().filter(|l| self.ids.contains(*l)).collect();
+        if read.is_empty() {
+            return;
+        }
+        for x in self.history.iter_mut().filter(|x| x.height > at && x.msg.timed() && read.contains(&x.seen.id)) {
+            x.height = at;
+            let known = x.msg.case_id().and_then(|c| self.kept.get_mut(c)).and_then(|k| k.timed.get_mut(&x.sender));
+            known.into_iter().flat_map(|t| t.0.values_mut()).filter(|t| t.id == x.seen.id).for_each(|t| t.height = at);
+        }
     }
 
     /// The chain height, refreshed at most every 10 s, so a slow chain connection never delays
@@ -1139,6 +1249,7 @@ impl Node {
             }
         }
         let mut env = env;
+        env.seen = wire::Seen { id: e.id.clone(), sealed: e.tag("enc") == Some("1") };
         if let Msg::Checkpoint { leaves } = &env.msg {
             self.note_checkpoint(leaves);
             if self.log_dir.is_some() {
@@ -1185,6 +1296,9 @@ impl Node {
         let now = if self.kept.is_empty() { 0 } else { self.height() };
         let size = weight(e.content.len());
         let office = e.tag("enc") != Some("1") && self.in_office(&env, size, now);
+        // the same on every node: the height it was sent with is not
+        let digest = (env.msg.timed() && !env.seen.sealed).then(|| bitaid_core::hashes::sha256(&crate::keeping::plain(&env)));
+        let mut leaves: Vec<String> = vec![];
         if let Some(case) = env.msg.case_id() {
             let record = match self.kept.get_mut(case) {
                 // a kept case records each sender up to its bound; past it, the newest is not recorded
@@ -1205,12 +1319,26 @@ impl Node {
                     let room = m.contains_key(&env.sender)
                         || m.len() < bound
                         || (m.len() < 4 * bound
-                            && oracle.is_some_and(|o| crate::arb::offer_backed(&self.rpc, &o, &env.msg)));
-                    if room && m.get(&env.sender).copied().unwrap_or(0) < cap {
+                            && oracle.is_some_and(|o| crate::arb::offer_backed(&self.rpc, &o, &env.msg)
+                                // (or a bonded archival node, showing that it keeps the case)
+                                || matches!(env.msg, Msg::HostProof { .. }) && crate::hosts::is_bonded(&self.history, &self.rpc, &o, &env.sender, now)));
+                    let within = room && m.get(&env.sender).copied().unwrap_or(0) < cap;
+                    if within {
                         *m.entry(env.sender.clone()).or_default() += if office { size } else { 1 };
-                        true
-                    } else {
-                        false
+                    }
+                    match digest {
+                        Some(d) if within => {
+                            k.timed.entry(env.sender.clone()).or_default().within(d, env.height, &e.id);
+                            true
+                        }
+                        Some(d) if room => match k.timed.entry(env.sender.clone()).or_default().beyond(d, env.height, &e.id) {
+                            Some(x) => {
+                                leaves = x;
+                                true
+                            }
+                            None => false,
+                        },
+                        _ => within,
                     }
                 }
                 None => true,
@@ -1219,6 +1347,11 @@ impl Node {
                 // the archive's log holds what the record holds, and no more: past its bound a sender
                 // fills neither
                 self.keep_log(e, &env);
+                for id in leaves {
+                    if let Some(i) = self.history.iter().rposition(|x| x.seen.id == id) {
+                        self.history.remove(i);
+                    }
+                }
                 self.history.push(env.clone());
                 if self.history.len() > MAX_HISTORY {
                     self.trim_history();

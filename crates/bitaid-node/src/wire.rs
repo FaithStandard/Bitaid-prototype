@@ -1669,8 +1669,10 @@ impl Msg {
             Msg::Seated { tier, .. } => *tier >= 1 && *tier < 100,
             Msg::Reseated { tier, from, .. } => *tier >= 1 && *tier < 100 && from.is_empty(),
             // evidence carrying signed clip timestamps is anchored so blocks bound clip end times
-            // and decide which seat listed a duplicate clip first (§11.4.1)
-            Msg::Evidence { clips, .. } => !clips.is_empty(),
+            // and decide which seat listed a duplicate clip first (§11.4.1); and so is footage that A's
+            // committee signed for, since what is kept of an unsigned case is what was listed by its
+            // deadline (§3.6)
+            Msg::Evidence { clips, receipts, .. } => !clips.is_empty() || !receipts.is_empty(),
             _ => false,
         }
     }
@@ -1866,6 +1868,17 @@ pub struct Envelope {
     pub height: u32,
     pub sender: Hex32,
     pub msg: Msg,
+    #[serde(skip)]
+    pub seen: Seen,
+}
+
+/// How a node received a message. Nothing of it is signed or sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// the event that carried it, whose id is what a block anchors
+    pub id: String,
+    /// it came encrypted, so only those with a key could read it
+    pub sealed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1885,6 +1898,7 @@ pub fn sign(keys: &Keypair, height: u32, msg: Msg) -> Vec<u8> {
         height,
         sender: hex::encode(keys.x_only_public_key().0.serialize()),
         msg,
+        seen: Seen::default(),
     };
     let mut body = Vec::new();
     ciborium::into_writer(&env, &mut body).unwrap();

@@ -998,6 +998,7 @@ mod tests {
             height,
             sender: sender.into(),
             msg,
+            seen: Default::default(),
         };
         let mk_roster = |cid: &str, ver: u32, seats: Vec<&str>| Msg::Roster {
             case_id: cid.into(),
@@ -1138,6 +1139,7 @@ mod tests {
             sender: sender.into(),
             height: h,
             msg,
+            seen: Default::default(),
         };
         let tmpl = Template {
             pots: [100_000, 600_000, 300_000],
@@ -1287,6 +1289,7 @@ mod tests {
             sender: sender.into(),
             height: h,
             msg,
+            seen: Default::default(),
         };
         let b_clean = Ballot {
             acts: vec![Act { seat: 0, class: Class::Intervention, footage: None }],

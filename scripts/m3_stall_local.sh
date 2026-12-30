@@ -30,6 +30,9 @@
 #                  dispute, where the liar pays by what it signed with its accept, and A's committee and not
 #                  the roster's archivist signs the distribution. With BITAID_TEST_BAD_CASE_KEY=1 the caller
 #                  gave that committee and the pool keys that open nothing: the responders hand them the right one
+#   SKIP=N         with any of these, the first N nodes drawn to keep the case keep nothing: they are paid
+#                  nothing, and the others no more than before. With enough nodes (HOSTS=27 SKIP=2) the second
+#                  candidates of those slots, which did keep it, are paid instead
 #   MODE=forged    the escrow names a committee the chain did not draw: no exit
 #   WITHHOLD_PREF=1  two of the four pool members withhold their preferred shares: the same payout goes
 #                  through the ordinary key and three of the five archivists
@@ -50,6 +53,7 @@ export BITAID_TEST_SIGN_BLOCKS=${SIGN_BLOCKS:-75}
 [ -n "$JUNK" ] && { export BITAID_TEST_JUNK_FOOTAGE=r1; ACT1=N; }
 [ -n "$HIDE" ] && export BITAID_TEST_HIDE_FOOTAGE=r1
 [ -n "$LOST" ] && export BITAID_TEST_LOSE_FOOTAGE=1
+[ -n "$SKIP" ] && export BITAID_TEST_SKIP_SLOT=$SKIP
 [ -n "$NOKEYS" ] && export BITAID_TEST_KEEP_KEYS=1
 [ $MODE = sham ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-10}
 [ $MODE = claim ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-40}
@@ -115,6 +119,9 @@ SEIZED=""; { [ -n "$FAULT" ] || [ "$ACT1" = N ] || [ -n "$APPEAL" ]; } && SEIZED
 [ -n "$SEIZED" ] && for i in $(seq 1 120); do grep -hq "seizure output of a case nobody signed distributed" $L/host*.out $L/archivist.out && break; sleep 2; done
 sleep 5
 kill $PIDS 2>/dev/null
+# five of the archival nodes are A's committee, the rest are drawn to keep the case: the first twenty are the
+# first candidates of its slots, the others the second of the first slots
+DRAWN=$((${HOSTS:-7} - 5)); KEEP=$((DRAWN - ${SKIP:-0})); [ $KEEP -gt 20 ] && KEEP=20
 { if [ $MODE = ordinary ] || [ $MODE = late ]; then
     grep -q "committee of 5 archivists drawn" $L/caller.log && echo "[PASS] the escrow has an unsigned-case exit" || echo "[FAIL] the escrow has no exit"
     grep -hq "stall payout\|unsigned case paid" $L/*.log $L/*.out && echo "[FAIL] a signed case was paid as unsigned" || echo "[PASS] nothing but the incident was signed"
@@ -149,6 +156,8 @@ kill $PIDS 2>/dev/null
     if [ -n "$FAULT" ] && [ -z "$ACCUSE" ] && grep -q "arrived at my payout address (seat Some(${FAULT%%:*}))" $L/r1.log; then want=""; fi
     got=$(sed -n 's/.*budget, \[\(.*\)\] sats.*/\1/p' $L/panel.txt | tr -d ,)
     [ -z "$want" ] && [ -n "$got" ] && want=$got
+    # (a budget that nobody earned goes back to the caller)
+    [ -n "$SKIP" ] && [ -z "$FAULT$APPEAL$LOST$BAD_FORFEITS" ] && [ "$ACT1" != N ] && want="690000 135000 135000 2000 38000"
     [ "$(echo $got | tr ' ' '\n' | sort -n | tr '\n' ' ')" = "$(echo $want | tr ' ' '\n' | sort -n | tr '\n' ' ')" ] && echo "[PASS] paid by the panel's ruling through the $door door: $got" || echo "[FAIL] paid \"$got\", expected \"$want\""
     grep -q "PASS.*a panel ruled on the c" $L/r1.out $L/caller.out && echo "[PASS] a panel ruled on the claim" || echo "[FAIL] no panel ruled"
     if [ -n "$SEIZED" ]; then
@@ -166,7 +175,7 @@ kill $PIDS 2>/dev/null
     grep -hq "(NoClaim)" $L/host*.out && echo "[FAIL] it was paid out as unclaimed" || echo "[PASS] never treated as unclaimed"
   else
     door=Preferred; [ -n "$WITHHOLD_PREF" ] && door=Fallback
-    grep -hq "unsigned case paid out on chain through the $door door (NoClaim): 2 host" $L/host*.out && echo "[PASS] paid through the $door door: two storage budgets paid" || echo "[FAIL] not paid through the $door door to two storage nodes"
+    grep -hq "unsigned case paid out on chain through the $door door (NoClaim): $KEEP host" $L/host*.out && echo "[PASS] paid through the $door door: $KEEP storage budget(s) paid" || echo "[FAIL] not paid through the $door door to $KEEP storage node(s)"
     if [ $MODE = sham ]; then
       grep -hq "only the caller claims; without a verdict" $L/host*.log && echo "[PASS] the caller's panel held the case only for its time" || echo "[FAIL] no archive saw the caller's claim"
     fi
@@ -175,6 +184,10 @@ kill $PIDS 2>/dev/null
       grep -q "read from the archive" $L/host1.log && grep -q "(NoClaim\|: NoClaim" $L/host1.log && echo "[PASS] all right: host1 read them from the archive and ruled like the rest" || echo "[FAIL] host1 did not recover"
       grep -q "nobody signed for the caller\|did not do their part" $L/host2.log && echo "[FAIL] host2 ruled on a partial log" || echo "[PASS] all right: host2 never ruled"
     fi
+  fi
+  if [ $MODE != ordinary ] && [ $MODE != late ] && [ $MODE != dispute ]; then
+    n=$(grep -l "hosting a copy, [1-9]" $L/host*.log | wc -l); w=$((DRAWN - ${SKIP:-0})); [ $MODE = partial ] && w=$((w - 1))
+    [ $n -ge $w ] && echo "[PASS] $n drawn node(s) showed that they hold the case" || echo "[FAIL] only $n of $w drawn node(s) showed that they hold the case"
   fi; } > $L/expect.out
 for x in r2 r3; do [ -f $L/$x.out ] || : > $L/$x.out; done
 cat $L/caller.out $L/r1.out $L/r2.out $L/r3.out $L/host*.out $(ls $L/arb*.out 2>/dev/null) $L/expect.out | tee stall_result.txt

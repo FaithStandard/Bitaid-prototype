@@ -109,6 +109,13 @@ pub fn eligible_at(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, pool: 
     Some(stall::senior_eligible(&statuses(hist, rpc, oracle, cohort), cohort, &statuses(hist, rpc, oracle, snap), snap, &pool))
 }
 
+/// The first block of the log that a draw at the finished snapshot `snap` rests on, as far as this node reads
+/// the chain at all.
+pub fn draw_from(rpc: &Rpc, snap: u32) -> u32 {
+    let index: u32 = crate::config::var("BITAID_INDEX_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    snap.saturating_sub(senior_lag(rpc) + stall::ACTIVITY_WINDOW).max(index)
+}
+
 /// The committee drawn for the coin `identity` of `caller`, once its request is anchored and its seed
 /// block buried. An error is a reason to wait or to refuse, never to sign: a root other than this node's
 /// own may be a false request or history missing here.
@@ -235,6 +242,9 @@ struct CaseRecord {
     ruling: Option<Ruling>,
     /// nobody signed for the caller by the final deadline, and there are seats to pay
     unsigned: Option<UnsignedClaim>,
+    /// the nodes drawn to keep it, each with its bond, and the seats
+    drawn: Vec<(String, u64)>,
+    seats: Vec<String>,
     signed: bool,
     /// a part of the log is missing here
     gap: bool,
@@ -708,6 +718,21 @@ impl Tracker {
         self.cases.get(case)?.unsigned.as_ref()
     }
 
+    /// What `me` has to keep of the case, if it is one of the nodes drawn for it, the block that picks the
+    /// slices to show, and the last whose proofs count.
+    pub fn to_keep(&self, a: &Alerted, hist: &[Envelope], pool: &[String], me: &str) -> Option<(crate::keeping::Kept, (u32, u32))> {
+        let c = self.cases.get(&a.case_hex)?;
+        let u = c.unsigned.as_ref()?;
+        let slot = c.drawn.iter().position(|x| x.0 == me)?;
+        // (tests) BITAID_TEST_SKIP_SLOT: this many of the first nodes drawn keep nothing
+        if crate::config::var("BITAID_TEST_SKIP_SLOT").ok().and_then(|x| x.parse().ok()).is_some_and(|n: usize| slot < n) {
+            return None;
+        }
+        let k = keeping_case(a, &c.seats, u.deadline, c.drawn.clone())?;
+        let kept = crate::keeping::kept(hist, k.id, k.caller, &k.seats, pool, k.committee, k.deadline);
+        Some((kept, (u.deadline + crate::keeping::windows(k.sign_blocks).0, crate::keeping::closes(u.deadline, k.sign_blocks))))
+    }
+
     pub fn ruled(&self) -> Vec<String> {
         self.cases.iter().filter(|x| x.1.ruling.is_some()).map(|x| x.0.clone()).collect()
     }
@@ -824,14 +849,14 @@ impl CaseRecord {
             let oracle = wire::xonly(&a.oracle_key).ok_or("pool key")?;
             let whos: Vec<&str> = seats.iter().map(|s| s.who.as_str()).collect();
             // the deposit pays archival nodes that the block after the deadline draws, none of them a
-            // party, a member of the pool or one of those who sign this. (The proofs of §3.6 are not built
-            // yet: the first node drawn for a slot is taken to have proven it)
+            // party, a member of the pool or one of those who sign this
             let order = storage_order(hist, rpc, a, &whos, deadline).ok_or("the draw of the archival nodes")?;
             let mut passed = [0u8; 32];
             for (i, _) in order.iter().enumerate().take(COVERED).filter(|x| pool.contains(&x.1 .0)) {
                 passed[i / 8] |= 1 << (i % 8);
             }
-            let mut keepers = candidates(order, &passed);
+            self.drawn = candidates(order, &passed);
+            self.seats = whos.iter().map(|s| s.to_string()).collect();
             // from here on the case is unsigned for good, whatever becomes of its money
             let k = |s: &str| wire::xonly(s).ok_or("a key of the escrow");
             let committee = a.stall.iter().flat_map(|s| &s.committee).map(|x| k(x)).collect::<Result<Vec<_>, _>>()?;
@@ -878,12 +903,19 @@ impl CaseRecord {
                     return gap(self);
                 }
             }
-            keepers.truncate(SLOTS);
-            let slots: Vec<Slot> = keepers
-                .iter()
-                .map(|(w, bond)| Some((ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None), *bond)))
-                .collect();
-            hosts = keepers.into_iter().map(|x| x.0).collect();
+            // only a node that proved it holds the case is paid for its slot
+            let case = keeping_case(a, &self.seats, deadline, self.drawn.clone()).ok_or("no exit")?;
+            let last = crate::keeping::closes(deadline, blocks);
+            let Some(kept_by) = crate::keeping::keepers(hist, rpc, pool, &case) else {
+                return Err(format!("its archival nodes may prove until block {last} that they hold the case"));
+            };
+            let to = |w: &str| Some(ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(w)?, None));
+            let slots: Vec<Slot> = kept_by.slots.iter().map(|s| s.as_ref().and_then(|(w, bond)| Some((to(w)?, *bond)))).collect();
+            // (the nodes are the last outputs of a payout)
+            let paid = |n: usize, outs: &[(u64, ScriptBuf)]| -> Vec<String> {
+                let tail: HashSet<&ScriptBuf> = outs[outs.len() - n..].iter().map(|o| &o.1).collect();
+                kept_by.slots.iter().flatten().filter(|s| to(&s.0).is_some_and(|x| tail.contains(&x))).map(|s| s.0.clone()).collect()
+            };
             if claimed {
                 let (r, rp, tier, v, end) = ruled_by_panel(a, hist, rpc)?;
                 if buried <= end {
@@ -895,14 +927,14 @@ impl CaseRecord {
                 }
                 let fees: Vec<(u64, ScriptBuf)> = fees_from_deposit(&rp).into_iter().map(|(_, seat, x)| (x, r.payout_spks[seat].clone())).collect();
                 let (n, o) = panel_outs(a.template.pots, &a.template, &r.payout_spks, &wallet, &v, &fees, &slots)?;
-                hosts.truncate(n);
+                hosts = paid(n, &o);
                 outs = o;
                 ruling = Some((tier, hex::encode(sha256(&crate::arb::verdict_key(&v)))));
                 Row::Panel
             } else {
                 let (d, nodes) = deposit_outs(deposit, &[], &slots, &wallet);
                 let (n, o) = join_outs(d.into_iter().chain([(reward + bounty, wallet)]).collect(), nodes);
-                hosts.truncate(n);
+                hosts = paid(n, &o);
                 outs = o;
                 Row::NoClaim
             }
@@ -1112,6 +1144,27 @@ pub fn barred(hist: &[Envelope], a: &Alerted, r: &case::Rostered, rpc: &Rpc) -> 
     Some(candidates(storage_order(hist, rpc, a, &seats, d)?, &passed))
 }
 
+/// Everything the answer to who keeps the case rests on.
+fn keeping_case<'a>(a: &'a Alerted, seats: &'a [String], deadline: u32, cands: Vec<(String, u64)>) -> Option<crate::keeping::Case<'a>> {
+    Some(crate::keeping::Case {
+        id: &a.case_hex,
+        caller: &a.caller,
+        seats: seats.iter().map(|s| s.as_str()).collect(),
+        committee: &a.stall.as_ref()?.committee,
+        deadline,
+        sign_blocks: a.template.stall.as_ref()?.sign_blocks,
+        cands,
+    })
+}
+
+/// The nodes that proved to keep an unsigned case, of those `drawn` for it. None until the blocks for it are
+/// over, and where this process never learned who the pool is.
+pub fn keepers(hist: &[Envelope], a: &Alerted, r: &case::Rostered, rpc: &Rpc, drawn: &[(String, u64)]) -> Option<crate::keeping::Keepers> {
+    let oracle = wire::xonly(&a.oracle_key)?;
+    let d = rpc.ledger(|l| l.unsigned(&a.case_hex, &oracle).map(|u| u.claim.deadline))?;
+    crate::keeping::keepers(hist, rpc, &crate::keeping::pool_of(&a.oracle_key)?, &keeping_case(a, &r.seats, d, drawn.to_vec())?)
+}
+
 /// What a door's signatures sign.
 pub fn door_digest(a: &Alerted, tx: &Transaction, preferred: bool) -> [u8; 32] {
     let t = a.funding_tree();
@@ -1183,7 +1236,7 @@ mod tests {
     use bitcoin::hashes::Hash;
 
     fn env(who: &str, h: u32, msg: Msg) -> Envelope {
-        Envelope { v: 1, height: h, sender: who.into(), msg }
+        Envelope { v: 1, height: h, sender: who.into(), msg, seen: Default::default() }
     }
     fn list(who: &str, h: u32, l: &[(&str, &str)]) -> Envelope {
         env(who, h, Msg::IntakeList { case_id: "c".into(), accepts: l.iter().map(|x| (x.0.into(), x.1.into())).collect(), raw: vec![] })
@@ -1771,6 +1824,7 @@ mod tests {
     fn replayed(a: &Alerted, signed: bool, tiers: &[(u8, wire::Ballot)]) -> crate::arb::Replay {
         let seats = [21, 22, 23];
         let mut rp = crate::arb::Replay::blank(a, &roster(a, &seats, signed), Default::default()).unwrap();
+        rp.keepers = Some(Default::default());
         for n in seats {
             let (b, i) = staked(a, n);
             rp.loser_pays.insert(hx(n), (b, i.forfeits));
@@ -1863,7 +1917,10 @@ mod tests {
             // two nodes keep the case and take equal shares, neither more than its own bond, of which the
             // deposit paid 2,000 already, and there is none for those that sign, who hold the footage. What
             // no bond answers for waits in the output
-            rp.barred = vec![(hx(41), 2 * BOND), (hx(42), 500_000)];
+            let keep = |v: Vec<(String, u64)>| Some(crate::keeping::Keepers { slots: v.into_iter().map(Some).collect(), more: vec![] });
+            rp.keepers = Option::None;
+            assert_eq!(rp.distribution(&rp.penalties()).is_none(), !signed, "nothing before the proofs are in");
+            rp.keepers = keep(vec![(hx(41), 2 * BOND), (hx(42), 500_000)]);
             assert_eq!(paid(&rp).iter().map(|o| o.0).sum::<u64>(), BOND - 60_000);
             let to = |k: &str| ScriptBuf::new_p2tr(&Secp256k1::verification_only(), wire::xonly(k).unwrap(), Option::None);
             let tx = rp.distribution(&rp.penalties()).unwrap().0;
@@ -1874,7 +1931,7 @@ mod tests {
             assert_eq!((got(to(&hx(41))), got(to(&hx(42))), got(kept)), if signed { (0, 0, 0) } else { (node, 498_000, node - 498_000) });
             if !signed {
                 // what is left is less than twenty shares that relay: the first nodes drawn get one each
-                rp.barred = (41..61).map(|n| (hx(n), 500_000)).collect();
+                rp.keepers = keep((41..61).map(|n| (hx(n), 500_000)).collect());
                 let mut p = rp.penalties();
                 p.truncate(1);
                 p[0].amount = 60_000 + 3 * payouts::DUST + 10;

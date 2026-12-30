@@ -2096,6 +2096,8 @@ pub struct Replay {
     pub fallback_seed: Option<(String, String)>,
     /// archival nodes that may not sit on this case's panels (§3.6)
     pub barred: Vec<(String, u64)>,
+    /// those of them that proved to keep the case, once the blocks for it are over
+    pub keepers: Option<crate::keeping::Keepers>,
     /// Signed clip catalog built from `Msg::Evidence` records for clip-derived monitoring (§11.4.1).
     pub clip_catalog:
         std::collections::BTreeSet<bitaid_core::packages::SignedClip>,
@@ -2396,6 +2398,7 @@ impl Replay {
             entry_alts: HashMap::new(),
             fallback_seed: None,
             barred: vec![],
+            keepers: None,
             clip_catalog: Default::default(),
         })
     }
@@ -2408,6 +2411,7 @@ impl Replay {
         rp.registry_spks = registry(hist).into_iter().map(|(w, b)| (w, b.payout)).collect();
         if rp.unsigned {
             rp.barred = crate::stall_live::barred(hist, a, r, rpc)?;
+            rp.keepers = crate::stall_live::keepers(hist, a, r, rpc, &rp.barred);
         }
         let mine: Vec<&Envelope> = hist
             .iter()
@@ -3627,20 +3631,23 @@ impl Replay {
                     }
                 }
                 // nobody signed for the caller: A's committee signs for this output and holds the footage, so
-                // it gains nothing by a finding. The nodes drawn to keep the case take it, each up to its own
-                // bond. What no bond can answer for stays here, for the copies of nodes that come later (§3.6)
+                // it gains nothing by a finding. The nodes that proved to keep the case take it, each up to its
+                // own bond. What no bond can answer for stays here, for the copies of nodes that come later
+                // (§3.6). Until the proofs are in there is nothing to distribute
                 true if self.unsigned => {
                     let secp = Secp256k1::verification_only();
-                    let bonds: Vec<u64> = self.barred.iter().map(|x| x.1).collect();
+                    let k = self.keepers.as_ref()?;
+                    let bonds: Vec<u64> = k.slots.iter().map(|x| x.as_ref().map_or(0, |x| x.1)).collect();
                     // (the deposit paid the first of them already, against the same bonds)
                     let fees: u64 = crate::stall_live::fees_from_deposit(self).iter().map(|x| x.2).sum();
-                    let mut had = crate::stall_live::slot_budgets(self.pots[0] - fees, &bonds[..bonds.len().min(crate::stall_live::SLOTS)]);
-                    had.resize(bonds.len(), 0);
-                    let nodes: Vec<(ScriptBuf, u64)> = self
-                        .barred
+                    let had = crate::stall_live::slot_budgets(self.pots[0] - fees, &bonds);
+                    let nodes: Vec<(ScriptBuf, u64)> = k
+                        .slots
                         .iter()
                         .zip(had)
-                        .filter_map(|((w, bond), had)| Some((ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None), bond - had)))
+                        .filter_map(|(s, had)| s.as_ref().map(|s| (&s.0, s.1 - had)))
+                        .chain(k.more.iter().map(|s| (&s.0, s.1)))
+                        .filter_map(|(w, left)| Some((ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None), left)))
                         .collect();
                     outs = crate::stall_live::seizure_outs(left, outs, nodes, &spk);
                 }
@@ -6930,6 +6937,7 @@ mod tests {
             height: h,
             sender: who.into(),
             msg,
+            seen: Default::default(),
         };
         let mut hist = vec![];
         for i in 0..6u32 {
@@ -7773,6 +7781,7 @@ mod record_tests {
             sender: sender.to_string(),
             height,
             msg,
+            seen: Default::default(),
         };
 
         // 1. No resolution yet -> falls back to template endpoint (100 + 60 = 160)

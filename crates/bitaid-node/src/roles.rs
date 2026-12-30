@@ -5436,18 +5436,22 @@ fn register_host(n: &mut Node, okey: &str) {
 /// A case this archive was drawn to host: what to copy, and when to show it.
 struct HostJob {
     challenge: u32,
+    /// the last block whose proofs count
+    until: u32,
     items: Vec<crate::hosts::Item>,
     copied: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    shown: bool,
+    /// items shown, by id
+    shown: std::collections::HashSet<String>,
+    done: bool,
 }
 
 /// The most a host copies for one case it is drawn for.
 const HOST_MAX_BYTES: u64 = 16 << 30;
 
-/// Copies a case's evidence from whichever archive serves it, off the message thread.
-fn copy_case(n: &Node, dir: &std::path::Path, challenge: u32, items: Vec<crate::hosts::Item>) -> HostJob {
+/// Copies a case's evidence from whichever of `urls` serves it, off the message thread.
+fn copy_case(urls: Vec<String>, dir: &std::path::Path, (challenge, until): (u32, u32), items: Vec<crate::hosts::Item>) -> HostJob {
     let copied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (done, urls, dir, want) = (copied.clone(), n.archives.clone(), dir.to_path_buf(), items.clone());
+    let (done, dir, want) = (copied.clone(), dir.to_path_buf(), items.clone());
     std::thread::spawn(move || {
         let mut left: Vec<(String, u64)> = want.into_iter().flat_map(|i| i.blobs).collect();
         for pass in 0..20u64 {
@@ -5468,27 +5472,52 @@ fn copy_case(n: &Node, dir: &std::path::Path, challenge: u32, items: Vec<crate::
         // whatever could be had is shown: an upload no archive holds is nobody's fault
         done.store(true, std::sync::atomic::Ordering::Release);
     });
-    HostJob { challenge, items, copied, shown: false }
+    HostJob { challenge, until, items, copied, shown: Default::default(), done: false }
 }
 
-/// Once the block that picks the slices is buried, shows them for every upload held.
+/// Copies a case nobody signed that this node was drawn to keep (§3.6): its log, which it wrote itself, and
+/// the footage, the small uploads first, as far as there is room.
+fn keep_case(n: &mut Node, dir: &std::path::Path, a: &Alerted, kept: crate::keeping::Kept, when: (u32, u32)) -> HostJob {
+    let c = &a.case_hex;
+    if let Err(e) = std::fs::write(dir.join(&kept.log.blobs[0].0), &kept.bytes) {
+        n.log(&format!("case {}: its log could not be stored: {e}", crate::pre(c, 8)));
+    }
+    let of = kept.uploads.len();
+    let mut uploads = kept.uploads;
+    uploads.sort_by_key(|i| i.bytes());
+    let mut room = HOST_MAX_BYTES;
+    uploads.retain(|i| i.bytes() <= room && { room -= i.bytes(); true });
+    n.log(&format!("case {}: drawn to keep it: {} bytes of log and {} of {of} upload(s)", crate::pre(c, 8), kept.bytes.len(), uploads.len()));
+    // the footage is with A's committee, whose archives need not offer themselves to callers
+    let mut urls: Vec<String> = archives_at(n, &committee_of(a)).into_iter().map(|x| x.2).collect();
+    urls.extend(n.archives.iter().cloned());
+    copy_case(urls, dir, when, [vec![kept.log], uploads].concat())
+}
+
+/// Once the block that picks the slices is buried, shows them for every upload held, each as soon as all of
+/// it is here: one that cannot be had must not hold up the others.
 fn show_copies(n: &mut Node, dir: &std::path::Path, jobs: &mut HashMap<String, HostJob>) {
     let tip = n.rpc.height();
     for (c, j) in jobs.iter_mut() {
-        if j.shown || !j.copied.load(std::sync::atomic::Ordering::Acquire) || tip < j.challenge + crate::draw_depth() {
+        if j.done || tip < j.challenge + crate::draw_depth() {
             continue;
         }
+        let copied = j.copied.load(std::sync::atomic::Ordering::Acquire);
         let Some(hash) = n.rpc.block_hash(j.challenge) else { continue };
         let me = n.me();
-        let mut k = 0;
-        for i in &j.items {
+        for i in j.items.iter().filter(|i| !j.shown.contains(&i.id())).collect::<Vec<_>>() {
+            if !i.blobs.iter().all(|b| std::fs::metadata(dir.join(&b.0)).is_ok_and(|m| m.len() == b.1)) {
+                continue;
+            }
             if let Some(shown) = i.show(&hash, &me, |h| std::fs::read(dir.join(h)).ok()) {
                 n.send_case(c, &[], Msg::HostProof { case_id: c.clone(), item: i.id(), shown }, false);
-                k += 1;
+                j.shown.insert(i.id());
             }
         }
-        j.shown = true;
-        n.log(&format!("case {}: hosting a copy, {k} of {} uploads shown for block {}", crate::pre(c, 8), j.items.len(), j.challenge));
+        j.done = copied || j.shown.len() == j.items.len() || tip >= j.until;
+        if j.done {
+            n.log(&format!("case {}: hosting a copy, {} of {} uploads shown for block {}", crate::pre(c, 8), j.shown.len(), j.items.len(), j.challenge));
+        }
     }
 }
 
@@ -5544,6 +5573,10 @@ fn penalty_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered, first_
             return false;
         }
     };
+    if rp.unsigned && rp.keepers.is_none() {
+        // (part of it is for the nodes that keep the case, and they may still prove that they do)
+        return false;
+    }
     let Some((mut dist, prev)) = rp.distribution(&pens) else { return true };
     let id = dist.compute_txid();
     if n.rpc.confirmations(&id) > 0 {
@@ -5839,6 +5872,14 @@ fn archivist(mut n: Node) -> i32 {
                             admitted.insert(c.clone());
                         }
                     }
+                    // drawn to keep it: copied now, and shown when a later block asks for its slices
+                    if flag("--host-bond") && !jobs.contains_key(&c) {
+                        let a = a.clone();
+                        if let Some((kept, when)) = stalls.to_keep(&a, &n.history, &ids, &me) {
+                            let j = keep_case(&mut n, &archive_dir, &a, kept, when);
+                            jobs.insert(c.clone(), j);
+                        }
+                    }
                     if stalls.unsigned(&c).is_some() && first_seen.get(&format!("serve:{c}")).is_none_or(|t| t.elapsed() > secs(5)) {
                         serve_panels(&mut n, a, served.entry(c.clone()).or_default());
                         first_seen.insert(format!("serve:{c}"), Instant::now());
@@ -6002,7 +6043,8 @@ fn archivist(mut n: Node) -> i32 {
                     && items.iter().all(|i| i.well_formed())
                     && size <= HOST_MAX_BYTES
                 {
-                    let j = copy_case(&n, &archive_dir, *challenge, items.clone());
+                    let when = (*challenge, challenge.saturating_add(crate::hosts::HOST_PROOF_BLOCKS));
+                    let j = copy_case(n.archives.clone(), &archive_dir, when, items.clone());
                     jobs.insert(case_id.clone(), j);
                 }
             }
@@ -13185,10 +13227,16 @@ fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64, kept: &mut Option<
     let (snapshot_height, root) = loop {
         let snap = n.rpc.height().saturating_sub(crate::draw_depth());
         let have = stall_live::eligible_at(&n.history, &n.rpc, &oracle, &ids, snap).unwrap_or_default();
-        if have.len() >= bitaid_core::stall::COMMITTEE_SIZE && n.rpc.confirmations(&coin.txid) > 0 {
+        // a list made while an anchor's messages are still on their way is not the one the others make, and an
+        // escrow whose committee the chain did not draw has an exit that nobody opens
+        let whole = n.knows_log(stall_live::draw_from(&n.rpc, snap), snap);
+        if whole && have.len() >= bitaid_core::stall::COMMITTEE_SIZE && n.rpc.confirmations(&coin.txid) > 0 {
             break (snap, hex::encode(bitaid_core::stall::eligibility_root(&have)));
         }
         if Instant::now() > end {
+            if !whole {
+                return Err("a part of the archivists' log is missing here".into());
+            }
             return Err(format!("{} bonded archivists old enough, {} needed", have.len(), bitaid_core::stall::COMMITTEE_SIZE));
         }
         n.pull(Duration::from_secs(2));
@@ -18572,7 +18620,7 @@ mod resumed_panel_tests {
     use super::*;
     const K: u32 = 112;
     fn env(who: &str, msg: Msg) -> crate::wire::Envelope {
-        crate::wire::Envelope { v: 1, height: 1, sender: who.into(), msg }
+        crate::wire::Envelope { v: 1, height: 1, sender: who.into(), msg, seen: Default::default() }
     }
     fn posted(fee: u64) -> crate::wire::Envelope {
         env("leaver", Msg::ReviewAnswer { case_id: "c".into(), tier: K, accept: false, fee, seat: "".into() })
