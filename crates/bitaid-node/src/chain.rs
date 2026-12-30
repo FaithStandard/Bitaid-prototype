@@ -838,6 +838,13 @@ impl Rpc {
         f(&self.ledger.lock().unwrap())
     }
 
+    /// The ledger as a test writes it; the chain is not asked from here on.
+    #[cfg(test)]
+    pub fn edit_ledger(&self, f: impl FnOnce(&mut crate::ledger::Ledger)) {
+        *self.synced.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(86_400));
+        f(&mut self.ledger.lock().unwrap())
+    }
+
     /// Broadcasts a signed transaction via `sendrawtransaction` and records it for confirmation tracking.
     pub fn send_raw(&self, tx: &Transaction) -> Result<Txid, String> {
         let v = self.call("sendrawtransaction", json!([serialize_hex(tx)]))?;

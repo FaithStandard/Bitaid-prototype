@@ -1034,6 +1034,12 @@ pub enum Msg {
         snapshot_height: u32,
         root: Hex32,
     },
+    /// A pool member's reading of a `StallDraw`: the committee that the chain draws for that coin. It binds
+    /// nobody; a caller asks for as many as sign for the pool before it funds an escrow with the exit.
+    DrawSeen {
+        identity: String,
+        committee: Vec<Hex32>,
+    },
     /// A pool member's list of the accepts it received in time and found eligible, each by the hash of
     /// exactly what was signed (§3.6). A majority of these, by the blocks that anchor them, is the intake.
     IntakeList {
@@ -1731,6 +1737,7 @@ impl Msg {
             Msg::HostOffer { .. } => "host-offer",
             Msg::HostAlive { .. } => "host-alive",
             Msg::StallDraw { .. } => "stall-draw",
+            Msg::DrawSeen { .. } => "draw-seen",
             Msg::IntakeList { .. } => "intake-list",
             Msg::IntakeRelease { .. } => "intake-release",
             Msg::UploadKey { .. } => "upload-key",
@@ -1781,6 +1788,7 @@ impl Msg {
             | Msg::PoolNonceStatus { .. }
             | Msg::PoolNonceReveal { .. }
             | Msg::PoolReady { .. }
+            | Msg::DrawSeen { .. }
             | Msg::LightAsk { .. }
             | Msg::LightAnswer { .. }
             | Msg::PairRequest { .. }

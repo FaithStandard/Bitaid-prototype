@@ -98,7 +98,37 @@ struct Kept {
     since: Option<u32>,
     /// each sender's plain anchored messages on record
     timed: HashMap<String, Timed>,
+    /// the caller, and whoever a pool member's list counts among those that came: room is theirs whoever
+    /// else crowds the case
+    parties: std::collections::HashSet<String>,
 }
+
+/// A message whose block is known and that is not on record: its sender was past its bound, or was a stranger
+/// in a crowded case. If an earlier anchor of it is read, or its sender turns out to be a party, it is read
+/// again: what a node leaves out must not depend on what reached it first.
+struct Spare {
+    height: u32,
+    sender: String,
+    case: String,
+    /// while there is room for it; the archivists have it otherwise
+    event: Option<Event>,
+}
+/// Spare messages held whole.
+const SPARE_EVENTS: usize = 4_096;
+/// What the lists of checkpoints that no block anchors yet may hold: anyone can write one for nothing. The
+/// oldest go first, and one that a block anchors after all is then a gap that the archivists fill.
+const FRESH_LEAVES: usize = 400_000;
+/// Messages listed by anchored checkpoints; past it, the lists of the older half of the blocks go.
+const LISTED: usize = 1_000_000;
+/// The subscription of a message that is read again: whoever acts on it had it before.
+const AGAIN: &str = "\0again";
+
+/// The log an archivist keeps of everything anchored around block `h`, whatever case it is of, under a name
+/// like a case's: a node that lacks a message the chain says exists finds it here without knowing its case.
+fn period_log(h: u32) -> String {
+    hex::encode(bitaid_core::hashes::sha256(format!("Bitaid/anchored/{}", h / PERIOD).as_bytes()))
+}
+const PERIOD: u32 = 144;
 
 /// One sender's plain anchored messages of a case. What an unsigned case's record is made of must not depend
 /// on the order in which a node received them (§3.6), so past a stranger's bound the first `PER_KEY` + 1 by
@@ -375,7 +405,22 @@ pub struct Node {
     /// checkpoints read: message id -> the roots it is listed under
     listed: HashMap<String, Vec<String>>,
     /// checkpoint roots whose list this node has read
-    roots: std::collections::HashSet<String>,
+    roots: HashMap<String, u32>,
+    /// lists of checkpoints that no block is known to anchor, in the order they came
+    fresh: HashMap<String, Vec<String>>,
+    fresh_order: VecDeque<String>,
+    fresh_leaves: usize,
+    /// the last block whose anchors were looked up among them
+    settled: u32,
+    spare: HashMap<String, Spare>,
+    spare_events: usize,
+    /// anchored messages that nothing can be read from, or that no key here opens (then with the case):
+    /// they are here, so they are no gap
+    void: HashMap<String, String>,
+    /// the periods whose gaps the archivists were asked about: the block to ask at again, and how often so far
+    gaps_asked: HashMap<u32, (u32, u32)>,
+    /// what an archivist's period logs hold already
+    period_kept: std::collections::HashSet<String>,
     /// BITAID_DEAF_AFTER (a test): once a message of this kind has arrived, the links' case messages
     /// are dropped, as a device whose link keeps dropping loses them
     deaf: (Option<String>, bool),
@@ -813,6 +858,15 @@ impl Node {
             parked: VecDeque::new(),
             listed: HashMap::new(),
             roots: Default::default(),
+            fresh: HashMap::new(),
+            fresh_order: VecDeque::new(),
+            fresh_leaves: 0,
+            settled: 0,
+            spare: HashMap::new(),
+            spare_events: 0,
+            void: HashMap::new(),
+            gaps_asked: HashMap::new(),
+            period_kept: Default::default(),
             let_through: Default::default(),
             deaf: (crate::config::var("BITAID_DEAF_AFTER").ok().filter(|v| !v.is_empty()), false),
             own_timed: HashMap::new(),
@@ -937,6 +991,15 @@ impl Node {
             std::thread::sleep(gap - since);
         }
         self.client.publish(&e);
+        // (tests) BITAID_TEST_GARBAGE: with its footage this node sends messages that say nothing, tagged as ones
+        // that a block must time, in the open and as if sealed
+        if name == "evidence" && crate::config::var("BITAID_TEST_GARBAGE").is_ok_and(|x| x == self.name) {
+            for enc in [vec![], vec![vec!["enc".to_string(), "1".into()]]] {
+                let c = e.tag("c").unwrap_or_default().to_string();
+                let t = [vec![vec!["c".into(), c], vec!["t".into(), "flag".into()]], enc].concat();
+                self.client.publish(&Event::new(&self.keys, k, t, b64(b"nothing")));
+            }
+        }
         self.last_sent = Instant::now();
         if timed {
             // a seat offer anchors itself as soon as one checkpoint has left it out: its draw counts
@@ -1001,6 +1064,7 @@ impl Node {
     }
 
     fn tick_inner(&mut self) {
+        self.settle();
         if self.follow_tiers && !self.archives.is_empty() {
             self.rpc.sync();
             self.sync_cases();
@@ -1021,11 +1085,12 @@ impl Node {
             self.rpc.ledger(|l| l.tip()).unwrap_or(0)
         };
         // deliver
+        self.settle();
         let parked = std::mem::take(&mut self.parked);
         for (sub, e, at) in parked {
             if self.anchor_height(&e.id).is_some() {
                 if let Some(env) = self.decode(&e) {
-                    if !self.history_only.contains(&sub) {
+                    if sub != AGAIN && !self.history_only.contains(&sub) {
                         self.push_backlog(env, e);
                     }
                 }
@@ -1072,7 +1137,7 @@ impl Node {
         match self.rpc.record(&crate::ledger::anchor_record(&r32)) {
             Ok(txid) => {
                 if leaves.len() > 1 {
-                    self.note_checkpoint(&leaves);
+                    self.note_checkpoint(&leaves, None);
                     self.send(kind::ANCHOR, vec![], Msg::Checkpoint { leaves: leaves.clone() }, None);
                 }
                 self.log(&format!("anchored {} message(s) — {}", leaves.len(), crate::pre(&txid.to_string(), 16)));
@@ -1081,41 +1146,131 @@ impl Node {
         }
     }
 
-    fn note_checkpoint(&mut self, leaves: &[String]) {
+    /// Reads a checkpoint's list. It counts for nothing until a block anchors its root: anyone can write a
+    /// list, so one that no block bears out must never take the place of one that a block does.
+    fn note_checkpoint(&mut self, leaves: &[String], event: Option<&Event>) {
         if leaves.len() < 2 || leaves.len() > 4_096 {
             return;
         }
         let Some(root) = crate::ledger::checkpoint_root(leaves) else { return };
-        if self.listed.len() > 400_000 {
-            self.listed.clear();
+        if self.roots.contains_key(&root) || self.fresh.contains_key(&root) {
+            return;
         }
-        self.roots.insert(root.clone());
-        for l in leaves {
-            let v = self.listed.entry(l.clone()).or_default();
-            if !v.contains(&root) && v.len() < 8 {
-                v.push(root.clone());
+        if let Some(e) = event.filter(|_| self.log_dir.is_some()) {
+            if self.cp_events.len() > 100_000 {
+                let fresh = &self.fresh;
+                self.cp_events.retain(|r, _| fresh.contains_key(r));
+            }
+            self.cp_events.insert(root.clone(), e.clone());
+        }
+        let at = match &self.light {
+            Some(cl) => cl.anchored(&root),
+            None => self.rpc.ledger(|l| l.anchored(&root)),
+        };
+        if let Some(h) = at {
+            return self.list(root, leaves.to_vec(), h);
+        }
+        // (a short list costs some room too)
+        let weight = |l: &[String]| l.len() + 8;
+        self.fresh_leaves += weight(leaves);
+        self.fresh.insert(root.clone(), leaves.to_vec());
+        self.fresh_order.push_back(root);
+        while self.fresh_leaves > FRESH_LEAVES {
+            let Some(r) = self.fresh_order.pop_front() else { break };
+            if let Some(l) = self.fresh.remove(&r) {
+                self.fresh_leaves -= weight(&l);
+                self.cp_events.remove(&r);
             }
         }
-        self.count_earlier(&root, leaves);
+    }
+
+    /// Looks up the lists that waited for a block among the anchors of the blocks read since.
+    fn settle(&mut self) {
+        let mut found: Vec<(u32, String)> = match &self.light {
+            Some(cl) => self.fresh.keys().filter_map(|r| Some((cl.anchored(r)?, r.clone()))).collect(),
+            None => {
+                let (tip, v) = self.rpc.ledger(|l| {
+                    let tip = l.tip().unwrap_or(0);
+                    if tip == self.settled {
+                        return (tip, vec![]);
+                    }
+                    // (some blocks again, in case the last ones were replaced)
+                    let from = self.settled.min(tip).saturating_sub(10);
+                    (tip, l.anchors.iter().filter(|a| a.1 >= from && self.fresh.contains_key(&a.0)).map(|a| (a.1, a.0.clone())).collect())
+                });
+                self.settled = tip;
+                v
+            }
+        };
+        found.sort();
+        for (h, root) in found {
+            if let Some(l) = self.fresh.remove(&root) {
+                self.fresh_leaves -= l.len() + 8;
+                self.list(root, l, h);
+            }
+        }
+        if self.fresh_order.len() > 2 * self.fresh.len() + 1_000 {
+            let fresh = &self.fresh;
+            self.fresh_order.retain(|r| fresh.contains_key(r));
+        }
+    }
+
+    /// Takes the list of a checkpoint that block `h` anchors.
+    fn list(&mut self, root: String, leaves: Vec<String>, h: u32) {
+        for l in &leaves {
+            self.listed.entry(l.clone()).or_default().push(root.clone());
+        }
+        self.roots.insert(root.clone(), h);
+        if let Some(e) = self.cp_events.get(&root).cloned() {
+            self.keep_period(&e, h);
+        }
+        self.count_earlier(&root, &leaves, h);
+        if self.listed.len() > LISTED {
+            // the lists and their roots go together: a block whose lists are gone is a gap, never a known one
+            let mut hs: Vec<u32> = self.roots.values().copied().collect();
+            hs.sort();
+            let cut = hs[hs.len() / 2];
+            self.roots.retain(|_, h| *h > cut);
+            let roots = &self.roots;
+            self.listed.retain(|_, v| {
+                v.retain(|r| roots.contains_key(r));
+                !v.is_empty()
+            });
+        }
     }
 
     /// A message counts from the first block that anchors it, on every node alike. One that was read when only
-    /// a later checkpoint with it was known here counts from the earlier one as soon as that is read.
-    fn count_earlier(&mut self, root: &str, leaves: &[String]) {
-        let at = match &self.light {
-            Some(cl) => cl.anchored(root),
-            None => self.rpc.ledger(|l| l.anchored(root)),
-        };
-        let Some(at) = at else { return };
+    /// a later checkpoint with it was known here counts from the earlier one as soon as that is read, and one
+    /// that was left out for its later block is read again.
+    fn count_earlier(&mut self, root: &str, leaves: &[String], at: u32) {
         let read: std::collections::HashSet<&String> = leaves.iter().filter(|l| self.ids.contains(*l)).collect();
         if read.is_empty() {
             return;
         }
+        let mut cases: std::collections::BTreeSet<String> = Default::default();
         for x in self.history.iter_mut().filter(|x| x.height > at && x.msg.timed() && read.contains(&x.seen.id)) {
             x.height = at;
-            let known = x.msg.case_id().and_then(|c| self.kept.get_mut(c)).and_then(|k| k.timed.get_mut(&x.sender));
-            known.into_iter().flat_map(|t| t.0.values_mut()).filter(|t| t.id == x.seen.id).for_each(|t| t.height = at);
+            let Some(c) = x.msg.case_id() else { continue };
+            cases.insert(c.to_string());
+            let t = self.kept.get_mut(c).and_then(|k| k.timed.get_mut(&x.sender)).filter(|_| !x.seen.sealed);
+            // (by what it says: another event with the same message may be the one counted)
+            if let Some(t) = t.and_then(|t| t.0.get_mut(&crate::keeping::digest(x))).filter(|t| t.height > at) {
+                t.height = at;
+                t.id = x.seen.id.clone();
+            }
         }
+        // a reader of an archivist's log must find the earlier block too
+        if let (Some(dir), Some(e)) = (&self.log_dir, self.cp_events.get(root)) {
+            use std::io::Write;
+            let line = serde_json::to_string(e).unwrap_or_default() + "\n";
+            for c in cases.iter().filter(|c| c.len() == 64 && c.bytes().all(|x| x.is_ascii_hexdigit())) {
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(dir.join(format!("log-{c}"))) {
+                    let _ = f.write_all(line.as_bytes());
+                }
+            }
+        }
+        let l: Vec<String> = leaves.iter().filter(|l| self.spare.get(*l).is_some_and(|s| s.height > at)).cloned().collect();
+        self.reread(l);
     }
 
     /// The chain height, refreshed at most every 10 s, so a slow chain connection never delays
@@ -1146,8 +1301,52 @@ impl Node {
         self.kept.entry(case.into()).or_default();
     }
     /// Keeps a case and records its oracle key (from its checked alert).
-    pub fn keep_under(&mut self, case: &str, oracle_key: &str) {
-        self.kept.entry(case.into()).or_default().oracle = wire::xonly(oracle_key);
+    pub fn keep_under(&mut self, case: &str, oracle_key: &str, caller: &str) {
+        let k = self.kept.entry(case.into()).or_default();
+        k.oracle = wire::xonly(oracle_key);
+        // what came before the alert was recorded without a count
+        let mut first = vec![];
+        for e in self.history.iter().filter(|e| e.height > 0 && !e.seen.sealed && e.msg.timed() && e.msg.case_id() == Some(case)) {
+            k.timed.entry(e.sender.clone()).or_default().within(crate::keeping::digest(e), e.height, &e.seen.id);
+            if let Msg::IntakeList { accepts, .. } = &e.msg {
+                first.push((e.sender.clone(), accepts.iter().map(|x| x.0.clone()).collect::<Vec<_>>()));
+            }
+        }
+        self.admit(case, vec![caller.into()]);
+        for (_, l) in first.into_iter().filter(|x| oracle_key == self.pool_members.0 && self.pool_members.1.contains(&x.0)).collect::<Vec<_>>() {
+            self.admit(case, l);
+        }
+    }
+
+    /// `who` are of the case: room is theirs from here on, and what was left out of theirs is read again.
+    fn admit(&mut self, case: &str, who: Vec<String>) {
+        let Some(k) = self.kept.get_mut(case) else { return };
+        // (a pool's lists name at most this many each)
+        let new: std::collections::HashSet<String> =
+            who.into_iter().take(crate::stall_live::MAX_ACCEPTS).filter(|w| k.parties.insert(w.clone())).collect();
+        if new.is_empty() {
+            return;
+        }
+        let l: Vec<String> = self.spare.iter().filter(|(_, s)| s.case == case && new.contains(&s.sender)).map(|x| x.0.clone()).collect();
+        self.reread(l);
+    }
+
+    /// Reads messages left out of the record again, from here or, if they are not held, from the archivists.
+    fn reread(&mut self, ids: Vec<String>) {
+        for id in ids {
+            let Some(s) = self.spare.remove(&id) else { continue };
+            self.ids.remove(&id);
+            if let Some(e) = s.event {
+                self.spare_events -= 1;
+                self.parked.push_back((AGAIN.into(), e, s.height));
+            }
+        }
+    }
+
+    fn set_aside(&mut self, e: Option<&Event>, id: &str, height: u32, sender: &str, case: &str) {
+        let event = e.filter(|_| self.spare_events < SPARE_EVENTS).cloned();
+        self.spare_events += usize::from(event.is_some());
+        self.spare.insert(id.into(), Spare { height, sender: sender.into(), case: case.into(), event });
     }
     /// A case that is over (settled, refunded, its seizure distributed) is kept no longer: its
     /// messages age out of the history like any others.
@@ -1196,6 +1395,23 @@ impl Node {
         if lost("BITAID_TEST_LOSE_ALL", e, &mut Default::default()) {
             return None;
         }
+        let timed = e.tag("t").is_some_and(wire::timed_name);
+        // (asked before it is read: a block that comes meanwhile must not make one that only waited for it pass
+        // for one that says nothing)
+        let before = if timed { self.anchor_height(&e.id) } else { None };
+        let r = self.read(e);
+        if let Some(h) = before.or_else(|| r.as_ref().filter(|_| timed).map(|x| x.height)) {
+            // nothing can be made of it, and nothing will be: it is no gap. Else anyone could have the pool
+            // anchor garbage for nothing, and every node would wait for ever for what is in it
+            if r.is_none() && !self.ids.contains(&e.id) && !self.locked.iter().any(|x| x.id == e.id) {
+                self.void.insert(e.id.clone(), e.tag("enc").and(e.tag("c")).unwrap_or_default().into());
+            }
+            self.keep_period(e, h);
+        }
+        r
+    }
+
+    fn read(&mut self, e: &Event) -> Option<Envelope> {
         let raw = unb64(&e.content)?;
         let bytes = if e.tag("enc") == Some("1") {
             let case = e.tag("c")?.to_string();
@@ -1206,14 +1422,22 @@ impl Node {
                     self.case_keys.entry(case).or_insert(k);
                     b
                 }
+                // no key here opens it (yet). With a key of its own this node takes it for garbage until
+                // another key comes; without one it is kept, within a bound, in case the right one arrives
                 None if own.is_some() && offered.is_none() => return None,
                 None => {
-                    // no key here opens it (yet): kept, within a bound, in case the right one arrives
                     if !self.locked.iter().any(|x| x.id == e.id) {
                         self.locked.push_back(e.clone());
                     }
-                    let kept = &self.kept;
-                    trim(&mut self.locked, MAX_LOCKED, |x| x.tag("c").is_some_and(|c| kept.contains_key(c)));
+                    if self.locked.len() > MAX_LOCKED {
+                        let was: Vec<(String, String)> =
+                            self.locked.iter().map(|x| (x.id.clone(), x.tag("c").unwrap_or_default().to_string())).collect();
+                        let kept = &self.kept;
+                        trim(&mut self.locked, MAX_LOCKED, |x| x.tag("c").is_some_and(|c| kept.contains_key(c)));
+                        // it was here: if a key comes, it is asked for again (`forget_void`)
+                        let left: std::collections::HashSet<&String> = self.locked.iter().map(|x| &x.id).collect();
+                        self.void.extend(was.into_iter().filter(|x| !left.contains(&x.0)));
+                    }
                     return None;
                 }
             }
@@ -1235,7 +1459,8 @@ impl Node {
         }
         // a sender claiming to see blocks this node's chain does not have is lying or on another
         // chain; acting on it could set draws and deadlines by a future that never comes
-        if env.height > self.height() + MAX_AHEAD {
+        // (a timed one counts from its anchor, whatever it claims)
+        if !env.msg.timed() && env.height > self.height() + MAX_AHEAD {
             self.height_at = None;
             let h = self.height();
             if h > 0 && env.height > h + MAX_AHEAD {
@@ -1251,15 +1476,7 @@ impl Node {
         let mut env = env;
         env.seen = wire::Seen { id: e.id.clone(), sealed: e.tag("enc") == Some("1") };
         if let Msg::Checkpoint { leaves } = &env.msg {
-            self.note_checkpoint(leaves);
-            if self.log_dir.is_some() {
-                if let Some(root) = crate::ledger::checkpoint_root(leaves) {
-                    if self.cp_events.len() > 100_000 {
-                        self.cp_events.clear();
-                    }
-                    self.cp_events.insert(root, e.clone());
-                }
-            }
+            self.note_checkpoint(leaves, Some(e));
             return None;
         }
         if let Msg::Announce { key, url, .. } = &env.msg {
@@ -1296,10 +1513,10 @@ impl Node {
         let now = if self.kept.is_empty() { 0 } else { self.height() };
         let size = weight(e.content.len());
         let office = e.tag("enc") != Some("1") && self.in_office(&env, size, now);
-        // the same on every node: the height it was sent with is not
-        let digest = (env.msg.timed() && !env.seen.sealed).then(|| bitaid_core::hashes::sha256(&crate::keeping::plain(&env)));
-        let mut leaves: Vec<String> = vec![];
+        let digest = (env.msg.timed() && !env.seen.sealed).then(|| crate::keeping::digest(&env));
+        let mut out: Vec<String> = vec![];
         if let Some(case) = env.msg.case_id() {
+            let pool = &self.pool_members;
             let record = match self.kept.get_mut(case) {
                 // a kept case records each sender up to its bound; past it, the newest is not recorded
                 Some(k) => {
@@ -1318,10 +1535,12 @@ impl Node {
                     let bound = if sealed { SEALED_SENDERS } else { OPEN_SENDERS };
                     let room = m.contains_key(&env.sender)
                         || m.len() < bound
+                        || k.parties.contains(&env.sender)
+                        || pool.1.contains(&env.sender) && oracle.is_some_and(|o| o.to_string() == pool.0)
                         || (m.len() < 4 * bound
                             && oracle.is_some_and(|o| crate::arb::offer_backed(&self.rpc, &o, &env.msg)
                                 // (or a bonded archival node, showing that it keeps the case)
-                                || matches!(env.msg, Msg::HostProof { .. }) && crate::hosts::is_bonded(&self.history, &self.rpc, &o, &env.sender, now)));
+                                || matches!(env.msg, Msg::HostProof { .. }) && crate::hosts::once_bonded(&self.history, &self.rpc, &o, &env.sender)));
                     let within = room && m.get(&env.sender).copied().unwrap_or(0) < cap;
                     if within {
                         *m.entry(env.sender.clone()).or_default() += if office { size } else { 1 };
@@ -1333,7 +1552,7 @@ impl Node {
                         }
                         Some(d) if room => match k.timed.entry(env.sender.clone()).or_default().beyond(d, env.height, &e.id) {
                             Some(x) => {
-                                leaves = x;
+                                out = x;
                                 true
                             }
                             None => false,
@@ -1347,15 +1566,24 @@ impl Node {
                 // the archive's log holds what the record holds, and no more: past its bound a sender
                 // fills neither
                 self.keep_log(e, &env);
-                for id in leaves {
+                for id in out {
                     if let Some(i) = self.history.iter().rposition(|x| x.seen.id == id) {
-                        self.history.remove(i);
+                        let x = self.history.remove(i);
+                        self.set_aside(None, &id, x.height, &x.sender, x.msg.case_id().unwrap_or_default());
                     }
                 }
                 self.history.push(env.clone());
                 if self.history.len() > MAX_HISTORY {
                     self.trim_history();
                 }
+                if let Msg::IntakeList { case_id, accepts, .. } = &env.msg {
+                    let of = self.kept.get(case_id).and_then(|k| k.oracle).is_some_and(|o| o.to_string() == self.pool_members.0);
+                    if of && self.pool_members.1.contains(&env.sender) {
+                        self.admit(case_id, accepts.iter().map(|x| x.0.clone()).collect());
+                    }
+                }
+            } else if env.msg.timed() {
+                self.set_aside(Some(e), &e.id, env.height, &env.sender, case);
             }
         }
         Some(env)
@@ -1594,16 +1822,80 @@ impl Node {
         })
     }
 
+    /// An archivist's log of a period: every anchored message, readable here or not, and every list.
+    fn keep_period(&mut self, e: &Event, h: u32) {
+        let Some(dir) = &self.log_dir else { return };
+        if !self.period_kept.insert(e.id.clone()) {
+            return;
+        }
+        use std::io::Write;
+        let line = serde_json::to_string(e).unwrap_or_default() + "\n";
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("log-{}", period_log(h)))) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// Asks the archivists for what the chain anchors in blocks `from..=to` and this node cannot account for.
+    /// Returns how many messages came.
+    pub fn fill_gaps(&mut self, from: u32, to: u32) -> u32 {
+        self.settle();
+        if self.archives.is_empty() || self.knows_log(from, to) {
+            return 0;
+        }
+        let mut at: Vec<u32> = self.rpc.ledger(|l| {
+            let open = l.anchors.iter().filter(|(r, h)| *h >= from && *h <= to && !self.roots.contains_key(r) && !self.is_here(r)).map(|x| x.1);
+            let missing = self.listed.iter().filter(|x| !self.is_here(x.0)).filter_map(|(_, rs)| rs.iter().filter_map(|r| l.anchored(r)).min());
+            open.chain(missing.filter(|h| *h >= from && *h <= to)).map(|h| h / PERIOD * PERIOD).collect()
+        });
+        at.sort();
+        at.dedup();
+        // anyone can anchor what stands for nothing, and nobody has it: asked about ever more seldom, and a few
+        // archivists at a time, not the same ones
+        let tip = self.rpc.ledger(|l| l.tip()).unwrap_or(0);
+        at.retain(|h| self.gaps_asked.get(h).is_none_or(|x| tip >= x.0));
+        let mut got = 0;
+        for h in at.into_iter().take(4) {
+            let tries = self.gaps_asked.get(&h).map_or(0, |x| x.1);
+            self.gaps_asked.insert(h, (tip + (1 << tries.min(7)), tries + 1));
+            let all = self.archives.len();
+            let urls: Vec<String> = (0..all.min(3)).map(|i| self.archives[(tries as usize * 3 + i) % all].clone()).collect();
+            for url in urls {
+                let Ok(b) = crate::blossom::fetch_log(&url, &period_log(h)) else { continue };
+                for e in b.split(|x| *x == b'\n').filter_map(|l| serde_json::from_slice::<Event>(l).ok()) {
+                    if self.is_here(&e.id) || !e.verify() {
+                        continue;
+                    }
+                    if let Some(env) = self.decode(&e) {
+                        self.push_backlog(env, e);
+                        got += 1;
+                    }
+                }
+                self.settle();
+                if self.knows_log(h.max(from), (h + PERIOD - 1).min(to)) {
+                    break;
+                }
+            }
+        }
+        if got > 0 {
+            self.log(&format!("{got} anchored message(s) that never came read from the archive"));
+        }
+        got
+    }
+
+    /// Whether a message is held here, read or not.
+    fn is_here(&self, id: &String) -> bool {
+        self.ids.contains(id) || self.void.contains_key(id) || self.locked.iter().any(|x| x.id == *id)
+    }
+
     /// Anchors on the chain in blocks `from..=to` that this node cannot account for: a root that is
     /// neither a checkpoint whose list it has read nor the id of a message it holds. Each may stand
     /// for a message this node has not received yet; a step that turns on what was anchored in those
     /// blocks (a verdict's finality: was it appealed?) waits until there are none.
     pub fn unexplained_anchors(&self, from: u32, to: u32) -> usize {
-        let (roots, ids) = (&self.roots, &self.ids);
         self.rpc.ledger(|l| {
             l.anchors
                 .iter()
-                .filter(|(r, h)| *h >= from && *h <= to && !roots.contains(r) && !ids.contains(r))
+                .filter(|(r, h)| *h >= from && *h <= to && !self.roots.contains_key(r) && !self.is_here(r))
                 .count()
         })
     }
@@ -1612,11 +1904,10 @@ impl Node {
     /// not hold (nor holds sealed, waiting for a key): a link dropped them. A step that turns on
     /// what was anchored then waits for them, or for the archive to be asked.
     pub fn missing_listed(&self, from: u32, to: u32) -> usize {
-        let (ids, locked) = (&self.ids, &self.locked);
         self.rpc.ledger(|l| {
             self.listed
                 .iter()
-                .filter(|(id, _)| !ids.contains(*id) && !locked.iter().any(|x| &x.id == *id))
+                .filter(|(id, _)| !self.is_here(id))
                 .filter(|(_, rs)| rs.iter().filter_map(|r| l.anchored(r)).min().is_some_and(|h| h >= from && h <= to))
                 .count()
         })
@@ -1744,6 +2035,7 @@ impl Node {
         if l.len() >= 16 && !l.contains_key(party) || l.insert(party.into(), key) == Some(key) {
             return;
         }
+        self.void.retain(|_, c| c != case);
         self.read_locked();
     }
 
@@ -1752,7 +2044,10 @@ impl Node {
             self.log(&format!("case {}: unsealed key has the wrong length; ignored", crate::pre(case, 8)));
             return;
         };
-        self.case_keys.insert(case.into(), key);
+        // what no key opened is asked for again, now that there is another
+        if self.case_keys.insert(case.into(), key) != Some(key) {
+            self.void.retain(|_, c| c != case);
+        }
         self.read_locked();
     }
 
@@ -2816,8 +3111,9 @@ impl Node {
                     }
                     // a timed message not yet anchored waits (see `tick`)
                     // (sealed or not: its tag names its kind, and its id is all an anchor needs)
+                    // (or it was anchored only while it was read: then the next tick reads it)
                     None if e.tag("t").is_some_and(wire::timed_name)
-                        && self.anchor_height(&e.id).is_none()
+                        && (self.anchor_height(&e.id).is_none() || !self.is_here(&e.id))
                         && !self.parked.iter().any(|p| p.1.id == e.id) =>
                     {
                         let at = if let Some(cl) = &self.light {
@@ -3117,6 +3413,189 @@ mod tests {
         assert!(read(1) && read(REVIEW_BASE) && !read(2) && !read(REVIEW_BASE + 1));
         // the second review's rounds are recorded under the same number as its first panel
         assert!((0..4).all(|r| !read(REVIEW_BASE + REVIEW_ATTEMPT + r)));
+    }
+
+    /// A node that reads events straight, over a chain written by the test.
+    struct Bench(Node, String);
+    fn key(x: u8) -> Keypair {
+        Keypair::from_seckey_slice(&Secp256k1::new(), &[x; 32]).unwrap()
+    }
+    fn id(k: &Keypair) -> String {
+        k.x_only_public_key().0.to_string()
+    }
+    fn part(k: &Keypair, case: &str, x: usize) -> Event {
+        say(k, case, Msg::SeatPart { case_id: case.into(), incident: format!("{x}"), nonces: vec![] })
+    }
+    fn say(k: &Keypair, case: &str, m: Msg) -> Event {
+        let tags = vec![vec!["c".into(), case.into()], vec!["t".into(), m.name().into()]];
+        Event::new(k, kind::CASE, tags, b64(&wire::sign(k, 1, m)))
+    }
+    fn list(k: &Keypair, ids: &[&str]) -> (Event, String) {
+        let l: Vec<String> = ids.iter().map(|x| x.to_string()).collect();
+        let root = crate::ledger::checkpoint_root(&l).unwrap();
+        (Event::new(k, kind::ANCHOR, vec![], b64(&wire::sign(k, 1, Msg::Checkpoint { leaves: l }))), root)
+    }
+    impl Bench {
+        fn new() -> Bench {
+            let rpc = Rpc::new("http://127.0.0.1:1", "w");
+            rpc.edit_ledger(|_| ());
+            let mut n = Node::new("t", &[], rpc, None);
+            (n.height_cache, n.height_at) = (200, Some(Instant::now() + Duration::from_secs(86_400)));
+            let case = "ca".repeat(32);
+            n.pool_members = (id(&key(90)), [id(&key(91)), id(&key(92))].into());
+            n.keep_under(&case, &id(&key(90)), &id(&key(80)));
+            Bench(n, case)
+        }
+        fn anchor(&mut self, root: &str, h: u32) {
+            self.0.rpc.edit_ledger(|l| {
+                l.anchors.push((root.into(), h));
+                l.anchors.sort_by_key(|a| a.1);
+                l.blocks.push((h, format!("{h}")));
+                l.blocks.sort_by_key(|b| b.0);
+            });
+            self.0.settle();
+        }
+        /// What came from the links, then whatever was put back to be read again.
+        fn read(&mut self, v: &[&Event]) {
+            for e in v {
+                self.0.decode(e);
+            }
+            for (_, e, _) in std::mem::take(&mut self.0.parked) {
+                self.0.decode(&e);
+            }
+        }
+        fn log(&self, by: u32) -> Vec<u8> {
+            let seats = [id(&key(1)), id(&key(2))];
+            crate::keeping::kept(&self.0.history, &self.1, &id(&key(80)), &[&seats[0], &seats[1]], &[], &[], by).bytes
+        }
+    }
+
+    #[test]
+    fn a_list_no_block_bears_out_displaces_none_that_one_does() {
+        let mut b = Bench::new();
+        let (m, o) = (part(&key(1), &b.1, 1), part(&key(2), &b.1, 2));
+        for x in 0..40u8 {
+            let fake = list(&key(7), &[&m.id, &format!("{x:02x}").repeat(32)]);
+            b.read(&[&fake.0]);
+        }
+        let (real, root) = list(&key(91), &[&m.id, &o.id]);
+        b.read(&[&real, &m, &o]);
+        assert!(b.0.history.is_empty(), "nothing is anchored yet");
+        b.anchor(&root, 50);
+        assert!(!b.0.knows_log(1, 100), "two messages are listed and not read");
+        b.read(&[&m, &o]);
+        assert_eq!(b.0.history.iter().map(|e| e.height).collect::<Vec<_>>(), [50, 50]);
+        assert!(b.0.knows_log(1, 100));
+        // lists beyond the bound go oldest first, and what goes is a gap, never a thing known
+        let mut b = Bench::new();
+        b.read(&[&real]);
+        let long: Vec<String> = (0..4_096u32).map(|i| hex::encode(bitaid_core::hashes::sha256(&i.to_le_bytes()))).collect();
+        for x in 0..FRESH_LEAVES / 4_096 + 1 {
+            let mut l = long.clone();
+            l[0] = hex::encode([x as u8; 32]);
+            b.0.note_checkpoint(&l, None);
+        }
+        assert!(b.0.fresh_leaves <= FRESH_LEAVES && !b.0.fresh.contains_key(&root));
+        b.anchor(&root, 50);
+        assert!(!b.0.knows_log(1, 100));
+        b.read(&[&real, &m, &o]);
+        assert!(b.0.knows_log(1, 100) && b.0.history.len() == 2, "read again, it counts");
+    }
+
+    #[test]
+    fn a_message_anchored_twice_is_in_everybodys_record_or_nobodys() {
+        let case = Bench::new().1;
+        let early = part(&key(1), &case, 1_000);
+        let flood: Vec<Event> = (0..70).map(|x| part(&key(1), &case, x)).collect();
+        let ids: Vec<&str> = flood.iter().map(|e| e.id.as_str()).collect();
+        let (first, second, after) = (list(&key(91), &[&early.id, &"01".repeat(32)]), list(&key(91), &[&early.id, &"02".repeat(32)]), list(&key(91), &ids));
+        let all: Vec<&Event> = flood.iter().collect();
+        let mut logs = vec![];
+        // read in time; after the flood, so that it was refused; before it, so that it was pushed out
+        for order in 0..3 {
+            let mut b = Bench::new();
+            if order == 0 {
+                b.anchor(&first.1, 50);
+                b.read(&[&first.0, &early]);
+            }
+            b.anchor(&after.1, 110);
+            b.anchor(&second.1, 120);
+            b.read(&[&after.0, &second.0]);
+            if order == 2 {
+                b.read(&[&early]);
+                b.read(&all);
+            } else {
+                b.read(&all);
+                b.read(&[&early]);
+            }
+            if order > 0 {
+                b.anchor(&first.1, 50);
+                b.read(&[&first.0]);
+                if !b.0.is_here(&early.id) {
+                    assert!(!b.0.knows_log(1, 100), "not held any more: the archivists are asked");
+                    b.read(&[&early]);
+                }
+            }
+            assert_eq!(b.0.history.iter().filter(|e| e.height == 50).count(), 1, "order {order}");
+            logs.push(b.log(100));
+        }
+        assert!(logs[0].len() > 200 && logs.iter().all(|l| *l == logs[0]));
+    }
+
+    #[test]
+    fn a_crowd_of_strangers_shuts_no_party_out() {
+        let mut b = Bench::new();
+        let case = b.1.clone();
+        let k = b.0.kept.get_mut(&case).unwrap();
+        (0..OPEN_SENDERS).for_each(|x| drop(k.open.insert(format!("{x}"), 1)));
+        let (seat, caller, pool, stranger) = (part(&key(1), &case, 1), part(&key(80), &case, 2), part(&key(91), &case, 3), part(&key(5), &case, 4));
+        for e in [&seat, &caller, &pool, &stranger] {
+            b.anchor(&e.id, 50);
+            b.read(&[e]);
+        }
+        let on = |b: &Bench| b.0.history.iter().map(|e| e.seen.id.clone()).collect::<Vec<_>>();
+        assert_eq!(on(&b), [caller.id.clone(), pool.id.clone()]);
+        // a list by nobody of the pool makes nobody a party. A member's does, and what was left out is read again
+        for (by, n) in [(5, 2), (92, 4)] {
+            let l = say(&key(by), &case, Msg::IntakeList { case_id: case.clone(), accepts: vec![(id(&key(1)), "00".repeat(32))], raw: vec![] });
+            b.anchor(&l.id, 60);
+            b.read(&[&l]);
+            assert_eq!(on(&b).len(), n);
+        }
+        assert!(on(&b).contains(&seat.id) && !on(&b).contains(&stranger.id));
+    }
+
+    #[test]
+    fn what_only_waits_for_its_block_is_no_garbage() {
+        let mut b = Bench::new();
+        let m = part(&key(1), &b.1, 1);
+        b.read(&[&m]);
+        assert!(!b.0.is_here(&m.id));
+        b.anchor(&m.id, 50);
+        assert!(!b.0.knows_log(1, 100));
+        b.read(&[&m]);
+        assert!(b.0.knows_log(1, 100) && b.0.void.is_empty() && b.0.history.len() == 1);
+    }
+
+    #[test]
+    fn garbage_that_a_block_anchors_stops_nobody() {
+        let mut b = Bench::new();
+        let case = b.1.clone();
+        let tags = |x: &[(&str, &str)]| x.iter().map(|(a, b)| vec![a.to_string(), b.to_string()]).collect::<Vec<_>>();
+        let plain = Event::new(&key(5), kind::CASE, tags(&[("c", &case), ("t", "flag")]), b64(b"nothing"));
+        let sealed = Event::new(&key(5), kind::CASE, tags(&[("c", &case), ("enc", "1"), ("t", "flag")]), b64(b"nothing"));
+        b.0.add_case_key(&case, [9u8; 32]);
+        for e in [&plain, &sealed] {
+            b.anchor(&e.id, 50);
+            assert!(!b.0.knows_log(1, 100), "not here yet");
+            b.read(&[e]);
+            assert!(b.0.knows_log(1, 100), "here, and nothing in it");
+        }
+        // another key may open what this one did not
+        b.0.offer_case_key(&case, "s2", [8u8; 32]);
+        assert!(!b.0.knows_log(1, 100));
+        b.read(&[&sealed]);
+        assert!(b.0.knows_log(1, 100));
     }
 
     #[test]

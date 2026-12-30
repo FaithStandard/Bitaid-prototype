@@ -161,10 +161,12 @@ pub fn registered(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, by: u32
     bonded(hist, rpc, oracle, by, at).into_iter().map(|x| x.0).collect()
 }
 
-/// Whether `who` is registered and still bonded at `at`.
-pub fn is_bonded(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, who: &str, at: u32) -> bool {
-    let its: Vec<Envelope> = hist.iter().filter(|e| e.sender == who && matches!(e.msg, Msg::HostOffer { .. })).take(8).cloned().collect();
-    !its.is_empty() && !bonded(&its, rpc, oracle, at, at).is_empty()
+/// Whether `who` ever registered with a bond the chain bore out: a standing test, so it asks nothing of what
+/// became of the bond since, which nodes that look at different times would answer differently.
+pub fn once_bonded(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, who: &str) -> bool {
+    hist.iter()
+        .filter(|e| e.sender == who && matches!(e.msg, Msg::HostOffer { .. }))
+        .any(|e| !bonded(std::slice::from_ref(e), rpc, oracle, e.height, e.height).is_empty())
 }
 
 /// The same, each with the value of its bond as the chain shows it.

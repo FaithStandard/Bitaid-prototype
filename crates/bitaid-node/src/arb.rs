@@ -2097,6 +2097,7 @@ pub struct Replay {
     /// archival nodes that may not sit on this case's panels (§3.6)
     pub barred: Vec<(String, u64)>,
     /// those of them that proved to keep the case, once the blocks for it are over
+    /// An unsigned case without them yet has something to distribute that cannot be read yet (`waits`)
     pub keepers: Option<crate::keeping::Keepers>,
     /// Signed clip catalog built from `Msg::Evidence` records for clip-derived monitoring (§11.4.1).
     pub clip_catalog:
@@ -3641,13 +3642,16 @@ impl Replay {
                     // (the deposit paid the first of them already, against the same bonds)
                     let fees: u64 = crate::stall_live::fees_from_deposit(self).iter().map(|x| x.2).sum();
                     let had = crate::stall_live::slot_budgets(self.pots[0] - fees, &bonds);
+                    // a slot nobody proved keeps its place with nothing at stake: its share goes on to the next
+                    // nodes in the order that did prove, and never makes another slot's larger. Otherwise a node
+                    // would gain by keeping the case from the others
+                    let to = |w: &str| wire::xonly(w).map(|k| ScriptBuf::new_p2tr(&secp, k, None));
                     let nodes: Vec<(ScriptBuf, u64)> = k
                         .slots
                         .iter()
                         .zip(had)
-                        .filter_map(|(s, had)| s.as_ref().map(|s| (&s.0, s.1 - had)))
-                        .chain(k.more.iter().map(|s| (&s.0, s.1)))
-                        .filter_map(|(w, left)| Some((ScriptBuf::new_p2tr(&secp, wire::xonly(w)?, None), left)))
+                        .map(|(s, had)| s.as_ref().and_then(|s| Some((to(&s.0)?, s.1 - had))).unwrap_or_else(|| (spk.clone(), 0)))
+                        .chain(k.more.iter().filter_map(|s| Some((to(&s.0)?, s.1))))
                         .collect();
                     outs = crate::stall_live::seizure_outs(left, outs, nodes, &spk);
                 }
@@ -3669,6 +3673,12 @@ impl Replay {
         }
         let _ = fk;
         Some(self.dist_tx(pens, outs, &spk))
+    }
+
+    /// Whether what is seized cannot be distributed yet, since the nodes that keep the case may still prove
+    /// that they do. `distribution` is None then too, and that is not "nothing to distribute".
+    pub fn waits(&self) -> bool {
+        self.unsigned && self.keepers.is_none()
     }
 
     /// A distribution of the seizure output: `outs` merged one per recipient, spending the outputs of

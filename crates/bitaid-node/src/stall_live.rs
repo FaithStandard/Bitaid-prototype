@@ -109,11 +109,9 @@ pub fn eligible_at(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, pool: 
     Some(stall::senior_eligible(&statuses(hist, rpc, oracle, cohort), cohort, &statuses(hist, rpc, oracle, snap), snap, &pool))
 }
 
-/// The first block of the log that a draw at the finished snapshot `snap` rests on, as far as this node reads
-/// the chain at all.
-pub fn draw_from(rpc: &Rpc, snap: u32) -> u32 {
-    let index: u32 = crate::config::var("BITAID_INDEX_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    snap.saturating_sub(senior_lag(rpc) + stall::ACTIVITY_WINDOW).max(index)
+/// Where the pool's members say which committee they read for a coin's draw.
+pub fn draw_topic(coin: &OutPoint) -> String {
+    hex::encode(sha256(format!("Bitaid/draw-seen/{coin}").as_bytes()))
 }
 
 /// The committee drawn for the coin `identity` of `caller`, once its request is anchored and its seed
@@ -379,7 +377,7 @@ pub fn keepers_shares(left: u64, bonds: &[u64]) -> (Vec<u64>, u64) {
 pub fn seizure_outs(left: u64, mut owed: Vec<(u64, ScriptBuf)>, nodes: Vec<(ScriptBuf, u64)>, spk: &ScriptBuf) -> Vec<(u64, ScriptBuf)> {
     let (shares, rest) = keepers_shares(left, &nodes.iter().map(|x| x.1).collect::<Vec<_>>());
     owed.push((rest, spk.clone()));
-    join_outs(owed, shares.into_iter().zip(nodes).map(|(x, n)| (x, n.0)).collect()).1
+    join_outs(owed, shares.into_iter().zip(nodes).filter(|(x, _)| *x > 0).map(|(x, n)| (x, n.0)).collect()).1
 }
 
 /// What a panel's final ruling pays in a case the caller's side never signed (§3.6). Bounty and reward go
@@ -665,7 +663,7 @@ fn silent_seats(a: &Alerted, hist: &[Envelope], seats: &[Seat], by: u32, span: u
 }
 
 /// The block that confirmed A: every node reads the case's log from there.
-fn since(a: &Alerted, rpc: &Rpc) -> Result<u32, String> {
+pub fn since(a: &Alerted, rpc: &Rpc) -> Result<u32, String> {
     let n = rpc.confirmations(&a.funding.txid);
     (n > 0).then(|| rpc.height().saturating_sub(n - 1)).ok_or_else(|| "the escrow is not confirmed".into())
 }
@@ -1932,6 +1930,24 @@ mod tests {
             if !signed {
                 // what is left is less than twenty shares that relay: the first nodes drawn get one each
                 rp.keepers = keep((41..61).map(|n| (hx(n), 500_000)).collect());
+                // a slot nobody proved makes no other slot's share larger: it goes on to the next that proved,
+                // and what is left after them waits
+                let full = rp.clone();
+                let k = rp.keepers.clone().unwrap();
+                let mut few = k.clone();
+                few.slots.iter_mut().skip(1).for_each(|s| *s = Option::None);
+                rp.keepers = Some(few.clone());
+                let to = |rp: &crate::arb::Replay, n: u8| {
+                    let k = ScriptBuf::new_p2tr(&Secp256k1::verification_only(), kp(n).1, Option::None);
+                    rp.distribution(&rp.penalties()).unwrap().0.output.iter().find(|o| o.script_pubkey == k).map(|o| o.value.to_sat())
+                };
+                assert!(to(&full, 41).is_some());
+                assert_eq!(to(&rp, 41), to(&full, 41), "the only node that proved");
+                assert_eq!((to(&rp, 42), paid(&rp).len()), (Option::None, 2), "the rest waits where it is");
+                few.more = vec![(hx(42), 500_000)];
+                rp.keepers = Some(few);
+                assert_eq!((to(&rp, 41), to(&rp, 42)), (to(&full, 41), to(&full, 42)), "a further copy is paid like a slot");
+                rp.keepers = Some(k);
                 let mut p = rp.penalties();
                 p.truncate(1);
                 p[0].amount = 60_000 + 3 * payouts::DUST + 10;

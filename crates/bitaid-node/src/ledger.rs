@@ -445,7 +445,7 @@ pub struct Ledger {
     /// the escrows of recorded certificates, while unspent
     escrows: std::collections::HashSet<OutPoint>,
     /// every block read: (height, hash), oldest first
-    blocks: Vec<(u32, String)>,
+    pub(crate) blocks: Vec<(u32, String)>,
 }
 
 fn le32(b: &[u8]) -> u32 {

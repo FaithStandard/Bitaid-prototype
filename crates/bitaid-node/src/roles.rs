@@ -1984,6 +1984,7 @@ fn pool_member(mut n: Node) -> i32 {
         }
     };
     let okey = m.view.key_hex();
+    let okey_x = wire::xonly(&okey).map(|k| k.to_string()).unwrap_or_default();
     let opid = m.view.pool_id();
     // the pool's members take turns anchoring a checkpoint of the timed messages they hold (§7)
     n.anchorer = Some((me.saturating_sub(1) as u32, num("--n", 4u32)));
@@ -2036,6 +2037,10 @@ fn pool_member(mut n: Node) -> i32 {
     let mut ready_at: HashMap<String, u32> = HashMap::new();
     // the tip at which each case's log was last asked of the archive before attesting
     let mut last_fetch: HashMap<String, u32> = HashMap::new();
+    let mut gaps_read: HashMap<String, u32> = HashMap::new();
+    // callers' committee draws to answer, once their block is buried: caller, coin, output, since when
+    let mut draws: Vec<(String, OutPoint, u32, Instant)> = vec![];
+    let mut draws_at = 0;
     // the height of each case's first ballot reveal: the reveal window runs from it, so a seat that
     // never reveals cannot hold deemed consent back (review finding D-8)
     let mut first_reveal: HashMap<String, u32> = HashMap::new();
@@ -2241,6 +2246,20 @@ fn pool_member(mut n: Node) -> i32 {
             released.insert(c.clone());
             n.log(&format!("case {}: no incident co-signed in {RELEASE_BLOCKS} blocks; its nonces go back to the batch", crate::pre(&c, 8)));
         }
+        let due = if draws.is_empty() || draws_at == tip_r { vec![] } else { std::mem::take(&mut draws) };
+        draws_at = tip_r;
+        for (who, coin, index, at) in due {
+            let Some(o) = wire::xonly(&okey) else { break };
+            match stall_live::committee_for(&n.history, &n.rpc, &o, &m.view.identities(), &who, &coin, index) {
+                Ok((_, committee)) => {
+                    let t = vec![vec!["c".into(), stall_live::draw_topic(&coin)]];
+                    n.send(kind::CASE, t, Msg::DrawSeen { identity: coin.to_string(), committee }, None);
+                }
+                // its block is not buried yet, or a registration is still on its way here
+                Err(_) if at.elapsed() < secs(crate::slow(600)) => draws.push((who, coin, index, at)),
+                Err(e) => n.log(&format!("the draw asked for by {} is not one this member reads: {e}", crate::pre(&who, 8))),
+            }
+        }
         // the unsigned-case exit (§3.6): this member's list of who came in time, for the log, once its
         // window has closed; then what the log makes of the case
         for c in stalls.open_cases() {
@@ -2273,6 +2292,9 @@ fn pool_member(mut n: Node) -> i32 {
             if stalls.wants_log(&c) && last_fetch.get(&c) != Some(&tip_r) {
                 last_fetch.insert(c.clone(), tip_r);
                 n.fetch_case(&c, tip_r, true);
+            }
+            if gaps_read.insert(c.clone(), tip_r) != Some(tip_r) {
+                fill_gaps(&mut n, a, tip_r);
             }
             adopt_unsigned(&n, &alerts, &mut rosters, &c);
         }
@@ -2763,6 +2785,13 @@ fn pool_member(mut n: Node) -> i32 {
         else {
             continue;
         };
+        // a caller asks which committee the chain draws for its escrow: every member says what it reads
+        if let Msg::StallDraw { funding_identity, output_index, pool, .. } = &env.msg {
+            if let Some(op) = funding_identity.parse().ok().filter(|_| *pool == okey_x && draws.len() < 256) {
+                draws.push((env.sender.clone(), op, *output_index, Instant::now()));
+            }
+            continue;
+        }
         let sent_at = ev.created_at;
         // a message whose prerequisites this member does not hold yet (the escalation it belongs to,
         // the panel, a commitment not yet confirmed) goes back in the mailbox for 10 s, for up to an
@@ -2799,7 +2828,7 @@ fn pool_member(mut n: Node) -> i32 {
                         crate::pre(&a.case_hex, 8),
                         a.cell
                     ));
-                    n.keep_under(&a.case_hex, &a.oracle_key);
+                    n.keep_under(&a.case_hex, &a.oracle_key, &a.caller);
                     stalls.open(&a);
                     alerts.insert(a.case_hex.clone(), a);
                 }
@@ -5440,6 +5469,9 @@ struct HostJob {
     until: u32,
     items: Vec<crate::hosts::Item>,
     copied: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// where to copy from: the archives that `from` announce, looked up again at every step, and any other
+    urls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    from: Vec<String>,
     /// items shown, by id
     shown: std::collections::HashSet<String>,
     done: bool,
@@ -5448,13 +5480,21 @@ struct HostJob {
 /// The most a host copies for one case it is drawn for.
 const HOST_MAX_BYTES: u64 = 16 << 30;
 
-/// Copies a case's evidence from whichever of `urls` serves it, off the message thread.
-fn copy_case(urls: Vec<String>, dir: &std::path::Path, (challenge, until): (u32, u32), items: Vec<crate::hosts::Item>) -> HostJob {
+/// Where a case's footage may be: at the archives of `from`, which need not offer themselves to callers, and at
+/// any that does.
+fn sources(n: &Node, from: &[String]) -> Vec<String> {
+    from.iter().filter_map(|w| n.addresses.get(w).map(|x| x.1.clone())).chain(n.archives.iter().cloned()).collect()
+}
+
+/// Copies a case's evidence from whichever archive serves it, off the message thread.
+fn copy_case(n: &Node, from: Vec<String>, dir: &std::path::Path, (challenge, until): (u32, u32), items: Vec<crate::hosts::Item>) -> HostJob {
     let copied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (done, dir, want) = (copied.clone(), dir.to_path_buf(), items.clone());
+    let urls = std::sync::Arc::new(std::sync::Mutex::new(sources(n, &from)));
+    let (done, dir, want, at) = (copied.clone(), dir.to_path_buf(), items.clone(), urls.clone());
     std::thread::spawn(move || {
         let mut left: Vec<(String, u64)> = want.into_iter().flat_map(|i| i.blobs).collect();
         for pass in 0..20u64 {
+            let urls = at.lock().unwrap().clone();
             left.retain(|(h, size)| {
                 let at = dir.join(h);
                 if std::fs::metadata(&at).is_ok_and(|m| m.len() == *size) {
@@ -5472,7 +5512,7 @@ fn copy_case(urls: Vec<String>, dir: &std::path::Path, (challenge, until): (u32,
         // whatever could be had is shown: an upload no archive holds is nobody's fault
         done.store(true, std::sync::atomic::Ordering::Release);
     });
-    HostJob { challenge, until, items, copied, shown: Default::default(), done: false }
+    HostJob { challenge, until, items, copied, urls, from, shown: Default::default(), done: false }
 }
 
 /// Copies a case nobody signed that this node was drawn to keep (§3.6): its log, which it wrote itself, and
@@ -5488,10 +5528,7 @@ fn keep_case(n: &mut Node, dir: &std::path::Path, a: &Alerted, kept: crate::keep
     let mut room = HOST_MAX_BYTES;
     uploads.retain(|i| i.bytes() <= room && { room -= i.bytes(); true });
     n.log(&format!("case {}: drawn to keep it: {} bytes of log and {} of {of} upload(s)", crate::pre(c, 8), kept.bytes.len(), uploads.len()));
-    // the footage is with A's committee, whose archives need not offer themselves to callers
-    let mut urls: Vec<String> = archives_at(n, &committee_of(a)).into_iter().map(|x| x.2).collect();
-    urls.extend(n.archives.iter().cloned());
-    copy_case(urls, dir, when, [vec![kept.log], uploads].concat())
+    copy_case(n, committee_of(a), dir, when, [vec![kept.log], uploads].concat())
 }
 
 /// Once the block that picks the slices is buried, shows them for every upload held, each as soon as all of
@@ -5499,6 +5536,9 @@ fn keep_case(n: &mut Node, dir: &std::path::Path, a: &Alerted, kept: crate::keep
 fn show_copies(n: &mut Node, dir: &std::path::Path, jobs: &mut HashMap<String, HostJob>) {
     let tip = n.rpc.height();
     for (c, j) in jobs.iter_mut() {
+        if !j.done {
+            *j.urls.lock().unwrap() = sources(n, &j.from);
+        }
         if j.done || tip < j.challenge + crate::draw_depth() {
             continue;
         }
@@ -5509,7 +5549,9 @@ fn show_copies(n: &mut Node, dir: &std::path::Path, jobs: &mut HashMap<String, H
             if !i.blobs.iter().all(|b| std::fs::metadata(dir.join(&b.0)).is_ok_and(|m| m.len() == b.1)) {
                 continue;
             }
-            if let Some(shown) = i.show(&hash, &me, |h| std::fs::read(dir.join(h)).ok()) {
+            // (listed under a root that is not its bytes', it proves nothing: nothing to send)
+            let good = i.show(&hash, &me, |h| std::fs::read(dir.join(h)).ok()).filter(|x| i.proved(&hash, &me, x));
+            if let Some(shown) = good {
                 n.send_case(c, &[], Msg::HostProof { case_id: c.clone(), item: i.id(), shown }, false);
                 j.shown.insert(i.id());
             }
@@ -5552,6 +5594,14 @@ fn terminal_log(n: &Node) -> bitaid_core::stall::TerminalLog {
         .unwrap_or_else(|e| crate::stop(1, format!("record of authorized spends unreadable: {e}")))
 }
 
+/// Whatever the chain anchored since a case opened, and buried, is asked for if it never came: until all of it
+/// is here, no step of an unsigned case is safe to take (§3.6).
+fn fill_gaps(n: &mut Node, a: &Alerted, tip: u32) {
+    if let Ok(from) = stall_live::since(a, &n.rpc) {
+        n.fill_gaps(from, tip.saturating_sub(crate::draw_depth()));
+    }
+}
+
 /// One step of taking what an unsigned case's final ruling calls for (§3.6, §12), by an archivist of its
 /// committee: each pre-signed forfeiture, co-signed by the pool, into the case's seizure output, then its
 /// distribution. No party has to ask for it, the claimant least of all if it is the one at fault. True once
@@ -5573,7 +5623,7 @@ fn penalty_step(n: &mut Node, view: &PoolView, a: &Alerted, r: &Rostered, first_
             return false;
         }
     };
-    if rp.unsigned && rp.keepers.is_none() {
+    if rp.waits() {
         // (part of it is for the nodes that keep the case, and they may still prove that they do)
         return false;
     }
@@ -5860,8 +5910,11 @@ fn archivist(mut n: Node) -> i32 {
                         n.log(&format!("case {}: {why}", crate::pre(&c, 8)));
                     }
                     let tip = n.rpc.height();
-                    if stalls.wants_log(&c) && stall_read.insert(c.clone(), tip) != Some(tip) {
-                        n.fetch_case(&c, tip, true);
+                    if stall_read.insert(c.clone(), tip) != Some(tip) {
+                        if stalls.wants_log(&c) {
+                            n.fetch_case(&c, tip, true);
+                        }
+                        fill_gaps(&mut n, a, tip);
                     }
                     adopt_unsigned(&n, &alerts, &mut rosters, &c);
                     // the seats the closed intake gives may upload, whether or not the caller ever signs:
@@ -5997,7 +6050,7 @@ fn archivist(mut n: Node) -> i32 {
                 srv.policy.allow(case_id, &env.sender);
                 n.log(&format!("live case {}: caller may upload", crate::pre(&case_id, 8)));
                 if let Ok(a) = Alerted::check(&env.sender, &env.msg, chain_seen(&n.rpc), &opid) {
-                    n.keep_under(&a.case_hex, &a.oracle_key);
+                    n.keep_under(&a.case_hex, &a.oracle_key, &a.caller);
                     // (what came before the alert could not be read as this case's)
                     for e in n.history.iter().filter(|e| e.sender == a.caller && e.msg.case_id() == Some(&a.case_hex)).cloned().collect::<Vec<_>>() {
                         take_sealed_keys(&mut n, &a, &e);
@@ -6044,7 +6097,7 @@ fn archivist(mut n: Node) -> i32 {
                     && size <= HOST_MAX_BYTES
                 {
                     let when = (*challenge, challenge.saturating_add(crate::hosts::HOST_PROOF_BLOCKS));
-                    let j = copy_case(n.archives.clone(), &archive_dir, when, items.clone());
+                    let j = copy_case(&n, vec![], &archive_dir, when, items.clone());
                     jobs.insert(case_id.clone(), j);
                 }
             }
@@ -7699,7 +7752,7 @@ fn upload_evidence(
         &format!("{:.2} s", t0.elapsed().as_secs_f64()),
     );
     let committee = a.stall.as_ref().map(|s| s.committee.clone()).unwrap_or_default();
-    let safe = blossom::receipts(&c, &n.me(), &list.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), &signed, &committee);
+    let safe = blossom::receipts(&c, &n.me(), &list, &roots, &signed, &committee);
     if ok == 0 && own.is_some() {
         return 0;
     }
@@ -9875,6 +9928,9 @@ fn release_units(
         let since = *release_seen.entry(c.clone()).or_insert_with(Instant::now);
         if since.elapsed() < secs(num("--release-wait", 600u64)) {
             let pens = rp.penalties();
+            if rp.waits() && !pens.is_empty() {
+                return None;
+            }
             if let Some((d, _)) = rp.distribution(&pens) {
                 if n.rpc.confirmations(&d.compute_txid()) == 0 {
                     return None;
@@ -10211,6 +10267,9 @@ fn convene_review(
                 if since.elapsed() < secs(num("--review-wait", 600u64)) {
                     if let Some(full) = arb::Replay::build(&n.history, a, r, &n.rpc) {
                         let pens = full.penalties();
+                        if full.waits() && !pens.is_empty() {
+                            return false;
+                        }
                         if let Some((d, _)) = full.distribution(&pens) {
                             if n.rpc.confirmations(&d.compute_txid()) == 0 {
                                 return false;
@@ -12267,7 +12326,7 @@ fn arbitrator(mut n: Node) -> i32 {
         match env.msg {
             Msg::Alert { .. } => {
                 if let Ok(a) = Alerted::check(&s, &env.msg, chain_seen(&n.rpc), &opid) {
-                    n.keep_under(&a.case_hex, &a.oracle_key);
+                    n.keep_under(&a.case_hex, &a.oracle_key, &a.caller);
                     alerts.insert(a.case_hex.clone(), a);
                 }
             }
@@ -12776,10 +12835,9 @@ fn arbitrator(mut n: Node) -> i32 {
                         ));
                     }
                     if got.is_none() && own_keys.is_some() {
-                        let hashes: Vec<String> = blobs.iter().map(|b| b.0.clone()).collect();
                         let signed = n.history.iter().any(|e| match &e.msg {
-                            Msg::Evidence { case_id: c, blobs: b, receipts, .. } if *c == case_id && e.sender == who && *b == blobs => {
-                                blossom::receipts(&case_id, &who, &hashes, receipts, &asked) >= bitaid_core::stall::THRESHOLD
+                            Msg::Evidence { case_id: c, blobs: b, slice_roots, receipts, .. } if *c == case_id && e.sender == who && *b == blobs => {
+                                blossom::receipts(&case_id, &who, b, slice_roots, receipts, &asked) >= bitaid_core::stall::THRESHOLD
                             }
                             _ => false,
                         });
@@ -13209,6 +13267,32 @@ fn fund_exit(n: &Node, coin: &OutPoint, spk: &bitcoin::ScriptBuf, total: u64) ->
     Ok(OutPoint { txid: tx.compute_txid(), vout: 0 })
 }
 
+/// Waits for the pool to read the same committee off the chain. The escrow is not funded yet, so a caller whose
+/// record of the archivists differs from the others' finds out here, and goes without the exit. Later it would
+/// hold an escrow whose exit nobody opens. As many members as sign for the pool must agree: the signature that
+/// opens the exit needs as many.
+fn pool_saw(n: &mut Node, view: &pool::PoolView, coin: &OutPoint, committee: &[String]) -> Result<(), String> {
+    let (ids, end) = (view.identities(), Instant::now() + secs(crate::slow(180)));
+    let mut said: HashMap<String, bool> = HashMap::new();
+    loop {
+        let yes = said.values().filter(|x| **x).count();
+        if yes >= view.t {
+            return Ok(());
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || said.len() - yes > ids.len() - view.t {
+            return Err(format!("{yes} of the pool's members read this committee off the chain and {} another, {} needed", said.len() - yes, view.t));
+        }
+        let got = n.wait(left.min(secs(5)), |e, _| match &e.msg {
+            Msg::DrawSeen { identity, committee } if *identity == coin.to_string() && ids.contains(&e.sender) => Some((e.sender.clone(), committee.clone())),
+            _ => None,
+        });
+        if let Some((who, c)) = got {
+            said.insert(who, c == committee);
+        }
+    }
+}
+
 /// The committee of a new escrow's unsigned-case exit (§3.6, B.1): names the coin that will pay for the escrow,
 /// waits for the request's anchor and for the block that draws, and reads the draw.
 fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64, kept: &mut Option<OutPoint>) -> Result<stall_live::StallReg, String> {
@@ -13220,23 +13304,28 @@ fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64, kept: &mut Option<
     let coin = n.rpc.fund(&stall_live::identity_spk(&me).ok_or("caller key")?, total + EXIT_FUNDING_FEE)?;
     *kept = Some(coin);
     let reg = arb::registry_case();
+    n.subscribe("draw-seen", vec![Filter::kinds(&[kind::CASE]).tag('c', &[stall_live::draw_topic(&coin)])]);
     n.subscribe_history("registry", vec![Filter::kinds(&[kind::CASE]).tag('c', std::slice::from_ref(&reg)).recent(86_400)]);
+    // the archivists' registrations are older than any link keeps: the archive has them
+    let tip = n.rpc.height();
+    n.fetch_case(&reg, tip, false);
     // enough archivists, old enough: asked before the request, since a coin gets one draw only
-    let end = Instant::now() + secs(num("--exit-wait", 600u64));
+    let begun = Instant::now();
+    let end = begun + secs(num("--exit-wait", 600u64));
     let ids = view.identities();
     let (snapshot_height, root) = loop {
         let snap = n.rpc.height().saturating_sub(crate::draw_depth());
         let have = stall_live::eligible_at(&n.history, &n.rpc, &oracle, &ids, snap).unwrap_or_default();
-        // a list made while an anchor's messages are still on their way is not the one the others make, and an
-        // escrow whose committee the chain did not draw has an exit that nobody opens
-        let whole = n.knows_log(stall_live::draw_from(&n.rpc, snap), snap);
-        if whole && have.len() >= bitaid_core::stall::COMMITTEE_SIZE && n.rpc.confirmations(&coin.txid) > 0 {
+        // (a list with a registration still on its way is not the one the others make: the anchors of the last
+        // blocks are waited for, for a while. What makes sure is the pool's answer below)
+        let whole = n.knows_log(snap.saturating_sub(crate::checkpoint_blocks() + crate::draw_depth()), snap);
+        if !whole {
+            n.fill_gaps(snap.saturating_sub(crate::checkpoint_blocks() + crate::draw_depth()), snap);
+        }
+        if (whole || begun.elapsed() > secs(crate::slow(120))) && have.len() >= bitaid_core::stall::COMMITTEE_SIZE && n.rpc.confirmations(&coin.txid) > 0 {
             break (snap, hex::encode(bitaid_core::stall::eligibility_root(&have)));
         }
         if Instant::now() > end {
-            if !whole {
-                return Err("a part of the archivists' log is missing here".into());
-            }
             return Err(format!("{} bonded archivists old enough, {} needed", have.len(), bitaid_core::stall::COMMITTEE_SIZE));
         }
         n.pull(Duration::from_secs(2));
@@ -13255,6 +13344,7 @@ fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64, kept: &mut Option<
     loop {
         match stall_live::committee_for(&n.history, &n.rpc, &oracle, &view.identities(), &me, &coin, 0) {
             Ok((_, mut committee)) => {
+                pool_saw(n, view, &coin, &committee)?;
                 if flag("--own-committee") {
                     n.log("(test) putting the committee in an order the chain did not draw");
                     committee.reverse();
@@ -13300,6 +13390,7 @@ fn claim_as_caller(n: &mut Node, a: &Alerted, view: &PoolView) {
         if stalls.wants_log(&c) {
             let tip = n.rpc.height();
             n.fetch_case(&c, tip, true);
+            fill_gaps(n, a, tip);
         }
         if let Some(found) = stalls.unsigned(&c).cloned() {
             CLAIM.with(|x| *x.borrow_mut() = Some(found));
@@ -17222,6 +17313,7 @@ fn responder(mut n: Node) -> i32 {
             if stalls.wants_log(&c) {
                 let tip = n.rpc.height();
                 n.fetch_case(&c, tip, true);
+                fill_gaps(&mut n, &a, tip);
             }
             if let Some(found) = stalls.unsigned(&c).cloned() {
                 claim_due = false;
