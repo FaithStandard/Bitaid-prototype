@@ -109,6 +109,13 @@ pub fn eligible_at(hist: &[Envelope], rpc: &Rpc, oracle: &XOnlyPublicKey, pool: 
     Some(stall::senior_eligible(&statuses(hist, rpc, oracle, cohort), cohort, &statuses(hist, rpc, oracle, snap), snap, &pool))
 }
 
+/// The first block of the log that a draw at the finished snapshot `snap` rests on, as far as this node reads
+/// the chain at all.
+pub fn draw_from(rpc: &Rpc, snap: u32) -> u32 {
+    let index: u32 = crate::config::var("BITAID_INDEX_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    snap.saturating_sub(senior_lag(rpc) + stall::ACTIVITY_WINDOW).max(index)
+}
+
 /// The committee drawn for the coin `identity` of `caller`, once its request is anchored and its seed
 /// block buried. An error is a reason to wait or to refuse, never to sign: a root other than this node's
 /// own may be a false request or history missing here.

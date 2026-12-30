@@ -13227,10 +13227,16 @@ fn draw_exit(n: &mut Node, view: &pool::PoolView, total: u64, kept: &mut Option<
     let (snapshot_height, root) = loop {
         let snap = n.rpc.height().saturating_sub(crate::draw_depth());
         let have = stall_live::eligible_at(&n.history, &n.rpc, &oracle, &ids, snap).unwrap_or_default();
-        if have.len() >= bitaid_core::stall::COMMITTEE_SIZE && n.rpc.confirmations(&coin.txid) > 0 {
+        // a list made while an anchor's messages are still on their way is not the one the others make, and an
+        // escrow whose committee the chain did not draw has an exit that nobody opens
+        let whole = n.knows_log(stall_live::draw_from(&n.rpc, snap), snap);
+        if whole && have.len() >= bitaid_core::stall::COMMITTEE_SIZE && n.rpc.confirmations(&coin.txid) > 0 {
             break (snap, hex::encode(bitaid_core::stall::eligibility_root(&have)));
         }
         if Instant::now() > end {
+            if !whole {
+                return Err("a part of the archivists' log is missing here".into());
+            }
             return Err(format!("{} bonded archivists old enough, {} needed", have.len(), bitaid_core::stall::COMMITTEE_SIZE));
         }
         n.pull(Duration::from_secs(2));
