@@ -33,14 +33,24 @@ fn a_receipt_is_for_blobs_that_are_there() {
     assert!(blossom::ask_receipt(&srv.url, &party, &case, &["../x".into()]).is_err());
     let g = blossom::ask_receipt(&srv.url, &party, &case, &hashes).unwrap();
     let from = vec![id(&archive), id(&other)];
-    let n = |case: &str, who: &Keypair, h: &[String], given: Vec<(String, String)>| blossom::receipts(case, &id(who), h, &given, &from);
+    let of = |h: &[String]| -> (Vec<(String, u64)>, Vec<String>) {
+        h.iter().map(|h| [&b"one"[..], b"two"].into_iter().find(|b| hex::encode(sha256(b)) == *h).unwrap()).map(|b| ((hex::encode(sha256(b)), 3), hex::encode(blossom::slice_root(b)))).unzip()
+    };
+    let n = |case: &str, who: &Keypair, h: &[String], given: Vec<(String, String)>| blossom::receipts(case, &id(who), &of(h).0, &of(h).1, &given, &from);
     let one = (id(&archive), g.clone());
     assert_eq!(n(&case, &party, &hashes, vec![one.clone(), one.clone()]), 1, "each archive once");
     assert_eq!(n(&case, &party, &hashes, vec![(id(&other), g.clone())]), 0, "in another's name");
     assert_eq!(n(&case, &other, &hashes, vec![one.clone()]), 0, "for another uploader");
     assert_eq!(n(&hex::encode([8u8; 32]), &party, &hashes, vec![one.clone()]), 0, "for another case");
     assert_eq!(n(&case, &party, &hashes[..1], vec![one.clone()]), 0, "for other blobs");
-    assert_eq!(blossom::receipts(&case, &id(&party), &hashes, &[one], &[id(&other)]), 0, "not one of the committee");
+    let (blobs, roots) = of(&hashes);
+    assert_eq!(blossom::receipts(&case, &id(&party), &blobs, &roots, &[one.clone()], &[id(&other)]), 0, "not one of the committee");
+    // listed with a root or a size that is not the one of the bytes the archive holds (Neon, 30 December)
+    let private = vec![roots[0].clone(), hex::encode(blossom::slice_root(b"six"))];
+    assert_eq!(blossom::receipts(&case, &id(&party), &blobs, &private, &[one.clone()], &from), 0);
+    let longer = vec![blobs[0].clone(), (blobs[1].0.clone(), 4)];
+    assert_eq!(blossom::receipts(&case, &id(&party), &longer, &roots, &[one.clone()], &from), 0);
+    assert_eq!(blossom::receipts(&case, &id(&party), &blobs, &roots[..1], &[one], &from), 0);
 }
 
 #[test]

@@ -85,8 +85,7 @@ fn send_pool(n: &mut Node, name: &str, m: Msg) {
 /// and qualified dealers, the nonce batch rebuilt from the dealers' commitments.
 pub fn discover(n: &mut Node, name: &str, timeout: Duration) -> Option<PoolView> {
     let v = find(n, name, timeout)?;
-    n.pool_members = (v.key_hex(), v.identities().into_iter().collect());
-    crate::keeping::know_pool(&v.key_hex(), &v.identities());
+    n.set_pool(&v.key_hex(), &v.identities());
     Some(v)
 }
 
@@ -326,8 +325,7 @@ fn collect_pool<T>(
 /// Key generation and the nonce batch, over the relays.
 pub fn setup(n: &mut Node, cfg: MemberCfg) -> Result<Member, String> {
     let m = join(n, cfg)?;
-    n.pool_members = (m.view.key_hex(), m.view.identities().into_iter().collect());
-    crate::keeping::know_pool(&m.view.key_hex(), &m.view.identities());
+    n.set_pool(&m.view.key_hex(), &m.view.identities());
     Ok(m)
 }
 

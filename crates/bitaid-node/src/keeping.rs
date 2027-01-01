@@ -24,13 +24,16 @@ use std::sync::Mutex;
 pub const PER_KEY: usize = 64;
 /// Uploads of one party that are kept.
 pub const PER_PARTY: usize = 4;
+/// Uploads of a case that are kept: with the log, a node proves them all within `PER_KEY` messages.
+pub const PER_CASE: usize = 60;
 /// What names the log among the items a candidate proves.
 const LOG: &str = "log";
 
 /// Blocks from the deadline to the one that picks the slices, and from there in which a proof counts: 12
-/// after the draw, and 72 (§10.3), or their part of a test's shorter wait.
+/// after the draw, and 72 (§10.3), or a third of a test's shorter wait: on a test chain ten blocks can come in
+/// three seconds.
 pub fn windows(sign_blocks: u32) -> (u32, u32) {
-    (1 + (sign_blocks / 84).max(4), (sign_blocks / 14).max(12))
+    (1 + (sign_blocks / 84).max(4), (sign_blocks / 14).max(sign_blocks.min(72) / 3))
 }
 
 /// The last block whose proofs count.
@@ -53,6 +56,11 @@ pub fn plain(e: &Envelope) -> Vec<u8> {
     let mut b = vec![];
     ciborium::into_writer(&Envelope { height: 0, ..e.clone() }, &mut b).expect("an envelope serializes");
     b
+}
+
+/// What tells one message from another: the same on every node, however it came.
+pub fn digest(e: &Envelope) -> [u8; 32] {
+    sha256(&plain(e))
 }
 
 /// The anchored messages of `case` that a block up to `by` timed, by each of `who`, without a key that has more
@@ -92,14 +100,15 @@ pub fn kept(hist: &[Envelope], case: &str, caller: &str, seats: &[&str], pool: &
     for e in said.values().filter(|e| parties.contains(&e.sender.as_str())) {
         let Msg::Evidence { blobs, slice_roots, receipts, .. } = &e.msg else { continue };
         let i = Item { uploader: e.sender.clone(), blobs: blobs.clone(), slice_roots: slice_roots.clone() };
-        let hashes: Vec<String> = blobs.iter().map(|b| b.0.clone()).collect();
-        // a listing alone may be of footage nobody ever had
-        let safe = || blossom::receipts(case, &e.sender, &hashes, receipts, committee) >= bitaid_core::stall::THRESHOLD;
+        // a listing alone may be of footage nobody ever had, or of other bytes than those the archives hold
+        let safe = || blossom::receipts(case, &e.sender, blobs, slice_roots, receipts, committee) >= bitaid_core::stall::THRESHOLD;
         if i.well_formed() && blobs.iter().all(|b| b.1 <= blossom::RECEIPT_BLOB) && safe() {
             uploads.entry(e.sender.as_str()).or_default().insert(i.id(), i);
         }
     }
-    let uploads = uploads.into_values().flat_map(|m| m.into_values().take(PER_PARTY)).collect();
+    // the first of every party before the second of any, so that nobody's many leave no room for another's one
+    let of: Vec<Vec<Item>> = uploads.into_values().map(|m| m.into_values().take(PER_PARTY).collect()).collect();
+    let uploads = (0..PER_PARTY).flat_map(|k| of.iter().filter_map(move |v| v.get(k).cloned())).take(PER_CASE).collect();
     Kept { log, bytes, uploads }
 }
 
@@ -141,6 +150,7 @@ fn assign(cands: &[String], log: &str, proved: &HashMap<String, BTreeSet<String>
 /// The nodes that keep a case, each with the bond behind it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keepers {
+    /// one for each slot that a node was drawn for, whether or not any proved
     pub slots: Vec<Option<(String, u64)>>,
     /// candidates that proved everything too, in the order drawn, whose slot went to another
     pub more: Vec<(String, u64)>,
@@ -185,7 +195,7 @@ pub fn keepers(hist: &[Envelope], rpc: &Rpc, pool: &[String], c: &Case) -> Optio
     let names: Vec<String> = c.cands.iter().map(|x| x.0.clone()).collect();
     let (slots, more) = assign(&names, &k.log.id(), &proven(hist, c.id, &k, &names, picked, last, &hash));
     let at = |i: usize| c.cands[i].clone();
-    let out = Keepers { slots: slots.into_iter().map(|s| s.map(at)).collect(), more: more.into_iter().map(at).collect() };
+    let out = Keepers { slots: slots.into_iter().take(names.len()).map(|s| s.map(at)).collect(), more: more.into_iter().map(at).collect() };
     let mut g = KNOWN.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() >= 256 {

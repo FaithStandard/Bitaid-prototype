@@ -88,15 +88,39 @@ fn header(req: &tiny_http::Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-/// What an archive signs in a receipt: it holds these blobs, uploaded by `uploader` for the case. Footage
-/// that nobody can fetch any more excuses its uploader only with receipts of a majority of the committee,
-/// so naming blobs that were never uploaded is worth nothing (§3.6).
-pub fn receipt_digest(case: &str, uploader: &str, hashes: &[String]) -> [u8; 32] {
-    tagged("Bitaid/archive-receipt/v1", format!("{case}/{uploader}/{}", hashes.join("/")).as_bytes())
+/// What an archive signs in a receipt: it holds these blobs, uploaded by `uploader` for the case, each with the
+/// size and the slice root it computed from the bytes itself. Footage that nobody can fetch any more excuses its
+/// uploader only with receipts of a majority of the committee, so naming blobs that were never uploaded is
+/// worth nothing (§3.6). And a node that keeps the case proves slices against that root: under a root of the
+/// uploader's own making, only those it gave other bytes to could prove anything (Neon, 30 December).
+pub fn receipt_digest(case: &str, uploader: &str, blobs: &[(String, u64)], roots: &[String]) -> [u8; 32] {
+    let l: Vec<String> = blobs.iter().zip(roots).map(|((h, n), r)| format!("{h}:{n}:{r}")).collect();
+    tagged("Bitaid/archive-receipt/v2", format!("{case}/{uploader}/{}", l.join("/")).as_bytes())
 }
 
 /// The largest blob a receipt covers: a sealed chunk. What takes for ever to fetch must not pass for lost.
 pub const RECEIPT_BLOB: u64 = EVIDENCE_CHUNK as u64 + 1024;
+
+/// Where an archivist keeps an anchored message, or the list behind an anchor.
+pub fn event_file(id: &str) -> String {
+    format!("ev-{id}")
+}
+/// About as much as one answer carries.
+const EVENTS_BYTES: usize = 8 << 20;
+
+/// Reads anchored messages and lists by id from an archivist. Nothing of them is taken on trust.
+pub fn fetch_events(server: &str, ids: &[&String]) -> Result<Vec<Event>, String> {
+    let server = &crate::local_url(server);
+    let body = ids.iter().map(|x| x.as_str()).collect::<Vec<_>>().join("\n");
+    let resp = crate::http_for(server)
+        .put(&format!("{server}/events"))
+        .timeout(std::time::Duration::from_secs(if server.contains(".onion") { 90 } else { 20 }))
+        .send_bytes(body.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut b = Vec::new();
+    resp.into_reader().take(2 * EVENTS_BYTES as u64).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    Ok(b.split(|x| *x == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect())
+}
 
 /// The file that says that this archive took a blob from this uploader for this case. Its name is no blob's.
 fn taken(case: &str, uploader: &str, hash: &str) -> String {
@@ -104,8 +128,11 @@ fn taken(case: &str, uploader: &str, hash: &str) -> String {
 }
 
 /// How many different archives of `from` signed a valid receipt.
-pub fn receipts(case: &str, uploader: &str, hashes: &[String], given: &[(String, String)], from: &[String]) -> usize {
-    let d = Message::from_digest(receipt_digest(case, uploader, hashes));
+pub fn receipts(case: &str, uploader: &str, blobs: &[(String, u64)], roots: &[String], given: &[(String, String)], from: &[String]) -> usize {
+    if blobs.is_empty() || blobs.len() != roots.len() {
+        return 0;
+    }
+    let d = Message::from_digest(receipt_digest(case, uploader, blobs, roots));
     let good = |k: &str, g: &str| {
         let (k, g) = (crate::wire::xonly(k)?, schnorr::Signature::from_slice(&hex::decode(g).ok()?).ok()?);
         Secp256k1::verification_only().verify_schnorr(&g, &d, &k).ok()
@@ -121,11 +148,17 @@ fn receipt(dir: &std::path::Path, policy: &Policy, auth: Option<String>, body: &
     let keys = policy.1.lock().unwrap().ok_or("this archive gives no receipts")?;
     let hashes: Vec<String> = std::str::from_utf8(body).map_err(|_| "not a list")?.lines().map(String::from).collect();
     let hex64 = |h: &String| h.len() == 64 && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    let held = |h: &String| hex64(h) && dir.join(taken(&case, &who, h)).is_file() && dir.join(h).metadata().is_ok_and(|m| m.len() <= RECEIPT_BLOB);
-    if hashes.is_empty() || !hashes.iter().all(held) {
+    // (the slice root was written down when the blob came in, from its bytes)
+    let held = |h: &String| -> Option<((String, u64), String)> {
+        let root = hex64(h).then(|| std::fs::read_to_string(dir.join(taken(&case, &who, h))).ok())?.filter(hex64)?;
+        let n = dir.join(h).metadata().ok()?.len();
+        (n > 0 && n <= RECEIPT_BLOB).then(|| ((h.clone(), n), root))
+    };
+    let (blobs, roots): (Vec<_>, Vec<_>) = hashes.iter().map(held).collect::<Option<Vec<_>>>().unwrap_or_default().into_iter().unzip();
+    if blobs.is_empty() {
         return Err("not all of it is here, from you and in chunks".into());
     }
-    let g = Secp256k1::new().sign_schnorr(&Message::from_digest(receipt_digest(&case, &who, &hashes)), &keys);
+    let g = Secp256k1::new().sign_schnorr(&Message::from_digest(receipt_digest(&case, &who, &blobs, &roots)), &keys);
     // (tests) BITAID_TEST_LOSE_FOOTAGE: the archive signs for it and then loses it
     if crate::config::var("BITAID_TEST_LOSE_FOOTAGE").is_ok() {
         hashes.iter().for_each(|h| std::fs::remove_file(dir.join(h)).unwrap_or(()));
@@ -204,7 +237,7 @@ fn serve(
                     match check_auth(header(&req, "authorization"), &hash, p2) {
                         Ok((case, who)) => {
                             let _ = std::fs::write(dir.join(&hash), &body);
-                            let _ = std::fs::write(dir.join(taken(&case, &who, &hash)), b"");
+                            let _ = std::fs::write(dir.join(taken(&case, &who, &hash)), hex::encode(slice_root(&body)));
                             *s2.lock().unwrap() += 1;
                             let d = json!({"sha256": hash, "size": body.len(), "type": "application/octet-stream", "uploaded": now()});
                             tiny_http::Response::from_string(d.to_string()).with_status_code(200)
@@ -222,6 +255,21 @@ fn serve(
                         Ok(g) => tiny_http::Response::from_string(json!({ "receipt": g }).to_string()).with_status_code(200),
                         Err(e) => tiny_http::Response::from_string(e).with_status_code(401),
                     }
+                }
+                // anchored messages and the lists behind anchors, asked for by id, one a line (`Node::fill_gaps`).
+                // What does not fit is left out: it is asked for again, by itself if need be
+                tiny_http::Method::Put if path == "events" => {
+                    let mut body = String::new();
+                    let _ = req.as_reader().take(1 << 17).read_to_string(&mut body);
+                    let mut out: Vec<u8> = vec![];
+                    for id in body.lines().filter(|c| c.len() == 64 && c.bytes().all(|x| x.is_ascii_hexdigit())).take(1_024) {
+                        let f = dir.join(event_file(id));
+                        let n = f.metadata().map_or(0, |m| m.len() as usize);
+                        if n > 0 && (out.is_empty() || out.len() + n <= EVENTS_BYTES) {
+                            out.extend(std::fs::read(f).unwrap_or_default());
+                        }
+                    }
+                    tiny_http::Response::from_data(out).with_status_code(200)
                 }
                 // a case's log (§8): the signed messages of the case, as this archivist read them
                 // the cases this archivist holds a log for, one id per line

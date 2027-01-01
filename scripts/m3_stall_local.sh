@@ -33,6 +33,8 @@
 #   SKIP=N         with any of these, the first N nodes drawn to keep the case keep nothing: they are paid
 #                  nothing, and the others no more than before. With enough nodes (HOSTS=27 SKIP=2) the second
 #                  candidates of those slots, which did keep it, are paid instead
+#   GARBAGE=1      with any of these, r1 also sends messages that say nothing and that the pool anchors: they
+#                  hold up nobody
 #   MODE=forged    the escrow names a committee the chain did not draw: no exit
 #   WITHHOLD_PREF=1  two of the four pool members withhold their preferred shares: the same payout goes
 #                  through the ordinary key and three of the five archivists
@@ -53,6 +55,7 @@ export BITAID_TEST_SIGN_BLOCKS=${SIGN_BLOCKS:-75}
 [ -n "$JUNK" ] && { export BITAID_TEST_JUNK_FOOTAGE=r1; ACT1=N; }
 [ -n "$HIDE" ] && export BITAID_TEST_HIDE_FOOTAGE=r1
 [ -n "$LOST" ] && export BITAID_TEST_LOSE_FOOTAGE=1
+[ -n "$GARBAGE" ] && export BITAID_TEST_GARBAGE=r1
 [ -n "$SKIP" ] && export BITAID_TEST_SKIP_SLOT=$SKIP
 [ -n "$NOKEYS" ] && export BITAID_TEST_KEEP_KEYS=1
 [ $MODE = sham ] && export BITAID_DRAW_BLOCKS=${BITAID_DRAW_BLOCKS:-10}
@@ -175,12 +178,14 @@ DRAWN=$((${HOSTS:-7} - 5)); KEEP=$((DRAWN - ${SKIP:-0})); [ $KEEP -gt 20 ] && KE
     grep -hq "(NoClaim)" $L/host*.out && echo "[FAIL] it was paid out as unclaimed" || echo "[PASS] never treated as unclaimed"
   else
     door=Preferred; [ -n "$WITHHOLD_PREF" ] && door=Fallback
+    # (host2 reads no whole record in MODE=partial: if it is one of those drawn, it proves nothing)
+    [ $MODE = partial ] && ! grep -lq "drawn to keep it" $L/host2.log && [ $(cat $L/host*.log | grep -c "drawn to keep it") -lt $KEEP ] && KEEP=$((KEEP - 1))
     grep -hq "unsigned case paid out on chain through the $door door (NoClaim): $KEEP host" $L/host*.out && echo "[PASS] paid through the $door door: $KEEP storage budget(s) paid" || echo "[FAIL] not paid through the $door door to $KEEP storage node(s)"
     if [ $MODE = sham ]; then
       grep -hq "only the caller claims; without a verdict" $L/host*.log && echo "[PASS] the caller's panel held the case only for its time" || echo "[FAIL] no archive saw the caller's claim"
     fi
     if [ $MODE = partial ]; then
-      for i in 1 2; do grep -q "a part of the log is missing here" $L/host$i.log && echo "[PASS] all right: host$i sees that messages are missing" || echo "[FAIL] host$i did not notice the gap"; done
+      for i in 1 2; do grep -q "a part of the log is missing here\|that never came read from the archive" $L/host$i.log && echo "[PASS] all right: host$i sees that messages are missing" || echo "[FAIL] host$i did not notice the gap"; done
       grep -q "read from the archive" $L/host1.log && grep -q "(NoClaim\|: NoClaim" $L/host1.log && echo "[PASS] all right: host1 read them from the archive and ruled like the rest" || echo "[FAIL] host1 did not recover"
       grep -q "nobody signed for the caller\|did not do their part" $L/host2.log && echo "[FAIL] host2 ruled on a partial log" || echo "[PASS] all right: host2 never ruled"
     fi
