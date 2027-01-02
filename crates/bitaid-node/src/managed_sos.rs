@@ -52,6 +52,7 @@ struct Press {
     cell: h3o::CellIndex,
     place: Id,
     evidence: Id,
+    reference: u32,
     until: u32,
 }
 
@@ -68,6 +69,7 @@ impl Press {
         b.extend(u64::from(self.cell).to_be_bytes());
         b.extend(self.place);
         b.extend(self.evidence);
+        b.extend(self.reference.to_be_bytes());
         b.extend(self.until.to_be_bytes());
         tagged("Bitaid/test/regtest/sos-press/v1", &b)
     }
@@ -75,6 +77,7 @@ impl Press {
 
 // Inputs from an assumed, complete, common replay at the activation height.
 // A receipt is deliberately absent: it cannot establish any of these facts.
+#[derive(Clone)]
 struct View {
     height: u32,
     pool: String,
@@ -91,13 +94,25 @@ struct Candidate {
 fn validate(g: &Grant, consent: &Signature, p: &Press, proof: &Signature, view: &View)
     -> Result<Candidate, String>
 {
-    if g.id() != p.grant || !(g.start <= view.height && view.height < p.until && p.until <= g.end) {
+    if g.id() != p.grant || !(g.start <= p.reference && p.reference <= view.height
+        && view.height < p.until && p.until <= g.end && p.until - p.reference <= 3) {
         return Err("wrong grant or inactive window".into());
     }
     if p.cell.resolution() != h3o::Resolution::Nine || p.place == [0; 32] {
         return Err("missing routing or place commitment".into());
     }
     check(g.device, p.id(), proof)?;
+    let a = backing(g, consent, view, Some(p))?;
+    if view.reserved.get(&a.funding) != Some(&p.grant) {
+        return Err("no matching exclusive reservation".into());
+    }
+    Ok(Candidate { alert: a, request: p.id() })
+}
+
+// Reuse the registration and output checks without creating an event at enrollment.
+fn backing(g: &Grant, consent: &Signature, view: &View, request: Option<&Press>)
+    -> Result<Alerted, String>
+{
     let reg = wire::verify(&g.registration)?;
     let Msg::Registration { wallet_key, scoped_key, template, .. } = reg.msg else {
         return Err("expected registration".into());
@@ -109,21 +124,21 @@ fn validate(g: &Grant, consent: &Signature, p: &Press, proof: &Signature, view: 
     }
     // Project the authorized request into the existing economic checker. Never
     // represent this projection as a legacy wire envelope signed by the insurer.
+    let probe = press(g); // fixed well-formed fields for the economic checker only
+    let p = request.unwrap_or(&probe);
     let msg = Msg::Alert {
         case_id: p.case(), cell: p.cell.to_string(), registration: wire::b64(&g.registration),
         template, pre_trigger: hex::encode(p.evidence), place: hex::encode(p.place), sent_ms: 0,
     };
     let a = Alerted::check(&reg.sender, &msg, |op| view.available.get(op).cloned(), &view.pool)?;
-    if view.reserved.get(&a.funding) != Some(&p.grant) {
-        return Err("no matching exclusive reservation".into());
-    }
     // §3.6 provisional >60 days, Bitcoin blocks. The actual draw, capacity,
     // staleness and complete-history checks must precede this in a live node.
     if !view.exit_checked || a.stall.is_none() || a.template.max_signers > 5
+        || g.start >= g.end || a.fallback_height.saturating_sub(g.end - 1) <= 60 * 144
         || a.fallback_height.saturating_sub(view.height) <= 60 * 144 {
         return Err("independent settlement unavailable".into());
     }
-    Ok(Candidate { alert: a, request: p.id() })
+    Ok(a)
 }
 
 #[derive(Debug, PartialEq)]
@@ -177,7 +192,7 @@ fn enroll(exit: bool) -> (Grant, Signature, View) {
             identity: format!("{}:0", "cd".repeat(32)), output_index: 0, committee,
         }),
     });
-    let grant = Grant { registration, device: pk(&key(7)), start: 100, end: 25_000 };
+    let grant = Grant { registration, device: pk(&key(7)), start: 100, end: 21_000 };
     let view = View { height: 101, pool, available: BTreeMap::from([(funding, (1_000_000, spk))]),
         reserved: BTreeMap::from([(funding, grant.id())]), exit_checked: true };
     let consent = sign(&wallet, grant.id());
@@ -188,7 +203,7 @@ fn press(g: &Grant) -> Press {
     let mut p = Press {
         grant: g.id(), nonce: [8; 32],
         cell: h3o::LatLng::new(40.0, -3.0).unwrap().to_cell(h3o::Resolution::Nine),
-        place: [0; 32], evidence: [0; 32], until: 104,
+        place: [0; 32], evidence: [0; 32], reference: 101, until: 104,
     };
     p.place = hex::decode(case::place_commitment(&p.case(), 40.0, -3.0, "test-salt")).unwrap().try_into().unwrap();
     p
@@ -260,12 +275,16 @@ fn no_fallback_on_stale_or_unbacked_cover() {
         assert!(!valid(&v, &p));
         v.height = p.until;
         assert!(!valid(&v, &p));
-        v.height = 30_000 - 60 * 144;
+        v.height = g.end;
+        p.reference = v.height;
         p.until = v.height + 1;
         assert!(!valid(&v, &p));
         v.height -= 1;
+        p.reference = v.height;
+        p.until = g.end;
         assert!(valid(&v, &p));
         v.height = 101;
+        p.reference = 101;
         p.until = 104;
         v.exit_checked = false;
         assert!(!valid(&v, &p));
@@ -282,5 +301,199 @@ fn no_fallback_on_stale_or_unbacked_cover() {
         assert!(!valid(&v, &p));
         v.available.clear();
         assert!(!valid(&v, &p));
+    }
+}
+
+
+// One A, one common snapshot. Other events are assumed authenticated and
+// scoped to A upstream. A request is distinct from an issued authorization.
+#[derive(Clone, Copy)]
+enum Event<'a> {
+    Authorized, Withdraw, Relock, Ordinary(Id),
+    Reserve(&'a Grant, &'a Signature),
+    Activate(&'a Press, &'a Signature),
+}
+
+impl Event<'_> {
+    fn order(&self) -> (u8, Id) {
+        match self {
+            Self::Authorized => (0, [0; 32]),
+            Self::Withdraw => (0, [1; 32]),
+            Self::Relock => (0, [2; 32]),
+            Self::Reserve(g, _) => (1, g.id()),
+            Self::Ordinary(id) => (2, *id),
+            Self::Activate(p, _) => (2, p.id()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum State { Idle, Held(Id), Activated(Id), Unavailable }
+
+// A durable signing decision must survive loss of its anchor. Rebuild the
+// reversible part from the selected branch, never from delivery order.
+struct Snapshot {
+    op: OutPoint,
+    complete: bool,
+    signing_fence: bool,
+    smallest_group: u64,
+    live: BTreeMap<OutPoint, u64>,
+}
+
+impl Snapshot {
+    fn room(&self, value: u64) -> bool {
+        if value > self.smallest_group / 4 { return false; }
+        let mut all = self.live.clone();
+        if let Some(old) = all.insert(self.op, value) {
+            if old != value { return false; }
+        }
+        all.values().try_fold(0u64, |sum, n| sum.checked_add(*n))
+            .is_some_and(|sum| sum <= self.smallest_group)
+    }
+
+    fn replay(&self, tip: &View, events: &[(u32, Event<'_>)]) -> State {
+        if !self.complete || self.signing_fence || !tip.available.contains_key(&self.op)
+            || events.iter().any(|(h, e)| *h <= tip.height && matches!(e, Event::Authorized)) {
+            return State::Unavailable;
+        }
+        let mut history = events.to_vec();
+        history.sort_by_key(|(h, event)| (*h, event.order()));
+        let mut view = tip.clone();
+        view.reserved.clear();
+        let mut held = None;
+        for (height, event) in history {
+            if height > tip.height { break; }
+            view.height = height;
+            match event {
+                Event::Authorized => return State::Unavailable,
+                Event::Withdraw | Event::Relock | Event::Ordinary(_) => {
+                    // Without a reservation defer to ordinary eligibility. While
+                    // held reject before recording a freeze or issuing a share.
+                    if held.is_none() { return State::Unavailable; }
+                }
+                Event::Reserve(g, sig) if held.is_none() && height < g.start => {
+                    let Ok(a) = backing(g, sig, &view, None) else { continue };
+                    if a.funding != self.op || !self.room(a.funding_value) { continue; }
+                    view.reserved.insert(self.op, g.id());
+                    held = Some((g, sig));
+                }
+                Event::Reserve(..) => (),
+                Event::Activate(p, sig) => {
+                    let Some((g, consent)) = held else { continue };
+                    if let Ok(c) = validate(g, consent, p, sig, &view) {
+                        return State::Activated(c.request);
+                    }
+                }
+            }
+        }
+        match held {
+            Some((g, _)) => State::Held(g.id()),
+            None => State::Idle,
+        }
+    }
+
+    fn release(&self, g: &Grant, tip: &View, events: &[(u32, Event<'_>)]) -> bool {
+        // Three blocks is a fixture reconciliation delay, not finality.
+        g.end.checked_add(3).is_some_and(|h| tip.height >= h)
+            && self.replay(tip, events) == State::Held(g.id())
+    }
+}
+
+fn clean(view: &View) -> Snapshot {
+    Snapshot {
+        op: *view.available.keys().next().unwrap(), complete: true, signing_fence: false,
+        smallest_group: 4_000_000, live: BTreeMap::new(),
+    }
+}
+
+// Positive control with a single unused grant.
+fn unused_release_allowed(g: &Grant, consent: &Signature, view: &View) -> bool {
+    if view.available.len() != 1 { return false; }
+    clean(view).release(g, view, &[(99, Event::Reserve(g, consent))])
+}
+
+mod withdrawal;
+
+#[test]
+fn reservation_survives_silence_replay_and_competing_requests() {
+    use Event::*;
+    let (g, sig, mut v) = enroll(true);
+    let snap = clean(&v);
+    let reserve = (99, Reserve(&g, &sig));
+    let mut history = vec![reserve, (100, Withdraw), (101, Relock), (101, Ordinary([8; 32]))];
+    assert_eq!(snap.replay(&v, &history), State::Held(g.id()));
+    for e in [Withdraw, Relock, Authorized] {
+        assert_eq!(snap.replay(&v, &[reserve, (99, e)]), State::Unavailable);
+    }
+    let p = press(&g);
+    let mut other = p.clone();
+    other.nonce = [1; 32];
+    let a = sign(&key(7), p.id());
+    let b = sign(&key(7), other.id());
+    history.extend([(101, Activate(&p, &a)), (101, Activate(&other, &b)), (101, Activate(&p, &a))]);
+    let expected = State::Activated(p.id().min(other.id()));
+    for _ in 0..history.len() {
+        assert_eq!(snap.replay(&v, &history), expected);
+        history.rotate_left(1);
+    }
+    history.reverse();
+    v.height = g.end + 3;
+    assert_eq!(snap.replay(&v, &history), expected);
+    assert!(!snap.release(&g, &v, &history));
+    assert!(snap.release(&g, &v, &[reserve]));
+    v.height -= 1;
+    assert!(!snap.release(&g, &v, &[reserve]));
+}
+
+#[test]
+fn conflicting_grants_and_incomplete_reorgs() {
+    use Event::*;
+    let (g, sig, mut v) = enroll(true);
+    let mut snap = clean(&v);
+    let mut other = g.clone();
+    other.device = pk(&key(8));
+    let second = sign(&key(2), other.id());
+    let events = [(99, Reserve(&g, &sig)), (99, Reserve(&other, &second))];
+    for h in [events, [events[1], events[0]]] {
+        assert_eq!(snap.replay(&v, &h), State::Held(g.id().min(other.id())));
+    }
+    assert_eq!(snap.replay(&v, &[(99, Reserve(&other, &sig))]), State::Idle);
+    v.height = g.end + 3;
+    snap.complete = false;
+    assert!(!snap.release(&g, &v, &events[..1]));
+    snap.complete = true;
+    snap.signing_fence = true;
+    assert_eq!(snap.replay(&v, &events), State::Unavailable);
+    snap.signing_fence = false;
+    assert_eq!(snap.replay(&v, &[]), State::Idle);
+    v.available.clear();
+    assert_eq!(snap.replay(&v, &events), State::Unavailable);
+}
+
+#[test]
+fn economics_and_freshness_boundaries() {
+    let (mut g, _, mut v) = enroll(true);
+    let mut snap = clean(&v);
+    snap.live.insert(snap.op, 1_000_000);
+    snap.live.insert(OutPoint::null(), 3_000_000);
+    assert!(snap.room(1_000_000));
+    assert!(!snap.room(1_000_001));
+    for n in [3_000_001, u64::MAX] {
+        snap.live.insert(OutPoint::null(), n);
+        assert!(!snap.room(1_000_000));
+    }
+    for end in [100, 21_360, 21_361] {
+        g.end = end;
+        let sig = sign(&key(2), g.id());
+        assert_eq!(backing(&g, &sig, &v, None).is_ok(), end == 21_360);
+    }
+    let (g, sig, _) = enroll(true);
+    for (reference, until, at, ok) in [(101,104,103,true), (101,105,101,false),
+        (102,104,101,false), (101,104,104,false), (99,102,100,false)] {
+        let mut p = press(&g);
+        p.reference = reference;
+        p.until = until;
+        v.height = at;
+        assert_eq!(validate(&g, &sig, &p, &sign(&key(7), p.id()), &v).is_ok(), ok);
     }
 }
