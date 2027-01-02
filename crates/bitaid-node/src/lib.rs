@@ -273,3 +273,6 @@ pub fn local_url(url: &str) -> String {
         _ => url.to_string(),
     }
 }
+
+#[cfg(test)]
+mod managed_sos;
