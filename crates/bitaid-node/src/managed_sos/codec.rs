@@ -23,7 +23,7 @@ impl Press {
         tagged("Bitaid/test/regtest/sos-press/v1", &self.body())
     }
 
-    fn frame(&self, device: &Keypair) -> [u8; LEN] {
+    pub(super) fn frame(&self, device: &Keypair) -> [u8; LEN] {
         let mut frame = [0; LEN];
         frame[..4].copy_from_slice(MAGIC);
         frame[4..4 + BODY].copy_from_slice(&self.body());
@@ -34,7 +34,7 @@ impl Press {
 
 // Fix the length before any indexing. Version and chain are also committed
 // by the signature domain. No parser fallback into legacy Msg::Alert.
-fn decode(frame: &[u8]) -> Option<(Press, Signature)> {
+pub(super) fn decode(frame: &[u8]) -> Option<(Press, Signature)> {
     if frame.len() != LEN || &frame[..4] != MAGIC { return None; }
     let b = &frame[4..4 + BODY];
     let request = Press {
@@ -49,7 +49,7 @@ fn decode(frame: &[u8]) -> Option<(Press, Signature)> {
     Some((request, Signature::from_slice(&frame[4 + BODY..]).ok()?))
 }
 
-fn receive(frame: &[u8], cache: &BTreeMap<Id, (Grant, Signature)>, view: &View) -> Option<Candidate> {
+pub(super) fn receive(frame: &[u8], cache: &BTreeMap<Id, (Grant, Signature)>, view: &View) -> Option<Candidate> {
     let (p, proof) = decode(frame)?;
     let (g, consent) = cache.get(&p.grant)?;
     validate(g, consent, &p, &proof, view).ok()

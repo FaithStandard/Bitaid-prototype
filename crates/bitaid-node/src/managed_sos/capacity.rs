@@ -69,6 +69,34 @@ fn two_customers_one_remaining_slot() {
     assert_eq!(left.occupied, right.occupied);
     let (win, lose) = if a.id() < b.id() { (op_a, op_b) } else { (op_b, op_a) };
     assert_eq!(left.occupied, BTreeMap::from([(win, a.id().min(b.id()))]));
+    // Independent carriers have copies of both grants. Only the exact
+    // allocation from the completed batch may pass through to activation.
+    let cache = BTreeMap::from([(a.id(), (a.clone(), sa)), (b.id(), (b.clone(), sb))]);
+    let mut at_press = view.clone();
+    at_press.height = 101;
+    at_press.reserved.clone_from(&right.occupied);
+    for (g, device, op) in [(&a, 7, op_a), (&b, 8, op_b)] {
+        let bytes = press(g).frame(&key(device));
+        let result = codec::receive(&bytes, &cache, &at_press);
+        assert_eq!(result.is_some(), op == win);
+        if let Some(candidate) = result {
+            let (request, proof) = codec::decode(&bytes).unwrap();
+            let snap = Snapshot {
+                op, complete: true, signing_fence: false,
+                smallest_group: left.smallest_group, live: left.live.clone(),
+            };
+            let enrollment = (99, Event::Reserve(g, &cache[&g.id()].1));
+            let activation = (101, Event::Activate(&request, &proof));
+            let history = [activation, enrollment, activation];
+            assert_eq!(snap.replay(&at_press, &history), State::Activated(candidate.request));
+            let mut expired = at_press.clone();
+            expired.height = g.end + 3;
+            assert!(!snap.release(g, &expired, &history));
+            let mut invalidated = history.to_vec();
+            invalidated.push((100, Event::Authorized));
+            assert_eq!(snap.replay(&at_press, &invalidated), State::Unavailable);
+        }
+    }
     // Replaying both cannot count the same A twice or displace the winner.
     left.admit(&view, &[(&b, &sb), (&a, &sa)]).unwrap();
     assert_eq!(left.live.values().sum::<u64>(), 4_000_000);
