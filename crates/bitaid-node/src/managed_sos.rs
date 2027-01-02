@@ -62,18 +62,9 @@ impl Press {
         b.extend(self.nonce);
         hex::encode(tagged("Bitaid/test/regtest/sos-case/v1", &b))
     }
-
-    fn id(&self) -> Id {
-        let mut b = self.grant.to_vec();
-        b.extend(self.nonce);
-        b.extend(u64::from(self.cell).to_be_bytes());
-        b.extend(self.place);
-        b.extend(self.evidence);
-        b.extend(self.reference.to_be_bytes());
-        b.extend(self.until.to_be_bytes());
-        tagged("Bitaid/test/regtest/sos-press/v1", &b)
-    }
 }
+
+mod codec;
 
 // Inputs from an assumed, complete, common replay at the activation height.
 // A receipt is deliberately absent: it cannot establish any of these facts.
@@ -114,12 +105,14 @@ fn backing(g: &Grant, consent: &Signature, view: &View, request: Option<&Press>)
     -> Result<Alerted, String>
 {
     let reg = wire::verify(&g.registration)?;
-    let Msg::Registration { wallet_key, scoped_key, template, .. } = reg.msg else {
+    let Msg::Registration { wallet_key, scoped_key, oracle_key, preferred_key, attest_key, template, stall, .. } = reg.msg else {
         return Err("expected registration".into());
     };
     let wallet = wire::xonly(&wallet_key).ok_or("wallet")?;
     check(wallet, g.id(), consent)?;
-    if [wallet_key, scoped_key, reg.sender.clone()].contains(&g.device.to_string()) {
+    if [wallet_key, scoped_key, oracle_key, preferred_key, attest_key, reg.sender.clone()]
+        .iter().chain(stall.iter().flat_map(|s| s.committee.iter()))
+        .any(|k| wire::xonly(k) == Some(g.device)) {
         return Err("device key must be separate".into());
     }
     // Project the authorized request into the existing economic checker. Never
@@ -489,6 +482,11 @@ fn economics_and_freshness_boundaries() {
         g.end = end;
         let sig = sign(&key(2), g.id());
         assert_eq!(backing(&g, &sig, &v, None).is_ok(), end == 21_360);
+    }
+    for n in [1, 2, 3, 4, 5, 6, 11] {
+        let (mut bad, _, view) = enroll(true);
+        bad.device = pk(&key(n));
+        assert!(backing(&bad, &sign(&key(2), bad.id()), &view, None).is_err());
     }
     let (g, sig, mut v) = enroll(true);
     // Re-signing a registration can change its envelope hash. Never carry a
