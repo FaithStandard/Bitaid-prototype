@@ -412,6 +412,9 @@ fn unused_release_allowed(g: &Grant, consent: &Signature, view: &View) -> bool {
     clean(view).release(g, view, &[(99, Event::Reserve(g, consent))])
 }
 
+#[cfg(unix)]
+mod guard;
+#[cfg(unix)]
 mod withdrawal;
 
 #[test]

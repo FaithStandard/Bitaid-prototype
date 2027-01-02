@@ -52,8 +52,10 @@ fn unused_five_leaf_a_withdraws_only_after_release() {
     let unsigned = build_withdrawal_tx(a.funding, a.funding_value, dest, 600).unwrap();
     let d = digest(&a, &unsigned);
     let cold = sign(&key(2), d).serialize().to_vec();
+    let guard = guard::Guard::fixture(a.funding);
+    assert!(guard.reserve(clean(&view).replay(&view, &[(99, Event::Reserve(&g, &consent))])));
     let release = |v: &View| {
-        if !unused_release_allowed(&g, &consent, v) {
+        if !unused_release_allowed(&g, &consent, v) || !guard.finish(g.id(), "release", d) {
             return None;
         }
         let mut tx = unsigned.clone();
@@ -71,6 +73,10 @@ fn unused_five_leaf_a_withdraws_only_after_release() {
     view.height += 1;
     let tx = release(&view).expect("unused reservation released after replay grace");
     assert!(valid_witness(&a, &tx));
+
+    assert!(!guard.finish(g.id(), "release", [42; 32]));
+    assert!(!guard.finish(g.id(), "activate", p.id()));
+    guard.cleanup();
 
     let mut changed = tx.clone();
     changed.output[0].value = bitcoin::Amount::from_sat(a.funding_value - 601);
