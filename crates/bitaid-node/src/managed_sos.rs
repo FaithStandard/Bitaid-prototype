@@ -475,7 +475,7 @@ fn conflicting_grants_and_incomplete_reorgs() {
 
 #[test]
 fn economics_and_freshness_boundaries() {
-    let (mut g, _, mut v) = enroll(true);
+    let (mut g, _, v) = enroll(true);
     let mut snap = clean(&v);
     snap.live.insert(snap.op, 1_000_000);
     snap.live.insert(OutPoint::null(), 3_000_000);
@@ -490,7 +490,13 @@ fn economics_and_freshness_boundaries() {
         let sig = sign(&key(2), g.id());
         assert_eq!(backing(&g, &sig, &v, None).is_ok(), end == 21_360);
     }
-    let (g, sig, _) = enroll(true);
+    let (g, sig, mut v) = enroll(true);
+    // Re-signing a registration can change its envelope hash. Never carry a
+    // reservation from a different grant into the freshness checks.
+    let mut stale = v.clone();
+    stale.reserved.insert(snap.op, [3; 32]);
+    let p = press(&g);
+    assert!(validate(&g, &sig, &p, &sign(&key(7), p.id()), &stale).is_err());
     for (reference, until, at, ok) in [(101,104,103,true), (101,105,101,false),
         (102,104,101,false), (101,104,104,false), (99,102,100,false)] {
         let mut p = press(&g);
