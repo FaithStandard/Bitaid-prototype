@@ -65,6 +65,7 @@ impl Press {
 }
 
 mod codec;
+mod capacity;
 
 // Inputs from an assumed, complete, common replay at the activation height.
 // A receipt is deliberately absent: it cannot establish any of these facts.
@@ -155,11 +156,15 @@ impl Book {
 }
 
 fn enroll(exit: bool) -> (Grant, Signature, View) {
+    enroll_at(exit, 0xab)
+}
+
+fn enroll_at(exit: bool, seed: u8) -> (Grant, Signature, View) {
     let (insurer, wallet, scoped) = (key(1), key(2), key(3));
     let hex = |n| pk(&key(n)).to_string();
     let pool = case::pool_id_full(&hex(4), &hex(5), &hex(6));
     let fallback_height = 30_000;
-    let funding: OutPoint = format!("{}:0", "ab".repeat(32)).parse().unwrap();
+    let funding: OutPoint = format!("{}:0", hex::encode([seed; 32])).parse().unwrap();
     let x = bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Regtest, &[7; 32]).unwrap();
     let template = wire::Template {
         pots: [100_000, 600_000, 300_000], intervener_pct: 70, good_faith_pct: 50,
@@ -182,10 +187,10 @@ fn enroll(exit: bool) -> (Grant, Signature, View) {
         scoped_key: hex(3), oracle_key: hex(4), attest_key: hex(5), preferred_key: hex(6),
         fallback_height, template, wallet_sig: sign(&wallet, d).to_string(),
         stall: exit.then_some(stall_live::StallReg {
-            identity: format!("{}:0", "cd".repeat(32)), output_index: 0, committee,
+            identity: format!("{}:0", hex::encode([seed ^ 0x66; 32])), output_index: 0, committee,
         }),
     });
-    let grant = Grant { registration, device: pk(&key(7)), start: 100, end: 21_000 };
+    let grant = Grant { registration, device: pk(&key(if seed == 0xab { 7 } else { 8 })), start: 100, end: 21_000 };
     let view = View { height: 101, pool, available: BTreeMap::from([(funding, (1_000_000, spk))]),
         reserved: BTreeMap::from([(funding, grant.id())]), exit_checked: true };
     let consent = sign(&wallet, grant.id());
